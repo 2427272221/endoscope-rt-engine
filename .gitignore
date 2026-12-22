@@ -2,8 +2,11 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-data/raw_ldpolyp/
+*.pt
+*.onnx
+data/*
+!data/ldpolyp.yaml
+!data/test_videos/
 data/test_videos/*.mp4
-models/*.pt
-models/*.onnx
+experiments/*.mp4
 experiments/serial_output.mp4
