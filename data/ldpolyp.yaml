@@ -1,0 +1,6 @@
+path: D:/csproj/endoscope-rt-engine/data/ldpolyp_yolo
+train: images/train
+val: images/val
+nc: 1
+names:
+  0: polyp

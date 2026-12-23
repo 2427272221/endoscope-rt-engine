@@ -1,0 +1,4 @@
+Model Variant,Avg Latency ms,P99 Latency ms,FPS,Val mAP50,Pure Avg Latency ms,Pure P99 Latency ms,End-to-End Avg Latency ms,End-to-End P99 Latency ms,Device,ONNX Runtime Provider,Frames,Warmup Frames
+PyTorch FP32,284.454,548.831,3.516,0.534372,401.464,768.803,284.454,548.831,cpu,PyTorch,49,10
+ONNX FP32,97.259,163.336,10.282,0.525502,76.962,125.029,97.259,163.336,onnxruntime,CPUExecutionProvider,49,10
+ONNX INT8,956.691,1709.667,1.045,0.474920,655.940,1185.997,956.691,1709.667,onnxruntime,CPUExecutionProvider,49,10
