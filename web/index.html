@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Endoscope Real-Time Lesion Tracking Console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="brand-mark-ring"></span>
+        </div>
+        <div class="brand-copy">
+          <h1>Endoscope Real-Time Lesion Tracking Console</h1>
+          <p>Clinical workstation demonstration · 25 FPS unified capture clock</p>
+        </div>
+      </div>
+      <div class="connection" id="connection" data-state="connecting" aria-live="polite">
+        <span class="connection-dot" aria-hidden="true"></span>
+        <span id="connectionText">Connecting</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="control-bar panel" aria-label="Session controls">
+        <div class="control-group">
+          <label class="field-label" for="videoSelect">Test video</label>
+          <div class="select-wrap">
+            <select id="videoSelect" aria-label="Select test video" disabled>
+              <option value="">Loading videos</option>
+            </select>
+          </div>
+        </div>
+        <div class="control-actions" role="group" aria-label="Playback controls">
+          <button id="startBtn" class="btn btn-primary" type="button" disabled>
+            <span class="btn-dot" aria-hidden="true"></span>
+            <span id="startBtnText">Start</span>
+          </button>
+          <button id="pauseBtn" class="btn" type="button" disabled>Pause</button>
+          <button id="stepBtn" class="btn" type="button" disabled>Step +1 Frame</button>
+          <button id="resetBtn" class="btn btn-quiet" type="button" disabled>Reset</button>
+        </div>
+        <div class="session-readout">
+          <div class="session-state">
+            <span class="readout-label">Session</span>
+            <span class="state-pill" id="statePill" data-state="idle">IDLE</span>
+          </div>
+          <div class="session-progress">
+            <span class="readout-label">Capture</span>
+            <span class="mono" id="captureReadout">-- / --</span>
+          </div>
+        </div>
+        <div class="notice" id="notice" role="status" aria-live="polite">Select a video and press Start.</div>
+      </section>
+
+      <section class="comparison-grid" aria-label="Side-by-side pipeline comparison">
+        <article class="feed-panel panel" id="baselinePanel">
+          <header class="panel-head">
+            <div>
+              <h2>Baseline: Unbounded FIFO Queue</h2>
+              <p>Single-frame detection · no frame dropping · backlog accumulates</p>
+            </div>
+            <span class="mode-tag mode-tag-baseline">BASELINE</span>
+          </header>
+          <div class="viewport" id="leftViewport">
+            <canvas id="leftFrameCanvas" aria-label="Baseline video feed"></canvas>
+            <div class="hud hud-baseline" aria-live="off">
+              <div class="hud-row">
+                <span class="hud-label">E2E Latency (ms)</span>
+                <span class="hud-value mono" id="leftLatencyVal">--</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">Queue Backlog</span>
+                <span class="hud-value mono" id="leftBacklogVal">--</span>
+              </div>
+              <div class="hud-foot">
+                <span>FRAME</span>
+                <span class="mono" id="leftFrameVal">--</span>
+              </div>
+            </div>
+            <div class="viewport-footer">
+              <span class="mono" id="leftFooter">FIFO QUEUE · WAITING</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="feed-panel panel" id="optimizedPanel">
+          <header class="panel-head">
+            <div>
+              <h2>Optimized: Overwrite Ring Buffer + ByteTrack</h2>
+              <p>Capacity 4 · stale frames overwritten · persistent lesion tracking</p>
+            </div>
+            <span class="mode-tag mode-tag-optimized">OPTIMIZED</span>
+          </header>
+          <div class="viewport" id="rightViewport">
+            <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
+            <div class="hud hud-optimized" aria-live="off">
+              <div class="hud-row">
+                <span class="hud-label">E2E Latency (ms)</span>
+                <span class="hud-value mono" id="rightLatencyVal">--</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">Active ID</span>
+                <span class="hud-value mono" id="rightTrackVal">--</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">Area Ratio (%)</span>
+                <span class="hud-value mono" id="rightAreaVal">--</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">Dropped Stale</span>
+                <span class="hud-value mono mono-optimized" id="rightDroppedVal">--</span>
+              </div>
+              <div class="hud-foot">
+                <span>FRAME</span>
+                <span class="mono" id="rightFrameVal">--</span>
+                <span class="hud-foot-sep">|</span>
+                <span>DWELL</span>
+                <span class="mono" id="rightDwellVal">--</span>
+              </div>
+            </div>
+            <div class="viewport-footer">
+              <span class="mono" id="rightFooter">RING BUFFER + BYTETRACK · WAITING</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="charts-grid" aria-label="Real-time telemetry charts">
+        <article class="chart-card panel">
+          <header class="chart-head">
+            <div>
+              <h2>End-to-End Freshness Latency</h2>
+              <p>Most recent 120 samples · milliseconds</p>
+            </div>
+            <div class="chart-legend" aria-label="Latency legend">
+              <span class="legend-item">
+                <span class="legend-swatch swatch-baseline" aria-hidden="true"></span>
+                <span class="legend-label">Baseline</span>
+                <span class="mono legend-value" id="legendBaselineVal">-- ms</span>
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch swatch-optimized" aria-hidden="true"></span>
+                <span class="legend-label">Optimized</span>
+                <span class="mono legend-value" id="legendOptimizedVal">-- ms</span>
+              </span>
+            </div>
+          </header>
+          <div class="chart-wrap">
+            <canvas id="latencyChart" aria-label="Latency comparison line chart"></canvas>
+          </div>
+        </article>
+
+        <article class="chart-card panel">
+          <header class="chart-head">
+            <div>
+              <h2>Primary Lesion Normalized Area Ratio</h2>
+              <p>EMA smoothed · most recent 120 samples · percent</p>
+            </div>
+            <div class="chart-legend" aria-label="Area ratio legend">
+              <span class="legend-item">
+                <span class="legend-swatch swatch-optimized" aria-hidden="true"></span>
+                <span class="legend-label">Area Ratio</span>
+                <span class="mono legend-value" id="legendAreaVal">-- %</span>
+              </span>
+            </div>
+          </header>
+          <div class="chart-wrap">
+            <canvas id="areaChart" aria-label="Normalized lesion area ratio line chart"></canvas>
+          </div>
+        </article>
+      </section>
+
+      <footer class="status-strip panel" aria-live="polite">
+        <div class="status-block">
+          <span class="readout-label">Pipeline</span>
+          <span class="status-text" id="pipelineStatus">No active session</span>
+        </div>
+        <div class="status-block">
+          <span class="readout-label">Transport</span>
+          <span class="status-text mono" id="transportStatus">OFFLINE</span>
+        </div>
+        <div class="status-block status-block-wide">
+          <span class="readout-label">Last Event</span>
+          <span class="status-text" id="eventStatus">Standby.</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
