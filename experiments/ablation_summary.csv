@@ -1,0 +1,30 @@
+experiment,variant,scope,video,frames_captured,frames_inferred,effective_fps,avg_e2e_ms,p95_e2e_ms,p99_e2e_ms,max_e2e_ms,stale_drop_pct,peak_mem_increment_mb,val_map50,id_switches,filtered_transient_noise,valid_trajectory_coverage_pct,tracker_allocated_ids,tracker_confirmed_tracks,source
+schedule,Serial Baseline,video,101.mp4,181,181,12.308,71.604,101.194,135.656,188.117,0.000,7.778,,,,,,,experiments/run_ablation.py
+schedule,Serial Baseline,video,102.mp4,242,242,13.687,63.464,91.147,131.778,243.517,0.000,7.784,,,,,,,experiments/run_ablation.py
+schedule,Serial Baseline,video,103.mp4,132,132,15.693,60.746,92.070,110.956,120.426,0.000,7.751,,,,,,,experiments/run_ablation.py
+schedule,Serial Baseline,video,117.mp4,59,59,15.541,58.380,78.098,82.544,82.905,0.000,7.743,,,,,,,experiments/run_ablation.py
+schedule,Serial Baseline,aggregate,all_4,614,614,13.769,64.791,92.820,125.137,243.517,0.000,7.784,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread FIFO Queue,video,101.mp4,181,181,14.176,3028.628,5365.881,5451.680,5483.106,0.000,72.522,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread FIFO Queue,video,102.mp4,242,242,15.529,2860.989,5634.974,5879.881,5937.793,0.000,77.519,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread FIFO Queue,video,103.mp4,132,132,16.042,1485.423,2755.662,2873.857,2912.057,0.000,47.699,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread FIFO Queue,video,117.mp4,59,59,18.496,386.889,809.237,864.517,883.486,0.000,20.751,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread FIFO Queue,aggregate,all_4,614,614,15.439,2376.944,5375.192,5809.133,5937.793,0.000,77.519,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread Overwrite Ring,video,101.mp4,181,118,16.211,79.892,111.146,119.496,121.639,34.807,11.797,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread Overwrite Ring,video,102.mp4,242,145,14.862,89.527,126.114,142.902,157.014,40.083,12.042,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread Overwrite Ring,video,103.mp4,132,85,15.868,82.160,128.923,184.887,191.553,35.606,12.215,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread Overwrite Ring,video,117.mp4,59,44,18.496,72.856,98.183,106.020,111.005,25.424,11.520,,,,,,,experiments/run_ablation.py
+schedule,Multi-Thread Overwrite Ring,aggregate,all_4,614,392,15.825,83.158,117.036,145.148,191.553,36.156,12.215,,,,,,,experiments/run_ablation.py
+legacy_serial_reference,Stage-1 Serial Reference (RT-DETR-L),recorded_run,117.mp4,59,59,0.164,6101.259,16278.111,19965.152,20928.260,0.000,,,,,,,,experiments/serial_metrics.csv
+engine_quantization,PyTorch FP32,recorded_run,117.mp4,,49,3.516,284.454,,548.831,,,,0.534372,,,,,,experiments/onnx_benchmark.csv
+engine_quantization,ONNX FP32,recorded_run,117.mp4,,49,10.282,97.259,,163.336,,,,0.525502,,,,,,experiments/onnx_benchmark.csv
+engine_quantization,ONNX INT8,recorded_run,117.mp4,,49,1.045,956.691,,1709.667,,,,0.474920,,,,,,experiments/onnx_benchmark.csv
+tracking,Detection only,video,101.mp4,181,181,,,,,,,,,127,0,0.000,,,experiments/run_ablation.py
+tracking,Detection + PolypTrackerAnalyzer,video,101.mp4,181,181,,,,,,,,,2,2,80.663,5,3,experiments/run_ablation.py
+tracking,Detection only,video,102.mp4,242,242,,,,,,,,,214,0,0.000,,,experiments/run_ablation.py
+tracking,Detection + PolypTrackerAnalyzer,video,102.mp4,242,242,,,,,,,,,2,1,95.455,4,3,experiments/run_ablation.py
+tracking,Detection only,video,103.mp4,132,132,,,,,,,,,23,0,0.000,,,experiments/run_ablation.py
+tracking,Detection + PolypTrackerAnalyzer,video,103.mp4,132,132,,,,,,,,,0,2,0.000,2,0,experiments/run_ablation.py
+tracking,Detection only,video,117.mp4,59,59,,,,,,,,,35,0,0.000,,,experiments/run_ablation.py
+tracking,Detection + PolypTrackerAnalyzer,video,117.mp4,59,59,,,,,,,,,0,3,32.203,4,1,experiments/run_ablation.py
+tracking,Detection only,aggregate,all_4,614,614,,,,,,,,,399,0,0.000,,,experiments/run_ablation.py
+tracking,Detection + PolypTrackerAnalyzer,aggregate,all_4,614,614,,,,,,,,,4,8,64.495,15,7,experiments/run_ablation.py

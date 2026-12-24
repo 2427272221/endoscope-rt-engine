@@ -1,0 +1,62 @@
+Endoscope RT Engine - cProfile Report
+Command: python experiments/profile_pipeline.py
+Target: engine/pipeline.py ring-mode inference path, capacity=4
+Video: data/test_videos/102.mp4
+Model: D:\csproj\endoscope-rt-engine\models\polyp_best.onnx
+Frames profiled: 242
+Frame size: 560x480
+ORT intra_op_num_threads: 6
+ORT warmup calls before profiling: 3
+Ring buffer overwritten frames: 0
+Profile scope: deterministic single-thread replay of the ring-mode frame path.
+Each frame is put into and taken from the real OverwriteRingBuffer before
+prepare_frame, InferenceSession.run, decode_detections and PolypTrackerAnalyzer.
+The decoder and result threads are not active because cProfile in this
+Python 3.12 runtime records events from every live thread into one caller
+tree and corrupts InferenceSession.run attribution.
+Session.run is called through a thin forwarding proxy, and each frame runs
+through a fresh helper frame, so cProfile retains ORT cumulative time.
+
+Replay wall time: 37.633 s
+Profiled time: 37.434 s
+
+InferenceSession.run cumulative time: 35.944 s (96.02% of profiled time)
+Threading synchronization (Condition.wait/notify) cumulative time: 0.017 s (972 calls, 0.04% of profiled time)
+Ring buffer method self time (put/get_latest/close): 0.015 s (486 calls, 0.04% of profiled time)
+Threshold check: InferenceSession.run >= 80%: yes
+
+Threading synchronization entries:
+- notify_all at D:\anos\Lib\threading.py:424: calls=486, cumtime=0.0099 s
+- notify at D:\anos\Lib\threading.py:394: calls=486, cumtime=0.0068 s
+Ring buffer entries:
+- put at D:\csproj\endoscope-rt-engine\engine\ring_buffer.py:29: calls=242, tottime=0.0086 s, cumtime=0.0209 s
+- get_latest at D:\csproj\endoscope-rt-engine\engine\ring_buffer.py:45: calls=242, tottime=0.0067 s, cumtime=0.0124 s
+- close at D:\csproj\endoscope-rt-engine\engine\ring_buffer.py:81: calls=2, tottime=0.0000 s, cumtime=0.0001 s
+
+Top 20 functions by cumulative time:
+         86189 function calls in 37.434 seconds
+
+   Ordered by: cumulative time
+   List reduced from 124 to 20 due to restriction <20>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+      242   32.114    0.133   35.944    0.149 onnxruntime_inference_collection.py:383(run)
+      242    1.247    0.005    3.814    0.016 pipeline.py:56(prepare_frame)
+      242    1.038    0.004    1.038    0.004 {built-in method numpy.ascontiguousarray}
+      662    0.919    0.001    0.919    0.001 {method 'astype' of 'numpy.ndarray' objects}
+      242    0.052    0.000    0.845    0.003 tracker_analyzer.py:241(update)
+      242    0.308    0.001    0.578    0.002 pipeline.py:153(decode_detections)
+      242    0.524    0.002    0.524    0.002 {resize}
+      484    0.022    0.000    0.204    0.000 tracker_analyzer.py:377(_associate)
+      205    0.013    0.000    0.189    0.001 tracker_analyzer.py:442(_apply_observation)
+     3438    0.028    0.000    0.164    0.000 fromnumeric.py:2245(clip)
+      205    0.066    0.000    0.154    0.001 tracker_analyzer.py:159(_update)
+     3880    0.023    0.000    0.151    0.000 fromnumeric.py:48(_wrapfunc)
+      248    0.124    0.001    0.149    0.001 tracker_analyzer.py:145(_predict)
+      242    0.082    0.000    0.137    0.001 tracker_analyzer.py:355(_normalize_detections)
+      214    0.072    0.000    0.114    0.001 tracker_analyzer.py:112(_iou_matrix)
+        1    0.000    0.000    0.112    0.112 profile_pipeline.py:26(run)
+     3438    0.012    0.000    0.109    0.000 {method 'clip' of 'numpy.ndarray' objects}
+     3438    0.098    0.000    0.098    0.000 _methods.py:96(_clip)
+      242    0.085    0.000    0.085    0.000 {cvtColor}
+      242    0.046    0.000    0.084    0.000 tracker_analyzer.py:476(_snapshot)
