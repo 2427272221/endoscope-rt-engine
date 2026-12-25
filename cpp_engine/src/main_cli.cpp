@@ -1,0 +1,126 @@
+#include "pipeline_engine.hpp"
+
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+int to_int(const std::string& value, const char* flag) {
+    try {
+        std::size_t consumed = 0;
+        const int parsed = std::stoi(value, &consumed);
+        if (consumed != value.size()) {
+            throw std::invalid_argument("trailing characters");
+        }
+        return parsed;
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string("Invalid value for ") + flag + ": " + value);
+    }
+}
+
+rt::PipelineConfig parse_args(int argc, char** argv) {
+    rt::PipelineConfig config;
+    for (int i = 1; i < argc; ++i) {
+        const std::string flag = argv[i];
+        if (flag == "--help" || flag == "-h") {
+            std::cout
+                << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
+                << "  [--capacity N] [--warmup N] [--threads N] [--pin-cores]\n"
+                << "  [--metrics path] [--trace path]\n";
+            std::exit(0);
+        }
+        if (flag == "--pin-cores") {
+            config.pin_cores = true;
+            continue;
+        }
+        if (i + 1 >= argc) {
+            throw std::invalid_argument("Missing value for " + flag);
+        }
+        const std::string value = argv[++i];
+        if (flag == "--model") {
+            config.model = value;
+        } else if (flag == "--video") {
+            config.video = value;
+        } else if (flag == "--mode") {
+            config.mode = value;
+        } else if (flag == "--capacity") {
+            config.capacity = to_int(value, "--capacity");
+        } else if (flag == "--warmup") {
+            config.warmup = to_int(value, "--warmup");
+        } else if (flag == "--threads") {
+            config.threads = to_int(value, "--threads");
+        } else if (flag == "--metrics") {
+            config.metrics_path = value;
+        } else if (flag == "--trace") {
+            config.trace_path = value;
+        } else {
+            throw std::invalid_argument("Unknown option: " + flag);
+        }
+    }
+    if (config.mode != "ring" && config.mode != "fifo") {
+        throw std::invalid_argument("--mode must be ring or fifo");
+    }
+    if (config.mode == "ring" && config.capacity != 4) {
+        throw std::invalid_argument("--mode ring uses fixed capacity 4");
+    }
+    if (config.capacity <= 0) {
+        throw std::invalid_argument("--capacity must be positive");
+    }
+    if (config.warmup < 0) {
+        throw std::invalid_argument("--warmup must be non-negative");
+    }
+    if (config.threads < 0) {
+        throw std::invalid_argument("--threads must be non-negative");
+    }
+    return config;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const rt::PipelineConfig config = parse_args(argc, argv);
+        const rt::PipelineSummary summary = rt::run_pipeline(config);
+        const std::string metrics_path = config.metrics_path.empty()
+            ? "experiments/cpp_" + config.mode + "_metrics.csv"
+            : config.metrics_path;
+        const std::string trace_path = config.trace_path.empty()
+            ? (config.mode == "ring" ? "experiments/cpp_trace.json"
+                                     : "experiments/cpp_fifo_trace.json")
+            : config.trace_path;
+
+        std::cout << std::fixed << std::setprecision(3);
+        std::cout << "rt_engine_cli mode=" << config.mode
+                  << " model=" << config.model
+                  << " video=" << config.video
+                  << " capacity=" << config.capacity
+                  << " warmup=" << config.warmup
+                  << " pin_cores=" << (config.pin_cores ? 1 : 0) << '\n';
+        std::cout << "captured=" << summary.captured
+                  << " inferred=" << summary.inferred
+                  << " overwritten=" << summary.overwritten
+                  << " skipped=" << summary.skipped
+                  << " result_overwritten=" << summary.result_overwritten
+                  << " result_skipped=" << summary.result_skipped << '\n';
+        std::cout << "avg_e2e_ms=" << summary.avg_e2e_ms
+                  << " p95_e2e_ms=" << summary.p95_e2e_ms
+                  << " p99_e2e_ms=" << summary.p99_e2e_ms
+                  << " max_e2e_ms=" << summary.max_e2e_ms
+                  << " effective_fps=" << summary.effective_fps << '\n';
+        std::cout << "avg_preprocess_ms=" << summary.avg_preprocess_ms
+                  << " avg_infer_ms=" << summary.avg_infer_ms
+                  << " avg_decode_ms=" << summary.avg_decode_ms
+                  << " avg_quality_ms=" << summary.avg_quality_ms
+                  << " avg_postprocess_ms=" << summary.avg_postprocess_ms
+                  << " pipeline_wall_s=" << summary.pipeline_wall_s << '\n';
+        std::cout << "metrics_csv=" << metrics_path << '\n';
+        std::cout << "trace_json=" << trace_path << '\n';
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "rt_engine_cli error: " << error.what() << '\n';
+        return 1;
+    }
+}

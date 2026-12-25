@@ -54,11 +54,37 @@ add_executable(smoke_infer src/smoke_infer.cpp)
 target_include_directories(smoke_infer PRIVATE ${OpenCV_INCLUDE_DIRS} "${ONNXRUNTIME_INCLUDE_DIR}")
 target_link_libraries(smoke_infer PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 
+add_executable(rt_engine_cli
+    src/main_cli.cpp
+    src/pipeline_engine.cpp
+    src/preprocessor.cpp
+)
+target_include_directories(rt_engine_cli PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    ${OpenCV_INCLUDE_DIRS}
+    "${ONNXRUNTIME_INCLUDE_DIR}"
+)
+target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+
+add_executable(test_cpp_core
+    tests/test_cpp_core.cpp
+    src/preprocessor.cpp
+)
+target_include_directories(test_cpp_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    ${OpenCV_INCLUDE_DIRS}
+)
+target_link_libraries(test_cpp_core PRIVATE ${OpenCV_LIBS})
+
 if(MSVC)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(rt_engine_cli PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(test_cpp_core PRIVATE /W4 /permissive- /arch:AVX2)
 endif()
 
-add_custom_command(TARGET smoke_infer POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:smoke_infer>"
-    COMMENT "Copying runtime DLLs next to smoke_infer.exe"
-)
+foreach(target IN ITEMS smoke_infer rt_engine_cli test_cpp_core)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
+        COMMENT "Copying runtime DLLs next to ${target}"
+    )
+endforeach()
