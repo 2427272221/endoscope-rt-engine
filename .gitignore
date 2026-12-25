@@ -12,3 +12,7 @@ experiments/*.mp4
 experiments/serial_output.mp4
 experiments/*.log
 experiments/train_runs/*/weights/
+third_party/
+cpp_engine/build/
+*.exe
+*.dll
