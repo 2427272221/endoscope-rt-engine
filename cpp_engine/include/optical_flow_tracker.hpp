@@ -1,0 +1,131 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+namespace rt {
+
+struct BBox {
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float x2 = 0.0f;
+    float y2 = 0.0f;
+};
+
+struct TrackDetection {
+    BBox box;
+    float score = 0.0f;
+};
+
+struct TrackerOptions {
+    float high_conf = 0.45f;
+    float low_conf = 0.15f;
+    float min_iou = 0.2f;
+    int max_age = 45;  // Missing source frames, not processed frames.
+    int min_hits = 3;
+    float ema_alpha = 0.3f;
+    int trajectory_length = 30;
+    float blur_threshold = 80.0f;
+    float glare_threshold = 0.30f;
+    int max_flow_points = 80;  // Zero disables camera compensation for comparisons.
+    float fps = 25.0f;
+    float low_conf_r = 4.0f;
+};
+
+enum class TrackState : std::int32_t {
+    Tentative = 0,
+    Confirmed = 1,
+    CoastingPredicted = 2,
+};
+
+struct TrackInfo {
+    int id = 0;
+    TrackState state = TrackState::Tentative;
+    BBox box;
+    BBox predicted_box;
+    float confidence = 0.0f;
+    bool observed = false;
+    bool low_conf = false;
+    int hits = 0;
+    int missed = 0;
+    int age = 0;
+    float duration_sec = 0.0f;
+    float norm_area_pct = 0.0f;
+    float eq_diameter_pct = 0.0f;
+    float aspect_ratio = 0.0f;
+    float velocity_px_s = 0.0f;
+    std::array<float, 30> trail_x{};
+    std::array<float, 30> trail_y{};
+    int trail_count = 0;
+};
+
+struct FlowVector {
+    float x = 0.0f;
+    float y = 0.0f;
+    float dx = 0.0f;
+    float dy = 0.0f;
+};
+
+struct TrackerFrame {
+    int frame_index = 0;
+    int frame_gap = 1;
+    int tentative_tracks = 0;
+    int active_tracks = 0;
+    int confirmed_tracks = 0;
+    int coasting_tracks = 0;
+    int id_switches = 0;
+    int filtered_noise = 0;
+    int primary_track_id = 0;
+    int primary_missed = 0;
+    bool primary_track_measured = false;
+    bool primary_low_conf = false;
+    float norm_area_pct = 0.0f;
+    float eq_diameter_pct = 0.0f;
+    float aspect_ratio = 0.0f;
+    float velocity_px_s = 0.0f;
+    bool is_degraded = false;
+    float blur_score = 0.0f;
+    float glare_ratio = 0.0f;
+    cv::Rect2f fov_rect;
+    float fov_area = 0.0f;
+    float fov_diag = 0.0f;
+    float cam_dx = 0.0f;
+    float cam_dy = 0.0f;
+    std::vector<TrackInfo> tracks;
+    std::vector<FlowVector> flow_vectors;
+};
+
+using TrackerTraceCallback =
+    std::function<void(const char*, std::uint64_t, std::uint64_t)>;
+
+class OpticalFlowTracker {
+public:
+    explicit OpticalFlowTracker(int width,
+                                int height,
+                                const TrackerOptions& options = {});
+    ~OpticalFlowTracker();
+
+    OpticalFlowTracker(OpticalFlowTracker&&) noexcept;
+    OpticalFlowTracker& operator=(OpticalFlowTracker&&) noexcept;
+    OpticalFlowTracker(const OpticalFlowTracker&) = delete;
+    OpticalFlowTracker& operator=(const OpticalFlowTracker&) = delete;
+
+    TrackerFrame update(const std::vector<TrackDetection>& detections,
+                        int frame_index,
+                        const cv::Mat& gray,
+                        double blur_score,
+                        double glare_ratio,
+                        double timestamp_s,
+                        const TrackerTraceCallback& trace = {});
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rt

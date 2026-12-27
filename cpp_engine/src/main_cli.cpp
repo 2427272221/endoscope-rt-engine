@@ -29,11 +29,15 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             std::cout
                 << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
                 << "  [--capacity N] [--warmup N] [--threads N] [--pin-cores]\n"
-                << "  [--metrics path] [--trace path]\n";
+                << "  [--metrics path] [--trace path] [--no-flow]\n";
             std::exit(0);
         }
         if (flag == "--pin-cores") {
             config.pin_cores = true;
+            continue;
+        }
+        if (flag == "--no-flow") {
+            config.optical_flow = false;
             continue;
         }
         if (i + 1 >= argc) {
@@ -98,6 +102,7 @@ int main(int argc, char** argv) {
                   << " video=" << config.video
                   << " capacity=" << config.capacity
                   << " warmup=" << config.warmup
+                  << " optical_flow=" << config.optical_flow
                   << " pin_cores=" << (config.pin_cores ? 1 : 0) << '\n';
         std::cout << "captured=" << summary.captured
                   << " inferred=" << summary.inferred
@@ -115,7 +120,18 @@ int main(int argc, char** argv) {
                   << " avg_decode_ms=" << summary.avg_decode_ms
                   << " avg_quality_ms=" << summary.avg_quality_ms
                   << " avg_postprocess_ms=" << summary.avg_postprocess_ms
+                  << " avg_tracker_ms=" << summary.avg_tracker_ms
+                  << " avg_e2e_result_ms=" << summary.avg_e2e_result_ms
                   << " pipeline_wall_s=" << summary.pipeline_wall_s << '\n';
+        std::cout << "confirmed_tracks=" << summary.confirmed_tracks
+                  << " max_confirmed_tracks=" << summary.max_confirmed_tracks
+                  << " id_switches=" << summary.id_switches
+                  << " filtered_noise=" << summary.filtered_noise
+                  << " coasting_frames=" << summary.coasting_frames
+                  << " degraded_frames=" << summary.degraded_frames
+                  << " is_degraded=" << summary.last_is_degraded << '\n';
+        std::cout << "avg_norm_area_pct=" << summary.avg_norm_area_pct
+                  << " avg_eq_diameter_pct=" << summary.avg_eq_diameter_pct << '\n';
         std::cout << "metrics_csv=" << metrics_path << '\n';
         std::cout << "trace_json=" << trace_path << '\n';
         return 0;

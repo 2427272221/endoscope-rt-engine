@@ -1,0 +1,888 @@
+#include "rt_c_api.h"
+
+#include "detection_decoder.hpp"
+#include "optical_flow_tracker.hpp"
+#include "preprocessor.hpp"
+
+#include <onnxruntime_cxx_api.h>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int kModelSize = 416;
+constexpr int kOutputChannels = 5;
+constexpr int kOutputBoxes = 3549;
+constexpr std::size_t kTensorElements =
+    static_cast<std::size_t>(3) * kModelSize * kModelSize;
+constexpr std::size_t kOutputElements =
+    static_cast<std::size_t>(kOutputChannels) * kOutputBoxes;
+constexpr std::size_t kFramePoolCount = 3;
+
+thread_local std::string tls_creation_error;
+
+std::uint64_t steady_now_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+double ms_between(std::uint64_t start_ns, std::uint64_t end_ns) {
+    return static_cast<double>(end_ns - start_ns) / 1e6;
+}
+
+cv::Rect clipped_rect(float x1, float y1, float x2, float y2,
+                      int width, int height) {
+    const int left = std::clamp(static_cast<int>(std::lround(x1)), 0, width - 1);
+    const int top = std::clamp(static_cast<int>(std::lround(y1)), 0, height - 1);
+    const int right =
+        std::clamp(static_cast<int>(std::lround(x2)), left, width - 1);
+    const int bottom =
+        std::clamp(static_cast<int>(std::lround(y2)), top, height - 1);
+    return cv::Rect(left, top, right - left + 1, bottom - top + 1);
+}
+
+void draw_dashed_rectangle(cv::Mat& canvas, const cv::Rect& rect,
+                           const cv::Scalar& color, int thickness) {
+    if (rect.width <= 0 || rect.height <= 0) {
+        return;
+    }
+    const int dash = 8;
+    const int gap = 5;
+    const int left = rect.x;
+    const int right = rect.x + rect.width - 1;
+    const int top = rect.y;
+    const int bottom = rect.y + rect.height - 1;
+    for (int x = left; x <= right; x += dash + gap) {
+        const int segment_end = std::min(x + dash, right);
+        cv::line(canvas, cv::Point(x, top), cv::Point(segment_end, top),
+                 color, thickness, cv::LINE_AA);
+        cv::line(canvas, cv::Point(x, bottom), cv::Point(segment_end, bottom),
+                 color, thickness, cv::LINE_AA);
+    }
+    for (int y = top; y <= bottom; y += dash + gap) {
+        const int segment_end = std::min(y + dash, bottom);
+        cv::line(canvas, cv::Point(left, y), cv::Point(left, segment_end),
+                 color, thickness, cv::LINE_AA);
+        cv::line(canvas, cv::Point(right, y), cv::Point(right, segment_end),
+                 color, thickness, cv::LINE_AA);
+    }
+}
+
+void draw_annotations(cv::Mat& canvas, const rt::TrackerFrame& frame,
+                      int width, int height) {
+    const cv::Scalar flow_color(0, 230, 255);
+    for (const rt::FlowVector& vector : frame.flow_vectors) {
+        if (!std::isfinite(vector.x) || !std::isfinite(vector.y) ||
+            !std::isfinite(vector.dx) || !std::isfinite(vector.dy)) {
+            continue;
+        }
+        const cv::Point from(
+            std::clamp(static_cast<int>(std::lround(vector.x)), 0, width - 1),
+            std::clamp(static_cast<int>(std::lround(vector.y)), 0, height - 1));
+        const int to_x = std::clamp(
+            static_cast<int>(std::lround(vector.x + vector.dx)), 0, width - 1);
+        const int to_y = std::clamp(
+            static_cast<int>(std::lround(vector.y + vector.dy)), 0, height - 1);
+        cv::line(canvas, from, cv::Point(to_x, to_y), flow_color, 1, cv::LINE_AA);
+    }
+
+    if (frame.fov_rect.width > 0.0f && frame.fov_rect.height > 0.0f) {
+        const cv::Rect fov =
+            clipped_rect(frame.fov_rect.x, frame.fov_rect.y,
+                         frame.fov_rect.x + frame.fov_rect.width - 1.0f,
+                         frame.fov_rect.y + frame.fov_rect.height - 1.0f,
+                         width, height);
+        cv::rectangle(canvas, fov, cv::Scalar(255, 190, 40), 1, cv::LINE_AA);
+    }
+
+    for (const rt::TrackInfo& track : frame.tracks) {
+        const cv::Scalar base =
+            track.state == rt::TrackState::CoastingPredicted
+                ? cv::Scalar(0, 150, 255)
+                : (track.low_conf ? cv::Scalar(0, 190, 255)
+                                  : cv::Scalar(60, 220, 60));
+        const int segments = std::max(1, track.trail_count - 1);
+        for (int index = 1; index < track.trail_count; ++index) {
+            const float fade =
+                0.15f + 0.75f * static_cast<float>(index) /
+                            static_cast<float>(segments);
+            const cv::Scalar color(base[0] * fade, base[1] * fade,
+                                   base[2] * fade);
+            const int ax = std::clamp(
+                static_cast<int>(std::lround(track.trail_x[index - 1])), 0,
+                width - 1);
+            const int ay = std::clamp(
+                static_cast<int>(std::lround(track.trail_y[index - 1])), 0,
+                height - 1);
+            const int bx = std::clamp(
+                static_cast<int>(std::lround(track.trail_x[index])), 0,
+                width - 1);
+            const int by = std::clamp(
+                static_cast<int>(std::lround(track.trail_y[index])), 0,
+                height - 1);
+            cv::line(canvas, cv::Point(ax, ay), cv::Point(bx, by), color, 2,
+                     cv::LINE_AA);
+        }
+
+        const cv::Rect predicted =
+            clipped_rect(track.predicted_box.x1, track.predicted_box.y1,
+                         track.predicted_box.x2, track.predicted_box.y2,
+                         width, height);
+        cv::rectangle(canvas, predicted, cv::Scalar(255, 220, 80), 1,
+                      cv::LINE_AA);
+
+        const cv::Rect box =
+            clipped_rect(track.box.x1, track.box.y1, track.box.x2,
+                         track.box.y2, width, height);
+        if (track.state == rt::TrackState::CoastingPredicted) {
+            draw_dashed_rectangle(canvas, box, base, 2);
+        } else {
+            cv::rectangle(canvas, box, base, 2, cv::LINE_AA);
+        }
+        const std::string label = "ID " + std::to_string(track.id);
+        const int text_x = std::clamp(box.x, 2, std::max(2, width - 72));
+        const int text_y = std::clamp(box.y - 6, 14, std::max(14, height - 4));
+        cv::putText(canvas, label, cv::Point(text_x, text_y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(20, 20, 20), 2,
+                    cv::LINE_AA);
+        cv::putText(canvas, label, cv::Point(text_x, text_y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.42, base, 1, cv::LINE_AA);
+    }
+}
+
+class Engine {
+public:
+    Engine(std::string model_path, int width, int height, int capacity,
+           bool render_annotations)
+        : model_path_(std::move(model_path)),
+          width_(width),
+          height_(height),
+          capacity_(capacity),
+          render_annotations_(render_annotations),
+          env_(ORT_LOGGING_LEVEL_WARNING, "rt_core"),
+          memory_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,
+                                                  OrtMemTypeDefault)),
+          resized_(static_cast<std::size_t>(kModelSize) * kModelSize * 3),
+          tensor_(kTensorElements),
+          output_(kOutputElements) {
+        if (model_path_.empty()) {
+            throw std::invalid_argument("model path is empty");
+        }
+        if (width_ <= 0 || height_ <= 0 || width_ > INT32_MAX / 3 / height_) {
+            throw std::invalid_argument("invalid BGR frame size");
+        }
+        if (capacity_ < 1 || capacity_ > 256) {
+            throw std::invalid_argument("ring capacity must be in [1, 256]");
+        }
+        if (!std::filesystem::exists(model_path_)) {
+            throw std::runtime_error("model file not found: " + model_path_);
+        }
+
+        Ort::SessionOptions options;
+        const unsigned int hardware = std::thread::hardware_concurrency();
+        const int intra = hardware > 4 ? 4 : std::max(1, static_cast<int>(hardware));
+        options.SetIntraOpNumThreads(intra);
+        options.SetInterOpNumThreads(1);
+        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        const std::filesystem::path model_file_path(model_path_);
+        session_ = std::make_unique<Ort::Session>(env_, model_file_path.c_str(),
+                                                  options);
+        Ort::AllocatorWithDefaultOptions allocator;
+        const auto input_name = session_->GetInputNameAllocated(0, allocator);
+        const auto output_name = session_->GetOutputNameAllocated(0, allocator);
+        input_name_ = input_name.get();
+        output_name_ = output_name.get();
+        gray_.resize(static_cast<std::size_t>(width_) * height_);
+    }
+
+    ~Engine() { stop_worker(); }
+
+    int32_t start(const std::string& video_path) {
+        if (video_path.empty()) {
+            return fail(RT_RC_ERR_ARGUMENT, "video path is empty");
+        }
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (started_) {
+            return fail(RT_RC_ERR_STATE, "engine is already started");
+        }
+        capture_.release();
+        if (!capture_.open(video_path)) {
+            return fail(RT_RC_ERR_ARGUMENT,
+                        "unable to open video: " + video_path);
+        }
+        double fps = capture_.get(cv::CAP_PROP_FPS);
+        if (!std::isfinite(fps) || fps < 1.0) {
+            fps = 25.0;
+        }
+        const double video_width = capture_.get(cv::CAP_PROP_FRAME_WIDTH);
+        const double video_height = capture_.get(cv::CAP_PROP_FRAME_HEIGHT);
+        if (video_width > 0.5 && video_height > 0.5 &&
+            (static_cast<int>(std::lround(video_width)) != width_ ||
+             static_cast<int>(std::lround(video_height)) != height_)) {
+            capture_.release();
+            return fail(RT_RC_ERR_ARGUMENT,
+                        "video frame size does not match engine frame size");
+        }
+
+        fps_ = fps;
+        rt::TrackerOptions tracker_options;
+        tracker_options.fps = static_cast<float>(fps_);
+        tracker_ = std::make_unique<rt::OpticalFlowTracker>(
+            width_, height_, tracker_options);
+        frame_index_ = 0;
+        {
+            std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+            publish_version_ = 0;
+            last_poll_version_ = 0;
+            latest_telemetry_ = RtTelemetry{};
+            latest_tracks_.clear();
+            latest_flows_.clear();
+            latest_slot_ = view_slot_ = kFramePoolCount;
+        }
+
+        stop_requested_ = false;
+        running_ = false;
+        ended_ = false;
+        errored_ = false;
+        step_requests_ = 0;
+        step_started_ = 0;
+        step_completed_ = 0;
+        set_error({});
+        started_ = true;
+        try {
+            worker_ = std::thread(&Engine::worker_loop, this);
+        } catch (const std::exception& error) {
+            started_ = false;
+            capture_.release();
+            return fail(RT_RC_ERR_RUNTIME,
+                        std::string("failed to launch worker: ") + error.what());
+        }
+        return RT_RC_OK;
+    }
+
+    int32_t pause() {
+        std::unique_lock<std::mutex> lock(control_mutex_);
+        if (!started_) {
+            return fail(RT_RC_ERR_STATE, "engine is not started");
+        }
+        running_ = false;
+        control_cv_.notify_all();
+        control_cv_.wait(lock, [this] { return !processing_ || stop_requested_; });
+        return RT_RC_OK;
+    }
+
+    int32_t resume() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!started_) {
+            return fail(RT_RC_ERR_STATE, "engine is not started");
+        }
+        if (errored_) {
+            return fail(RT_RC_ERR_RUNTIME, error_copy());
+        }
+        if (ended_) {
+            return RT_RC_ENDED;
+        }
+        running_ = true;
+        control_cv_.notify_all();
+        return RT_RC_OK;
+    }
+
+    int32_t step() {
+        std::unique_lock<std::mutex> lock(control_mutex_);
+        if (!started_) {
+            return fail(RT_RC_ERR_STATE, "engine is not started");
+        }
+        if (errored_) {
+            return fail(RT_RC_ERR_RUNTIME, error_copy());
+        }
+        if (ended_) {
+            return RT_RC_ENDED;
+        }
+        const std::uint64_t target = ++step_requests_;
+        control_cv_.notify_all();
+        control_cv_.wait(lock, [this, target] {
+            return step_completed_ >= target || stop_requested_ || ended_ || errored_;
+        });
+        if (errored_) {
+            return fail(RT_RC_ERR_RUNTIME, error_copy());
+        }
+        if (ended_) {
+            return RT_RC_ENDED;
+        }
+        if (step_completed_ < target) {
+            return fail(RT_RC_ERR_STATE, "step was interrupted");
+        }
+        return RT_RC_OK;
+    }
+
+    int32_t stop() { stop_worker(); return RT_RC_OK; }
+
+    int32_t poll_latest(RtTelemetry* telemetry, RtTrackInfo* tracks,
+                        int32_t track_capacity, int32_t* track_count,
+                        RtFlowVec* flow_vectors, int32_t flow_capacity,
+                        int32_t* flow_count, uint8_t* bgr_frame,
+                        int32_t bgr_bytes, RtFrameView* view = nullptr) {
+        if (telemetry == nullptr) {
+            return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
+        }
+        if (track_capacity < 0 || flow_capacity < 0 || bgr_bytes < 0) {
+            return fail(RT_RC_ERR_ARGUMENT, "buffer capacity is negative");
+        }
+        if ((track_capacity && !tracks) || (flow_capacity && !flow_vectors) ||
+            (bgr_bytes && !bgr_frame)) {
+            return fail(RT_RC_ERR_ARGUMENT, "non-zero capacity requires a buffer");
+        }
+        std::lock_guard<std::mutex> lock(publish_mutex_);
+        if (publish_version_ == last_poll_version_) {
+            return RT_RC_OK;
+        }
+        const cv::Mat& frame = frame_pool_[latest_slot_];
+        const int32_t required_frame_bytes = width_ * height_ * 3;
+        if (bgr_frame && bgr_bytes < required_frame_bytes) {
+            return fail(RT_RC_ERR_ARGUMENT,
+                        "bgr frame buffer is smaller than frame size");
+        }
+        *telemetry = latest_telemetry_;
+        const auto written_tracks = std::min(track_capacity, telemetry->track_count);
+        const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
+        if (written_tracks) {
+            std::copy_n(latest_tracks_.begin(), written_tracks, tracks);
+        }
+        if (written_flows) {
+            std::copy_n(latest_flows_.begin(), written_flows, flow_vectors);
+        }
+        if (track_count != nullptr) {
+            *track_count = written_tracks;
+        }
+        if (flow_count != nullptr) {
+            *flow_count = written_flows;
+        }
+        if (view) {
+            view_slot_ = latest_slot_;
+            *view = {frame.data, width_ * 3, required_frame_bytes};
+        } else if (bgr_frame) {
+            std::memcpy(bgr_frame, frame.data, required_frame_bytes);
+        }
+        last_poll_version_ = publish_version_;
+        return RT_RC_NEW_FRAME;
+    }
+
+    const char* last_error() const {
+        thread_local std::string copy;
+        copy = error_copy();
+        return copy.c_str();
+    }
+
+private:
+    enum class ProcessResult { Ok, End, Error };
+
+    int32_t fail(int32_t code, std::string message) {
+        set_error(std::move(message));
+        return code;
+    }
+
+    void set_error(std::string message) {
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        last_error_ = std::move(message);
+    }
+
+    std::string error_copy() const {
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        return last_error_;
+    }
+
+    std::size_t reserve_frame_slot() {
+        std::lock_guard<std::mutex> lock(publish_mutex_);
+        // A single producer writes only the third slot. A poll can pin only
+        // the published slot until this producer publishes a new snapshot.
+        for (std::size_t index = 0; index < frame_pool_.size(); ++index) {
+            if (index != latest_slot_ && index != view_slot_) {
+                return index;
+            }
+        }
+        throw std::logic_error("no free frame buffer slot");
+    }
+
+    void stop_worker() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(control_mutex_);
+            stop_requested_ = true;
+            running_ = false;
+            control_cv_.notify_all();
+            to_join = std::move(worker_);
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        capture_.release();
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        started_ = false;
+    }
+
+    void worker_loop() {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point next_deadline = Clock::now();
+        std::unique_lock<std::mutex> lock(control_mutex_);
+        while (true) {
+            control_cv_.wait(lock, [this] {
+                return stop_requested_ || step_requests_ > step_started_ ||
+                       (running_ && !ended_ && !errored_);
+            });
+            if (stop_requested_) {
+                break;
+            }
+            bool single_step = false;
+            if (step_requests_ > step_started_) {
+                ++step_started_;
+                single_step = true;
+            } else {
+                if (!(running_ && !ended_ && !errored_)) {
+                    continue;
+                }
+                const Clock::time_point now = Clock::now();
+                if (next_deadline < now) {
+                    next_deadline = now;
+                }
+                const bool woken = control_cv_.wait_until(
+                    lock, next_deadline, [this] {
+                        return stop_requested_ ||
+                               step_requests_ > step_started_ || !running_ ||
+                               ended_ || errored_;
+                    });
+                if (woken) {
+                    continue;
+                }
+            }
+
+            processing_ = true;
+            lock.unlock();
+            ProcessResult result = ProcessResult::Ok;
+            try {
+                result = process_one();
+            } catch (const std::exception& error) {
+                set_error(std::string("worker: ") + error.what());
+                result = ProcessResult::Error;
+            } catch (...) {
+                set_error("worker: unknown exception");
+                result = ProcessResult::Error;
+            }
+            lock.lock();
+            processing_ = false;
+            if (result == ProcessResult::End) {
+                ended_ = true;
+                running_ = false;
+            } else if (result == ProcessResult::Error) {
+                errored_ = true;
+                running_ = false;
+            }
+            if (single_step) {
+                ++step_completed_;
+                next_deadline = Clock::now();
+            } else if (result == ProcessResult::Ok) {
+                const auto period =
+                    std::chrono::duration_cast<Clock::duration>(
+                        std::chrono::duration<double>(1.0 / fps_));
+                next_deadline += period;
+            }
+            control_cv_.notify_all();
+        }
+        control_cv_.notify_all();
+    }
+
+    ProcessResult process_one() {
+        const std::uint64_t total_start_ns = steady_now_ns();
+        const std::uint64_t decode_start_ns = steady_now_ns();
+        const auto render_slot = reserve_frame_slot();
+        cv::Mat& frame = frame_pool_[render_slot];
+        const bool read_ok = capture_.read(frame);
+        const std::uint64_t decode_done_ns = steady_now_ns();
+        if (!read_ok || frame.empty()) {
+            return ProcessResult::End;
+        }
+        if (frame.cols != width_ || frame.rows != height_) {
+            throw std::runtime_error("decoded frame size does not match engine");
+        }
+        if (frame.type() != CV_8UC3) {
+            throw std::runtime_error("decoded frame is not CV_8UC3 BGR");
+        }
+        if (!frame.isContinuous() || !frame.u) {
+            frame = frame.clone();
+        }
+
+        const std::uint64_t preprocess_start_ns = steady_now_ns();
+        rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
+                                 resized_.data(), tensor_.data());
+        const std::uint64_t preprocess_done_ns = steady_now_ns();
+
+        const std::uint64_t quality_start_ns = steady_now_ns();
+        const rt::FrameQuality quality =
+            rt::eval_frame_quality(frame.data, width_, height_, gray_.data());
+        const std::uint64_t quality_done_ns = steady_now_ns();
+
+        const std::int64_t input_shape[4] = {1, 3, kModelSize, kModelSize};
+        const std::int64_t output_shape[3] = {1, kOutputChannels, kOutputBoxes};
+        const char* input_names[] = {input_name_.c_str()};
+        const char* output_names[] = {output_name_.c_str()};
+        Ort::Value input = Ort::Value::CreateTensor<float>(
+            memory_info_, tensor_.data(), tensor_.size(), input_shape, 4);
+        Ort::Value output = Ort::Value::CreateTensor<float>(
+            memory_info_, output_.data(), output_.size(), output_shape, 3);
+        const std::uint64_t infer_start_ns = steady_now_ns();
+        session_->Run(Ort::RunOptions{nullptr}, input_names, &input, 1,
+                      output_names, &output, 1);
+        const std::uint64_t infer_done_ns = steady_now_ns();
+
+        const std::uint64_t postprocess_start_ns = steady_now_ns();
+        rt::DetectionScratch detection_scratch;
+        rt::decode_detections(output_.data(), kOutputChannels, kOutputBoxes,
+                              width_, height_, kModelSize, detection_scratch);
+        std::vector<rt::TrackDetection> track_detections;
+        track_detections.reserve(detection_scratch.kept.size());
+        for (const rt::Detection& kept : detection_scratch.kept) {
+            rt::TrackDetection converted;
+            converted.box = {kept.x1, kept.y1, kept.x2, kept.y2};
+            converted.score = kept.score;
+            track_detections.push_back(converted);
+        }
+        const std::uint64_t postprocess_done_ns = steady_now_ns();
+
+        const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
+        const std::uint64_t tracker_start_ns = steady_now_ns();
+        const rt::TrackerFrame tracked = tracker_->update(
+            track_detections, static_cast<int>(frame_index_), gray_view,
+            quality.blur_score, quality.glare_ratio,
+            static_cast<double>(frame_index_) / fps_);
+        const std::uint64_t tracker_done_ns = steady_now_ns();
+
+        if (render_annotations_) {
+            draw_annotations(frame, tracked, width_, height_);
+        }
+        const std::uint64_t render_done_ns = steady_now_ns();
+
+        RtTelemetry telemetry{};
+        telemetry.api_version = RT_CORE_API_VERSION;
+        telemetry.frame_index = static_cast<int32_t>(frame_index_);
+        telemetry.frame_gap = tracked.frame_gap;
+        telemetry.frame_width = width_;
+        telemetry.frame_height = height_;
+        telemetry.frame_channels = 3;
+        telemetry.has_frame = 1;
+        telemetry.is_degraded = tracked.is_degraded ? 1 : 0;
+        telemetry.tentative_tracks = tracked.tentative_tracks;
+        telemetry.active_tracks = tracked.active_tracks;
+        telemetry.confirmed_tracks = tracked.confirmed_tracks;
+        telemetry.coasting_tracks = tracked.coasting_tracks;
+        telemetry.id_switches = tracked.id_switches;
+        telemetry.filtered_noise = tracked.filtered_noise;
+        telemetry.primary_track_id = tracked.primary_track_id;
+        telemetry.primary_track_measured = tracked.primary_track_measured ? 1 : 0;
+        telemetry.primary_low_conf = tracked.primary_low_conf ? 1 : 0;
+        telemetry.capacity = capacity_;
+        telemetry.render_annotations = render_annotations_ ? 1 : 0;
+        telemetry.norm_area_pct = tracked.norm_area_pct;
+        telemetry.eq_diameter_pct = tracked.eq_diameter_pct;
+        telemetry.aspect_ratio = tracked.aspect_ratio;
+        telemetry.velocity_px_s = tracked.velocity_px_s;
+        telemetry.blur_score = static_cast<float>(quality.blur_score);
+        telemetry.glare_ratio = static_cast<float>(quality.glare_ratio);
+        telemetry.fov_x = tracked.fov_rect.x;
+        telemetry.fov_y = tracked.fov_rect.y;
+        telemetry.fov_width = tracked.fov_rect.width;
+        telemetry.fov_height = tracked.fov_rect.height;
+        telemetry.fov_area = tracked.fov_area;
+        telemetry.cam_dx = tracked.cam_dx;
+        telemetry.cam_dy = tracked.cam_dy;
+        telemetry.last_preprocess_ms = ms_between(preprocess_start_ns, preprocess_done_ns);
+        telemetry.last_quality_ms = ms_between(quality_start_ns, quality_done_ns);
+        telemetry.last_infer_ms = ms_between(infer_start_ns, infer_done_ns);
+        telemetry.last_decode_ms = ms_between(decode_start_ns, decode_done_ns);
+        telemetry.last_postprocess_ms =
+            ms_between(postprocess_start_ns, postprocess_done_ns);
+        telemetry.last_tracker_ms = ms_between(tracker_start_ns, tracker_done_ns);
+        telemetry.last_total_ms = ms_between(total_start_ns, render_done_ns);
+
+        std::vector<RtTrackInfo> track_snapshot;
+        const std::size_t track_limit =
+            std::min<std::size_t>(tracked.tracks.size(), RT_MAX_TRACKS);
+        track_snapshot.reserve(track_limit);
+        for (std::size_t index = 0; index < track_limit; ++index) {
+            const rt::TrackInfo& source = tracked.tracks[index];
+            RtTrackInfo info{};
+            info.id = source.id;
+            info.state = static_cast<int32_t>(source.state);
+            info.x1 = source.box.x1;
+            info.y1 = source.box.y1;
+            info.x2 = source.box.x2;
+            info.y2 = source.box.y2;
+            info.predicted_x1 = source.predicted_box.x1;
+            info.predicted_y1 = source.predicted_box.y1;
+            info.predicted_x2 = source.predicted_box.x2;
+            info.predicted_y2 = source.predicted_box.y2;
+            info.confidence = source.confidence;
+            info.observed = source.observed ? 1 : 0;
+            info.low_conf = source.low_conf ? 1 : 0;
+            info.hits = source.hits;
+            info.missed = source.missed;
+            info.age = source.age;
+            info.duration_sec = source.duration_sec;
+            info.norm_area_pct = source.norm_area_pct;
+            info.eq_diameter_pct = source.eq_diameter_pct;
+            info.aspect_ratio = source.aspect_ratio;
+            info.velocity_px_s = source.velocity_px_s;
+            info.trail_count = source.trail_count;
+            for (int point = 0; point < RT_MAX_TRAIL_POINTS; ++point) {
+                info.trail_x[point] = source.trail_x[static_cast<std::size_t>(point)];
+                info.trail_y[point] = source.trail_y[static_cast<std::size_t>(point)];
+            }
+            track_snapshot.push_back(info);
+        }
+        std::vector<RtFlowVec> flow_snapshot;
+        const std::size_t flow_limit =
+            std::min<std::size_t>(tracked.flow_vectors.size(), RT_MAX_FLOW_VECTORS);
+        flow_snapshot.reserve(flow_limit);
+        for (std::size_t index = 0; index < flow_limit; ++index) {
+            const rt::FlowVector& source = tracked.flow_vectors[index];
+            flow_snapshot.push_back({source.x, source.y, source.dx, source.dy});
+        }
+        telemetry.track_count = static_cast<int32_t>(track_snapshot.size());
+        telemetry.flow_count = static_cast<int32_t>(flow_snapshot.size());
+
+        {
+            std::lock_guard<std::mutex> lock(publish_mutex_);
+            latest_telemetry_ = telemetry;
+            latest_tracks_ = std::move(track_snapshot);
+            latest_flows_ = std::move(flow_snapshot);
+            latest_slot_ = render_slot;
+            ++publish_version_;
+        }
+        ++frame_index_;
+        return ProcessResult::Ok;
+    }
+
+    std::string model_path_;
+    int width_ = 0;
+    int height_ = 0;
+    int capacity_ = 4;
+    bool render_annotations_ = false;
+    Ort::Env env_;
+    Ort::MemoryInfo memory_info_;
+    std::unique_ptr<Ort::Session> session_;
+    std::string input_name_;
+    std::string output_name_;
+    std::vector<std::uint8_t> resized_;
+    std::vector<std::uint8_t> gray_;
+    std::vector<float> tensor_;
+    std::vector<float> output_;
+    std::array<cv::Mat, kFramePoolCount> frame_pool_;
+    std::unique_ptr<rt::OpticalFlowTracker> tracker_;
+    cv::VideoCapture capture_;
+    double fps_ = 25.0;
+    std::uint64_t frame_index_ = 0;
+
+    std::mutex lifecycle_mutex_;
+    std::mutex control_mutex_;
+    std::condition_variable control_cv_;
+    std::thread worker_;
+    bool started_ = false;
+    bool running_ = false;
+    bool processing_ = false;
+    bool stop_requested_ = false;
+    bool ended_ = false;
+    bool errored_ = false;
+    std::uint64_t step_requests_ = 0;
+    std::uint64_t step_started_ = 0;
+    std::uint64_t step_completed_ = 0;
+
+    mutable std::mutex error_mutex_;
+    std::string last_error_;
+
+    std::mutex publish_mutex_;
+    RtTelemetry latest_telemetry_{};
+    std::vector<RtTrackInfo> latest_tracks_;
+    std::vector<RtFlowVec> latest_flows_;
+    std::uint64_t publish_version_ = 0;
+    std::uint64_t last_poll_version_ = 0;
+    std::size_t latest_slot_ = kFramePoolCount;
+    std::size_t view_slot_ = kFramePoolCount;
+};
+
+Engine* as_engine(void* handle, int32_t& code) {
+    if (handle == nullptr) {
+        tls_creation_error = "engine handle is null";
+        code = RT_RC_ERR_ARGUMENT;
+        return nullptr;
+    }
+    return static_cast<Engine*>(handle);
+}
+
+}  // namespace
+
+extern "C" {
+
+RT_CORE_API void* RT_CORE_CALL rt_engine_create(const char* model_path,
+                                                int32_t width,
+                                                int32_t height,
+                                                int32_t capacity,
+                                                int32_t render_annotations) {
+    try {
+        if (model_path == nullptr) {
+            tls_creation_error = "model path is null";
+            return nullptr;
+        }
+        return new Engine(model_path, static_cast<int>(width),
+                          static_cast<int>(height), static_cast<int>(capacity),
+                          render_annotations != 0);
+    } catch (const std::exception& error) {
+        tls_creation_error = error.what();
+        return nullptr;
+    } catch (...) {
+        tls_creation_error = "unknown exception during engine creation";
+        return nullptr;
+    }
+}
+
+RT_CORE_API void RT_CORE_CALL rt_engine_destroy(void* engine) {
+    delete static_cast<Engine*>(engine);
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_last_error(void* engine) {
+    if (engine == nullptr) {
+        return tls_creation_error.c_str();
+    }
+    return static_cast<Engine*>(engine)->last_error();
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_start(void* engine,
+                                                 const char* video_path) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        if (video_path == nullptr) {
+            return handle->start(std::string());
+        }
+        return handle->start(video_path);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_pause(void* engine) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        return handle->pause();
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_resume(void* engine) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        return handle->resume();
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_step(void* engine) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        return handle->step();
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_stop(void* engine) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        return handle->stop();
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest(
+    void* engine, RtTelemetry* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, uint8_t* bgr_frame,
+    int32_t bgr_bytes) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        return handle->poll_latest(telemetry, tracks, track_capacity, track_count,
+                                   flow_vectors, flow_capacity, flow_count,
+                                   bgr_frame, bgr_bytes);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view(
+    void* engine, RtTelemetry* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    int32_t code = RT_RC_OK;
+    Engine* handle = as_engine(engine, code);
+    if (handle == nullptr) {
+        return code;
+    }
+    try {
+        if (!view) {
+            return RT_RC_ERR_ARGUMENT;
+        }
+        return handle->poll_latest(
+            telemetry, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+}  // extern "C"

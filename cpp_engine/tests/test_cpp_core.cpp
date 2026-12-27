@@ -1,6 +1,11 @@
 #include "aligned_arena.hpp"
 #include "lockfree_ring.hpp"
+#include "optical_flow_tracker.hpp"
 #include "preprocessor.hpp"
+#include "rt_c_api.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -13,9 +18,16 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+static_assert(std::is_same_v<decltype(RtFrameView::data), const std::uint8_t*>,
+              "borrowed pixels must be read-only");
+static_assert(std::is_trivial_v<RtTelemetry> && std::is_standard_layout_v<RtTelemetry>);
+static_assert(std::is_trivial_v<RtTrackInfo> && std::is_standard_layout_v<RtTrackInfo>);
+static_assert(std::is_trivial_v<RtFlowVec> && std::is_standard_layout_v<RtFlowVec>);
 
 int failures = 0;
 
@@ -296,6 +308,271 @@ void test_bad_inputs() {
                   [&] { rt::fused_preprocess_avx2(nullptr, rt::kImageSize, nullptr); });
 }
 
+cv::Mat make_tracker_texture(int width, int height, int shift_x, int shift_y) {
+    cv::Mat base(height, width, CV_8UC1);
+    cv::RNG rng(static_cast<std::uint64_t>(width) * 9973ULL +
+                static_cast<std::uint64_t>(height) * 131ULL + 17ULL);
+    rng.fill(base, cv::RNG::UNIFORM, 0, 256);
+    cv::GaussianBlur(base, base, cv::Size(9, 9), 2.5);
+    const cv::Mat transform = (cv::Mat_<double>(2, 3) << 1.0, 0.0,
+                               static_cast<double>(shift_x), 0.0, 1.0,
+                               static_cast<double>(shift_y));
+    cv::Mat frame;
+    cv::warpAffine(base, frame, transform, cv::Size(width, height),
+                   cv::INTER_LINEAR, cv::BORDER_REFLECT);
+    return frame;
+}
+
+void test_optical_flow_tracker_basic() {
+    rt::OpticalFlowTracker tracker(rt::kFrameWidth, rt::kFrameHeight);
+    const cv::Mat frame = make_tracker_texture(rt::kFrameWidth, rt::kFrameHeight, 0, 0);
+    const rt::TrackerFrame tracked = tracker.update(
+        {}, 0, frame, 500.0, 0.01, 0.0);
+    check(tracked.fov_area > 0.0f, "FOV area must be positive");
+    check(tracked.fov_rect.width == static_cast<float>(rt::kFrameWidth) &&
+              tracked.fov_rect.height == static_cast<float>(rt::kFrameHeight),
+          "full bright frame must map to full FOV");
+    check(tracked.confirmed_tracks == 0, "empty detection frame must confirm no tracks");
+    check(tracked.filtered_noise == 0, "empty detection frame must filter no noise");
+    check(tracked.id_switches == 0, "empty detection frame must not switch ids");
+}
+
+void test_optical_flow_tracker_translation_keeps_id() {
+    rt::OpticalFlowTracker tracker(rt::kFrameWidth, rt::kFrameHeight);
+    constexpr int kStepX = 28;
+    constexpr int kStepY = 14;
+    constexpr float kBoxX1 = 220.0f;
+    constexpr float kBoxY1 = 180.0f;
+    constexpr float kBoxWidth = 44.0f;
+    constexpr float kBoxHeight = 36.0f;
+
+    int first_id = 0;
+    for (int frame_index = 0; frame_index < 6; ++frame_index) {
+        const int shift_x = frame_index * kStepX;
+        const int shift_y = frame_index * kStepY;
+        const cv::Mat frame =
+            make_tracker_texture(rt::kFrameWidth, rt::kFrameHeight, shift_x, shift_y);
+        rt::TrackDetection detection;
+        detection.box = {kBoxX1 + shift_x, kBoxY1 + shift_y,
+                         kBoxX1 + shift_x + kBoxWidth,
+                         kBoxY1 + shift_y + kBoxHeight};
+        detection.score = 0.92f;
+        const rt::TrackerFrame tracked = tracker.update(
+            {detection}, frame_index, frame, 500.0, 0.01,
+            static_cast<double>(frame_index) / 25.0);
+        if (frame_index >= 1) {
+            check(!tracked.flow_vectors.empty(), "textured translation must produce flow vectors");
+            check(std::fabs(tracked.cam_dx - static_cast<float>(kStepX)) <= 3.0f,
+                  "optical flow must recover camera x translation");
+            check(std::fabs(tracked.cam_dy - static_cast<float>(kStepY)) <= 3.0f,
+                  "optical flow must recover camera y translation");
+        }
+        if (frame_index == 2) {
+            first_id = tracked.primary_track_id;
+            check(tracked.confirmed_tracks == 1 && first_id > 0,
+                  "three consistent hits must confirm one track");
+        }
+        if (frame_index >= 2) {
+            check(tracked.primary_track_id == first_id,
+                  "camera translation must preserve the confirmed track id");
+            check(tracked.id_switches == 0,
+                  "camera translation must not cause id switches");
+            check(tracked.coasting_tracks == 0,
+                  "observed translated target must not coast");
+        }
+    }
+}
+
+void test_optical_flow_tracker_filters_transient_noise() {
+    rt::OpticalFlowTracker tracker(rt::kFrameWidth, rt::kFrameHeight);
+    const cv::Mat frame = make_tracker_texture(rt::kFrameWidth, rt::kFrameHeight, 0, 0);
+    for (int frame_index = 0; frame_index < 2; ++frame_index) {
+        rt::TrackDetection noise;
+        noise.box = {150.0f, 150.0f, 180.0f, 180.0f};
+        noise.score = 0.85f;
+        const rt::TrackerFrame tracked = tracker.update(
+            {noise}, frame_index, frame, 500.0, 0.01,
+            static_cast<double>(frame_index) / 25.0);
+        check(tracked.confirmed_tracks == 0,
+              "sub-min-hits detection must not be confirmed");
+        check(tracked.tentative_tracks == 1,
+              "sub-min-hits detection must stay tentative");
+        check(tracked.tracks.empty(),
+              "tentative noise must not be exposed in confirmed output");
+    }
+    const rt::TrackerFrame after_noise = tracker.update(
+        {}, 2, frame, 500.0, 0.01, 2.0 / 25.0);
+    check(after_noise.confirmed_tracks == 0,
+          "dropped transient noise must not leave confirmed tracks");
+    check(after_noise.active_tracks == 0, "dropped noise must leave no active output");
+    check(after_noise.filtered_noise == 1,
+          "dropped transient noise must increment filtered_noise");
+
+    int confirmed_id = 0;
+    for (int frame_index = 3; frame_index < 6; ++frame_index) {
+        rt::TrackDetection target;
+        target.box = {300.0f, 280.0f, 344.0f, 316.0f};
+        target.score = 0.91f;
+        const rt::TrackerFrame tracked = tracker.update(
+            {target}, frame_index, frame, 500.0, 0.01,
+            static_cast<double>(frame_index) / 25.0);
+        if (frame_index == 5) {
+            confirmed_id = tracked.primary_track_id;
+            check(tracked.confirmed_tracks == 1 && confirmed_id > 1,
+                  "three hit target must confirm with a new id");
+            check(tracked.filtered_noise == 1,
+                  "confirmed target must not increment filtered noise");
+        }
+    }
+}
+
+void test_optical_flow_tracker_fov_and_morphology() {
+    rt::OpticalFlowTracker tracker(rt::kFrameWidth, rt::kFrameHeight);
+    cv::Mat frame(rt::kFrameHeight, rt::kFrameWidth, CV_8UC1, cv::Scalar(0));
+    const cv::Rect fov_truth(40, 30, 480, 420);
+    const cv::Mat texture =
+        make_tracker_texture(rt::kFrameWidth, rt::kFrameHeight, 0, 0);
+    texture(fov_truth).copyTo(frame(fov_truth));
+
+    rt::TrackDetection detection;
+    detection.box = {240.0f, 200.0f, 304.0f, 248.0f};
+    detection.score = 0.93f;
+    rt::TrackerFrame tracked;
+    for (int frame_index = 0; frame_index < 3; ++frame_index) {
+        tracked = tracker.update({detection}, frame_index, frame, 500.0, 0.01,
+                                 static_cast<double>(frame_index) / 25.0);
+    }
+
+    check(std::fabs(tracked.fov_rect.x - 40.0f) <= 1.0f &&
+              std::fabs(tracked.fov_rect.y - 30.0f) <= 1.0f &&
+              std::fabs(tracked.fov_rect.width - 480.0f) <= 1.0f &&
+              std::fabs(tracked.fov_rect.height - 420.0f) <= 1.0f,
+          "FOV calibration must ignore black borders");
+    check(tracked.confirmed_tracks == 1 && tracked.primary_track_id > 0 &&
+              tracked.primary_track_measured,
+          "morphology test requires one confirmed measured track");
+
+    const double fov_area = static_cast<double>(tracked.fov_rect.width) *
+                            tracked.fov_rect.height;
+    const double fov_diag = std::sqrt(
+        static_cast<double>(tracked.fov_rect.width) * tracked.fov_rect.width +
+        static_cast<double>(tracked.fov_rect.height) * tracked.fov_rect.height);
+    const double box_area = 64.0 * 48.0;
+    const double expected_norm = box_area / fov_area * 100.0;
+    const double expected_diameter =
+        std::sqrt(4.0 * box_area / 3.14159265358979323846) / fov_diag * 100.0;
+    check(std::fabs(tracked.norm_area_pct - expected_norm) < 1e-3,
+          "norm_area_pct must use the calibrated FOV area");
+    check(std::fabs(tracked.eq_diameter_pct - expected_diameter) < 1e-3,
+          "eq_diameter_pct must use the calibrated FOV diagonal");
+    check(std::fabs(tracked.aspect_ratio - (64.0f / 48.0f)) < 1e-3,
+          "aspect_ratio must equal width over height");
+    check(std::fabs(tracked.fov_area - static_cast<float>(480.0 * 420.0)) <= 250.0f,
+          "fov_area must match calibrated bright region");
+}
+
+void test_source_frame_age_and_recall() {
+    const cv::Mat gray(160, 240, CV_8UC1, cv::Scalar(100));
+    const rt::TrackDetection target{{60, 45, 120, 95}, 0.45f};
+    rt::TrackerOptions options;
+    options.max_age = 15;
+    rt::OpticalFlowTracker tracker(gray.cols, gray.rows, options);
+    auto update = [&](int index, std::vector<rt::TrackDetection> detections) {
+        return tracker.update(detections, index, gray, 500.0, 0.01, index / 25.0);
+    };
+    const rt::TrackDetection weak{target.box, 0.15f};
+    check(update(0, {weak}).tentative_tracks == 0, "weak hits must not start tracks");
+    update(1, {target});
+    update(2, {target});
+    const auto locked = update(3, {target});
+    const auto coast = update(18, {});
+    check(coast.frame_gap == 15 && coast.coasting_tracks == 1 &&
+              !coast.primary_track_measured && coast.tracks.size() == 1 &&
+              coast.tracks[0].missed == 15 && coast.tracks[0].age == 17,
+          "a gap of 15 source frames must still coast with correct age");
+    const auto recalled = update(19, {weak});
+    check(recalled.primary_track_measured && recalled.primary_low_conf &&
+              recalled.primary_track_id == locked.primary_track_id &&
+              recalled.tracks[0].missed == 0 && recalled.id_switches == 0,
+          "a low confidence hit after 15 misses must recover the same id");
+    update(26, {});
+    check(update(35, {}).tracks.empty(), "16 source-frame misses must expire the track");
+    update(36, {target});
+    update(37, {target});
+    const auto next = update(38, {target});
+    check(next.id_switches == 1 && next.primary_track_id != locked.primary_track_id,
+          "a new confirmation after expiry must count as a switch");
+    const auto stale = update(55, {target});
+    check(stale.tracks.empty() && stale.tentative_tracks == 1,
+          "a single jump over 16 intervening frames must not revive an expired id");
+}
+
+void test_coasting_scale_and_distractor() {
+    const cv::Mat gray(240, 320, CV_8UC1, cv::Scalar(100));
+    rt::OpticalFlowTracker tracker(gray.cols, gray.rows);
+    auto observe = [&](int index, float half, float score) {
+        return tracker.update({{{140 - half, 120 - half, 140 + half, 120 + half}, score}},
+                              index, gray, 500.0, 0.01, index / 25.0);
+    };
+    observe(0, 48, 0.9f);
+    observe(1, 38, 0.9f);
+    const auto locked = observe(2, 28, 0.9f);
+    observe(3, 21, 0.9f);
+    const auto blurred = tracker.update({}, 5, gray, 5.0, 0.0, 5.0 / 25.0);
+    check(blurred.is_degraded && blurred.coasting_tracks == 1,
+          "motion blur must mark predicted frames degraded");
+    const auto coast = tracker.update({{{248, 20, 283, 55}, 0.24f}}, 8, gray,
+                                      500.0, 0.5, 8.0 / 25.0);
+    check(coast.is_degraded && !coast.primary_track_measured && coast.tracks.size() == 1 &&
+              coast.tracks[0].box.x2 - coast.tracks[0].box.x1 >= 20.0f,
+          "coasting after a zoom must neither collapse the box nor accept a distractor");
+    const auto found = observe(9, 24, 0.32f);
+    check(found.primary_track_measured && found.primary_low_conf &&
+              found.primary_track_id == locked.primary_track_id,
+          "weak detection after a zoom and dropout must recover the original id");
+}
+
+void test_clipped_zoom_recovery() {
+    const cv::Mat gray(480, 560, CV_8UC1, cv::Scalar(100));
+    const rt::TrackDetection large{{210, 340, 414, 480}, 0.9f};
+    auto recover = [&](rt::TrackDetection candidate) {
+        rt::OpticalFlowTracker tracker(gray.cols, gray.rows);
+        for (int i = 0; i < 3; ++i) {
+            tracker.update({large}, i, gray, 500, 0, i / 25.0);
+        }
+        tracker.update({}, 12, gray, 500, 0, 12.0 / 25.0);
+        return tracker.update({candidate}, 18, gray, 500, 0, 18.0 / 25.0);
+    };
+    const rt::BBox small{201, 374, 245, 428};
+    const auto found = recover({small, 0.65f});
+    check(found.primary_track_id == 1 && found.primary_track_measured &&
+              found.tentative_tracks == 0 && found.id_switches == 0,
+          "a mostly contained, smaller observation must recover a clipped prediction");
+    check(!recover({small, 0.3f}).primary_track_measured,
+          "a weak hit must not use the contained zoom gate");
+    check(!recover({{216, 383, 224, 390}, 0.9f}).primary_track_measured,
+          "a tiny speck inside a large prediction must not recover it");
+    check(!recover({{175, 374, 219, 428}, 0.9f}).primary_track_measured,
+          "a distractor outside the prediction must not recover it");
+}
+
+void test_morphology_ema_and_relative_speed() {
+    const cv::Mat gray(160, 240, CV_8UC1, cv::Scalar(100));
+    rt::OpticalFlowTracker tracker(gray.cols, gray.rows);
+    for (int i = 0; i < 3; ++i) {
+        tracker.update({{{70, 50, 110, 90}, 0.9f}}, i, gray, 500, 0, i / 25.0);
+    }
+    tracker.update({}, 4, gray, 500, 0, 4.0 / 25.0);
+    const auto result = tracker.update({{{70, 50, 130, 90}, 0.9f}}, 7, gray,
+                                       500, 0, 7.0 / 25.0);
+    const double area = (0.7 * 1600 + 0.3 * 2400) * 100.0 / gray.total();
+    check(std::fabs(result.norm_area_pct - area) < 1e-4 &&
+              std::fabs(result.aspect_ratio - 1.15) < 1e-4,
+          "EMA must smooth measured area and aspect ratio, not predictions");
+    check(std::fabs(result.velocity_px_s - 15.0) < 0.01,
+          "speed must use the 10 px displacement over all five source frames and alpha 0.3");
+}
+
 }  // namespace
 
 int main() {
@@ -307,12 +584,21 @@ int main() {
         {"fused_preprocess_alignment", test_fused_preprocess_alignment},
         {"frame_quality", test_frame_quality},
         {"bad_inputs", test_bad_inputs},
+        {"optical_flow_tracker_basic", test_optical_flow_tracker_basic},
+        {"optical_flow_translation_keeps_id", test_optical_flow_tracker_translation_keeps_id},
+        {"optical_flow_transient_noise_filter", test_optical_flow_tracker_filters_transient_noise},
+        {"optical_flow_fov_morphology", test_optical_flow_tracker_fov_and_morphology},
+        {"source_frame_age_and_recall", test_source_frame_age_and_recall},
+        {"coasting_scale_and_distractor", test_coasting_scale_and_distractor},
+        {"clipped_zoom_recovery", test_clipped_zoom_recovery},
+        {"morphology_ema_relative_speed", test_morphology_ema_and_relative_speed},
     };
 
     for (const auto& entry : tests) {
         try {
+            const int before = failures;
             entry.second();
-            std::cout << "[PASS] " << entry.first << '\n';
+            std::cout << (before == failures ? "[PASS] " : "[FAIL] ") << entry.first << '\n';
         } catch (const std::exception& error) {
             ++failures;
             std::cerr << "[FAIL] " << entry.first << ": " << error.what() << '\n';

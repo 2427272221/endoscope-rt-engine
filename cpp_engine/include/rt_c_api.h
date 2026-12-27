@@ -1,0 +1,169 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#if defined(RT_CORE_BUILD)
+#define RT_CORE_API __declspec(dllexport)
+#else
+#define RT_CORE_API __declspec(dllimport)
+#endif
+#define RT_CORE_CALL __cdecl
+#else
+#define RT_CORE_API __attribute__((visibility("default")))
+#define RT_CORE_CALL
+#endif
+
+#define RT_CORE_API_VERSION 1
+#define RT_MAX_TRACKS 64
+#define RT_MAX_FLOW_VECTORS 80
+#define RT_MAX_TRAIL_POINTS 30
+
+#define RT_RC_OK 0
+#define RT_RC_NEW_FRAME 1
+#define RT_RC_ENDED 2
+#define RT_RC_ERR_ARGUMENT (-1)
+#define RT_RC_ERR_STATE (-2)
+#define RT_RC_ERR_RUNTIME (-3)
+
+typedef struct RtTrackInfo {
+    int32_t id;
+    int32_t state;
+    float x1;
+    float y1;
+    float x2;
+    float y2;
+    float predicted_x1;
+    float predicted_y1;
+    float predicted_x2;
+    float predicted_y2;
+    float confidence;
+    int32_t observed;
+    int32_t low_conf;
+    int32_t hits;
+    int32_t missed;
+    int32_t age;
+    double duration_sec;
+    float norm_area_pct;
+    float eq_diameter_pct;
+    float aspect_ratio;
+    float velocity_px_s;
+    int32_t trail_count;
+    float trail_x[RT_MAX_TRAIL_POINTS];
+    float trail_y[RT_MAX_TRAIL_POINTS];
+} RtTrackInfo;
+
+typedef struct RtFlowVec {
+    float x;
+    float y;
+    float dx;
+    float dy;
+} RtFlowVec;
+
+typedef struct RtFrameView {
+    const uint8_t* data;
+    int32_t stride_bytes;
+    int32_t size_bytes;
+} RtFrameView;
+
+typedef struct RtTelemetry {
+    int32_t api_version;
+    int32_t frame_index;
+    int32_t frame_gap;
+    int32_t frame_width;
+    int32_t frame_height;
+    int32_t frame_channels;
+    int32_t has_frame;
+    int32_t is_degraded;
+    int32_t tentative_tracks;
+    int32_t active_tracks;
+    int32_t confirmed_tracks;
+    int32_t coasting_tracks;
+    int32_t id_switches;
+    int32_t filtered_noise;
+    int32_t primary_track_id;
+    int32_t primary_track_measured;
+    int32_t primary_low_conf;
+    int32_t track_count;
+    int32_t flow_count;
+    int32_t capacity;
+    int32_t render_annotations;
+    int32_t reserved;
+    double norm_area_pct;
+    double eq_diameter_pct;
+    double aspect_ratio;
+    double velocity_px_s;
+    float blur_score;
+    float glare_ratio;
+    float fov_x;
+    float fov_y;
+    float fov_width;
+    float fov_height;
+    float fov_area;
+    float cam_dx;
+    float cam_dy;
+    int32_t reserved_padding;
+    double last_preprocess_ms;
+    double last_quality_ms;
+    double last_infer_ms;
+    double last_decode_ms;
+    double last_postprocess_ms;
+    double last_tracker_ms;
+    double last_total_ms;
+} RtTelemetry;
+
+RT_CORE_API void* RT_CORE_CALL rt_engine_create(const char* model_path,
+                                                int32_t width,
+                                                int32_t height,
+                                                int32_t capacity,
+                                                int32_t render_annotations);
+
+RT_CORE_API void RT_CORE_CALL rt_engine_destroy(void* engine);
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_last_error(void* engine);
+
+/* Start paused. Step waits for one frame; resume enables continuous playback. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_start(void* engine,
+                                                 const char* video_path);
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_pause(void* engine);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_resume(void* engine);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_step(void* engine);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_stop(void* engine);
+
+/* Both polls share one cursor per engine. Only RT_RC_NEW_FRAME consumes a
+ * snapshot. Pass NULL and zero to omit a buffer. Counts return entries written;
+ * telemetry reports the available totals. This variant copies packed BGR. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest(
+    void* engine,
+    RtTelemetry* telemetry,
+    RtTrackInfo* tracks,
+    int32_t track_capacity,
+    int32_t* track_count,
+    RtFlowVec* flow_vectors,
+    int32_t flow_capacity,
+    int32_t* flow_count,
+    uint8_t* bgr_frame,
+    int32_t bgr_bytes);
+
+/* Borrow packed BGR, without copying. The pointer remains valid until the next
+ * successful view poll, restart or destroy on this engine. Do not free it.
+ * Serialize view consumers and finish all calls before destroying the engine. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view(
+    void* engine,
+    RtTelemetry* telemetry,
+    RtTrackInfo* tracks,
+    int32_t track_capacity,
+    int32_t* track_count,
+    RtFlowVec* flow_vectors,
+    int32_t flow_capacity,
+    int32_t* flow_count,
+    RtFrameView* view);
+
+#ifdef __cplusplus
+}
+#endif

@@ -4,6 +4,7 @@ __pycache__/
 venv/
 *.pt
 *.onnx
+models/
 data/*
 !data/ldpolyp.yaml
 !data/test_videos/

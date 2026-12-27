@@ -58,6 +58,8 @@ add_executable(rt_engine_cli
     src/main_cli.cpp
     src/pipeline_engine.cpp
     src/preprocessor.cpp
+    src/detection_decoder.cpp
+    src/optical_flow_tracker.cpp
 )
 target_include_directories(rt_engine_cli PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -69,6 +71,7 @@ target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRAR
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
     src/preprocessor.cpp
+    src/optical_flow_tracker.cpp
 )
 target_include_directories(test_cpp_core PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -76,13 +79,32 @@ target_include_directories(test_cpp_core PRIVATE
 )
 target_link_libraries(test_cpp_core PRIVATE ${OpenCV_LIBS})
 
+add_library(rt_core SHARED
+    src/c_api.cpp
+    src/preprocessor.cpp
+    src/detection_decoder.cpp
+    src/optical_flow_tracker.cpp
+)
+target_compile_definitions(rt_core PRIVATE RT_CORE_BUILD)
+target_include_directories(rt_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    ${OpenCV_INCLUDE_DIRS}
+    "${ONNXRUNTIME_INCLUDE_DIR}"
+)
+target_link_libraries(rt_core PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+set_target_properties(rt_core PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "rt_core"
+)
+
 if(MSVC)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(rt_engine_cli PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(test_cpp_core PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(rt_core PRIVATE /W4 /permissive- /arch:AVX2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli test_cpp_core)
+foreach(target IN ITEMS smoke_infer rt_engine_cli test_cpp_core rt_core)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

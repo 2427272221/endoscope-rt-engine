@@ -2,7 +2,9 @@
 
 #include "aligned_arena.hpp"
 #include "bounded_queue.hpp"
+#include "detection_decoder.hpp"
 #include "lockfree_ring.hpp"
+#include "optical_flow_tracker.hpp"
 #include "preprocessor.hpp"
 #include "trace_recorder.hpp"
 
@@ -71,26 +73,6 @@ struct SharedState {
     }
 };
 
-struct Detection {
-    float x1 = 0.0f;
-    float y1 = 0.0f;
-    float x2 = 0.0f;
-    float y2 = 0.0f;
-    float score = 0.0f;
-};
-
-struct DetectionScratch {
-    std::vector<Detection> candidates;
-    std::vector<std::size_t> order;
-    std::vector<Detection> kept;
-
-    DetectionScratch() {
-        candidates.reserve(kOutputBoxes);
-        order.reserve(kOutputBoxes);
-        kept.reserve(kOutputBoxes);
-    }
-};
-
 struct FrameRow {
     std::uint64_t frame_index = 0;
     std::uint64_t capture_ns = 0;
@@ -110,6 +92,24 @@ struct FrameRow {
     double blur_score = 0.0;
     double glare_ratio = 0.0;
     std::size_t detections = 0;
+    int confirmed_tracks = 0;
+    int tentative_tracks = 0;
+    int coasting_tracks = 0;
+    int id_switches = 0;
+    int filtered_noise = 0;
+    int primary_track_id = 0;
+    bool is_degraded = false;
+    bool primary_measured = false;
+    bool primary_low_conf = false;
+    int primary_missed = 0;
+    int frame_gap = 1;
+    double norm_area_pct = 0.0;
+    double eq_diameter_pct = 0.0;
+    double aspect_ratio = 0.0;
+    double velocity_px_s = 0.0;
+    double tracker_ms = 0.0;
+    double cam_dx = 0.0;
+    double cam_dy = 0.0;
 };
 
 double percentile(std::vector<double> values, double p) {
@@ -158,83 +158,6 @@ void pin_current_thread(int core) {
 #endif
 }
 
-std::size_t decode_detections(const float* output,
-                              int channels,
-                              int boxes,
-                              int frame_width,
-                              int frame_height,
-                              int model_size,
-                              DetectionScratch& scratch) {
-    if (output == nullptr || channels < 5 || boxes <= 0) {
-        throw std::invalid_argument("invalid detection input");
-    }
-
-    scratch.candidates.clear();
-    const float scale_x = static_cast<float>(frame_width) /
-                           static_cast<float>(model_size);
-    const float scale_y = static_cast<float>(frame_height) /
-                           static_cast<float>(model_size);
-    const float max_x = static_cast<float>(frame_width);
-    const float max_y = static_cast<float>(frame_height);
-
-    for (int index = 0; index < boxes; ++index) {
-        const float score = output[4 * boxes + index];
-        if (!(score >= kConfidenceThreshold)) {
-            continue;
-        }
-        const float center_x = output[index];
-        const float center_y = output[boxes + index];
-        const float width = output[2 * boxes + index];
-        const float height = output[3 * boxes + index];
-        const float x1 = std::clamp((center_x - width * 0.5f) * scale_x, 0.0f, max_x);
-        const float y1 = std::clamp((center_y - height * 0.5f) * scale_y, 0.0f, max_y);
-        const float x2 = std::clamp((center_x + width * 0.5f) * scale_x, 0.0f, max_x);
-        const float y2 = std::clamp((center_y + height * 0.5f) * scale_y, 0.0f, max_y);
-        if (!(x2 > x1 && y2 > y1)) {
-            continue;
-        }
-        scratch.candidates.push_back({x1, y1, x2, y2, score});
-    }
-
-    scratch.order.resize(scratch.candidates.size());
-    for (std::size_t index = 0; index < scratch.order.size(); ++index) {
-        scratch.order[index] = index;
-    }
-    std::sort(scratch.order.begin(), scratch.order.end(),
-              [&](std::size_t left, std::size_t right) {
-                  return scratch.candidates[left].score >
-                         scratch.candidates[right].score;
-              });
-
-    scratch.kept.clear();
-    for (const std::size_t index : scratch.order) {
-        const Detection& candidate = scratch.candidates[index];
-        bool suppressed = false;
-        for (const Detection& selected : scratch.kept) {
-            const float inter_x1 = std::max(candidate.x1, selected.x1);
-            const float inter_y1 = std::max(candidate.y1, selected.y1);
-            const float inter_x2 = std::min(candidate.x2, selected.x2);
-            const float inter_y2 = std::min(candidate.y2, selected.y2);
-            const float inter_width = std::max(0.0f, inter_x2 - inter_x1);
-            const float inter_height = std::max(0.0f, inter_y2 - inter_y1);
-            const float intersection = inter_width * inter_height;
-            const float candidate_area =
-                (candidate.x2 - candidate.x1) * (candidate.y2 - candidate.y1);
-            const float selected_area =
-                (selected.x2 - selected.x1) * (selected.y2 - selected.y1);
-            const float union_area = candidate_area + selected_area - intersection;
-            if (union_area > 0.0f && intersection / union_area > kIouThreshold) {
-                suppressed = true;
-                break;
-            }
-        }
-        if (!suppressed) {
-            scratch.kept.push_back(candidate);
-        }
-    }
-    return scratch.kept.size();
-}
-
 void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
     const std::filesystem::path output_path(path);
     if (output_path.has_parent_path()) {
@@ -249,7 +172,11 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
               "infer_done_ns,postprocess_start_ns,postprocess_done_ns,"
               "queue_wait_ms,preprocess_ms,infer_ms,e2e_freshness_ms,"
               "e2e_result_ms,decode_ms,quality_ms,postprocess_ms,blur_score,"
-              "glare_ratio,detections\n";
+              "glare_ratio,detections,confirmed_tracks,tentative_tracks,"
+              "coasting_tracks,id_switches,filtered_noise,primary_track_id,"
+              "is_degraded,norm_area_pct,eq_diameter_pct,aspect_ratio,"
+              "velocity_px_s,tracker_ms,cam_dx,cam_dy,frame_gap,primary_track_measured,"
+              "primary_low_conf,primary_missed\n";
     for (const FrameRow& row : rows) {
         output << row.frame_index << ',' << row.capture_ns << ','
                << row.infer_start_ns << ',' << row.preprocess_done_ns << ','
@@ -261,7 +188,21 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
                << row.e2e_result_ms << ',' << row.decode_ms << ','
                << row.quality_ms << ',' << row.postprocess_ms << ','
                << std::setprecision(6) << row.blur_score << ','
-               << row.glare_ratio << ',' << row.detections << '\n';
+               << row.glare_ratio << ',' << row.detections << ','
+               << row.confirmed_tracks << ',' << row.tentative_tracks << ','
+               << row.coasting_tracks << ',' << row.id_switches << ','
+               << row.filtered_noise << ',' << row.primary_track_id << ','
+               << (row.is_degraded ? 1 : 0) << ',';
+        if (row.primary_measured) {
+            output << row.norm_area_pct << ',' << row.eq_diameter_pct << ','
+                   << row.aspect_ratio << ',' << row.velocity_px_s;
+        } else {
+            output << ",,,";
+        }
+        output << ',' << std::setprecision(3) << row.tracker_ms << ','
+               << row.cam_dx << ',' << row.cam_dy << ',' << row.frame_gap << ','
+               << row.primary_measured << ',' << row.primary_low_conf << ','
+               << row.primary_missed << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -369,6 +310,23 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::uint64_t first_capture_ns = 0;
     std::size_t captured_frames = 0;
     const std::uint64_t pipeline_start_ns = steady_now_ns();
+
+    double video_fps = 25.0;
+    {
+        cv::VideoCapture probe(config.video);
+        if (probe.isOpened()) {
+            const double fps = probe.get(cv::CAP_PROP_FPS);
+            if (std::isfinite(fps) && fps > 1.0) {
+                video_fps = fps;
+            }
+        }
+    }
+    TrackerOptions tracker_options;
+    tracker_options.fps = static_cast<float>(video_fps);
+    if (!config.optical_flow) {
+        tracker_options.max_flow_points = 0;
+    }
+    OpticalFlowTracker tracker(kFrameWidth, kFrameHeight, tracker_options);
 
     auto process_slot = [&](FrameSlot* slot) {
         const std::uint64_t infer_start_ns = steady_now_ns();
@@ -643,11 +601,33 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         kFrameHeight,
                         kImageSize,
                         scratch);
-                    const std::uint64_t postprocess_done_ns = steady_now_ns();
+                    std::vector<TrackDetection> track_detections;
+                    track_detections.reserve(scratch.kept.size());
+                    for (const Detection& kept : scratch.kept) {
+                        TrackDetection converted;
+                        converted.box = {kept.x1, kept.y1, kept.x2, kept.y2};
+                        converted.score = kept.score;
+                        track_detections.push_back(converted);
+                    }
+                    const cv::Mat gray_view(
+                        kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
+                    const std::uint64_t tracker_start_ns = steady_now_ns();
+                    const TrackerFrame tracked = tracker.update(
+                        track_detections,
+                        static_cast<int>(slot->frame_index),
+                        gray_view,
+                        slot->blur_score,
+                        slot->glare_ratio,
+                        static_cast<double>(slot->frame_index) / video_fps,
+                        [&](const char* name, std::uint64_t start_ns,
+                            std::uint64_t end_ns) {
+                            trace.record(name, 2, start_ns, end_ns);
+                        });
+                    const std::uint64_t tracker_done_ns = steady_now_ns();
                     trace.record(
-                        "Postprocess", 2, postprocess_start_ns, postprocess_done_ns);
+                        "Postprocess", 2, postprocess_start_ns, tracker_start_ns);
                     slot->postprocess_start_ns = postprocess_start_ns;
-                    slot->postprocess_done_ns = postprocess_done_ns;
+                    slot->postprocess_done_ns = tracker_start_ns;
                     slot->detections = detections;
 
                     FrameRow row;
@@ -667,7 +647,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.e2e_freshness_ms =
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
                     row.e2e_result_ms =
-                        static_cast<double>(slot->postprocess_done_ns - slot->capture_ns) / 1e6;
+                        static_cast<double>(tracker_done_ns - slot->capture_ns) / 1e6;
                     row.decode_ms = slot->video_decode_ms;
                     row.quality_ms = slot->quality_ms;
                     row.postprocess_ms =
@@ -675,6 +655,25 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.blur_score = slot->blur_score;
                     row.glare_ratio = slot->glare_ratio;
                     row.detections = slot->detections;
+                    row.confirmed_tracks = tracked.confirmed_tracks;
+                    row.tentative_tracks = tracked.tentative_tracks;
+                    row.coasting_tracks = tracked.coasting_tracks;
+                    row.id_switches = tracked.id_switches;
+                    row.filtered_noise = tracked.filtered_noise;
+                    row.primary_track_id = tracked.primary_track_id;
+                    row.is_degraded = tracked.is_degraded;
+                    row.primary_measured = tracked.primary_track_measured;
+                    row.primary_low_conf = tracked.primary_low_conf;
+                    row.primary_missed = tracked.primary_missed;
+                    row.frame_gap = tracked.frame_gap;
+                    row.norm_area_pct = tracked.norm_area_pct;
+                    row.eq_diameter_pct = tracked.eq_diameter_pct;
+                    row.aspect_ratio = tracked.aspect_ratio;
+                    row.velocity_px_s = tracked.velocity_px_s;
+                    row.tracker_ms =
+                        static_cast<double>(tracker_done_ns - tracker_start_ns) / 1e6;
+                    row.cam_dx = tracked.cam_dx;
+                    row.cam_dy = tracked.cam_dy;
                     rows.push_back(row);
                 } catch (...) {
                     state.fail(std::current_exception());
@@ -740,6 +739,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     quality_values.reserve(rows.size());
     std::vector<double> postprocess_values;
     postprocess_values.reserve(rows.size());
+    std::vector<double> norm_area_values;
+    norm_area_values.reserve(rows.size());
+    std::vector<double> eq_diameter_values;
+    eq_diameter_values.reserve(rows.size());
     std::uint64_t last_infer_done_ns = 0;
 
     for (const FrameRow& row : rows) {
@@ -749,8 +752,28 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         decode_values.push_back(row.decode_ms);
         quality_values.push_back(row.quality_ms);
         postprocess_values.push_back(row.postprocess_ms);
+        summary.avg_tracker_ms += row.tracker_ms;
+        summary.avg_e2e_result_ms += row.e2e_result_ms;
+        if (row.coasting_tracks > 0) {
+            ++summary.coasting_frames;
+        }
+        if (row.primary_measured) {
+            norm_area_values.push_back(row.norm_area_pct);
+            eq_diameter_values.push_back(row.eq_diameter_pct);
+        }
         summary.max_e2e_ms = std::max(summary.max_e2e_ms, row.e2e_freshness_ms);
+        summary.max_confirmed_tracks =
+            std::max(summary.max_confirmed_tracks, row.confirmed_tracks);
+        if (row.is_degraded) {
+            ++summary.degraded_frames;
+        }
+        summary.last_is_degraded = row.is_degraded ? 1 : 0;
         last_infer_done_ns = std::max(last_infer_done_ns, row.infer_done_ns);
+    }
+    if (!rows.empty()) {
+        summary.confirmed_tracks = rows.back().confirmed_tracks;
+        summary.id_switches = rows.back().id_switches;
+        summary.filtered_noise = rows.back().filtered_noise;
     }
 
     summary.avg_e2e_ms = average(e2e_values);
@@ -761,6 +784,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.avg_decode_ms = average(decode_values);
     summary.avg_quality_ms = average(quality_values);
     summary.avg_postprocess_ms = average(postprocess_values);
+    summary.avg_tracker_ms /= static_cast<double>(rows.size());
+    summary.avg_e2e_result_ms /= static_cast<double>(rows.size());
+    summary.avg_norm_area_pct = average(norm_area_values);
+    summary.avg_eq_diameter_pct = average(eq_diameter_values);
     const double span_s =
         static_cast<double>(last_infer_done_ns - first_capture_ns) / 1e9;
     summary.effective_fps = span_s > 0.0
