@@ -149,6 +149,10 @@ public:
         return slot_count_;
     }
 
+    FrameSlot* slot(std::size_t index) noexcept {
+        return slots_.at(index).get();
+    }
+
 private:
     std::size_t slot_count_ = 0;
     std::vector<std::unique_ptr<FrameSlot>> slots_;

@@ -9,12 +9,14 @@
 #include "trace_recorder.hpp"
 
 #include <onnxruntime_cxx_api.h>
+#include <cpu_provider_factory.h>
 #include <opencv2/opencv.hpp>
 #include <opencv2/videoio.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -25,6 +27,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -43,6 +46,7 @@
 #endif
 
 namespace rt {
+
 namespace {
 
 constexpr int kRingCapacity = 4;
@@ -51,6 +55,115 @@ constexpr int kOutputBoxes = 3549;
 constexpr float kConfidenceThreshold = 0.15f;
 constexpr float kIouThreshold = 0.45f;
 constexpr int kCores = 8;
+
+struct SessionBundle {
+    std::unique_ptr<Ort::Session> session;
+    std::string active_ep;
+    bool fallback = false;
+};
+
+const char* provider_runtime_name(ExecutionProviderPreference preference) {
+    switch (preference) {
+    case ExecutionProviderPreference::Cpu:
+        return "CPUExecutionProvider";
+    case ExecutionProviderPreference::OpenVINO:
+        return "OpenVINOExecutionProvider";
+    case ExecutionProviderPreference::Dml:
+        return "DmlExecutionProvider";
+    case ExecutionProviderPreference::Auto:
+        break;
+    }
+    return "CPUExecutionProvider";
+}
+
+void append_execution_provider(
+    Ort::SessionOptions& options, ExecutionProviderPreference preference) {
+    switch (preference) {
+    case ExecutionProviderPreference::Cpu:
+        options.AppendExecutionProvider_CPU(1);
+        return;
+    case ExecutionProviderPreference::OpenVINO:
+        options.AppendExecutionProvider_OpenVINO_V2({});
+        return;
+    case ExecutionProviderPreference::Dml:
+        options.AppendExecutionProvider("DML", {});
+        return;
+    case ExecutionProviderPreference::Auto:
+        break;
+    }
+    throw std::invalid_argument("auto is not a concrete execution provider");
+}
+
+SessionBundle create_session_bundle(
+    Ort::Env& environment, const std::filesystem::path& model_path,
+    int intra_threads, ExecutionProviderPreference requested) {
+    const std::vector<std::string> available = Ort::GetAvailableProviders();
+    const std::vector<ExecutionProviderPreference> candidates =
+        execution_provider_candidates(requested, available);
+
+    std::string last_error;
+    for (const ExecutionProviderPreference candidate : candidates) {
+        const char* provider = provider_runtime_name(candidate);
+        try {
+            Ort::SessionOptions options;
+            options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            options.SetIntraOpNumThreads(intra_threads);
+            options.SetInterOpNumThreads(1);
+            append_execution_provider(options, candidate);
+            auto session = std::make_unique<Ort::Session>(
+                environment, model_path.c_str(), options);
+            const bool fallback =
+                (requested == ExecutionProviderPreference::Auto &&
+                 candidate == ExecutionProviderPreference::Cpu) ||
+                (requested != ExecutionProviderPreference::Auto &&
+                 candidate != requested);
+            return {std::move(session), provider, fallback};
+        } catch (const Ort::Exception& error) {
+            last_error = error.what();
+        } catch (const std::exception& error) {
+            last_error = error.what();
+        }
+    }
+    throw std::runtime_error("unable to initialize an execution provider: " +
+                             last_error);
+}
+
+std::string model_variant(const std::string& model_path) {
+    std::string normalized = model_path;
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    if (normalized.find("int8") != std::string::npos &&
+        normalized.find("qdq") != std::string::npos) {
+        return "Static QDQ INT8";
+    }
+    if (normalized.find("int8") != std::string::npos) {
+        return "Dynamic INT8";
+    }
+    return "FP32";
+}
+
+struct SlotIoBinding {
+    Ort::IoBinding binding;
+    Ort::Value input;
+    Ort::Value output;
+
+    SlotIoBinding(Ort::Session& session, const Ort::MemoryInfo& memory_info,
+                  FrameSlot& slot, const char* input_name,
+                  const char* output_name, const std::vector<int64_t>& input_shape,
+                  const std::vector<int64_t>& output_shape)
+        : binding(session),
+          input(Ort::Value::CreateTensor<float>(
+              memory_info, slot.tensor, kTensorElements, input_shape.data(),
+              input_shape.size())),
+          output(Ort::Value::CreateTensor<float>(
+              memory_info, slot.output, slot.output_elements,
+              output_shape.data(), output_shape.size())) {
+        binding.BindInput(input_name, input);
+        binding.BindOutput(output_name, output);
+    }
+};
 
 struct SharedState {
     std::atomic<bool> failed{false};
@@ -158,7 +271,10 @@ void pin_current_thread(int core) {
 #endif
 }
 
-void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
+void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
+                   const std::string& active_ep,
+                   const std::string& model_variant_name,
+                   bool io_binding_enabled, bool io_binding_fallback) {
     const std::filesystem::path output_path(path);
     if (output_path.has_parent_path()) {
         std::filesystem::create_directories(output_path.parent_path());
@@ -168,7 +284,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
         throw std::runtime_error("Unable to open metrics output: " + path);
     }
 
-    output << "frame_index,capture_ns,infer_start_ns,preprocess_done_ns,"
+    output << "active_ep,model_variant,io_binding,io_binding_fallback,"
+              "frame_index,capture_ns,infer_start_ns,preprocess_done_ns,"
               "infer_done_ns,postprocess_start_ns,postprocess_done_ns,"
               "queue_wait_ms,preprocess_ms,infer_ms,e2e_freshness_ms,"
               "e2e_result_ms,decode_ms,quality_ms,postprocess_ms,blur_score,"
@@ -178,7 +295,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows) {
               "velocity_px_s,tracker_ms,cam_dx,cam_dy,frame_gap,primary_track_measured,"
               "primary_low_conf,primary_missed\n";
     for (const FrameRow& row : rows) {
-        output << row.frame_index << ',' << row.capture_ns << ','
+        output << active_ep << ',' << model_variant_name << ','
+               << (io_binding_enabled ? 1 : 0) << ','
+               << (io_binding_fallback ? 1 : 0) << ','
+               << row.frame_index << ',' << row.capture_ns << ','
                << row.infer_start_ns << ',' << row.preprocess_done_ns << ','
                << row.infer_done_ns << ',' << row.postprocess_start_ns << ','
                << row.postprocess_done_ns << ','
@@ -235,14 +355,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         : static_cast<int>(hardware_threads > 2 ? hardware_threads - 2 : 1);
 
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "rt_engine_cli");
-    Ort::SessionOptions session_options;
-    session_options.SetGraphOptimizationLevel(
-        GraphOptimizationLevel::ORT_ENABLE_ALL);
-    session_options.SetIntraOpNumThreads(intra_threads);
-    session_options.SetInterOpNumThreads(1);
-
     const std::filesystem::path model_path(config.model);
-    Ort::Session session(environment, model_path.c_str(), session_options);
+    SessionBundle session_bundle = create_session_bundle(
+        environment, model_path, intra_threads, config.execution_provider);
+    Ort::Session& session = *session_bundle.session;
     Ort::AllocatorWithDefaultOptions allocator;
     const Ort::AllocatedStringPtr input_name_owned =
         session.GetInputNameAllocated(0, allocator);
@@ -268,30 +384,63 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const std::array<const char*, 1> output_names{output_name};
 
     AlignedArena arena(kDefaultArenaSlots, kOutputElements);
+    std::vector<std::unique_ptr<SlotIoBinding>> slot_bindings;
+    bool io_binding_enabled = config.io_binding;
+    bool io_binding_fallback = false;
+    if (io_binding_enabled) {
+        try {
+            slot_bindings.reserve(arena.slot_count());
+            for (std::size_t index = 0; index < arena.slot_count(); ++index) {
+                slot_bindings.push_back(std::make_unique<SlotIoBinding>(
+                    session, memory_info, *arena.slot(index), input_name,
+                    output_name, input_shape, output_shape));
+            }
+        } catch (const Ort::Exception&) {
+            slot_bindings.clear();
+            io_binding_enabled = false;
+            io_binding_fallback = true;
+        } catch (const std::exception&) {
+            slot_bindings.clear();
+            io_binding_enabled = false;
+            io_binding_fallback = true;
+        }
+    }
+    if (!io_binding_enabled && config.io_binding) {
+        io_binding_fallback = true;
+    }
+    auto run_slot = [&](FrameSlot* slot) {
+        if (io_binding_enabled) {
+            try {
+                SlotIoBinding& binding =
+                    *slot_bindings[static_cast<std::size_t>(slot->id)];
+                binding.binding.SynchronizeInputs();
+                session.Run(Ort::RunOptions{nullptr}, binding.binding);
+                binding.binding.SynchronizeOutputs();
+                return;
+            } catch (const Ort::Exception&) {
+                io_binding_enabled = false;
+                io_binding_fallback = true;
+            } catch (const std::exception&) {
+                io_binding_enabled = false;
+                io_binding_fallback = true;
+            }
+        }
+
+        Ort::Value input = Ort::Value::CreateTensor<float>(
+            memory_info, slot->tensor, kTensorElements,
+            input_shape.data(), input_shape.size());
+        Ort::Value output = Ort::Value::CreateTensor<float>(
+            memory_info, slot->output, slot->output_elements,
+            output_shape.data(), output_shape.size());
+        session.Run(Ort::RunOptions{nullptr}, input_names.data(), &input, 1,
+                    output_names.data(), &output, 1);
+    };
+
     {
         FrameSlot* warmup_slot = arena.acquire();
         std::fill_n(warmup_slot->tensor, kTensorElements, 0.0f);
         for (int iteration = 0; iteration < std::max(0, config.warmup); ++iteration) {
-            Ort::Value input = Ort::Value::CreateTensor<float>(
-                memory_info,
-                warmup_slot->tensor,
-                kTensorElements,
-                input_shape.data(),
-                input_shape.size());
-            Ort::Value output = Ort::Value::CreateTensor<float>(
-                memory_info,
-                warmup_slot->output,
-                warmup_slot->output_elements,
-                output_shape.data(),
-                output_shape.size());
-            session.Run(
-                Ort::RunOptions{nullptr},
-                input_names.data(),
-                &input,
-                1,
-                output_names.data(),
-                &output,
-                1);
+            run_slot(warmup_slot);
         }
         arena.release(warmup_slot);
     }
@@ -345,27 +494,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         trace.record(
             "AVX2_Preprocess", 1, preprocess_start_ns, preprocess_done_ns);
 
-        Ort::Value input = Ort::Value::CreateTensor<float>(
-            memory_info,
-            slot->tensor,
-            kTensorElements,
-            input_shape.data(),
-            input_shape.size());
-        Ort::Value output = Ort::Value::CreateTensor<float>(
-            memory_info,
-            slot->output,
-            slot->output_elements,
-            output_shape.data(),
-            output_shape.size());
         const std::uint64_t run_start_ns = steady_now_ns();
-        session.Run(
-            Ort::RunOptions{nullptr},
-            input_names.data(),
-            &input,
-            1,
-            output_names.data(),
-            &output,
-            1);
+        run_slot(slot);
         const std::uint64_t run_end_ns = steady_now_ns();
         trace.record("ORT_Infer", 1, run_start_ns, run_end_ns);
         slot->infer_done_ns = run_end_ns;
@@ -788,13 +918,19 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.avg_e2e_result_ms /= static_cast<double>(rows.size());
     summary.avg_norm_area_pct = average(norm_area_values);
     summary.avg_eq_diameter_pct = average(eq_diameter_values);
+    summary.active_ep = session_bundle.active_ep;
+    summary.model_variant = model_variant(config.model);
+    summary.io_binding_enabled = io_binding_enabled;
+    summary.io_binding_fallback = io_binding_fallback;
     const double span_s =
         static_cast<double>(last_infer_done_ns - first_capture_ns) / 1e9;
     summary.effective_fps = span_s > 0.0
         ? static_cast<double>(rows.size()) / span_s
         : 0.0;
 
-    write_metrics(metrics_path, rows);
+    write_metrics(metrics_path, rows, session_bundle.active_ep,
+                  model_variant(config.model), io_binding_enabled,
+                  io_binding_fallback);
     return summary;
 }
 

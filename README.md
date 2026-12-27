@@ -9,6 +9,8 @@
 - 用有界的覆盖式缓冲区优先保证画面新鲜度：新帧到达满槽位时覆盖最旧帧，而不是无限积压。
 - 用 ByteTrack 风格的 `PolypTrackerAnalyzer` 关联检测框，维护稳定目标 ID、轨迹、卡尔曼预测、低置信度保持和短时噪声过滤。
 - 保留 Python/ONNX Runtime 路径作为易读基线，并接入 C++20 `rt_core.dll` 作为原生三线程路径。
+- C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时安全回退，输出实际 `active_ep`。
+- C++ 推理热循环优先使用 `Ort::IoBinding` 绑定 64 字节对齐的预分配输入和输出张量；特定 EP 不接受预绑定输出时回退到标准 `session.Run`，并记录回退状态。
 - C++ 侧通过 C ABI 暴露控制、遥测、追踪结构、光流向量和借用式 BGR 帧视图；Python bridge 使用 `ctypes` 读取借用帧，不额外复制像素。
 - Web 控制台使用本地原生 HTML5、CSS3、Vanilla JS 和 `<canvas>`，提供引擎切换、暂停、单步、重置、分阶段耗时瀑布条、FOV/背景光流/卡尔曼预测图层开关、追踪事件流和 `Export Summary HTML`。
 
@@ -38,7 +40,7 @@ Python 进程负责 FastAPI、WebSocket、浏览器控制和基线对照；右�
           |                                                               v
           |                                                    +-----------------------+
           |                                                    | T1 AVX2 preprocess    |
-          |                                                    | ORT CPU inference     |
+          |                                                    | ORT inference + IoBinding |
           |                                                    +----------+------------+
           |                                                               |
           |                            output_ring: Lock-Free SPSC, cap=4|
@@ -73,22 +75,32 @@ Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`e
 | Multi-Thread FIFO Queue | 614 / 614 | 3.584 | 20177.933 | 57381.195 | 70713.740 | 71878.598 | 0.000 | 156.244 |
 | Multi-Thread Overwrite Ring | 614 / 98 | 3.503 | 314.424 | 603.411 | 752.702 | 781.589 | 84.039 | 13.764 |
 | C++20 Bounded FIFO | 614 / 614 | 6.872 | 851.010 | 1347.419 | 1747.328 | 1992.533 | 0.000 | N/A |
-| C++20 Lock-Free Ring | 614 / 109 | 3.995 | 264.094 | 456.921 | 530.165 | 832.997 | 82.248 | N/A |
+| C++20 Lock-Free Ring, FP32 refreshed run | 614 / 168 | 6.382 | 179.985 | 353.378 | 443.971 | 467.562 | 72.638 | N/A |
 | Stage-1 serial reference (RT-DETR-L, 117.mp4 only) | 59 / 59 | 0.164 | 6101.259 | 16278.111 | 19965.152 | 20928.260 | 0.000 | not recorded |
 
 定义：有效 FPS 为结果数除以各视频从首次采集到末次推理完成的时间跨度之和；E2E freshness latency 是采集时间到推理完成时间，不包含离线可视化；陈旧帧丢弃率为 `(captured - results) / captured * 100`。Python 峰值只统计 `tracemalloc`，不包含 C++ 原生分配和进程 RSS。Stage-1 使用不同的 RT-DETR-L 检测器，只作来源记录。
 
-本轮 Python FIFO 平均 E2E 为 20177.933 ms，环形缓冲区为 314.424 ms，平均降低 98.44%；P99 从 70713.740 ms 降到 752.702 ms，降低 98.94%。环形缓冲区以丢弃 84.039% 陈旧采集帧为代价，将新鲜度限制在有界范围内。C++20 Lock-Free Ring 的平均 freshness 为 264.094 ms，输入覆盖/跳过计数为 `170 / 327`，输出覆盖/跳过计数为 `0 / 8`。
+本轮 Python FIFO 平均 E2E 为 20177.933 ms，环形缓冲区为 314.424 ms，平均降低 98.44%；P99 从 70713.740 ms 降到 752.702 ms，降低 98.94%。刷新后的 C++20 FP32 Lock-Free Ring 平均 freshness 为 179.985 ms，输入覆盖/跳过计数为 `85 / 358`，输出覆盖/跳过计数为 `0 / 3`。
 
 ### 3.2 推理引擎与量化策略消融
 
 | Model Variant | Frames | Avg Latency (ms) | P99 Latency (ms) | FPS | Val mAP@50 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | PyTorch FP32 | 49 | 284.454 | 548.831 | 3.516 | 0.534372 |
-| ONNX FP32 | 49 | 97.259 | 163.336 | 10.282 | 0.525502 |
+| ONNX FP32 | 49 | 67.925 | 122.432 | 14.722 | 0.525502 |
 | ONNX INT8 | 49 | 956.691 | 1709.667 | 1.045 | 0.474920 |
+| ONNX Static QDQ INT8 | 49 | 58.857 | 81.368 | 16.990 | 0.505863 |
 
-所有记录使用 CPU、416 输入尺寸和 10 帧预热。ONNX Runtime FP32 相对 PyTorch FP32 平均延迟下降 65.81%，吞吐为 2.92 倍，Val mAP@50 差值为 -0.008870。当前动态 INT8 平均延迟是 ONNX FP32 的 9.84 倍，吞吐降至 1.045 FPS，Val mAP@50 下降 0.050582；卷积密集型网络上的动态激活量化和额外内存流量抵消了权重带宽收益，不能直接假定动态 INT8 更快。
+单视频基准使用 CPU、416 输入尺寸和 10 帧预热。ONNX Runtime FP32 相对 PyTorch FP32 平均延迟下降 76.12%，吞吐为 4.19 倍，Val mAP@50 差值为 -0.008870。Static QDQ INT8 相对 ONNX FP32 的平均延迟下降 13.35%，吞吐为 1.15 倍，Val mAP@50 下降 0.019638。当前动态 INT8 平均延迟是 ONNX FP32 的 14.09 倍，不能直接假定动态 INT8 更快。
+
+四段测试视频上的 C++ ring 对比使用 `--mode ring --ep auto`，共 614 个源帧，进程顺序运行且 `Ort::IoBinding` 已启用：
+
+| Model | Active EP | Captured / Results | Avg infer (ms) | Avg freshness (ms) | Effective FPS | Stale drop (%) | Val mAP@50 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP32 | CPUExecutionProvider | 614 / 168 | 148.681 | 179.985 | 6.382 | 72.638 | 0.525502 |
+| Static QDQ INT8 | CPUExecutionProvider | 614 / 391 | 60.963 | 85.855 | 15.572 | 36.319 | 0.505863 |
+
+Static QDQ INT8 相对刷新后的 FP32 ring 运行将平均单帧推理延迟降低 59.00%，有效 FPS 提升 2.44 倍，陈旧帧丢弃率从 72.638% 降到 36.319%。校准使用 128 帧，自动排除 17 个尾部坐标解码节点；最大置信度框 IoU 平均值为 0.814729，P05 为 0.000000，最小值为 0.000000。
 
 ### 3.3 跨帧追踪策略消融
 
@@ -106,7 +118,8 @@ Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`e
 | Python Multi-Thread FIFO Queue | 20177.933 | N/A | N/A | N/A |
 | Python Multi-Thread Overwrite Ring | 314.424 | N/A | N/A | N/A |
 | C++20 Bounded FIFO | 851.010 | 911.735 | 0 / 0 | 0 / 0 |
-| C++20 Lock-Free Ring | 264.094 | 485.806 | 170 / 327 | 0 / 8 |
+| C++20 Lock-Free Ring, FP32 | 179.985 | 266.893 | 85 / 358 | 0 / 3 |
+| C++20 Lock-Free Ring, Static QDQ INT8 | 85.855 | 118.677 | 1 / 220 | 0 / 2 |
 
 `rt_engine_cli.exe --mode fifo` 使用有界阻塞队列，与 Python 无界 FIFO 不是同一种内存策略；`--mode ring` 允许输入或输出覆盖。该表是流水线对比，不是单纯的语言基准；result latency 在追踪完成后结束，freshness latency 在推理完成后结束，CLI 也不等同于 Web DLL 或浏览器基准。
 
@@ -159,6 +172,7 @@ C++ CLI 的调度复现实验示例：
 ```powershell
 .\cpp_engine\build\rt_engine_cli.exe `
   --mode ring `
+  --ep auto `
   --model models\polyp_best.onnx `
   --video data\test_videos\102.mp4 `
   --capacity 4 `
@@ -166,6 +180,12 @@ C++ CLI 的调度复现实验示例：
   --metrics experiments\cpp_ring_metrics.csv `
   --trace experiments\cpp_ring_trace.json
 ```
+
+```powershell
+.venv\Scripts\python.exe tools\quantize_static_qdq.py
+```
+
+该命令从 `data/test_videos/*.mp4` 均匀抽取 128 帧校准，生成被 Git 忽略的 `models\polyp_best_int8_qdq.onnx`，并写入 `experiments\quantize_static_qdq_validation.csv` 与 `experiments\onnx_benchmark.csv`。
 
 重新生成四维报告：
 
@@ -177,14 +197,14 @@ C++ CLI 的调度复现实验示例：
 
 ## 5. CPU 边缘瓶颈与后续演进
 
-当前瓶颈仍是 CPU 推理和其前后的张量内存路径，而不是 Python 条件变量本身。四段视频汇总中 C++20 Lock-Free Ring 的 freshness 平均 264.094 ms、结果平均 485.806 ms，仍覆盖/跳过了 170 / 327 个输入计数；Python 环形缓冲区也丢弃了 84.039% 的陈旧帧。环形缓冲区只能限制排队延迟，不能凭空提高检测器的消费能力。
+当前瓶颈仍是 CPU 推理和其前后的张量内存路径，而不是 Python 条件变量本身。四段视频汇总中 C++20 FP32 Lock-Free Ring 的 freshness 平均 179.985 ms、结果平均 266.893 ms，输入覆盖/跳过了 85 / 358 帧；Static QDQ INT8 将 freshness 降至 85.855 ms、结果延迟降至 118.677 ms，输入覆盖/跳过为 1 / 220。环形缓冲区只能限制排队延迟，不能凭空提高检测器的消费能力。
 
-动态 INT8 在本机卷积检测路径上明显退化：平均延迟 956.691 ms，低于 ONNX FP32 的 1.045 FPS，且 Val mAP@50 降至 0.474920。`tracemalloc` 只反映 Python 堆，不包含 ONNX Runtime 原生内存池；绝对延迟也依赖 CPU、线程配置和短视频样本，不能外推到完整数据集或临床场景。
+动态 INT8 在本机卷积检测路径上明显退化：平均延迟 956.691 ms，只有 1.045 FPS，且 Val mAP@50 为 0.474920。Static QDQ INT8 单视频基准平均延迟为 58.857 ms、16.990 FPS，四段 C++ ring 的平均单帧推理延迟为 60.963 ms、有效 FPS 为 15.572，Val mAP@50 为 0.505863。`tracemalloc` 只反映 Python 堆，不包含 ONNX Runtime 原生内存池；绝对延迟也依赖 CPU、线程配置和短视频样本，不能外推到完整数据集或临床场景。
 
 后续演进方向：
 
-1. 在同一帧集上评估 TensorRT FP16，与 ONNX Runtime FP32 对比延迟、吞吐和 Val mAP@50。
-2. 用代表性校准集评估静态 QDQ INT8，避免动态激活尺度计算和额外反量化流量；只有在目标硬件上验证收益后再启用 INT8。
+1. 在同一帧集上评估 TensorRT FP16，与 ONNX Runtime FP32 和 Static QDQ INT8 对比延迟、吞吐和 Val mAP@50。
+2. 在 OpenVINO、DirectML 等目标硬件上复测 Static QDQ INT8，确认 EP 对预绑定输出的支持和实际收益后再调整默认调度策略。
 3. 将预处理、推理输入和后处理进一步保持在 C++ 零拷贝路径，补充进程 RSS、原生内存池、线程亲和性和 PCIe 拷贝监测。
 4. 在更长序列和更多视频上复测 P95/P99、新鲜度丢帧率、追踪覆盖率和 ID Switches，再按硬件配置调节环形容量与采样策略。
 

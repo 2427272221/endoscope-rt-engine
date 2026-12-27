@@ -28,8 +28,8 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         if (flag == "--help" || flag == "-h") {
             std::cout
                 << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
-                << "  [--capacity N] [--warmup N] [--threads N] [--pin-cores]\n"
-                << "  [--metrics path] [--trace path] [--no-flow]\n";
+                << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
+                << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n";
             std::exit(0);
         }
         if (flag == "--pin-cores") {
@@ -38,6 +38,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         }
         if (flag == "--no-flow") {
             config.optical_flow = false;
+            continue;
+        }
+        if (flag == "--no-io-binding") {
+            config.io_binding = false;
             continue;
         }
         if (i + 1 >= argc) {
@@ -60,6 +64,8 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.metrics_path = value;
         } else if (flag == "--trace") {
             config.trace_path = value;
+        } else if (flag == "--ep") {
+            config.execution_provider = rt::parse_execution_provider_preference(value);
         } else {
             throw std::invalid_argument("Unknown option: " + flag);
         }
@@ -102,8 +108,15 @@ int main(int argc, char** argv) {
                   << " video=" << config.video
                   << " capacity=" << config.capacity
                   << " warmup=" << config.warmup
+                  << " ep_requested="
+                  << rt::execution_provider_preference_name(config.execution_provider)
                   << " optical_flow=" << config.optical_flow
                   << " pin_cores=" << (config.pin_cores ? 1 : 0) << '\n';
+        std::cout << "active_ep=" << summary.active_ep
+                  << " model_variant=" << summary.model_variant
+                  << " io_binding=" << (summary.io_binding_enabled ? 1 : 0)
+                  << " io_binding_fallback="
+                  << (summary.io_binding_fallback ? 1 : 0) << '\n';
         std::cout << "captured=" << summary.captured
                   << " inferred=" << summary.inferred
                   << " overwritten=" << summary.overwritten

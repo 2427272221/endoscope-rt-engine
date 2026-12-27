@@ -3,8 +3,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rt {
+
+enum class ExecutionProviderPreference {
+    Auto,
+    Cpu,
+    OpenVINO,
+    Dml,
+};
+
+const char* execution_provider_preference_name(
+    ExecutionProviderPreference preference) noexcept;
+ExecutionProviderPreference parse_execution_provider_preference(
+    const std::string& value);
+std::vector<ExecutionProviderPreference> execution_provider_candidates(
+    ExecutionProviderPreference requested,
+    const std::vector<std::string>& available_providers);
 
 struct PipelineConfig {
     std::string model = "models/polyp_best.onnx";
@@ -17,6 +33,9 @@ struct PipelineConfig {
     int capacity = 4;
     bool pin_cores = false;
     bool optical_flow = true;
+    ExecutionProviderPreference execution_provider =
+        ExecutionProviderPreference::Auto;
+    bool io_binding = true;
 };
 
 struct PipelineSummary {
@@ -48,6 +67,10 @@ struct PipelineSummary {
     double avg_norm_area_pct = 0.0;
     double avg_eq_diameter_pct = 0.0;
     int last_is_degraded = 0;
+    std::string active_ep = "unknown";
+    std::string model_variant = "FP32";
+    bool io_binding_enabled = false;
+    bool io_binding_fallback = false;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

@@ -1,9 +1,12 @@
 #include "aligned_arena.hpp"
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
+#include "pipeline_engine.hpp"
 #include "preprocessor.hpp"
 #include "rt_c_api.h"
 
+#include <onnxruntime_cxx_api.h>
+#include <cpu_provider_factory.h>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -13,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -308,6 +312,99 @@ void test_bad_inputs() {
                   [&] { rt::fused_preprocess_avx2(nullptr, rt::kImageSize, nullptr); });
 }
 
+void test_execution_provider_fallback_order() {
+    check(rt::parse_execution_provider_preference("AUTO") ==
+              rt::ExecutionProviderPreference::Auto,
+          "EP parser must accept case-insensitive auto");
+    check(rt::parse_execution_provider_preference("openvino") ==
+              rt::ExecutionProviderPreference::OpenVINO,
+          "EP parser must select OpenVINO");
+    check(rt::parse_execution_provider_preference("dml") ==
+              rt::ExecutionProviderPreference::Dml,
+          "EP parser must select DirectML");
+    expect_throws("unknown execution provider", [] {
+        (void)rt::parse_execution_provider_preference("unknown");
+    });
+
+    const std::vector<std::string> providers{
+        "CPUExecutionProvider", "DmlExecutionProvider",
+        "OpenVINOExecutionProvider"};
+    const auto automatic = rt::execution_provider_candidates(
+        rt::ExecutionProviderPreference::Auto, providers);
+    check(automatic.size() == 3 &&
+              automatic[0] == rt::ExecutionProviderPreference::OpenVINO &&
+              automatic[1] == rt::ExecutionProviderPreference::Dml &&
+              automatic[2] == rt::ExecutionProviderPreference::Cpu,
+          "auto EP order must be OpenVINO, Dml, CPU");
+
+    const auto unavailable = rt::execution_provider_candidates(
+        rt::ExecutionProviderPreference::OpenVINO,
+        {"CPUExecutionProvider"});
+    check(unavailable.size() == 1 &&
+              unavailable.front() == rt::ExecutionProviderPreference::Cpu,
+          "unavailable explicit EP must fall back to CPU");
+}
+
+void test_ort_io_binding_cpu() {
+    const std::filesystem::path model_path =
+        std::filesystem::path("models") / "polyp_best.onnx";
+    if (!std::filesystem::is_regular_file(model_path)) {
+        std::cout << "[SKIP] ort_io_binding_cpu (model not found)\n";
+        return;
+    }
+
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "test_cpp_core");
+    Ort::SessionOptions options;
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    options.SetIntraOpNumThreads(1);
+    options.SetInterOpNumThreads(1);
+    options.AppendExecutionProvider_CPU(1);
+    Ort::Session session(environment, model_path.c_str(), options);
+    Ort::AllocatorWithDefaultOptions allocator;
+    const auto input_name = session.GetInputNameAllocated(0, allocator);
+    const auto output_name = session.GetOutputNameAllocated(0, allocator);
+    const auto input_shape =
+        session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto output_shape =
+        session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    check(input_shape == std::vector<int64_t>{1, 3, 416, 416},
+          "IoBinding test model input shape must be static");
+    check(output_shape == std::vector<int64_t>{1, 5, 3549},
+          "IoBinding test model output shape must be static");
+    if (input_shape != std::vector<int64_t>{1, 3, 416, 416} ||
+        output_shape != std::vector<int64_t>{1, 5, 3549}) {
+        return;
+    }
+
+    constexpr std::size_t input_elements = 3u * 416u * 416u;
+    constexpr std::size_t output_elements = 5u * 3549u;
+    std::vector<float> input_data(input_elements, 0.0f);
+    std::vector<float> output_data(output_elements, 0.0f);
+    const auto memory_info =
+        Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::Value input = Ort::Value::CreateTensor<float>(
+        memory_info, input_data.data(), input_data.size(), input_shape.data(),
+        input_shape.size());
+    Ort::Value output = Ort::Value::CreateTensor<float>(
+        memory_info, output_data.data(), output_data.size(), output_shape.data(),
+        output_shape.size());
+    Ort::IoBinding binding(session);
+    binding.BindInput(input_name.get(), input);
+    binding.BindOutput(output_name.get(), output);
+    binding.SynchronizeInputs();
+    session.Run(Ort::RunOptions{nullptr}, binding);
+    binding.SynchronizeOutputs();
+
+    bool finite = true;
+    for (const float value : output_data) {
+        finite = finite && std::isfinite(value);
+    }
+    check(finite, "IoBinding output must contain finite values");
+    check(std::any_of(output_data.begin(), output_data.end(),
+                      [](float value) { return value != 0.0f; }),
+          "IoBinding must write to the preallocated output buffer");
+}
+
 cv::Mat make_tracker_texture(int width, int height, int shift_x, int shift_y) {
     cv::Mat base(height, width, CV_8UC1);
     cv::RNG rng(static_cast<std::uint64_t>(width) * 9973ULL +
@@ -584,6 +681,8 @@ int main() {
         {"fused_preprocess_alignment", test_fused_preprocess_alignment},
         {"frame_quality", test_frame_quality},
         {"bad_inputs", test_bad_inputs},
+        {"execution_provider_fallback_order", test_execution_provider_fallback_order},
+        {"ort_io_binding_cpu", test_ort_io_binding_cpu},
         {"optical_flow_tracker_basic", test_optical_flow_tracker_basic},
         {"optical_flow_translation_keeps_id", test_optical_flow_tracker_translation_keeps_id},
         {"optical_flow_transient_noise_filter", test_optical_flow_tracker_filters_transient_noise},

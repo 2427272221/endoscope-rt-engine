@@ -58,6 +58,12 @@ SUMMARY_FIELDS = (
     "tracker_confirmed_tracks",
     "source",
     "avg_e2e_result_ms",
+    "active_ep",
+    "avg_infer_ms",
+    "p95_infer_ms",
+    "p99_infer_ms",
+    "io_binding",
+    "io_binding_fallback",
     *CPP_COUNTERS,
 )
 
@@ -110,6 +116,9 @@ def format_summary_row(row):
             "stale_drop_pct",
             "peak_mem_increment_mb",
             "valid_trajectory_coverage_pct",
+            "avg_infer_ms",
+            "p95_infer_ms",
+            "p99_infer_ms",
         ):
             formatted[field] = format_value(value, 3)
         else:
@@ -497,10 +506,28 @@ def load_engine_benchmark(path):
                 "max_e2e_ms": None,
                 "stale_drop_pct": None,
                 "peak_mem_increment_mb": None,
-                "val_map50": float(row["Val mAP50"]),
+                "val_map50": (
+                    float(row["Val mAP50"])
+                    if row.get("Val mAP50", "").strip()
+                    else None
+                ),
                 "id_switches": None,
                 "filtered_transient_noise": None,
                 "valid_trajectory_coverage_pct": None,
+                "active_ep": row.get("ONNX Runtime Provider") or None,
+                "avg_infer_ms": (
+                    float(row["Pure Avg Latency ms"])
+                    if row.get("Pure Avg Latency ms", "").strip()
+                    else None
+                ),
+                "p95_infer_ms": None,
+                "p99_infer_ms": (
+                    float(row["Pure P99 Latency ms"])
+                    if row.get("Pure P99 Latency ms", "").strip()
+                    else None
+                ),
+                "io_binding": None,
+                "io_binding_fallback": None,
                 "source": "experiments/onnx_benchmark.csv",
             }
         )
@@ -711,7 +738,7 @@ def render_report(
                 f"{row['avg_e2e_ms']:.3f}",
                 f"{row['p99_e2e_ms']:.3f}",
                 f"{row['effective_fps']:.3f}",
-                f"{row['val_map50']:.6f}",
+                "N/A" if row["val_map50"] is None else f"{row['val_map50']:.6f}",
             ]
         )
 
