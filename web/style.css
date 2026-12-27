@@ -201,6 +201,48 @@ canvas {
   padding: 12px 14px;
 }
 
+.engine-control {
+  min-width: 206px;
+}
+
+.debug-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  width: 100%;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+
+.debug-controls > .field-label {
+  margin-right: 2px;
+}
+
+.check-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  color: var(--text-soft);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.check-control input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--optimized);
+}
+
+.check-control:has(input:focus-visible) {
+  outline: 1px solid var(--optimized);
+  outline-offset: 3px;
+  border-radius: 3px;
+}
+
 .control-group {
   display: flex;
   flex-direction: column;
@@ -691,6 +733,151 @@ select:disabled {
   margin-top: 14px;
   padding: 10px 14px;
   font-size: 11px;
+}
+
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.pipeline-card,
+.events-card {
+  min-width: 0;
+  padding: 13px 14px;
+}
+
+.pipeline-card .chart-head,
+.events-card .chart-head {
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.pipeline-card .chart-head > .mono {
+  color: var(--optimized-bright);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.waterfall {
+  display: grid;
+  gap: 9px;
+}
+
+.waterfall-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 62px;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-soft);
+  font-size: 11px;
+}
+
+.waterfall-row > b {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: right;
+}
+
+.waterfall-track {
+  height: 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--panel-deep);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.waterfall-track i {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--optimized), var(--optimized-bright));
+  transition: width 180ms ease;
+}
+
+.waterfall-row[data-stage="quality"] .waterfall-track i {
+  background: linear-gradient(90deg, #7286A5, #A8B9D3);
+}
+
+.waterfall-row[data-stage="preprocess"] .waterfall-track i {
+  background: linear-gradient(90deg, #4C9CBA, #80D0E8);
+}
+
+.waterfall-row[data-stage="infer"] .waterfall-track i {
+  background: linear-gradient(90deg, #2FBF9F, #8CE6CB);
+}
+
+.waterfall-row[data-stage="tracker"] .waterfall-track i {
+  background: linear-gradient(90deg, var(--warn), #F1CC77);
+}
+
+.event-stream {
+  height: 174px;
+  overflow: auto;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel-deep);
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.event-item {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  color: var(--text-soft);
+  font-size: 11px;
+}
+
+.event-item:last-child {
+  border-bottom: 0;
+}
+
+.event-time {
+  color: var(--faint);
+  font-family: var(--font-mono);
+}
+
+.event-text {
+  overflow-wrap: anywhere;
+}
+
+.event-item[data-level="warn"] .event-text {
+  color: var(--warn);
+}
+
+.event-item[data-level="error"] .event-text {
+  color: var(--baseline-bright);
+}
+
+@media (max-width: 860px) {
+  .telemetry-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .waterfall-row {
+    grid-template-columns: 96px minmax(0, 1fr) 54px;
+    gap: 6px;
+    font-size: 10px;
+  }
+
+  .debug-controls {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .event-stream {
+    height: 154px;
+  }
 }
 
 .status-block {

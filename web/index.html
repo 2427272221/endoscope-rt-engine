@@ -36,6 +36,15 @@
             </select>
           </div>
         </div>
+        <div class="control-group engine-control">
+          <label class="field-label" for="engineSelect">Right engine</label>
+          <div class="select-wrap">
+            <select id="engineSelect" aria-label="Select right-side engine">
+              <option value="cpp" selected>C++20 Lock-Free Ring</option>
+              <option value="python">Python Ring Buffer</option>
+            </select>
+          </div>
+        </div>
         <div class="control-actions" role="group" aria-label="Playback controls">
           <button id="startBtn" class="btn btn-primary" type="button" disabled>
             <span class="btn-dot" aria-hidden="true"></span>
@@ -56,6 +65,12 @@
           </div>
         </div>
         <div class="notice" id="notice" role="status" aria-live="polite">Select a video and press Start.</div>
+        <div class="debug-controls" role="group" aria-label="Debug overlays">
+          <span class="field-label">Debug layers</span>
+          <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV valid area</span></label>
+          <label class="check-control"><input id="flowToggle" type="checkbox"><span>Background optical flow</span></label>
+          <label class="check-control"><input id="kalmanToggle" type="checkbox" checked><span>Kalman prediction</span></label>
+        </div>
       </section>
 
       <section class="comparison-grid" aria-label="Side-by-side pipeline comparison">
@@ -173,6 +188,35 @@
           <div class="chart-wrap">
             <canvas id="areaChart" aria-label="Normalized lesion area ratio line chart"></canvas>
           </div>
+        </article>
+      </section>
+
+      <section class="telemetry-grid" aria-label="Pipeline detail and tracking events">
+        <article class="pipeline-card panel">
+          <header class="chart-head">
+            <div>
+              <h2>Pipeline Stage Timing</h2>
+              <p>Fresh right-engine frame · milliseconds</p>
+            </div>
+            <span class="mono" id="e2eDetailVal">-- ms E2E</span>
+          </header>
+          <div class="waterfall" id="waterfall" aria-live="polite">
+            <div class="waterfall-row" data-stage="decode"><span>Decode</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="quality"><span>Quality</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="preprocess"><span>AVX2 Preprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="infer"><span>ORT Infer</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+          </div>
+        </article>
+        <article class="events-card panel">
+          <header class="chart-head">
+            <div>
+              <h2>Target Tracking Events</h2>
+              <p id="engineReadout">Requested C++20 · waiting for session</p>
+            </div>
+            <button id="exportBtn" class="btn btn-quiet" type="button">Export Summary HTML</button>
+          </header>
+          <div class="event-stream" id="eventStream" role="log" aria-live="polite" aria-relevant="additions"></div>
         </article>
       </section>
 

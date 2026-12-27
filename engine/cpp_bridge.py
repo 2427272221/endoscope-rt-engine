@@ -1,0 +1,450 @@
+"""ctypes binding for the C-ABI rt_core engine with borrowed frame views."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+from ctypes import (
+    POINTER,
+    Structure,
+    byref,
+    c_char_p,
+    c_double,
+    c_float,
+    c_int32,
+    c_uint8,
+    c_void_p,
+)
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DLL_PATH = PROJECT_ROOT / "cpp_engine" / "build" / "rt_core.dll"
+
+RT_CORE_API_VERSION = 1
+RT_MAX_TRACKS = 64
+RT_MAX_FLOW_VECTORS = 80
+RT_MAX_TRAIL_POINTS = 30
+
+RT_RC_OK = 0
+RT_RC_NEW_FRAME = 1
+RT_RC_ENDED = 2
+RT_RC_ERR_ARGUMENT = -1
+RT_RC_ERR_STATE = -2
+RT_RC_ERR_RUNTIME = -3
+
+
+class RtFrameView(Structure):
+    _fields_ = [
+        ("data", POINTER(c_uint8)),
+        ("stride_bytes", c_int32),
+        ("size_bytes", c_int32),
+    ]
+
+
+class RtTrackInfo(Structure):
+    _fields_ = [
+        ("id", c_int32),
+        ("state", c_int32),
+        ("x1", c_float),
+        ("y1", c_float),
+        ("x2", c_float),
+        ("y2", c_float),
+        ("predicted_x1", c_float),
+        ("predicted_y1", c_float),
+        ("predicted_x2", c_float),
+        ("predicted_y2", c_float),
+        ("confidence", c_float),
+        ("observed", c_int32),
+        ("low_conf", c_int32),
+        ("hits", c_int32),
+        ("missed", c_int32),
+        ("age", c_int32),
+        ("duration_sec", c_double),
+        ("norm_area_pct", c_float),
+        ("eq_diameter_pct", c_float),
+        ("aspect_ratio", c_float),
+        ("velocity_px_s", c_float),
+        ("trail_count", c_int32),
+        ("trail_x", c_float * RT_MAX_TRAIL_POINTS),
+        ("trail_y", c_float * RT_MAX_TRAIL_POINTS),
+    ]
+
+
+class RtFlowVec(Structure):
+    _fields_ = [
+        ("x", c_float),
+        ("y", c_float),
+        ("dx", c_float),
+        ("dy", c_float),
+    ]
+
+
+class RtTelemetry(Structure):
+    _fields_ = [
+        ("api_version", c_int32),
+        ("frame_index", c_int32),
+        ("frame_gap", c_int32),
+        ("frame_width", c_int32),
+        ("frame_height", c_int32),
+        ("frame_channels", c_int32),
+        ("has_frame", c_int32),
+        ("is_degraded", c_int32),
+        ("tentative_tracks", c_int32),
+        ("active_tracks", c_int32),
+        ("confirmed_tracks", c_int32),
+        ("coasting_tracks", c_int32),
+        ("id_switches", c_int32),
+        ("filtered_noise", c_int32),
+        ("primary_track_id", c_int32),
+        ("primary_track_measured", c_int32),
+        ("primary_low_conf", c_int32),
+        ("track_count", c_int32),
+        ("flow_count", c_int32),
+        ("capacity", c_int32),
+        ("render_annotations", c_int32),
+        ("reserved", c_int32),
+        ("norm_area_pct", c_double),
+        ("eq_diameter_pct", c_double),
+        ("aspect_ratio", c_double),
+        ("velocity_px_s", c_double),
+        ("blur_score", c_float),
+        ("glare_ratio", c_float),
+        ("fov_x", c_float),
+        ("fov_y", c_float),
+        ("fov_width", c_float),
+        ("fov_height", c_float),
+        ("fov_area", c_float),
+        ("cam_dx", c_float),
+        ("cam_dy", c_float),
+        ("reserved_padding", c_int32),
+        ("last_preprocess_ms", c_double),
+        ("last_quality_ms", c_double),
+        ("last_infer_ms", c_double),
+        ("last_decode_ms", c_double),
+        ("last_postprocess_ms", c_double),
+        ("last_tracker_ms", c_double),
+        ("last_total_ms", c_double),
+    ]
+
+
+class CppCoreError(RuntimeError):
+    """Raised when the C-ABI engine reports an error."""
+
+
+class BorrowedFrame:
+    """Read-only BGR view borrowed from the engine without copying pixels."""
+
+    __slots__ = ("_view", "_buffer", "_address", "_width", "_height", "_frame_index")
+
+    def __init__(self, view, width, height, frame_index):
+        self._view = view
+        self._address = ctypes.addressof(view.data.contents)
+        self._width = int(width)
+        self._height = int(height)
+        self._frame_index = int(frame_index)
+        self._buffer = (c_uint8 * int(view.size_bytes)).from_address(self._address)
+
+    @property
+    def address(self):
+        return self._address
+
+    @property
+    def frame_index(self):
+        return self._frame_index
+
+    @property
+    def stride_bytes(self):
+        return int(self._view.stride_bytes)
+
+    @property
+    def size_bytes(self):
+        return int(self._view.size_bytes)
+
+    @property
+    def width(self):
+        return self._width
+
+    @property
+    def height(self):
+        return self._height
+
+    def readonly_bytes(self):
+        return memoryview(self._buffer).cast("B").toreadonly()
+
+
+class _CoreLibrary:
+    def __init__(self, dll_path):
+        path = Path(dll_path).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"rt_core library not found: {path}")
+        self.path = path
+        self._dll_dir_handle = None
+        if os.name == "nt" and hasattr(os, "add_dll_directory"):
+            self._dll_dir_handle = os.add_dll_directory(str(path.parent))
+        self.lib = ctypes.CDLL(str(path))
+        self._bind()
+
+    def _bind(self):
+        lib = self.lib
+        lib.rt_engine_create.argtypes = [
+            c_char_p,
+            c_int32,
+            c_int32,
+            c_int32,
+            c_int32,
+        ]
+        lib.rt_engine_create.restype = c_void_p
+        lib.rt_engine_destroy.argtypes = [c_void_p]
+        lib.rt_engine_destroy.restype = None
+        lib.rt_engine_last_error.argtypes = [c_void_p]
+        lib.rt_engine_last_error.restype = c_char_p
+        lib.rt_engine_start.argtypes = [c_void_p, c_char_p]
+        lib.rt_engine_start.restype = c_int32
+        lib.rt_engine_pause.argtypes = [c_void_p]
+        lib.rt_engine_pause.restype = c_int32
+        lib.rt_engine_resume.argtypes = [c_void_p]
+        lib.rt_engine_resume.restype = c_int32
+        lib.rt_engine_step.argtypes = [c_void_p]
+        lib.rt_engine_step.restype = c_int32
+        lib.rt_engine_stop.argtypes = [c_void_p]
+        lib.rt_engine_stop.restype = c_int32
+        lib.rt_engine_poll_latest_view.argtypes = [
+            c_void_p,
+            POINTER(RtTelemetry),
+            POINTER(RtTrackInfo),
+            c_int32,
+            POINTER(c_int32),
+            POINTER(RtFlowVec),
+            c_int32,
+            POINTER(c_int32),
+            POINTER(RtFrameView),
+        ]
+        lib.rt_engine_poll_latest_view.restype = c_int32
+
+
+_LIBRARY_CACHE = {}
+_LIBRARY_LOCK = threading.Lock()
+
+
+def resolve_dll_path(dll_path=None):
+    return Path(dll_path).resolve() if dll_path is not None else DEFAULT_DLL_PATH
+
+
+def cpp_core_available(dll_path=None):
+    path = resolve_dll_path(dll_path)
+    if not path.is_file():
+        return False
+    try:
+        _get_library(path)
+        return True
+    except OSError:
+        return False
+
+
+def _get_library(dll_path=None):
+    path = resolve_dll_path(dll_path)
+    key = str(path)
+    with _LIBRARY_LOCK:
+        cached = _LIBRARY_CACHE.get(key)
+        if cached is not None:
+            return cached
+        core = _CoreLibrary(path)
+        _LIBRARY_CACHE[key] = core
+        return core
+
+
+class CppCoreEngine:
+    """Owns one native engine handle. All calls are serialized per instance.
+
+    Frames returned by poll_latest_view borrow engine memory. Do not use a
+    returned frame after the next poll_latest_view call, start, or destroy.
+    """
+
+    def __init__(
+        self,
+        model_path,
+        width,
+        height,
+        capacity=4,
+        render_annotations=True,
+        dll_path=None,
+    ):
+        self._core = _get_library(dll_path)
+        self._lib = self._core.lib
+        self._handle = None
+        self._lock = threading.RLock()
+        self._telemetry = RtTelemetry()
+        self._tracks = (RtTrackInfo * RT_MAX_TRACKS)()
+        self._flows = (RtFlowVec * RT_MAX_FLOW_VECTORS)()
+        self._track_count = c_int32()
+        self._flow_count = c_int32()
+        self._view = RtFrameView()
+        self._borrowed = None
+        model_bytes = os.fsencode(str(model_path))
+        handle = self._lib.rt_engine_create(
+            model_bytes,
+            int(width),
+            int(height),
+            int(capacity),
+            1 if render_annotations else 0,
+        )
+        if not handle:
+            raise CppCoreError(self._last_error(None) or "rt_engine_create failed")
+        self._handle = handle
+        self.width = int(width)
+        self.height = int(height)
+        self.capacity = int(capacity)
+
+    @classmethod
+    def create(
+        cls,
+        model_path,
+        width,
+        height,
+        capacity=4,
+        render_annotations=True,
+        dll_path=None,
+    ):
+        return cls(model_path, width, height, capacity, render_annotations, dll_path)
+
+    @property
+    def alive(self):
+        return self._handle is not None
+
+    def _require_handle(self):
+        if self._handle is None:
+            raise CppCoreError("engine has been destroyed")
+        return self._handle
+
+    def _last_error(self, handle):
+        try:
+            raw = self._lib.rt_engine_last_error(handle)
+        except Exception:
+            return ""
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def _check(self, rc, action):
+        if rc < 0:
+            raise CppCoreError(
+                f"{action} failed ({rc}): {self._last_error(self._handle)}"
+            )
+        return rc
+
+    def start(self, video_path):
+        with self._lock:
+            handle = self._require_handle()
+            self._borrowed = None
+            return self._check(
+                self._lib.rt_engine_start(handle, os.fsencode(str(video_path))),
+                "rt_engine_start",
+            )
+
+    def pause(self):
+        with self._lock:
+            return self._check(
+                self._lib.rt_engine_pause(self._require_handle()), "rt_engine_pause"
+            )
+
+    def resume(self):
+        with self._lock:
+            return self._check(
+                self._lib.rt_engine_resume(self._require_handle()), "rt_engine_resume"
+            )
+
+    def step(self):
+        with self._lock:
+            return self._check(
+                self._lib.rt_engine_step(self._require_handle()), "rt_engine_step"
+            )
+
+    def stop(self):
+        with self._lock:
+            if self._handle is None:
+                return RT_RC_OK
+            return self._check(self._lib.rt_engine_stop(self._handle), "rt_engine_stop")
+
+    def destroy(self):
+        with self._lock:
+            if self._handle is None:
+                return
+            self._borrowed = None
+            handle = self._handle
+            self._handle = None
+            try:
+                self._lib.rt_engine_stop(handle)
+            finally:
+                self._lib.rt_engine_destroy(handle)
+
+    close = destroy
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.destroy()
+
+    def poll_latest_view(self):
+        """Return the next frame or None when no new frame is published."""
+        with self._lock:
+            handle = self._require_handle()
+            self._borrowed = None
+            rc = self._lib.rt_engine_poll_latest_view(
+                handle,
+                byref(self._telemetry),
+                self._tracks,
+                RT_MAX_TRACKS,
+                byref(self._track_count),
+                self._flows,
+                RT_MAX_FLOW_VECTORS,
+                byref(self._flow_count),
+                byref(self._view),
+            )
+            if rc == RT_RC_OK:
+                return None
+            if rc != RT_RC_NEW_FRAME:
+                self._check(rc, "rt_engine_poll_latest_view")
+            if not self._view.data:
+                raise CppCoreError("rt_engine_poll_latest_view returned a null frame")
+            expected = self.width * self.height * 3
+            if (
+                self._view.size_bytes != expected
+                or self._view.stride_bytes != self.width * 3
+            ):
+                raise CppCoreError(
+                    "rt_engine_poll_latest_view returned an unexpected frame layout"
+                )
+            frame = BorrowedFrame(
+                self._view,
+                self.width,
+                self.height,
+                self._telemetry.frame_index,
+            )
+            self._borrowed = frame
+            return frame
+
+    def telemetry(self):
+        with self._lock:
+            return self._telemetry
+
+    def track_count(self):
+        with self._lock:
+            return int(self._track_count.value)
+
+    def flow_count(self):
+        with self._lock:
+            return int(self._flow_count.value)
+
+    def tracks(self, limit=None):
+        with self._lock:
+            count = int(self._track_count.value)
+            if limit is not None:
+                count = min(count, int(limit))
+            return [self._tracks[index] for index in range(count)]
+
+    def flow_vectors(self, limit=None):
+        with self._lock:
+            count = int(self._flow_count.value)
+            if limit is not None:
+                count = min(count, int(limit))
+            return [self._flows[index] for index in range(count)]

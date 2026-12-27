@@ -6,25 +6,27 @@ All values are derived from measured outputs. Scheduling rows are collected in t
 
 ## 1. Scheduling Architecture Ablation
 
-| Architecture | Captured / Inferred | Effective FPS | Avg E2E (ms) | P95 (ms) | P99 (ms) | Max (ms) | Stale drop (%) | Peak memory increment (MB) |
+| Architecture | Captured / Results | Effective FPS | Avg E2E (ms) | P95 (ms) | P99 (ms) | Max (ms) | Stale drop (%) | Python peak increment (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Serial Baseline (same model, single-thread) | 614 / 614 | 13.769 | 64.791 | 92.820 | 125.137 | 243.517 | 0.000 | 7.784 |
-| Multi-Thread FIFO Queue | 614 / 614 | 15.439 | 2376.944 | 5375.192 | 5809.133 | 5937.793 | 0.000 | 77.519 |
-| Multi-Thread Overwrite Ring (capacity=4) | 614 / 392 | 15.825 | 83.158 | 117.036 | 145.148 | 191.553 | 36.156 | 12.215 |
+| Serial Baseline | 614 / 614 | 3.912 | 231.320 | 501.994 | 806.144 | 1564.174 | 0.000 | 7.790 |
+| Multi-Thread FIFO Queue | 614 / 614 | 3.584 | 20177.933 | 57381.195 | 70713.740 | 71878.598 | 0.000 | 156.244 |
+| Multi-Thread Overwrite Ring | 614 / 98 | 3.503 | 314.424 | 603.411 | 752.702 | 781.589 | 84.039 | 13.764 |
+| C++20 Bounded FIFO | 614 / 614 | 6.872 | 851.010 | 1347.419 | 1747.328 | 1992.533 | 0.000 | N/A |
+| C++20 Lock-Free Ring | 614 / 109 | 3.995 | 264.094 | 456.921 | 530.165 | 832.997 | 82.248 | N/A |
 | Stage-1 serial reference (RT-DETR-L, 117.mp4 only) | 59 / 59 | 0.164 | 6101.259 | 16278.111 | 19965.152 | 20928.260 | 0.000 | not recorded |
 
 Definitions:
-- Effective FPS = inferred frames divided by the summed per-video time span from first capture to last inference completion.
+- Each video and variant runs in a separate, sequential process. Effective FPS = result count divided by summed per-video time spans from first recorded capture to last inference completion. Percentiles pool all result rows.
 - E2E freshness latency = capture timestamp to inference completion timestamp. It does not include offline annotation or visualization.
-- Stale drop rate = `(captured - inferred) / captured * 100`; FIFO and serial do not drop frames internally.
-- Peak memory increment is the maximum single-process `tracemalloc` peak minus its post-warmup baseline in MiB. It measures Python allocations and excludes native ONNX Runtime arena and process RSS.
+- Stale drop rate = `(captured - results) / captured * 100`. The CSV column `frames_inferred` counts final rows, not necessarily all inference calls. Both rings have capacity 4.
+- Peak memory increment is the largest per-process Python `tracemalloc` increment. It excludes native allocations and process RSS; C++ memory is not measured.
 - The Stage-1 reference uses a different detector (RT-DETR-L) on one video; it documents provenance and is not a controlled comparator for the ONNX rows.
 
-Scheduling observations:
-- Serial baseline throughput was 13.769 FPS; FIFO queue throughput was 15.439 FPS; overwrite ring throughput was 15.825 FPS.
-- FIFO queue average E2E was 2376.944 ms (P99 5809.133 ms, max 5937.793 ms). Ring average E2E was 83.158 ms (P99 145.148 ms, max 191.553 ms), a reduction of 96.50% in average and 97.50% in P99.
-- Ring discarded 36.156% of captured frames as stale. This is the explicit trade-off: bounded freshness under producer rate above consumer service rate.
-- FIFO peak Python allocation increment was 77.519 MiB; ring was 12.215 MiB; serial was 7.784 MiB. The growth in FIFO is consistent with queued frame objects accumulating behind a slower inference consumer.
+Python scheduling observations:
+- Serial baseline throughput was 3.912 FPS; FIFO queue throughput was 3.584 FPS; overwrite ring throughput was 3.503 FPS.
+- FIFO queue average E2E was 20177.933 ms (P99 70713.740 ms, max 71878.598 ms). Ring average E2E was 314.424 ms (P99 752.702 ms, max 781.589 ms), a reduction of 98.44% in average and 98.94% in P99.
+- Ring discarded 84.039% of captured frames as stale. This is the explicit trade-off: bounded freshness under producer rate above consumer service rate.
+- FIFO peak Python allocation increment was 156.244 MiB; ring was 13.764 MiB; serial was 7.790 MiB. The growth in FIFO is consistent with queued frame objects accumulating behind a slower inference consumer.
 
 ## 2. Inference Engine and Quantization Ablation
 
@@ -58,7 +60,18 @@ Tracking observations:
 - Replacing frame-local detection IDs with ByteTrack association reduced ID switches from 399 to 4.
 - The tracker removed 8 transient track IDs before confirmation while establishing a confirmed primary trajectory on 64.495% of source frames in this measurement.
 
-## 4. Engineering Limits
+## 4. Native pipeline versus Python
+
+| Implementation | Freshness avg (ms) | Result avg (ms) | Input overwritten / skipped | Output overwritten / skipped |
+| --- | --- | --- | --- | --- |
+| Python Multi-Thread FIFO Queue | 20177.933 | N/A | N/A | N/A |
+| Python Multi-Thread Overwrite Ring | 314.424 | N/A | N/A | N/A |
+| C++20 Bounded FIFO | 851.010 | 911.735 | 0 / 0 | 0 / 0 |
+| C++20 Lock-Free Ring | 264.094 | 485.806 | 170 / 327 | 0 / 8 |
+
+`rt_engine_cli.exe --mode fifo` uses bounded blocking queues, unlike Python's unbounded FIFO. `--mode ring` may discard stale input or output. These are pipeline comparisons, not isolated language speedups. Result latency ends after tracking; freshness ends at inference. The CLI is not the Web DLL or a browser benchmark.
+
+## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.
 - Tracking coverage is a full-sequence sequential evaluation; the ring scheduling run intentionally processes fewer frames, so those counters answer different questions.

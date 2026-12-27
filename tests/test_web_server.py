@@ -18,14 +18,16 @@ class FakeEngine:
         self.right = None
         self.steps = 0
         self.stopped = 0
+        self.requested_engine = None
 
     def _bump(self):
         self.version += 1
 
-    def start(self, video):
+    def start(self, video, right_engine="cpp"):
         if video != "102.mp4":
             raise ValueError(f"video not available: {video}")
         self.video = video
+        self.requested_engine = right_engine
         self.state = "running"
         self.left = {
             "frame_index": 0,
@@ -39,6 +41,11 @@ class FakeEngine:
             "frame_index": 0,
             "e2e_latency_ms": 92.1,
             "infer_ms": 45.3,
+            "decode_ms": 1.0,
+            "quality_ms": 0.8,
+            "preprocess_ms": 2.5,
+            "tracker_ms": 0.4,
+            "tracks": [],
             "dropped_frames": 0,
             "primary_track_id": None,
             "norm_area_pct": None,
@@ -70,6 +77,8 @@ class FakeEngine:
     def step(self):
         if self.state != "paused":
             raise RuntimeError("not paused")
+        if self.left is None or self.right is None:
+            raise RuntimeError("no frame available")
         self.steps += 1
         self.left["frame_index"] += 1
         self.right["frame_index"] += 1
@@ -90,6 +99,8 @@ class FakeEngine:
     def get_snapshot(self):
         return {
             "state": self.state,
+            "requested_engine": self.requested_engine,
+            "active_engine": self.requested_engine if self.video else None,
             "error": None,
             "video": self.video,
             "total_frames": 242 if self.video else 0,
@@ -162,6 +173,24 @@ class CompareWebSocketTests(unittest.TestCase):
         app = create_app(video_dir=folder, engine_factory=FakeEngine)
         return TestClient(app)
 
+    def test_switch_right_engine_on_same_connection(self):
+        with tempfile.TemporaryDirectory() as tmp, self._build_client(tmp) as client:
+            with client.websocket_connect("/ws/compare") as ws:
+                for mode in ("cpp", "python"):
+                    ws.send_json(
+                        {"type": "start", "video": "102.mp4", "right_engine": mode}
+                    )
+                    ack = _receive_until(ws, lambda m: m.get("action") == "start")
+                    self.assertEqual(ack["requested_engine"], mode)
+                    frame = _receive_until(ws, lambda m: m["type"] == "frame")
+                    self.assertEqual(frame["active_engine"], mode)
+                    self.assertEqual(frame["requested_engine"], mode)
+                    self.assertEqual(frame["left"]["backlog_frames"], 0)
+                    self.assertEqual(frame["right"]["tracker_ms"], 0.4)
+                    self.assertEqual(frame["right"]["tracks"], [])
+                    ws.send_json({"type": "reset"})
+                    _receive_until(ws, lambda m: m.get("action") == "reset")
+
     def test_start_streams_frame_and_reset_returns_to_idle(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self._build_client(tmp) as client:
@@ -179,6 +208,7 @@ class CompareWebSocketTests(unittest.TestCase):
                     )
                     self.assertEqual(ack["state"], "starting")
                     self.assertEqual(ack["video"], "102.mp4")
+                    self.assertEqual(ack["requested_engine"], "cpp")
 
                     status = _receive_until(
                         websocket,

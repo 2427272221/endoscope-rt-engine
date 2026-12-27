@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,11 +24,16 @@ SUMMARY_PATH = EXPERIMENTS / "ablation_summary.csv"
 REPORT_PATH = EXPERIMENTS / "ablation_report.md"
 ONNX_BENCHMARK_PATH = EXPERIMENTS / "onnx_benchmark.csv"
 SERIAL_REFERENCE_PATH = EXPERIMENTS / "serial_metrics.csv"
+CPP_CLI = PROJECT_ROOT / "cpp_engine" / "build" / "rt_engine_cli.exe"
+TEST_FRAMES = {"101.mp4": 181, "102.mp4": 242, "103.mp4": 132, "117.mp4": 59}
+CPP_COUNTERS = ("overwritten", "skipped", "result_overwritten", "result_skipped")
 
 SCHEDULE_VARIANTS = (
     ("serial", "Serial Baseline"),
     ("queue", "Multi-Thread FIFO Queue"),
     ("ring", "Multi-Thread Overwrite Ring"),
+    ("cpp_fifo", "C++20 Bounded FIFO"),
+    ("cpp_ring", "C++20 Lock-Free Ring"),
 )
 
 SUMMARY_FIELDS = (
@@ -51,14 +57,9 @@ SUMMARY_FIELDS = (
     "tracker_allocated_ids",
     "tracker_confirmed_tracks",
     "source",
+    "avg_e2e_result_ms",
+    *CPP_COUNTERS,
 )
-
-
-def natural_key(path):
-    stem = path.stem
-    if stem.isdigit():
-        return (0, int(stem), path.name)
-    return (1, 0, path.name)
 
 
 def percentile(values, percent):
@@ -102,6 +103,7 @@ def format_summary_row(row):
         elif field in (
             "effective_fps",
             "avg_e2e_ms",
+            "avg_e2e_result_ms",
             "p95_e2e_ms",
             "p99_e2e_ms",
             "max_e2e_ms",
@@ -239,12 +241,20 @@ def pipeline_worker(mode, video_path, model_path, metrics_path):
     tracemalloc.start()
     baseline_bytes, _ = tracemalloc.get_traced_memory()
     try:
-        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink):
+        summary = io.StringIO()
+        with redirect_stdout(summary):
             run_pipeline(args)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    counts = re.search(
+        rf"^\| {mode} \| (\d+) \| (\d+) \|", summary.getvalue(), re.MULTILINE
+    )
+    if not counts:
+        raise RuntimeError(f"Missing Python pipeline counts: {summary.getvalue()}")
     return {
+        "frames_captured": int(counts[1]),
+        "frames_inferred": int(counts[2]),
         "status": "ok",
         "mode": mode,
         "peak_mem_increment_mb": (peak_bytes - baseline_bytes) / (1024.0 * 1024.0),
@@ -284,7 +294,9 @@ def read_csv_rows(path):
         return list(csv.DictReader(handle))
 
 
-def summarize_pipeline_run(mode, video_path, metrics_path, peak_mem_increment_mb):
+def summarize_pipeline_run(
+    mode, video_path, metrics_path, peak_mem_increment_mb, captured
+):
     rows = read_csv_rows(metrics_path)
     if not rows:
         raise RuntimeError(f"Pipeline produced no rows: {metrics_path}")
@@ -292,11 +304,15 @@ def summarize_pipeline_run(mode, video_path, metrics_path, peak_mem_increment_mb
     capture_values = [int(row["capture_ns"]) for row in rows]
     infer_done_values = [int(row["infer_done_ns"]) for row in rows]
     span_s = (max(infer_done_values) - min(capture_values)) / 1e9
-    captured = video_frame_count(video_path)
+    indices = [int(row["frame_index"]) for row in rows]
+    if indices != sorted(set(indices)) or indices[0] < 0 or indices[-1] >= captured:
+        raise RuntimeError(f"Invalid result frame sequence: {metrics_path}")
+    if not all(math.isfinite(value) and value >= 0 for value in latencies):
+        raise RuntimeError(f"Invalid freshness latency: {metrics_path}")
     inferred = len(rows)
     if span_s <= 0:
         raise RuntimeError(f"Non-positive measured span: {metrics_path}")
-    return {
+    run = {
         "mode": mode,
         "video": video_path.name,
         "frames_captured": captured,
@@ -311,6 +327,15 @@ def summarize_pipeline_run(mode, video_path, metrics_path, peak_mem_increment_mb
         "peak_mem_increment_mb": peak_mem_increment_mb,
         "e2e_ms": latencies,
     }
+    if mode.startswith("cpp_"):
+        result_ms = [float(row["e2e_result_ms"]) for row in rows]
+        if any(
+            not math.isfinite(end) or end < start
+            for start, end in zip(latencies, result_ms)
+        ):
+            raise RuntimeError(f"Invalid result latency: {metrics_path}")
+        run["avg_e2e_result_ms"] = sum(result_ms) / inferred
+    return run
 
 
 def run_pipeline_case(mode, video_path, model_path, workdir):
@@ -340,12 +365,61 @@ def run_pipeline_case(mode, video_path, model_path, workdir):
     if not lines:
         raise RuntimeError(f"{mode} benchmark returned no result for {video_path.name}")
     worker_result = json.loads(lines[-1])
-    return summarize_pipeline_run(
+    run = summarize_pipeline_run(
         mode,
         video_path,
         metrics_path,
         float(worker_result["peak_mem_increment_mb"]),
+        worker_result["frames_captured"],
     )
+    if run["frames_inferred"] != worker_result["frames_inferred"]:
+        raise RuntimeError(f"Python and CSV counts differ for {mode} {video_path.name}")
+    return run
+
+
+def run_cpp_case(mode, video_path, model_path, workdir):
+    prefix = Path(workdir) / f"{video_path.stem}_{mode}"
+    metrics = prefix.with_suffix(".csv")
+    completed = subprocess.run(
+        [
+            str(CPP_CLI),
+            "--mode",
+            mode.removeprefix("cpp_"),
+            "--model",
+            str(model_path),
+            "--video",
+            str(video_path),
+            "--capacity",
+            "4",
+            "--warmup",
+            "3",
+            "--metrics",
+            str(metrics),
+            "--trace",
+            str(prefix.with_suffix(".json")),
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    if completed.returncode:
+        raise RuntimeError(
+            f"{mode} {video_path.name} exited {completed.returncode}: {completed.stderr}"
+        )
+    counts = {
+        key: int(value)
+        for key, value in re.findall(r"\b(\w+)=(\d+)(?=\s|$)", completed.stdout)
+    }
+    if not {"captured", "inferred", *CPP_COUNTERS}.issubset(counts):
+        raise RuntimeError(
+            f"Missing CLI counters for {prefix.name}: {completed.stdout}"
+        )
+    run = summarize_pipeline_run(mode, video_path, metrics, None, counts["captured"])
+    if counts["inferred"] != run["frames_inferred"]:
+        raise RuntimeError(f"CLI and CSV result counts differ for {prefix.name}")
+    run.update({key: counts[key] for key in CPP_COUNTERS})
+    return run
 
 
 def aggregate_schedule(per_video):
@@ -354,7 +428,7 @@ def aggregate_schedule(per_video):
     captured = sum(run["frames_captured"] for run in runs)
     inferred = sum(run["frames_inferred"] for run in runs)
     span_s = sum(run["span_s"] for run in runs)
-    return {
+    result = {
         "frames_captured": captured,
         "frames_inferred": inferred,
         "effective_fps": inferred / span_s if span_s > 0 else 0.0,
@@ -363,10 +437,22 @@ def aggregate_schedule(per_video):
         "p99_e2e_ms": percentile(latencies, 99),
         "max_e2e_ms": max(latencies) if latencies else None,
         "stale_drop_pct": (captured - inferred) / captured * 100.0 if captured else 0.0,
-        "peak_mem_increment_mb": max(run["peak_mem_increment_mb"] for run in runs)
-        if runs
-        else None,
+        "peak_mem_increment_mb": max(
+            (
+                run["peak_mem_increment_mb"]
+                for run in runs
+                if run["peak_mem_increment_mb"] is not None
+            ),
+            default=None,
+        ),
     }
+    if runs and "avg_e2e_result_ms" in runs[0]:
+        result["avg_e2e_result_ms"] = (
+            sum(run["avg_e2e_result_ms"] * run["frames_inferred"] for run in runs)
+            / inferred
+        )
+        result.update({key: sum(run[key] for run in runs) for key in CPP_COUNTERS})
+    return result
 
 
 def load_legacy_serial_reference(path):
@@ -571,11 +657,24 @@ def render_report(
     ring = schedule_aggregates["ring"]
 
     table1_rows = []
-    for mode, label, aggregate in (
-        ("serial", "Serial Baseline (same model, single-thread)", serial),
-        ("queue", "Multi-Thread FIFO Queue", queue),
-        ("ring", "Multi-Thread Overwrite Ring (capacity=4)", ring),
-    ):
+    native_rows = []
+    for mode, label in SCHEDULE_VARIANTS:
+        aggregate = schedule_aggregates[mode]
+        if mode != "serial":
+            native = mode.startswith("cpp_")
+            native_rows.append(
+                [
+                    label if native else f"Python {label}",
+                    format_value(aggregate["avg_e2e_ms"]),
+                    format_value(aggregate.get("avg_e2e_result_ms")) or "N/A",
+                    f"{aggregate['overwritten']} / {aggregate['skipped']}"
+                    if native
+                    else "N/A",
+                    f"{aggregate['result_overwritten']} / {aggregate['result_skipped']}"
+                    if native
+                    else "N/A",
+                ]
+            )
         table1_rows.append(
             [
                 label,
@@ -586,7 +685,7 @@ def render_report(
                 f"{aggregate['p99_e2e_ms']:.3f}",
                 f"{aggregate['max_e2e_ms']:.3f}",
                 f"{aggregate['stale_drop_pct']:.3f}",
-                f"{aggregate['peak_mem_increment_mb']:.3f}",
+                format_value(aggregate["peak_mem_increment_mb"]) or "N/A",
             ]
         )
     table1_rows.append(
@@ -685,27 +784,27 @@ All values are derived from measured outputs. Scheduling rows are collected in t
         and markdown_table(
             [
                 "Architecture",
-                "Captured / Inferred",
+                "Captured / Results",
                 "Effective FPS",
                 "Avg E2E (ms)",
                 "P95 (ms)",
                 "P99 (ms)",
                 "Max (ms)",
                 "Stale drop (%)",
-                "Peak memory increment (MB)",
+                "Python peak increment (MiB)",
             ],
             table1_rows,
         )
     }
 
 Definitions:
-- Effective FPS = inferred frames divided by the summed per-video time span from first capture to last inference completion.
+- Each video and variant runs in a separate, sequential process. Effective FPS = result count divided by summed per-video time spans from first recorded capture to last inference completion. Percentiles pool all result rows.
 - E2E freshness latency = capture timestamp to inference completion timestamp. It does not include offline annotation or visualization.
-- Stale drop rate = `(captured - inferred) / captured * 100`; FIFO and serial do not drop frames internally.
-- Peak memory increment is the maximum single-process `tracemalloc` peak minus its post-warmup baseline in MiB. It measures Python allocations and excludes native ONNX Runtime arena and process RSS.
+- Stale drop rate = `(captured - results) / captured * 100`. The CSV column `frames_inferred` counts final rows, not necessarily all inference calls. Both rings have capacity 4.
+- Peak memory increment is the largest per-process Python `tracemalloc` increment. It excludes native allocations and process RSS; C++ memory is not measured.
 - The Stage-1 reference uses a different detector (RT-DETR-L) on one video; it documents provenance and is not a controlled comparator for the ONNX rows.
 
-Scheduling observations:
+Python scheduling observations:
 - Serial baseline throughput was {
         serial["effective_fps"]:.3f} FPS; FIFO queue throughput was {
         queue["effective_fps"]:.3f} FPS; overwrite ring throughput was {
@@ -789,7 +888,24 @@ Tracking observations:
             "valid_trajectory_coverage_pct"
         ]:.3f}% of source frames in this measurement.
 
-## 4. Engineering Limits
+## 4. Native pipeline versus Python
+
+{
+        markdown_table(
+            [
+                "Implementation",
+                "Freshness avg (ms)",
+                "Result avg (ms)",
+                "Input overwritten / skipped",
+                "Output overwritten / skipped",
+            ],
+            native_rows,
+        )
+    }
+
+`rt_engine_cli.exe --mode fifo` uses bounded blocking queues, unlike Python's unbounded FIFO. `--mode ring` may discard stale input or output. These are pipeline comparisons, not isolated language speedups. Result latency ends after tracking; freshness ends at inference. The CLI is not the Web DLL or a browser benchmark.
+
+## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.
 - Tracking coverage is a full-sequence sequential evaluation; the ring scheduling run intentionally processes fewer frames, so those counters answer different questions.
@@ -828,7 +944,13 @@ def build_summary_rows(
                     "max_e2e_ms": run["max_e2e_ms"],
                     "stale_drop_pct": run["stale_drop_pct"],
                     "peak_mem_increment_mb": run["peak_mem_increment_mb"],
-                    "source": "experiments/run_ablation.py",
+                    **{
+                        key: run.get(key)
+                        for key in ("avg_e2e_result_ms", *CPP_COUNTERS)
+                    },
+                    "source": str(CPP_CLI.relative_to(PROJECT_ROOT).as_posix())
+                    if mode.startswith("cpp_")
+                    else "experiments/run_ablation.py",
                 }
             )
         aggregate = schedule_aggregates[mode]
@@ -847,7 +969,13 @@ def build_summary_rows(
                 "max_e2e_ms": aggregate["max_e2e_ms"],
                 "stale_drop_pct": aggregate["stale_drop_pct"],
                 "peak_mem_increment_mb": aggregate["peak_mem_increment_mb"],
-                "source": "experiments/run_ablation.py",
+                **{
+                    key: aggregate.get(key)
+                    for key in ("avg_e2e_result_ms", *CPP_COUNTERS)
+                },
+                "source": CPP_CLI.relative_to(PROJECT_ROOT).as_posix()
+                if mode.startswith("cpp_")
+                else "experiments/run_ablation.py",
             }
         )
 
@@ -944,9 +1072,12 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
-    videos = sorted(VIDEO_DIR.glob("*.mp4"), key=natural_key)
-    if not videos:
-        raise RuntimeError(f"No mp4 videos found in {VIDEO_DIR}")
+    videos = [VIDEO_DIR / name for name in TEST_FRAMES]
+    if not CPP_CLI.is_file():
+        raise FileNotFoundError(f"Build rt_engine_cli first: {CPP_CLI}")
+    for video in videos:
+        if video_frame_count(video) != TEST_FRAMES[video.name]:
+            raise RuntimeError(f"Unexpected source length: {video}")
     if not DEFAULT_MODEL.is_file():
         raise FileNotFoundError(f"Model not found: {DEFAULT_MODEL}")
     missing = [
@@ -967,8 +1098,21 @@ def main():
                 )
                 if mode == "serial":
                     run = run_serial_case(video_path, DEFAULT_MODEL)
+                elif mode.startswith("cpp_"):
+                    run = run_cpp_case(mode, video_path, DEFAULT_MODEL, temp_dir)
                 else:
                     run = run_pipeline_case(mode, video_path, DEFAULT_MODEL, temp_dir)
+                expected = TEST_FRAMES[video_path.name]
+                if (
+                    run["frames_captured"] != expected
+                    or not 0 < run["frames_inferred"] <= expected
+                ):
+                    raise RuntimeError(f"Invalid counts for {mode} {video_path.name}")
+                if (
+                    mode not in ("ring", "cpp_ring")
+                    and run["frames_inferred"] != expected
+                ):
+                    raise RuntimeError(f"Missing results for {mode} {video_path.name}")
                 schedule_per_video[mode][video_path.name] = run
                 print(
                     f"[ablation] {mode:6s} {video_path.name}: "
@@ -976,7 +1120,7 @@ def main():
                     f"avg_e2e_ms={run['avg_e2e_ms']:.3f} "
                     f"p99_ms={run['p99_e2e_ms']:.3f} "
                     f"fps={run['effective_fps']:.3f} "
-                    f"peak_mem_mb={run['peak_mem_increment_mb']:.3f}",
+                    f"peak_mem_mb={format_value(run['peak_mem_increment_mb']) or 'N/A'}",
                     flush=True,
                 )
 
@@ -989,6 +1133,8 @@ def main():
     tracking_per_video = run_tracking_ablation(videos, DEFAULT_MODEL)
     tracking_aggregate = aggregate_tracking(tracking_per_video)
     for name, item in tracking_per_video.items():
+        if item["total_frames"] != TEST_FRAMES[name]:
+            raise RuntimeError(f"Incomplete tracking pass: {name}")
         print(
             f"[ablation] tracking {name}: frames={item['total_frames']} "
             f"raw_switches={item['raw_id_switches']} "
@@ -1011,7 +1157,6 @@ def main():
         tracking_per_video,
         tracking_aggregate,
     )
-    write_summary_rows(summary_rows)
     report = render_report(
         videos,
         schedule_per_video,
@@ -1021,16 +1166,15 @@ def main():
         tracking_per_video,
         tracking_aggregate,
     )
+    write_summary_rows(summary_rows)
     REPORT_PATH.write_text(report, encoding="utf-8")
     print(f"ablation summary csv: {SUMMARY_PATH}")
     print(f"ablation report md: {REPORT_PATH}")
-    print(
-        f"[ablation] serial/queue/ring avg_e2e_ms: "
-        f"{schedule_aggregates['serial']['avg_e2e_ms']:.3f} / "
-        f"{schedule_aggregates['queue']['avg_e2e_ms']:.3f} / "
-        f"{schedule_aggregates['ring']['avg_e2e_ms']:.3f}",
-        flush=True,
-    )
+    for mode, summary in schedule_aggregates.items():
+        print(
+            f"[ablation] {mode}: {summary['frames_captured']} inputs, "
+            f"{summary['frames_inferred']} results, avg={summary['avg_e2e_ms']:.3f} ms"
+        )
 
 
 if __name__ == "__main__":

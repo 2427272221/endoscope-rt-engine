@@ -60,6 +60,17 @@ class TrackerReacquisitionTests(unittest.TestCase):
         self.assertEqual(snapshot["active_tracks"], 1)
         self.assertEqual(len(tracker.tracks), 1)
 
+    def test_snapshot_exposes_kalman_prediction_box(self):
+        tracker = PolypTrackerAnalyzer(fps=25, min_hits=1)
+        tracker.update([detection(100)], 0, WIDTH, HEIGHT)
+        tracker.update([detection(120)], 1, WIDTH, HEIGHT)
+
+        snapshot = tracker.update([], 2, WIDTH, HEIGHT)
+        track = snapshot["tracks"][0]
+        self.assertEqual(len(track["box"]), 4)
+        self.assertEqual(len(track["predicted_bbox"]), 4)
+        self.assertEqual(track["box"], track["predicted_bbox"])
+
 
 class TrackerLowConfidenceTests(unittest.TestCase):
     def test_low_confidence_detection_reconnects_existing_track(self):

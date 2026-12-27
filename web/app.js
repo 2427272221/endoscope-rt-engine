@@ -38,6 +38,7 @@
     connection: document.getElementById("connection"),
     connectionText: document.getElementById("connectionText"),
     videoSelect: document.getElementById("videoSelect"),
+    engineSelect: document.getElementById("engineSelect"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
     pauseBtn: document.getElementById("pauseBtn"),
@@ -65,6 +66,14 @@
     pipelineStatus: document.getElementById("pipelineStatus"),
     transportStatus: document.getElementById("transportStatus"),
     eventStatus: document.getElementById("eventStatus"),
+    fovToggle: document.getElementById("fovToggle"),
+    flowToggle: document.getElementById("flowToggle"),
+    kalmanToggle: document.getElementById("kalmanToggle"),
+    waterfall: document.getElementById("waterfall"),
+    e2eDetailVal: document.getElementById("e2eDetailVal"),
+    eventStream: document.getElementById("eventStream"),
+    engineReadout: document.getElementById("engineReadout"),
+    exportBtn: document.getElementById("exportBtn"),
   };
 
   let socket = null;
@@ -78,15 +87,26 @@
   let videosLoaded = false;
   let latencySamples = [];
   let areaSamples = [];
-  let lastLatencyKey = "";
+  let sessionTelemetry = [];
+  let lastLatencyLeftFrame = null;
+  let lastLatencyRightFrame = null;
   let lastAreaFrame = null;
   let lastObservedId = null;
+  let lastDegraded = null;
+  let eventLog = [];
   let latestLeftFrame = null;
   let latestRightFrame = null;
   let latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: "" };
   let chartFrameRequested = false;
   let leftView = null;
   let rightView = null;
+  let actualEngine = null;
+
+  const overlayState = {
+    fov: true,
+    flow: false,
+    kalman: true,
+  };
 
   function clamp(value, low, high) {
     return Math.max(low, Math.min(high, value));
@@ -130,6 +150,7 @@
       this.cssWidth = 0;
       this.cssHeight = 0;
       this.dpr = 1;
+      this.overlay = null;
 
       if (window.ResizeObserver) {
         this.observer = new ResizeObserver(() => this.resize());
@@ -161,6 +182,7 @@
     reset() {
       this.loadToken += 1;
       this.image = null;
+      this.overlay = null;
       this.draw();
     }
 
@@ -181,6 +203,11 @@
         /* keep the previous frame if a single JPEG fails to decode */
       };
       image.src = `data:image/jpeg;base64,${base64Jpeg}`;
+    }
+
+    setOverlay(overlay) {
+      this.overlay = overlay || null;
+      this.draw();
     }
 
     draw() {
@@ -225,6 +252,61 @@
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(this.image, offsetX, offsetY, drawWidth, drawHeight);
+      this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
+    }
+
+    drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight) {
+      const overlay = this.overlay;
+      if (!overlay) {
+        return;
+      }
+      const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
+      if (overlayState.fov && overlay.fov) {
+        const fov = overlay.fov;
+        ctx.save();
+        ctx.strokeStyle = "rgba(108, 173, 211, 0.9)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(offsetX + fov.x * scale, offsetY + fov.y * scale, fov.width * scale, fov.height * scale);
+        ctx.restore();
+      }
+      if (overlayState.flow && Array.isArray(overlay.flow_vectors)) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(98, 221, 224, 0.72)";
+        ctx.fillStyle = "rgba(98, 221, 224, 0.82)";
+        ctx.lineWidth = 1;
+        for (const vector of overlay.flow_vectors) {
+          const [x1, y1] = point(vector.x, vector.y);
+          const [x2, y2] = point(vector.x + vector.dx, vector.y + vector.dy);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          const angle = Math.atan2(y2 - y1, x2 - x1);
+          const size = 4;
+          ctx.beginPath();
+          ctx.moveTo(x2, y2);
+          ctx.lineTo(x2 - size * Math.cos(angle - 0.45), y2 - size * Math.sin(angle - 0.45));
+          ctx.lineTo(x2 - size * Math.cos(angle + 0.45), y2 - size * Math.sin(angle + 0.45));
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      if (overlayState.kalman && Array.isArray(overlay.tracks)) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(217, 164, 65, 0.95)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([6, 3]);
+        for (const track of overlay.tracks) {
+          const box = track.predicted_bbox;
+          if (!Array.isArray(box) || box.length < 4) {
+            continue;
+          }
+          ctx.strokeRect(offsetX + box[0] * scale, offsetY + box[1] * scale, (box[2] - box[0]) * scale, (box[3] - box[1]) * scale);
+        }
+        ctx.restore();
+      }
     }
   }
 
@@ -232,6 +314,50 @@
     dom.notice.textContent = text;
     dom.notice.dataset.level = level;
     dom.eventStatus.textContent = text;
+  }
+
+  function addEvent(text, level = "info") {
+    const timestamp = new Date().toLocaleTimeString([], { hour12: false });
+    eventLog.push({ timestamp, text: String(text), level });
+    if (eventLog.length > 200) {
+      eventLog.shift();
+    }
+    if (!dom.eventStream) {
+      return;
+    }
+    const item = document.createElement("div");
+    item.className = "event-item";
+    item.dataset.level = level;
+    const time = document.createElement("span");
+    time.className = "event-time mono";
+    time.textContent = timestamp;
+    const content = document.createElement("span");
+    content.className = "event-text";
+    content.textContent = text;
+    item.append(time, content);
+    dom.eventStream.appendChild(item);
+    while (dom.eventStream.children.length > 200) {
+      dom.eventStream.removeChild(dom.eventStream.firstChild);
+    }
+    dom.eventStream.scrollTop = dom.eventStream.scrollHeight;
+  }
+
+  function updateWaterfall(right) {
+    const stages = ["decode", "quality", "preprocess", "infer", "tracker"];
+    const values = stages.map((stage) => right && right[`${stage}_ms`]);
+    const max = Math.max(1, ...values.filter(isFiniteNumber));
+    stages.forEach((stage, index) => {
+      const row = dom.waterfall && dom.waterfall.querySelector(`[data-stage="${stage}"]`);
+      if (!row) {
+        return;
+      }
+      const value = values[index];
+      row.querySelector("b").textContent = formatMs(value);
+      row.querySelector("i").style.width = isFiniteNumber(value) ? `${clamp(value / max, 0, 1) * 100}%` : "0%";
+    });
+    dom.e2eDetailVal.textContent = right && isFiniteNumber(right.e2e_latency_ms)
+      ? `${right.e2e_latency_ms.toFixed(1)} ms E2E`
+      : "-- ms E2E";
   }
 
   function setConnection(state, text) {
@@ -280,6 +406,7 @@
     dom.startBtn.disabled = !startEnabled;
     dom.startBtnText.textContent = appState === "starting" ? "Starting..." : "Start";
     dom.videoSelect.disabled = !(connected && videos.length > 0 && settled);
+    dom.engineSelect.disabled = !(connected && settled);
     dom.pauseBtn.disabled =
       !connected ||
       commandPending ||
@@ -288,6 +415,7 @@
     dom.stepBtn.disabled =
       !connected || commandPending || appState !== "paused";
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
+    dom.exportBtn.disabled = sessionTelemetry.length === 0;
   }
 
   function applyState(state, errorText) {
@@ -332,8 +460,10 @@
           tracking = "MEASURED";
         }
       }
-      dom.rightFooter.textContent = `RING BUFFER · ${tracking} · SWITCHES ${formatInteger(right.id_switches)}`;
+      const engineLabel = actualEngine === "cpp" ? "C++20 LOCK-FREE" : "PYTHON RING";
+      dom.rightFooter.textContent = `${engineLabel} · ${tracking} · SWITCHES ${formatInteger(right.id_switches)}`;
     }
+    updateWaterfall(right);
   }
 
   function clearHud() {
@@ -347,7 +477,8 @@
     dom.rightDroppedVal.textContent = "--";
     dom.rightFrameVal.textContent = "--";
     dom.rightDwellVal.textContent = "--";
-    dom.rightFooter.textContent = "RING BUFFER + BYTETRACK · WAITING";
+    dom.rightFooter.textContent = "RIGHT ENGINE · WAITING";
+    updateWaterfall(null);
   }
 
   function updateLegends() {
@@ -367,9 +498,18 @@
   function clearTelemetry() {
     latencySamples = [];
     areaSamples = [];
-    lastLatencyKey = "";
+    sessionTelemetry = [];
+    lastLatencyLeftFrame = null;
+    lastLatencyRightFrame = null;
     lastAreaFrame = null;
     lastObservedId = null;
+    lastDegraded = null;
+    eventLog = [];
+    if (dom.eventStream) {
+      dom.eventStream.textContent = "";
+    }
+    actualEngine = null;
+    dom.engineReadout.textContent = `Requested ${dom.engineSelect.value === "cpp" ? "C++20" : "Python Ring"} · waiting for session`;
     latestLeftFrame = null;
     latestRightFrame = null;
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
@@ -680,6 +820,7 @@
       setNotice("Backend connected. Loading video list.", "info");
     }
     updateSessionReadout();
+    addEvent("WebSocket connected; waiting for a comparison session.");
   }
 
   function handleAck(message) {
@@ -696,7 +837,8 @@
       setNotice("Session reset. Ready for a new comparison.", "info");
     } else if (action === "start") {
       applyState("starting");
-      setNotice(`Starting ${dom.videoSelect.value} · loading model and video metadata.`, "info");
+      setNotice(`Starting ${dom.videoSelect.value} · opening ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
+      addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 Lock-Free" : "Python Ring"}.`);
     } else if (action === "pause") {
       applyState(state || "paused");
       setNotice("Paused. Step +1 Frame advances exactly one unified capture frame.", "info");
@@ -727,26 +869,44 @@
       applyState("error", message.error || "Pipeline error");
       return;
     }
+    if (message.active_engine) {
+      actualEngine = message.active_engine;
+      const requested = message.requested_engine === "cpp" ? "C++20" : "Python Ring";
+      const active = actualEngine === "cpp" ? "C++20 Lock-Free" : "Python Ring";
+      dom.engineReadout.textContent = `Requested ${requested} · active ${active}`;
+      if (message.fallback_reason) {
+        dom.engineReadout.textContent += ` · fallback: ${message.fallback_reason}`;
+        setNotice(`C++ unavailable; using Python Ring (${message.fallback_reason}).`, "warn");
+        addEvent(`Engine fallback: ${message.fallback_reason}.`, "warn");
+      }
+    }
     if (STATE_LABELS[message.state]) {
       applyState(message.state);
     }
     if (message.state === "running" && previous === "starting") {
-      setNotice("Shared 25 FPS capture active. Baseline queues frames; optimized overwrites stale frames.", "info");
+      const active = actualEngine === "cpp" ? "C++20 Lock-Free" : "Python Ring";
+      setNotice(`Shared 25 FPS capture active. Baseline queues frames; right side uses ${active}.`, "info");
+      addEvent(`Session running with ${active}.`);
     } else if (message.state === "finished" && previous !== "finished") {
       setNotice("Capture complete and both pipelines drained. Reset or Start to run again.", "good");
+      addEvent("Session finished; both pipelines drained.", "good");
     } else if (message.state === "error") {
       setNotice(message.error || "Pipeline error", "error");
     }
   }
 
   function handleFrame(message) {
-    if (!message || !message.left || !message.right) {
+    if (!message || (!message.left && !message.right)) {
       return;
     }
     const left = message.left;
     const right = message.right;
-    latest.left = left;
-    latest.right = right;
+    if (left) {
+      latest.left = left;
+    }
+    if (right) {
+      latest.right = right;
+    }
     if (message.video) {
       latest.video = message.video;
     }
@@ -762,34 +922,40 @@
     updateSessionReadout();
     updatePipelineStatus();
 
-    if (left.frame_index !== latestLeftFrame) {
+    if (left && left.frame_index !== latestLeftFrame) {
       latestLeftFrame = left.frame_index;
       if (leftView) {
         leftView.update(left.jpeg_base64);
       }
     }
-    if (right.frame_index !== latestRightFrame) {
+    if (right && right.frame_index !== latestRightFrame) {
       latestRightFrame = right.frame_index;
       if (rightView) {
         rightView.update(right.jpeg_base64);
       }
     }
 
-    updateHud(left, right);
+    updateHud(latest.left, latest.right);
 
-    const latencyKey = `${left.frame_index}|${right.frame_index}`;
-    if (latencyKey !== lastLatencyKey) {
-      lastLatencyKey = latencyKey;
+    const newLeft = left && left.frame_index !== lastLatencyLeftFrame;
+    const newRight = right && right.frame_index !== lastLatencyRightFrame;
+    if (newLeft || newRight) {
+      if (newLeft) {
+        lastLatencyLeftFrame = left.frame_index;
+      }
+      if (newRight) {
+        lastLatencyRightFrame = right.frame_index;
+      }
       latencySamples.push({
-        baseline: isFiniteNumber(left.e2e_latency_ms) ? left.e2e_latency_ms : null,
-        optimized: isFiniteNumber(right.e2e_latency_ms) ? right.e2e_latency_ms : null,
+        baseline: isFiniteNumber(latest.left && latest.left.e2e_latency_ms) ? latest.left.e2e_latency_ms : null,
+        optimized: isFiniteNumber(latest.right && latest.right.e2e_latency_ms) ? latest.right.e2e_latency_ms : null,
       });
       if (latencySamples.length > WINDOW_LIMIT) {
         latencySamples.shift();
       }
     }
 
-    if (right.frame_index !== lastAreaFrame) {
+    if (right && right.frame_index !== lastAreaFrame) {
       lastAreaFrame = right.frame_index;
       areaSamples.push({
         frame: right.frame_index,
@@ -800,8 +966,35 @@
         areaSamples.shift();
       }
       if (isFiniteNumber(right.primary_track_id)) {
+        if (lastObservedId !== null && right.primary_track_id !== lastObservedId) {
+          addEvent(`Primary track switched from ID ${lastObservedId} to ID ${right.primary_track_id}.`, "warn");
+        }
         lastObservedId = right.primary_track_id;
       }
+      if (isFiniteNumber(right.is_degraded) || typeof right.is_degraded === "boolean") {
+        if (lastDegraded !== null && Boolean(right.is_degraded) !== lastDegraded) {
+          addEvent(Boolean(right.is_degraded) ? "Image quality degraded." : "Image quality recovered.", Boolean(right.is_degraded) ? "warn" : "good");
+        }
+        lastDegraded = Boolean(right.is_degraded);
+      }
+    }
+
+    if (right && newRight) {
+      sessionTelemetry.push({
+        frame: right.frame_index,
+        latency: right.e2e_latency_ms,
+        area: right.norm_area_pct,
+        stages: {
+          decode: right.decode_ms,
+          quality: right.quality_ms,
+          preprocess: right.preprocess_ms,
+          infer: right.infer_ms,
+          tracker: right.tracker_ms,
+        },
+      });
+    }
+    if (rightView && right && newRight) {
+      rightView.setOverlay(right);
     }
 
     updateLegends();
@@ -815,6 +1008,7 @@
       commandTimer = null;
     }
     const text = message.message || "Request failed";
+    addEvent(text, "error");
     if (message.action === "start") {
       applyState("error");
       setNotice(`Start failed: ${text}`, "error");
@@ -878,9 +1072,9 @@
     }
     clearTelemetry();
     latest.video = dom.videoSelect.value;
-    if (sendControl({ type: "start", video: dom.videoSelect.value })) {
+    if (sendControl({ type: "start", video: dom.videoSelect.value, right_engine: dom.engineSelect.value })) {
       applyState("starting");
-      setNotice(`Starting ${dom.videoSelect.value} · loading model and video metadata.`, "info");
+      setNotice(`Starting ${dom.videoSelect.value} · loading ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
     }
   }
 
@@ -914,6 +1108,28 @@
       clearTelemetry();
       setNotice("Reset requested.", "info");
     }
+  }
+
+  function exportSummary() {
+    const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[char]));
+    const valid = sessionTelemetry.filter((item) => isFiniteNumber(item.latency));
+    const average = valid.length ? valid.reduce((sum, item) => sum + item.latency, 0) / valid.length : null;
+    const sorted = valid.map((item) => item.latency).sort((a, b) => a - b);
+    const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
+    const rows = valid.slice(-200).map((item) => `<tr><td>${escapeHtml(item.frame)}</td><td>${escapeHtml(formatMs(item.latency))}</td><td>${escapeHtml(formatPct(item.area))}</td><td>${escapeHtml(Object.values(item.stages).map((value) => formatMs(value)).join(" / "))}</td></tr>`).join("");
+    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p><table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Tracker</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `endoscope-summary-${latest.video || "session"}.html`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    addEvent("Offline HTML summary exported.", "good");
   }
 
   function scheduleReconnect() {
@@ -1039,6 +1255,19 @@
     dom.pauseBtn.addEventListener("click", requestPauseToggle);
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
+    dom.exportBtn.addEventListener("click", exportSummary);
+    dom.fovToggle.addEventListener("change", () => {
+      overlayState.fov = dom.fovToggle.checked;
+      if (rightView) rightView.draw();
+    });
+    dom.flowToggle.addEventListener("change", () => {
+      overlayState.flow = dom.flowToggle.checked;
+      if (rightView) rightView.draw();
+    });
+    dom.kalmanToggle.addEventListener("change", () => {
+      overlayState.kalman = dom.kalmanToggle.checked;
+      if (rightView) rightView.draw();
+    });
     dom.videoSelect.addEventListener("change", () => {
       if (!["running", "paused", "starting"].includes(appState)) {
         clearTelemetry();

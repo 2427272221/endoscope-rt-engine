@@ -266,6 +266,7 @@ class PolypTrackerAnalyzer:
                 track["state"], track["cov"], frame_gap
             )
             track["box"] = _state_to_box(track["state"], width, height)
+            track["predicted_box"] = track["box"].copy()
             track["observed"] = False
             track["low_conf"] = False
 
@@ -421,6 +422,7 @@ class PolypTrackerAnalyzer:
             "state": state,
             "cov": _INIT_COV.copy(),
             "box": track_box,
+            "predicted_box": track_box.copy(),
             "hits": 1,
             "missed": 0,
             "confirmed": self.min_hits <= 1,
@@ -487,6 +489,12 @@ class PolypTrackerAnalyzer:
                         float(box[1]),
                         float(box[2]),
                         float(box[3]),
+                    ),
+                    "predicted_bbox": (
+                        float(track["predicted_box"][0]),
+                        float(track["predicted_box"][1]),
+                        float(track["predicted_box"][2]),
+                        float(track["predicted_box"][3]),
                     ),
                     "conf": float(track["conf"]),
                     "observed": bool(track["observed"]),

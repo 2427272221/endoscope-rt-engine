@@ -31,6 +31,11 @@ from engine.pipeline import (
     prepare_frame,
     probe_video,
 )
+from engine.cpp_bridge import (
+    CppCoreEngine,
+    RT_RC_ENDED,
+    cpp_core_available,
+)
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
 
@@ -255,6 +260,10 @@ class _RunContext:
         self.width = 0
         self.height = 0
         self.source_fps = float(fps)
+        self.requested_engine = "cpp"
+        self.active_engine = None
+        self.fallback_reason = None
+        self.native_engine = None
 
 
 class CompareEngine:
@@ -293,8 +302,11 @@ class CompareEngine:
     def list_videos(self):
         return list_test_videos(self.video_dir)
 
-    def start(self, video_name):
+    def start(self, video_name, right_engine="cpp"):
         video_name = str(video_name or "").strip()
+        right_engine = str(right_engine or "cpp").strip().lower()
+        if right_engine not in {"cpp", "python"}:
+            raise ValueError("right_engine must be cpp or python")
         videos = self.list_videos()
         if video_name not in videos:
             raise ValueError(f"video not available: {video_name}")
@@ -306,6 +318,7 @@ class CompareEngine:
             video_path=self.video_dir / video_name,
             state="starting",
         )
+        ctx.requested_engine = right_engine
         with self._lock:
             self._ctx = ctx
             self._threads = []
@@ -325,10 +338,12 @@ class CompareEngine:
         with ctx.condition:
             if ctx.state != "running":
                 raise RuntimeError(f"cannot pause in state {ctx.state}")
+            if ctx.native_engine is not None:
+                ctx.native_engine.pause()
             ctx.paused = True
             ctx.state = "paused"
             ctx.condition.notify_all()
-            return ctx.state
+        return ctx.state
 
     def resume(self):
         with self._lock:
@@ -336,10 +351,13 @@ class CompareEngine:
         with ctx.condition:
             if ctx.state != "paused":
                 raise RuntimeError(f"cannot resume in state {ctx.state}")
+            if ctx.native_engine is not None:
+                ctx.native_engine.resume()
+            ctx.collector_steps = ctx.left_permits = ctx.right_permits = 0
             ctx.paused = False
             ctx.state = "running"
             ctx.condition.notify_all()
-            return ctx.state
+        return ctx.state
 
     def step(self):
         with self._lock:
@@ -350,12 +368,15 @@ class CompareEngine:
             if ctx.capture_done:
                 if not ctx.left_done:
                     ctx.left_permits += 1
-                if not ctx.right_done:
+                if ctx.active_engine == "python" and not ctx.right_done:
                     ctx.right_permits += 1
             else:
                 ctx.collector_steps += 1
+            # Native decoding is independent of the Python capture thread.
+            if ctx.native_engine is not None and not ctx.right_done:
+                ctx.right_permits += 1
             ctx.condition.notify_all()
-            return ctx.state
+        return ctx.state
 
     def reset(self):
         self.stop()
@@ -409,7 +430,10 @@ class CompareEngine:
             if left is not None:
                 left["backlog_frames"] = int(ctx.left_queue.qsize())
             if right is not None:
-                right["dropped_frames"] = int(ctx.ring.overwritten_count)
+                if ctx.active_engine == "cpp":
+                    right["dropped_frames"] = int(right.get("dropped_frames", 0))
+                else:
+                    right["dropped_frames"] = int(ctx.ring.overwritten_count)
             return {
                 "state": ctx.state,
                 "error": ctx.error,
@@ -420,6 +444,9 @@ class CompareEngine:
                 "height": int(ctx.height),
                 "target_fps": self.fps,
                 "version": int(ctx.version),
+                "requested_engine": ctx.requested_engine,
+                "active_engine": ctx.active_engine,
+                "fallback_reason": ctx.fallback_reason,
                 "left": left,
                 "right": right,
             }
@@ -427,24 +454,47 @@ class CompareEngine:
     def _bootstrap(self, ctx):
         left_session = None
         right_session = None
+        native_engine = None
         try:
             if not self.model_path.is_file():
                 raise FileNotFoundError(f"model not found: {self.model_path}")
             fps, width, height, total_frames = probe_video(ctx.video_path)
-            roi_box = detect_roi_box(ctx.video_path, width, height)
             left_session = _create_inference_session(self.model_path, self.left_threads)
-            right_session = _create_inference_session(
-                self.model_path, self.right_threads, allow_spinning=False
-            )
             left_input = left_session.get_inputs()[0].name
-            right_input_meta = right_session.get_inputs()[0]
-            right_input = right_input_meta.name
-            shape = right_input_meta.shape
+            left_input_meta = left_session.get_inputs()[0]
+            shape = left_input_meta.shape
             image_size = int(shape[2]) if len(shape) > 2 else 416
             dummy = np.zeros((1, 3, image_size, image_size), dtype=np.float32)
             for _ in range(2):
                 left_session.run(None, {left_input: dummy})
-                right_session.run(None, {right_input: dummy})
+            active_engine = "python"
+            fallback_reason = None
+            right_input = None
+            if ctx.requested_engine == "cpp":
+                if cpp_core_available():
+                    native_engine = CppCoreEngine.create(
+                        self.model_path,
+                        width,
+                        height,
+                        capacity=self.capacity,
+                        render_annotations=False,
+                    )
+                    native_engine.start(ctx.video_path)
+                    native_engine.resume()
+                    active_engine = "cpp"
+                else:
+                    fallback_reason = "rt_core.dll unavailable"
+            if active_engine == "python":
+                roi_box = detect_roi_box(ctx.video_path, width, height)
+                right_session = _create_inference_session(
+                    self.model_path, self.right_threads, allow_spinning=False
+                )
+                right_input = right_session.get_inputs()[0].name
+                right_input_meta = right_session.get_inputs()[0]
+                right_shape = right_input_meta.shape
+                image_size = int(right_shape[2]) if len(right_shape) > 2 else image_size
+                for _ in range(2):
+                    right_session.run(None, {right_input: dummy})
             with ctx.condition:
                 if ctx.stop_requested:
                     return
@@ -452,6 +502,9 @@ class CompareEngine:
                 ctx.height = int(height)
                 ctx.total_frames = int(total_frames)
                 ctx.source_fps = float(fps)
+                ctx.active_engine = active_engine
+                ctx.fallback_reason = fallback_reason
+                ctx.native_engine = native_engine
                 ctx.state = "running"
                 ctx.condition.notify_all()
             left_worker = threading.Thread(
@@ -460,24 +513,35 @@ class CompareEngine:
                 name="compare-left",
                 daemon=True,
             )
-            right_worker = threading.Thread(
-                target=self._right_worker,
-                args=(ctx, right_session, right_input, image_size, roi_box),
-                name="compare-right",
-                daemon=True,
-            )
+            if active_engine == "cpp":
+                right_worker = threading.Thread(
+                    target=self._right_cpp_worker,
+                    args=(ctx, native_engine),
+                    name="compare-right-cpp",
+                    daemon=True,
+                )
+            else:
+                right_worker = threading.Thread(
+                    target=self._right_worker,
+                    args=(ctx, right_session, right_input, image_size, roi_box),
+                    name="compare-right-python",
+                    daemon=True,
+                )
             with self._lock:
                 self._threads.extend([left_worker, right_worker])
             if ctx.stop_requested:
                 return
             left_worker.start()
             right_worker.start()
+            native_engine = None  # The worker now owns and releases the handle.
             self._capture_loop(ctx, ctx.video_path)
         except BaseException as exc:
             self._fail_context(ctx, exc)
         finally:
-            if ctx.stop_requested:
-                pass
+            if native_engine is not None:
+                with ctx.condition:
+                    ctx.native_engine = None
+                native_engine.destroy()
 
     def _fail_context(self, ctx, exc):
         with ctx.condition:
@@ -545,21 +609,28 @@ class CompareEngine:
                     if ctx.stop_requested:
                         break
                     ctx.left_queue.put(item)
-                    ctx.ring.put(item)
+                    if ctx.active_engine == "python":
+                        ctx.ring.put(item)
                     ctx.captured = frame_index + 1
-                    if stepped:
+                    if stepped and ctx.paused:
                         ctx.left_permits += 1
-                        ctx.right_permits += 1
-                        ctx.condition.notify_all()
+                        if ctx.active_engine == "python":
+                            ctx.right_permits += 1
+                    ctx.condition.notify_all()
                 frame_index += 1
+                if ctx.total_frames and frame_index >= ctx.total_frames:
+                    break
                 if not stepped:
                     next_deadline += interval
                     now = time.perf_counter()
                     delay = next_deadline - now
                     if delay > 0:
                         with ctx.condition:
-                            if not ctx.stop_requested:
-                                ctx.condition.wait(timeout=delay)
+                            ctx.condition.wait_for(
+                                lambda: ctx.stop_requested or ctx.paused, timeout=delay
+                            )
+                            if ctx.paused:
+                                next_deadline = time.perf_counter()
                     elif delay < -0.5:
                         next_deadline = time.perf_counter()
         finally:
@@ -576,29 +647,17 @@ class CompareEngine:
     def _left_worker(self, ctx, session, input_name, image_size):
         try:
             while True:
-                permitted = False
-                with ctx.condition:
-                    while not ctx.stop_requested:
-                        if not ctx.paused:
-                            break
-                        if ctx.left_permits > 0 and not ctx.left_queue.empty():
-                            ctx.left_permits -= 1
-                            permitted = True
-                            break
-                        ctx.condition.wait(timeout=0.05)
-                    if ctx.stop_requested:
-                        break
-                try:
-                    item = ctx.left_queue.get(timeout=0.2)
-                except queue.Empty:
-                    if permitted:
-                        with ctx.condition:
-                            ctx.left_permits += 1
-                    continue
+                item = ctx.left_queue.get()
                 if item is None:
                     break
-                if ctx.stop_requested:
-                    break
+                with ctx.condition:
+                    ctx.condition.wait_for(
+                        lambda: ctx.stop_requested or not ctx.paused or ctx.left_permits
+                    )
+                    if ctx.stop_requested:
+                        break
+                    if ctx.paused:
+                        ctx.left_permits -= 1
                 frame = item["frame"]
                 capture_ns = item["capture_ns"]
                 frame_index = int(item["frame_index"])
@@ -635,42 +694,37 @@ class CompareEngine:
         tracker = PolypTrackerAnalyzer(roi_box=roi_box, fps=self.fps)
         try:
             while True:
-                permitted = False
                 with ctx.condition:
-                    while not ctx.stop_requested:
-                        if not ctx.paused:
-                            break
-                        if ctx.right_permits > 0 and ctx.ring.count > 0:
-                            ctx.right_permits -= 1
-                            permitted = True
-                            break
-                        ctx.condition.wait(timeout=0.05)
-                    if ctx.stop_requested:
+                    ctx.condition.wait_for(
+                        lambda: (
+                            ctx.stop_requested
+                            or (ctx.capture_done and not ctx.ring.count)
+                            or (
+                                ctx.ring.count and (not ctx.paused or ctx.right_permits)
+                            )
+                        )
+                    )
+                    if ctx.stop_requested or not ctx.ring.count:
                         break
-                    capture_done = ctx.capture_done
-                item = ctx.ring.get_latest(timeout=0.05)
-                if item is None:
-                    if permitted:
-                        with ctx.condition:
-                            ctx.right_permits += 1
-                    if capture_done and ctx.ring.count == 0:
-                        break
-                    continue
-                if ctx.stop_requested:
-                    break
+                    if ctx.paused:
+                        ctx.right_permits -= 1
+                    item = ctx.ring.get_latest(timeout=0)
                 frame = item["frame"]
                 capture_ns = item["capture_ns"]
                 frame_index = int(item["frame_index"])
                 infer_start_ns = time.perf_counter_ns()
                 tensor = prepare_frame(frame, image_size)
+                prepared_ns = time.perf_counter_ns()
                 outputs = session.run(None, {input_name: tensor})
                 infer_done_ns = time.perf_counter_ns()
                 detections = decode_detections(
                     outputs[0], image_size, ctx.width, ctx.height
                 )
+                tracker_start_ns = time.perf_counter_ns()
                 snapshot = tracker.update(
                     detections, frame_index, ctx.width, ctx.height
                 )
+                tracker_done_ns = time.perf_counter_ns()
                 canvas = draw_optimized_frame(frame, snapshot)
                 area = snapshot.get("primary_norm_area_pct")
                 dwell = snapshot.get("primary_track_duration_sec")
@@ -679,9 +733,11 @@ class CompareEngine:
                     "e2e_latency_ms": round(
                         (infer_done_ns - capture_ns) / 1_000_000.0, 3
                     ),
-                    "infer_ms": round(
-                        (infer_done_ns - infer_start_ns) / 1_000_000.0, 3
-                    ),
+                    "infer_ms": (infer_done_ns - prepared_ns) / 1e6,
+                    "decode_ms": None,
+                    "quality_ms": None,
+                    "preprocess_ms": (prepared_ns - infer_start_ns) / 1e6,
+                    "tracker_ms": (tracker_done_ns - tracker_start_ns) / 1e6,
                     "dropped_frames": int(ctx.ring.overwritten_count),
                     "primary_track_id": snapshot.get("primary_track_id"),
                     "norm_area_pct": float(area) if area is not None else None,
@@ -693,12 +749,167 @@ class CompareEngine:
                     "active_tracks": int(snapshot.get("active_tracks", 0)),
                     "confirmed_tracks": int(snapshot.get("confirmed_tracks", 0)),
                     "id_switches": int(snapshot.get("id_switches", 0)),
+                    "eq_diameter_pct": None,
+                    "aspect_ratio": None,
+                    "velocity_px_s": None,
+                    "blur_score": None,
+                    "glare_ratio": None,
+                    "is_degraded": None,
+                    "tracks": list(snapshot.get("tracks", ())),
                     "jpeg_base64": _jpeg_base64(canvas),
                 }
                 self._publish(ctx, "right", payload)
         except BaseException as exc:
             self._fail_context(ctx, exc)
         finally:
+            with ctx.condition:
+                ctx.right_done = True
+                self._maybe_finish_locked(ctx)
+                ctx.condition.notify_all()
+
+    def _right_cpp_worker(self, ctx, native_engine):
+        dropped = 0
+        try:
+            while True:
+                with ctx.condition:
+                    if ctx.stop_requested:
+                        break
+                    total_frames = int(ctx.total_frames)
+                # Pause stops production, not consumption. Drain any in-flight
+                # frame before advancing the native decoder by one step.
+                frame = native_engine.poll_latest_view()
+                if frame is None:
+                    with ctx.condition:
+                        if ctx.stop_requested:
+                            break
+                        if ctx.paused and ctx.right_permits:
+                            ctx.right_permits -= 1
+                            if native_engine.step() == RT_RC_ENDED:
+                                break
+                        else:
+                            ctx.condition.wait(timeout=0.02 if ctx.paused else 0.004)
+                    continue
+                telemetry = native_engine.telemetry()
+                dropped += max(0, int(telemetry.frame_gap) - 1)
+                image = np.frombuffer(frame.readonly_bytes(), dtype=np.uint8).reshape(
+                    frame.height, frame.width, 3
+                )
+                tracks = []
+                for track in native_engine.tracks():
+                    trail = [
+                        (float(track.trail_x[index]), float(track.trail_y[index]))
+                        for index in range(max(0, min(int(track.trail_count), 30)))
+                    ]
+                    tracks.append(
+                        {
+                            "id": int(track.id),
+                            "box": (
+                                float(track.x1),
+                                float(track.y1),
+                                float(track.x2),
+                                float(track.y2),
+                            ),
+                            "predicted_bbox": (
+                                float(track.predicted_x1),
+                                float(track.predicted_y1),
+                                float(track.predicted_x2),
+                                float(track.predicted_y2),
+                            ),
+                            "conf": float(track.confidence),
+                            "observed": bool(track.observed),
+                            "low_conf": bool(track.low_conf),
+                            "missed": int(track.missed),
+                            "duration_sec": float(track.duration_sec),
+                            "norm_area_pct": float(track.norm_area_pct),
+                            "eq_diameter_pct": float(track.eq_diameter_pct),
+                            "aspect_ratio": float(track.aspect_ratio),
+                            "velocity_px_s": float(track.velocity_px_s),
+                            "trajectory": trail,
+                        }
+                    )
+                flow_vectors = [
+                    {
+                        "x": float(flow.x),
+                        "y": float(flow.y),
+                        "dx": float(flow.dx),
+                        "dy": float(flow.dy),
+                    }
+                    for flow in native_engine.flow_vectors()
+                ]
+                snapshot = {
+                    "primary_track_id": (
+                        int(telemetry.primary_track_id)
+                        if int(telemetry.primary_track_id) > 0
+                        else None
+                    ),
+                    "tracks": tracks,
+                }
+                canvas = draw_optimized_frame(image, snapshot)
+                payload = {
+                    "frame_index": int(telemetry.frame_index),
+                    "e2e_latency_ms": float(telemetry.last_total_ms),
+                    "e2e_result_ms": float(telemetry.last_total_ms),
+                    "decode_ms": float(telemetry.last_decode_ms),
+                    "quality_ms": float(telemetry.last_quality_ms),
+                    "preprocess_ms": float(telemetry.last_preprocess_ms),
+                    "infer_ms": float(telemetry.last_infer_ms),
+                    "tracker_ms": float(telemetry.last_tracker_ms),
+                    "dropped_frames": dropped,
+                    "primary_track_id": snapshot["primary_track_id"],
+                    "norm_area_pct": float(telemetry.norm_area_pct)
+                    if snapshot["primary_track_id"] is not None
+                    else None,
+                    "eq_diameter_pct": float(telemetry.eq_diameter_pct)
+                    if snapshot["primary_track_id"] is not None
+                    else None,
+                    "aspect_ratio": float(telemetry.aspect_ratio)
+                    if snapshot["primary_track_id"] is not None
+                    else None,
+                    "velocity_px_s": float(telemetry.velocity_px_s)
+                    if snapshot["primary_track_id"] is not None
+                    else None,
+                    "dwell_sec": float(
+                        next(
+                            (
+                                track["duration_sec"]
+                                for track in tracks
+                                if track["id"] == snapshot["primary_track_id"]
+                            ),
+                            0.0,
+                        )
+                    )
+                    if snapshot["primary_track_id"] is not None
+                    else None,
+                    "primary_track_measured": bool(telemetry.primary_track_measured),
+                    "primary_low_conf": bool(telemetry.primary_low_conf),
+                    "active_tracks": int(telemetry.active_tracks),
+                    "confirmed_tracks": int(telemetry.confirmed_tracks),
+                    "id_switches": int(telemetry.id_switches),
+                    "blur_score": float(telemetry.blur_score),
+                    "glare_ratio": float(telemetry.glare_ratio),
+                    "is_degraded": bool(telemetry.is_degraded),
+                    "tracks": tracks,
+                    "flow_vectors": flow_vectors,
+                    "fov": {
+                        "x": float(telemetry.fov_x),
+                        "y": float(telemetry.fov_y),
+                        "width": float(telemetry.fov_width),
+                        "height": float(telemetry.fov_height),
+                    },
+                    "jpeg_base64": _jpeg_base64(canvas),
+                }
+                self._publish(ctx, "right", payload)
+                if total_frames > 0 and int(telemetry.frame_index) >= total_frames - 1:
+                    break
+        except BaseException as exc:
+            self._fail_context(ctx, exc)
+        finally:
+            with ctx.condition:
+                ctx.native_engine = None
+            try:
+                native_engine.destroy()
+            except Exception as exc:
+                self._fail_context(ctx, exc)
             with ctx.condition:
                 ctx.right_done = True
                 self._maybe_finish_locked(ctx)
@@ -713,30 +924,35 @@ async def _handle_command(websocket, engine, message):
     try:
         if message_type == "start":
             video = str(message.get("video", ""))
-            engine.start(video)
+            right_engine = str(message.get("right_engine", "cpp") or "cpp")
+            if "right_engine" in message:
+                await asyncio.to_thread(engine.start, video, right_engine=right_engine)
+            else:
+                await asyncio.to_thread(engine.start, video)
             await websocket.send_json(
                 {
                     "type": "ack",
                     "action": "start",
                     "state": "starting",
                     "video": video,
+                    "requested_engine": right_engine,
                 }
             )
         elif message_type == "pause":
-            state = engine.pause()
+            state = await asyncio.to_thread(engine.pause)
             await websocket.send_json(
                 {"type": "ack", "action": "pause", "state": state}
             )
         elif message_type == "resume":
-            state = engine.resume()
+            state = await asyncio.to_thread(engine.resume)
             await websocket.send_json(
                 {"type": "ack", "action": "resume", "state": state}
             )
         elif message_type == "step":
-            state = engine.step()
+            state = await asyncio.to_thread(engine.step)
             await websocket.send_json({"type": "ack", "action": "step", "state": state})
         elif message_type == "reset":
-            state = engine.reset()
+            state = await asyncio.to_thread(engine.reset)
             await websocket.send_json(
                 {"type": "ack", "action": "reset", "state": state}
             )
@@ -823,7 +1039,7 @@ def create_app(
                         last_state = None
                     await _handle_command(websocket, engine, message)
                     receiver = asyncio.create_task(websocket.receive_json())
-                snapshot = engine.get_snapshot()
+                snapshot = await asyncio.to_thread(engine.get_snapshot)
                 state = snapshot.get("state", "idle")
                 error = snapshot.get("error")
                 if state != last_state or error != last_error:
@@ -838,16 +1054,17 @@ def create_app(
                             "width": snapshot.get("width", 0),
                             "height": snapshot.get("height", 0),
                             "target_fps": snapshot.get("target_fps", TARGET_FPS),
+                            "requested_engine": snapshot.get("requested_engine"),
+                            "active_engine": snapshot.get("active_engine"),
+                            "fallback_reason": snapshot.get("fallback_reason"),
                         }
                     )
                     last_state = state
                     last_error = error
                 left = snapshot.get("left")
                 right = snapshot.get("right")
-                if (
-                    snapshot.get("version", -1) != last_version
-                    and left is not None
-                    and right is not None
+                if snapshot.get("version", -1) != last_version and (
+                    left is not None or right is not None
                 ):
                     await websocket.send_json(
                         {
@@ -856,6 +1073,9 @@ def create_app(
                             "video": snapshot.get("video"),
                             "total_frames": snapshot.get("total_frames", 0),
                             "captured_frames": snapshot.get("captured_frames", 0),
+                            "requested_engine": snapshot.get("requested_engine"),
+                            "active_engine": snapshot.get("active_engine"),
+                            "fallback_reason": snapshot.get("fallback_reason"),
                             "left": left,
                             "right": right,
                         }
@@ -876,7 +1096,7 @@ def create_app(
                 await receiver
             except BaseException:
                 pass
-            engine.stop()
+            await asyncio.to_thread(engine.stop)
 
     if resolved_web_dir.is_dir():
         app.mount(
