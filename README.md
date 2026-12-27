@@ -8,64 +8,27 @@
 
 - 用有界的覆盖式缓冲区优先保证画面新鲜度：新帧到达满槽位时覆盖最旧帧，而不是无限积压。
 - 用 ByteTrack 风格的 `PolypTrackerAnalyzer` 关联检测框，维护稳定目标 ID、轨迹、卡尔曼预测、低置信度保持和短时噪声过滤。
-- 保留 Python/ONNX Runtime 路径作为易读基线，并接入 C++20 `rt_core.dll` 作为原生三线程路径。
-- C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时安全回退，输出实际 `active_ep`。
-- C++ 推理热循环优先使用 `Ort::IoBinding` 绑定 64 字节对齐的预分配输入和输出张量；特定 EP 不接受预绑定输出时回退到标准 `session.Run`，并记录回退状态。
-- C++ 侧通过 C ABI 暴露控制、遥测、追踪结构、光流向量和借用式 BGR 帧视图；Python bridge 使用 `ctypes` 读取借用帧，不额外复制像素。
-- Web 控制台使用本地原生 HTML5、CSS3、Vanilla JS 和 `<canvas>`，提供引擎切换、暂停、单步、重置、分阶段耗时瀑布条、FOV/背景光流/卡尔曼预测图层开关、追踪事件流和 `Export Summary HTML`。
+- 保留 Python/ONNX Runtime 基线。C++20 CLI 用于三线程调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。
+- C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
+- C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
+- DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
+- Web 控制台使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、暂停、单步、重置、查看分阶段耗时和报文大小、切换调试图层、导出 HTML 摘要。
 
 ## 2. C++20 + Python 混合流水线
 
-Python 进程负责 FastAPI、WebSocket、浏览器控制和基线对照；右侧 C++20 引擎负责解码、质量评估、推理、后处理和追踪。原生路径用三个工作线程与两个容量受限的 SPSC 覆盖环形缓冲区连接，满载时丢弃陈旧工作，而不是阻塞整条链路。
+FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Python FIFO 基线仍用 JSON。右路默认由 `rt_core.dll` 独立解码、推理、追踪并发布最新结果；选择 Python Ring 或 DLL 不可用时，右路改用 Python 覆盖环和 Base64 JSON。
 
-```text
-                           browser: localhost:2001 or :1001
-                                          |
-                              FastAPI + WebSocket (Python)
-                                          |
-          +-------------------------------+-------------------------------+
-          |                                                               |
-          | baseline: Python FIFO                                  right: C++20 rt_core.dll
-          |                                                               |
-          |  capture -> unbounded FIFO -> ORT -> result                 C ABI control
-          |             -> ByteTrack / metrics                              |
-          |                                                               v
-          |                                                    +-----------------------+
-          |                                                    | T0 decode + quality   |
-          |                                                    | cv::VideoCapture      |
-          |                                                    +----------+------------+
-          |                                                               |
-          |                             input_ring: Lock-Free SPSC, cap=4|
-          |                             newest publish overwrites oldest  |
-          |                                                               v
-          |                                                    +-----------------------+
-          |                                                    | T1 AVX2 preprocess    |
-          |                                                    | ORT inference + IoBinding |
-          |                                                    +----------+------------+
-          |                                                               |
-          |                            output_ring: Lock-Free SPSC, cap=4|
-          |                            newest result replaces stale result |
-          |                                                               v
-          |                                                    +-----------------------+
-          |                                                    | T2 decode + tracker   |
-          |                                                    | optical flow/Kalman   |
-          |                                                    | telemetry + frame    |
-          |                                                    +----------+------------+
-          |                                                               |
-          +------------------------------ WebSocket snapshot -------------+
-                                          |
-                            borrowed BGR view + JSON telemetry
-                                          |
-                              canvas overlay / charts / events
-```
+右路模型优先使用 `models/polyp_best_int8_qdq.onnx`，缺失时使用 `models/polyp_best.onnx`。`start` 和 `config` 接受 `model_precision`，取值为 `int8_qdq` 或 `fp32`。运行中切换时先暂停原生工作线程，替换推理会话后恢复；已暂停时保持暂停。视频位置和追踪器不重置。
 
-C++ `rt_engine_start()` 之后默认暂停。连续播放必须紧接着调用 `rt_engine_resume()`；暂停状态下 `rt_engine_step()` 等待并完成一帧，视频结束时返回 `RT_RC_ENDED`。`rt_engine_poll_latest_view()` 返回 `RT_RC_NEW_FRAME` 表示有新帧，返回 `RT_RC_OK` 表示当前没有新快照。
+每个原生二进制消息为 `RTFR` 四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和 JPEG。头部包含帧号、执行提供方、各阶段耗时、跟踪框、轨迹、光流和 JPEG 字节数 `payload_bytes`。浏览器以 `ArrayBuffer` 接收，用 `DataView` 校验长度，异步 `createImageBitmap` 解码并在 Canvas 绘制图层。`RTFR packet` 显示整条消息大小，`JPEG saved vs Base64` 仅比较图像部分。
+
+`rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
 Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`engine/tracker_analyzer.py`、`engine/cpp_bridge.py` 和 `engine/web_server.py`；C++ 侧位于 `cpp_engine/include/` 与 `cpp_engine/src/`。
 
-## 3. 四维消融实验实测结果
+## 3. 消融实验与传输实测
 
-以下表格直接对齐 `experiments/ablation_report.md` 和 `experiments/ablation_summary.csv`。调度数据来自本轮四段测试视频 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`；量化数据来自记录的 CPU 基准；追踪数据使用全部 614 个源帧。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。量化数据来自 CPU 基准。Web 传输单独使用 `102.mp4` 配对测试，方法见 `experiments/ablation_report.md`。
 
 ### 3.1 调度架构消融
 
@@ -122,6 +85,19 @@ Static QDQ INT8 相对刷新后的 FP32 ring 运行将平均单帧推理延迟�
 | C++20 Lock-Free Ring, Static QDQ INT8 | 85.855 | 118.677 | 1 / 220 | 0 / 2 |
 
 `rt_engine_cli.exe --mode fifo` 使用有界阻塞队列，与 Python 无界 FIFO 不是同一种内存策略；`--mode ring` 允许输入或输出覆盖。该表是流水线对比，不是单纯的语言基准；result latency 在追踪完成后结束，freshness latency 在推理完成后结束，CLI 也不等同于 Web DLL 或浏览器基准。
+
+### 3.5 右路 WebSocket 单帧打包与传输
+
+`102.mp4`，560 x 480，Static QDQ INT8，CPU，JPEG 质量 75。每轮剔除前 10 帧，连续 3 轮各 232 对。两条路径使用同一未绘制标注的 BGR 帧和相同遥测字段，696 对 JPEG 均逐字节一致。
+
+| 路径 | 平均打包 (ms) | 中位数 (ms) | JPEG 编码 (ms) | 其余打包 (ms) | 消息 (B/帧) | WebSocket (KB/帧) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python JPEG + Base64 JSON | 3.912 | 3.865 | 2.083 | 1.829 | 49,972.7 | 49.977 |
+| C++ JPEG + RTFR | 11.782 | 10.716 | 11.258 | 0.524 | 38,905.9 | 38.910 |
+
+相同帧率下，右路 WebSocket 带宽需求降低 22.14%。按本机回环连接实收字节统计，关闭消息压缩，含 WebSocket 帧头，不含握手、TCP/IP 头、左路和控制消息。1 KB = 1,000 B。
+
+本机平均打包总耗时增加 201.19%。去掉 Base64 后，其余打包从 1.829 ms 降到 0.524 ms，但 C++ JPEG 编码更慢。两端 OpenCV 版本不同（C++ 4.10.0、Python 4.14.0），测试时主机负载较高。以上不含推理、网络等待和浏览器渲染，不能据此推断端到端延迟下降。
 
 ## 4. 环境、构建与启动
 
@@ -193,7 +169,11 @@ C++ CLI 的调度复现实验示例：
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-该命令生成 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`。当前 Web 右侧默认请求 `C++20 Lock-Free Ring`，若 DLL 或本地依赖不可用，服务会报告原因并回退到 Python Ring。
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，不包含独立的 RTFR 实测。复测右路传输请单独运行以下命令，结果输出到终端：
+
+```powershell
+.venv\Scripts\python.exe experiments\benchmark_rtfr.py
+```
 
 ## 5. CPU 边缘瓶颈与后续演进
 

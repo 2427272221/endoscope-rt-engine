@@ -1,0 +1,105 @@
+#pragma once
+
+#include "rt_c_api.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <iterator>
+#include <stdexcept>
+#include <vector>
+
+namespace rt {
+
+struct FramePacket {
+    std::vector<uint8_t> data;
+    int32_t header_bytes = 0;
+
+    FramePacket() { data.reserve(128 * 1024); }
+
+    RtPacketView view() const {
+        const auto size = static_cast<int32_t>(data.size());
+        return {data.data(), size, header_bytes, size - 8 - header_bytes};
+    }
+
+    void pack(const RtTelemetry& t, const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms) {
+        const auto start = std::chrono::steady_clock::now();
+        data.resize(8);
+        auto out = std::back_inserter(data);
+        std::format_to(out,
+            R"({{"frame_index":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
+            R"("telemetry":{{"frame_gap":{},"dropped_frames":{},"e2e_latency_ms":{:.3f},)"
+            R"("decode_ms":{:.3f},"quality_ms":{:.3f},"preprocess_ms":{:.3f},)"
+            R"("infer_ms":{:.3f},"postprocess_ms":{:.3f},"tracker_ms":{:.3f},"jpeg_ms":{:.3f},)"
+            R"("blur_score":{},"glare_ratio":{},"is_degraded":{},"cam_dx":{},"cam_dy":{},)"
+            R"("tentative_tracks":{},"active_tracks":{},"confirmed_tracks":{},"coasting_tracks":{},)"
+            R"("id_switches":{},"filtered_noise":{},"primary_track_measured":{},"primary_low_conf":{},)",
+            t.frame_index, ep, binding, jpeg.size(), t.frame_gap, dropped, t.last_total_ms,
+            t.last_decode_ms, t.last_quality_ms, t.last_preprocess_ms, t.last_infer_ms,
+            t.last_postprocess_ms, t.last_tracker_ms, jpeg_ms, t.blur_score, t.glare_ratio,
+            t.is_degraded != 0, t.cam_dx, t.cam_dy, t.tentative_tracks, t.active_tracks,
+            t.confirmed_tracks, t.coasting_tracks, t.id_switches, t.filtered_noise,
+            t.primary_track_measured != 0, t.primary_low_conf != 0);
+        if (t.primary_track_id > 0) {
+            const auto primary = std::find_if(tracks.begin(), tracks.end(),
+                [&](const auto& track) { return track.id == t.primary_track_id; });
+            std::format_to(out,
+                R"("primary_track_id":{},"dwell_sec":{:.3f},"norm_area_pct":{},)"
+                R"("eq_diameter_pct":{},"aspect_ratio":{},"velocity_px_s":{})",
+                t.primary_track_id, primary != tracks.end() ? primary->duration_sec : 0.0,
+                t.norm_area_pct, t.eq_diameter_pct, t.aspect_ratio, t.velocity_px_s);
+        } else {
+            std::format_to(out,
+                R"("primary_track_id":null,"dwell_sec":null,"norm_area_pct":null,)"
+                R"("eq_diameter_pct":null,"aspect_ratio":null,"velocity_px_s":null)");
+        }
+        std::format_to(out,
+            R"(}},"fov":{{"x":{},"y":{},"width":{},"height":{}}},"tracks":[)",
+            t.fov_x, t.fov_y, t.fov_width, t.fov_height);
+        for (const auto& track : tracks) {
+            if (&track != &tracks.front()) data.push_back(',');
+            std::format_to(out,
+                R"({{"id":{},"state":{},"box":[{},{},{},{}],"predicted_bbox":[{},{},{},{}],)"
+                R"("conf":{},"observed":{},"low_conf":{},"missed":{},"duration_sec":{:.3f},)"
+                R"("norm_area_pct":{},"eq_diameter_pct":{},"aspect_ratio":{},"velocity_px_s":{},)"
+                R"("trajectory":[)",
+                track.id, track.state, track.x1, track.y1, track.x2, track.y2,
+                track.predicted_x1, track.predicted_y1, track.predicted_x2, track.predicted_y2,
+                track.confidence, track.observed != 0, track.low_conf != 0, track.missed,
+                track.duration_sec, track.norm_area_pct, track.eq_diameter_pct,
+                track.aspect_ratio, track.velocity_px_s);
+            for (int i = 0; i < track.trail_count; ++i) {
+                if (i) data.push_back(',');
+                std::format_to(out, "[{:.2f},{:.2f}]", track.trail_x[i], track.trail_y[i]);
+            }
+            std::format_to(out, "]}}");
+        }
+        std::format_to(out, R"(],"flow_vectors":[)");
+        for (const auto& flow : flows) {
+            if (&flow != &flows.front()) data.push_back(',');
+            std::format_to(out, R"({{"x":{:.2f},"y":{:.2f},"dx":{:.3f},"dy":{:.3f}}})",
+                           flow.x, flow.y, flow.dx, flow.dy);
+        }
+        std::format_to(out, R"(],"pack_ms":)");
+        const auto timing_offset = data.size();
+        std::format_to(out, "{:.6e}}}", 0.0);
+        if (data.size() + jpeg.size() > INT32_MAX) {
+            throw std::length_error("RTFR packet exceeds the ABI size limit");
+        }
+        header_bytes = static_cast<int32_t>(data.size() - 8);
+        std::copy_n("RTFR", 4, data.begin());
+        for (int i = 0; i < 4; ++i) {
+            data[4 + i] = static_cast<uint8_t>(header_bytes >> (8 * i));
+        }
+        data.insert(data.end(), jpeg.begin(), jpeg.end());
+        // Backfill a fixed-width duration so it includes the final JPEG copy.
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        const double pack_ms = jpeg_ms + std::chrono::duration<double, std::milli>(elapsed).count();
+        std::format_to(data.begin() + timing_offset, "{:.6e}", pack_ms);
+    }
+};
+
+}  // namespace rt

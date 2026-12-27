@@ -1,16 +1,19 @@
 #include "rt_c_api.h"
 
 #include "detection_decoder.hpp"
+#include "frame_packet.hpp"
 #include "optical_flow_tracker.hpp"
+#include "ort_session.hpp"
 #include "preprocessor.hpp"
 
-#include <onnxruntime_cxx_api.h>
 #include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -171,48 +174,81 @@ void draw_annotations(cv::Mat& canvas, const rt::TrackerFrame& frame,
     }
 }
 
+struct Model {
+    rt::SessionBundle runtime;
+    std::vector<float> tensor;
+    std::vector<float> output;
+    std::string input_name;
+    std::string output_name;
+    Ort::Value input_value{nullptr};
+    Ort::Value output_value{nullptr};
+    std::unique_ptr<Ort::IoBinding> binding;
+
+    Model(Ort::Env& env, const std::string& path)
+        : tensor(kTensorElements), output(kOutputElements) {
+        if (!std::filesystem::is_regular_file(path)) {
+            throw std::invalid_argument("model file not found: " + path);
+        }
+        const int threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+        runtime = rt::create_session_bundle(env, path, threads, rt::ExecutionProviderPreference::Auto);
+        auto& session = *runtime.session;
+        Ort::AllocatorWithDefaultOptions allocator;
+        input_name = session.GetInputNameAllocated(0, allocator).get();
+        output_name = session.GetOutputNameAllocated(0, allocator).get();
+        const auto in = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        const auto out = session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        if (in != std::vector<int64_t>{1, 3, kModelSize, kModelSize} ||
+            out != std::vector<int64_t>{1, kOutputChannels, kOutputBoxes}) {
+            throw std::invalid_argument("unexpected model tensor shapes");
+        }
+        const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        input_value = Ort::Value::CreateTensor<float>(
+            memory, tensor.data(), tensor.size(), in.data(), in.size());
+        output_value = Ort::Value::CreateTensor<float>(
+            memory, output.data(), output.size(), out.data(), out.size());
+        try {
+            binding = std::make_unique<Ort::IoBinding>(session);
+            binding->BindInput(input_name.c_str(), input_value);
+            binding->BindOutput(output_name.c_str(), output_value);
+        } catch (const Ort::Exception&) {
+            binding.reset();
+        }
+    }
+
+    void run() {
+        if (binding) {
+            try {
+                binding->SynchronizeInputs();
+                runtime.session->Run(Ort::RunOptions{nullptr}, *binding);
+                binding->SynchronizeOutputs();
+                return;
+            } catch (const Ort::Exception&) {
+                binding.reset();
+            }
+        }
+        const char* inputs[] = {input_name.c_str()};
+        const char* outputs[] = {output_name.c_str()};
+        runtime.session->Run(Ort::RunOptions{nullptr}, inputs, &input_value, 1,
+                             outputs, &output_value, 1);
+    }
+};
+
 class Engine {
 public:
     Engine(std::string model_path, int width, int height, int capacity,
            bool render_annotations)
-        : model_path_(std::move(model_path)),
-          width_(width),
-          height_(height),
-          capacity_(capacity),
+        : width_(width), height_(height), capacity_(capacity),
           render_annotations_(render_annotations),
           env_(ORT_LOGGING_LEVEL_WARNING, "rt_core"),
-          memory_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,
-                                                  OrtMemTypeDefault)),
-          resized_(static_cast<std::size_t>(kModelSize) * kModelSize * 3),
-          tensor_(kTensorElements),
-          output_(kOutputElements) {
-        if (model_path_.empty()) {
-            throw std::invalid_argument("model path is empty");
-        }
+          resized_(static_cast<std::size_t>(kModelSize) * kModelSize * 3) {
         if (width_ <= 0 || height_ <= 0 || width_ > INT32_MAX / 3 / height_) {
             throw std::invalid_argument("invalid BGR frame size");
         }
         if (capacity_ < 1 || capacity_ > 256) {
             throw std::invalid_argument("ring capacity must be in [1, 256]");
         }
-        if (!std::filesystem::exists(model_path_)) {
-            throw std::runtime_error("model file not found: " + model_path_);
-        }
-
-        Ort::SessionOptions options;
-        const unsigned int hardware = std::thread::hardware_concurrency();
-        const int intra = hardware > 4 ? 4 : std::max(1, static_cast<int>(hardware));
-        options.SetIntraOpNumThreads(intra);
-        options.SetInterOpNumThreads(1);
-        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        const std::filesystem::path model_file_path(model_path_);
-        session_ = std::make_unique<Ort::Session>(env_, model_file_path.c_str(),
-                                                  options);
-        Ort::AllocatorWithDefaultOptions allocator;
-        const auto input_name = session_->GetInputNameAllocated(0, allocator);
-        const auto output_name = session_->GetOutputNameAllocated(0, allocator);
-        input_name_ = input_name.get();
-        output_name_ = output_name.get();
+        model_ = std::make_unique<Model>(env_, model_path);
+        jpeg_.reserve(128 * 1024);
         gray_.resize(static_cast<std::size_t>(width_) * height_);
     }
 
@@ -252,10 +288,12 @@ public:
         tracker_ = std::make_unique<rt::OpticalFlowTracker>(
             width_, height_, tracker_options);
         frame_index_ = 0;
+        dropped_ = 0;
         {
             std::lock_guard<std::mutex> publish_lock(publish_mutex_);
             publish_version_ = 0;
             last_poll_version_ = 0;
+            last_packet_version_ = 0;
             latest_telemetry_ = RtTelemetry{};
             latest_tracks_.clear();
             latest_flows_.clear();
@@ -338,6 +376,53 @@ public:
     }
 
     int32_t stop() { stop_worker(); return RT_RC_OK; }
+
+    int32_t set_model(const char* path) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!path || !*path) {
+            return fail(RT_RC_ERR_ARGUMENT, "model path is empty");
+        }
+        if (started_ && (running_ || processing_ || step_requests_ != step_completed_)) {
+            return fail(RT_RC_ERR_STATE, "pause before switching models");
+        }
+        try {
+            model_ = std::make_unique<Model>(env_, path);
+        } catch (const std::exception& error) {
+            return fail(RT_RC_ERR_RUNTIME, error.what());
+        }
+        std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+        last_packet_version_ = publish_version_;
+        return RT_RC_OK;
+    }
+
+    const char* active_ep() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        return model_->runtime.active_ep;
+    }
+
+    int32_t set_jpeg_quality(int quality) {
+        if (quality < 1 || quality > 100) {
+            return fail(RT_RC_ERR_ARGUMENT, "JPEG quality must be in [1, 100]");
+        }
+        jpeg_quality_.store(quality);
+        return RT_RC_OK;
+    }
+
+    int32_t poll_latest_packet(RtPacketView* packet) {
+        if (!packet) {
+            return fail(RT_RC_ERR_ARGUMENT, "packet pointer is null");
+        }
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+        if (last_packet_version_ == publish_version_) {
+            if (errored_) return RT_RC_ERR_RUNTIME;
+            return ended_ ? RT_RC_ENDED : RT_RC_OK;
+        }
+        std::swap(latest_packet_, borrowed_packet_);
+        *packet = borrowed_packet_.view();
+        last_packet_version_ = publish_version_;
+        return RT_RC_NEW_FRAME;
+    }
 
     int32_t poll_latest(RtTelemetry* telemetry, RtTrackInfo* tracks,
                         int32_t track_capacity, int32_t* track_count,
@@ -535,7 +620,7 @@ private:
 
         const std::uint64_t preprocess_start_ns = steady_now_ns();
         rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
-                                 resized_.data(), tensor_.data());
+                                 resized_.data(), model_->tensor.data());
         const std::uint64_t preprocess_done_ns = steady_now_ns();
 
         const std::uint64_t quality_start_ns = steady_now_ns();
@@ -543,22 +628,13 @@ private:
             rt::eval_frame_quality(frame.data, width_, height_, gray_.data());
         const std::uint64_t quality_done_ns = steady_now_ns();
 
-        const std::int64_t input_shape[4] = {1, 3, kModelSize, kModelSize};
-        const std::int64_t output_shape[3] = {1, kOutputChannels, kOutputBoxes};
-        const char* input_names[] = {input_name_.c_str()};
-        const char* output_names[] = {output_name_.c_str()};
-        Ort::Value input = Ort::Value::CreateTensor<float>(
-            memory_info_, tensor_.data(), tensor_.size(), input_shape, 4);
-        Ort::Value output = Ort::Value::CreateTensor<float>(
-            memory_info_, output_.data(), output_.size(), output_shape, 3);
         const std::uint64_t infer_start_ns = steady_now_ns();
-        session_->Run(Ort::RunOptions{nullptr}, input_names, &input, 1,
-                      output_names, &output, 1);
+        model_->run();
         const std::uint64_t infer_done_ns = steady_now_ns();
 
         const std::uint64_t postprocess_start_ns = steady_now_ns();
         rt::DetectionScratch detection_scratch;
-        rt::decode_detections(output_.data(), kOutputChannels, kOutputBoxes,
+        rt::decode_detections(model_->output.data(), kOutputChannels, kOutputBoxes,
                               width_, height_, kModelSize, detection_scratch);
         std::vector<rt::TrackDetection> track_detections;
         track_detections.reserve(detection_scratch.kept.size());
@@ -671,8 +747,19 @@ private:
         telemetry.track_count = static_cast<int32_t>(track_snapshot.size());
         telemetry.flow_count = static_cast<int32_t>(flow_snapshot.size());
 
+        jpeg_params_[1] = jpeg_quality_.load();
+        const auto jpeg_start = steady_now_ns();
+        if (!cv::imencode(".jpg", frame, jpeg_, jpeg_params_)) {
+            throw std::runtime_error("JPEG encoding failed");
+        }
+        const double jpeg_ms = ms_between(jpeg_start, steady_now_ns());
+        dropped_ += std::max(0, telemetry.frame_gap - 1);
+        pending_packet_.pack(telemetry, track_snapshot, flow_snapshot,
+                             model_->runtime.active_ep, model_->binding != nullptr,
+                             dropped_, jpeg_, jpeg_ms);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
+            std::swap(pending_packet_, latest_packet_);
             latest_telemetry_ = telemetry;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
@@ -683,20 +770,22 @@ private:
         return ProcessResult::Ok;
     }
 
-    std::string model_path_;
     int width_ = 0;
     int height_ = 0;
     int capacity_ = 4;
     bool render_annotations_ = false;
     Ort::Env env_;
-    Ort::MemoryInfo memory_info_;
-    std::unique_ptr<Ort::Session> session_;
-    std::string input_name_;
-    std::string output_name_;
+    std::unique_ptr<Model> model_;
     std::vector<std::uint8_t> resized_;
     std::vector<std::uint8_t> gray_;
-    std::vector<float> tensor_;
-    std::vector<float> output_;
+    std::atomic<int> jpeg_quality_{75};
+    std::vector<int> jpeg_params_{cv::IMWRITE_JPEG_QUALITY, 75};
+    std::vector<uint8_t> jpeg_;
+    int dropped_ = 0;
+    rt::FramePacket pending_packet_;
+    rt::FramePacket latest_packet_;
+    rt::FramePacket borrowed_packet_;
+    std::uint64_t last_packet_version_ = 0;
     std::array<cv::Mat, kFramePoolCount> frame_pool_;
     std::unique_ptr<rt::OpticalFlowTracker> tracker_;
     cv::VideoCapture capture_;
@@ -840,6 +929,38 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_stop(void* engine) {
     }
     try {
         return handle->stop();
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_model(void* engine, const char* path) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_model(path) : RT_RC_ERR_ARGUMENT;
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_active_ep(void* engine) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->active_ep() : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_t quality) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_jpeg_quality(quality) : RT_RC_ERR_ARGUMENT;
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_packet(void* engine, RtPacketView* packet) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->poll_latest_packet(packet) : RT_RC_ERR_ARGUMENT;
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
     }

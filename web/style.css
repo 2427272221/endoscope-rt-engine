@@ -215,6 +215,21 @@ canvas {
   border-top: 1px solid var(--line);
 }
 
+.backend-badge {
+  margin-left: auto;
+  padding: 4px 8px;
+  color: var(--text-soft);
+  background: var(--panel-deep);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hud-optimized .wire-value {
+  color: var(--text);
+}
+
 .debug-controls > .field-label {
   margin-right: 2px;
 }
@@ -794,25 +809,9 @@ select:disabled {
   display: block;
   width: 0;
   height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, var(--optimized), var(--optimized-bright));
+  border-radius: 0 4px 4px 0;
+  background: #24AD91;
   transition: width 180ms ease;
-}
-
-.waterfall-row[data-stage="quality"] .waterfall-track i {
-  background: linear-gradient(90deg, #7286A5, #A8B9D3);
-}
-
-.waterfall-row[data-stage="preprocess"] .waterfall-track i {
-  background: linear-gradient(90deg, #4C9CBA, #80D0E8);
-}
-
-.waterfall-row[data-stage="infer"] .waterfall-track i {
-  background: linear-gradient(90deg, #2FBF9F, #8CE6CB);
-}
-
-.waterfall-row[data-stage="tracker"] .waterfall-track i {
-  background: linear-gradient(90deg, var(--warn), #F1CC77);
 }
 
 .event-stream {
@@ -867,6 +866,10 @@ select:disabled {
     grid-template-columns: 96px minmax(0, 1fr) 54px;
     gap: 6px;
     font-size: 10px;
+  }
+
+  .backend-badge {
+    margin-left: 0;
   }
 
   .debug-controls {

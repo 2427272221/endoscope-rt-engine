@@ -17,7 +17,7 @@
         </div>
         <div class="brand-copy">
           <h1>Endoscope Real-Time Lesion Tracking Console</h1>
-          <p>Clinical workstation demonstration · 25 FPS unified capture clock</p>
+          <p>Video tracking demonstration · 25 FPS baseline capture</p>
         </div>
       </div>
       <div class="connection" id="connection" data-state="connecting" aria-live="polite">
@@ -40,8 +40,17 @@
           <label class="field-label" for="engineSelect">Right engine</label>
           <div class="select-wrap">
             <select id="engineSelect" aria-label="Select right-side engine">
-              <option value="cpp" selected>C++20 Lock-Free Ring</option>
+              <option value="cpp" selected>C++20 RTFR</option>
               <option value="python">Python Ring Buffer</option>
+            </select>
+          </div>
+        </div>
+        <div class="control-group precision-control">
+          <label class="field-label" for="precisionSelect">Right model</label>
+          <div class="select-wrap">
+            <select id="precisionSelect" disabled>
+              <option value="int8_qdq" selected>Static QDQ INT8</option>
+              <option value="fp32">FP32</option>
             </select>
           </div>
         </div>
@@ -70,6 +79,7 @@
           <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV valid area</span></label>
           <label class="check-control"><input id="flowToggle" type="checkbox"><span>Background optical flow</span></label>
           <label class="check-control"><input id="kalmanToggle" type="checkbox" checked><span>Kalman prediction</span></label>
+          <span class="backend-badge mono" id="backendBadge" aria-live="polite">EP: -- | --</span>
         </div>
       </section>
 
@@ -107,8 +117,8 @@
         <article class="feed-panel panel" id="optimizedPanel">
           <header class="panel-head">
             <div>
-              <h2>Optimized: Overwrite Ring Buffer + ByteTrack</h2>
-              <p>Capacity 4 · stale frames overwritten · persistent lesion tracking</p>
+              <h2>Optimized: Latest Frame + Tracking</h2>
+              <p>Latest result only · persistent lesion tracking</p>
             </div>
             <span class="mode-tag mode-tag-optimized">OPTIMIZED</span>
           </header>
@@ -130,6 +140,14 @@
               <div class="hud-row">
                 <span class="hud-label">Dropped Stale</span>
                 <span class="hud-value mono mono-optimized" id="rightDroppedVal">--</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">RTFR packet</span>
+                <span class="hud-value mono wire-value" id="packetSize">-- KB</span>
+              </div>
+              <div class="hud-row">
+                <span class="hud-label">JPEG saved vs Base64</span>
+                <span class="hud-value mono wire-value" id="base64Saving">-- %</span>
               </div>
               <div class="hud-foot">
                 <span>FRAME</span>
@@ -205,7 +223,9 @@
             <div class="waterfall-row" data-stage="quality"><span>Quality</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="preprocess"><span>AVX2 Preprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="infer"><span>ORT Infer</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="pack"><span>JPEG + RTFR</span><div class="waterfall-track"><i></i></div><b>--</b></div>
           </div>
         </article>
         <article class="events-card panel">

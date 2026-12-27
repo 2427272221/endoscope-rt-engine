@@ -70,6 +70,13 @@ typedef struct RtFrameView {
     int32_t size_bytes;
 } RtFrameView;
 
+typedef struct RtPacketView {
+    const uint8_t* data;
+    int32_t size_bytes;
+    int32_t header_bytes;
+    int32_t jpeg_bytes;
+} RtPacketView;
+
 typedef struct RtTelemetry {
     int32_t api_version;
     int32_t frame_index;
@@ -135,7 +142,20 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_resume(void* engine);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_step(void* engine);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_stop(void* engine);
 
-/* Both polls share one cursor per engine. Only RT_RC_NEW_FRAME consumes a
+/* Replace the model while stopped or paused. Preserve decoder and tracker. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_model(void* engine, const char* model_path);
+RT_CORE_API const char* RT_CORE_CALL rt_engine_active_ep(void* engine);
+/* Quality 1..100, default 75. Takes effect at the next encode. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_t quality);
+
+/* RTFR | uint32 LE JSON byte count | UTF-8 JSON | JPEG. The packet has its
+ * own cursor. NEW_FRAME borrows data until the next successful packet poll,
+ * restart or destroy. OK means no update; ENDED means drained at EOF.
+ * Serialize packet consumers; never free the returned buffer. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_packet(
+    void* engine, RtPacketView* packet);
+
+/* Both BGR polls share one cursor per engine. Only RT_RC_NEW_FRAME consumes a
  * snapshot. Pass NULL and zero to omit a buffer. Counts return entries written;
  * telemetry reports the available totals. This variant copies packed BGR. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest(

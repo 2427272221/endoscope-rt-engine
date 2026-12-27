@@ -1,10 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 
-from engine.web_server import create_app, list_test_videos
+from engine.web_server import CompareEngine, create_app, list_test_videos
 
 
 class FakeEngine:
@@ -172,6 +173,45 @@ class CompareWebSocketTests(unittest.TestCase):
         (folder / "102.mp4").write_bytes(b"stub")
         app = create_app(video_dir=folder, engine_factory=FakeEngine)
         return TestClient(app)
+
+    def test_binary_packet_and_precision_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "polyp_best.onnx"
+            model.touch()
+            model.with_name("polyp_best_int8_qdq.onnx").touch()
+            engine = CompareEngine(model_path=model)
+            native = Mock(active_ep="CPUExecutionProvider", packet_ended=False)
+            packet = memoryview(b"RTFR\x02\0\0\0{}\xff\xd8\xff\xd9")
+            packets = iter([packet])
+            native.poll_latest_packet.side_effect = lambda: next(packets, None)
+            ctx = engine._ctx
+            ctx.native_engine = native
+            ctx.active_engine = "cpp"
+            ctx.state = "running"
+            with TestClient(create_app(engine_factory=lambda: engine)) as client:
+                with client.websocket_connect("/ws/compare") as ws:
+                    status = _receive_until(ws, lambda m: m["type"] == "status")
+                    self.assertEqual(status["model_precision"], "int8_qdq")
+                    self.assertEqual(ws.receive_bytes(), packet)
+                    ws.send_json({"type": "config", "model_precision": "fp32"})
+                    ack = ws.receive_json()
+                    self.assertEqual(ack["action"], "config")
+                    self.assertEqual(ack["model_precision"], "fp32")
+                    self.assertEqual(ws.receive_json()["model_precision"], "fp32")
+                    native.pause.assert_called_once()
+                    native.set_model.assert_called_once_with(model)
+                    native.resume.assert_called_once()
+            native.destroy.assert_called_once()
+
+    def test_model_selection_without_int8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "polyp_best.onnx"
+            model.touch()
+            engine = CompareEngine(model_path=model)
+            self.assertEqual(engine.get_snapshot()["available_models"], ["fp32"])
+            self.assertEqual(engine.configure("int8_qdq"), "fp32")
+            with self.assertRaises(ValueError):
+                engine.configure("fp16")
 
     def test_switch_right_engine_on_same_connection(self):
         with tempfile.TemporaryDirectory() as tmp, self._build_client(tmp) as client:

@@ -42,6 +42,15 @@ class RtFrameView(Structure):
     ]
 
 
+class RtPacketView(Structure):
+    _fields_ = [
+        ("data", POINTER(c_uint8)),
+        ("size_bytes", c_int32),
+        ("header_bytes", c_int32),
+        ("jpeg_bytes", c_int32),
+    ]
+
+
 class RtTrackInfo(Structure):
     _fields_ = [
         ("id", c_int32),
@@ -221,6 +230,14 @@ class _CoreLibrary:
             POINTER(RtFrameView),
         ]
         lib.rt_engine_poll_latest_view.restype = c_int32
+        lib.rt_engine_poll_latest_packet.argtypes = [c_void_p, POINTER(RtPacketView)]
+        lib.rt_engine_poll_latest_packet.restype = c_int32
+        lib.rt_engine_set_model.argtypes = [c_void_p, c_char_p]
+        lib.rt_engine_set_model.restype = c_int32
+        lib.rt_engine_active_ep.argtypes = [c_void_p]
+        lib.rt_engine_active_ep.restype = c_char_p
+        lib.rt_engine_set_jpeg_quality.argtypes = [c_void_p, c_int32]
+        lib.rt_engine_set_jpeg_quality.restype = c_int32
 
 
 _LIBRARY_CACHE = {}
@@ -238,7 +255,7 @@ def cpp_core_available(dll_path=None):
     try:
         _get_library(path)
         return True
-    except OSError:
+    except (OSError, AttributeError):
         return False
 
 
@@ -269,6 +286,7 @@ class CppCoreEngine:
         capacity=4,
         render_annotations=True,
         dll_path=None,
+        jpeg_quality=75,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -280,6 +298,8 @@ class CppCoreEngine:
         self._track_count = c_int32()
         self._flow_count = c_int32()
         self._view = RtFrameView()
+        self._packet = RtPacketView()
+        self.packet_ended = False
         self._borrowed = None
         model_bytes = os.fsencode(str(model_path))
         handle = self._lib.rt_engine_create(
@@ -295,6 +315,12 @@ class CppCoreEngine:
         self.width = int(width)
         self.height = int(height)
         self.capacity = int(capacity)
+        if jpeg_quality != 75:
+            try:
+                self.set_jpeg_quality(jpeg_quality)
+            except Exception:
+                self.destroy()
+                raise
 
     @classmethod
     def create(
@@ -305,8 +331,9 @@ class CppCoreEngine:
         capacity=4,
         render_annotations=True,
         dll_path=None,
+        jpeg_quality=75,
     ):
-        return cls(model_path, width, height, capacity, render_annotations, dll_path)
+        return cls(model_path, width, height, capacity, render_annotations, dll_path, jpeg_quality)
 
     @property
     def alive(self):
@@ -331,9 +358,35 @@ class CppCoreEngine:
             )
         return rc
 
-    def start(self, video_path):
+    @property
+    def active_ep(self):
+        with self._lock:
+            ep = self._lib.rt_engine_active_ep(self._require_handle())
+            return ep.decode("ascii") if ep else None
+
+    def set_jpeg_quality(self, quality):
+        if not isinstance(quality, int) or not 1 <= quality <= 100:
+            raise ValueError("JPEG quality must be in [1, 100]")
+        with self._lock:
+            return self._check(
+                self._lib.rt_engine_set_jpeg_quality(self._require_handle(), quality),
+                "rt_engine_set_jpeg_quality",
+            )
+
+    def set_model(self, model_path):
+        """Replace the session while stopped or paused, without rewinding video."""
+        with self._lock:
+            return self._check(
+                self._lib.rt_engine_set_model(self._require_handle(), os.fsencode(model_path)),
+                "rt_engine_set_model",
+            )
+
+    def start(self, video_path, model_path=None):
         with self._lock:
             handle = self._require_handle()
+            if model_path is not None:
+                self.set_model(model_path)
+            self.packet_ended = False
             self._borrowed = None
             return self._check(
                 self._lib.rt_engine_start(handle, os.fsencode(str(video_path))),
@@ -383,6 +436,28 @@ class CppCoreEngine:
 
     def __exit__(self, exc_type, exc, traceback):
         self.destroy()
+
+    def poll_latest_packet(self) -> memoryview | None:
+        """Borrow RTFR until the next successful packet poll, start or destroy."""
+        with self._lock:
+            packet = self._packet
+            rc = self._check(
+                self._lib.rt_engine_poll_latest_packet(self._require_handle(), byref(packet)),
+                "rt_engine_poll_latest_packet",
+            )
+            self.packet_ended = rc == RT_RC_ENDED
+            if rc in (RT_RC_OK, RT_RC_ENDED):
+                return None
+            if (
+                rc != RT_RC_NEW_FRAME
+                or not packet.data
+                or packet.header_bytes < 2
+                or packet.jpeg_bytes < 4
+                or packet.size_bytes != 8 + packet.header_bytes + packet.jpeg_bytes
+            ):
+                raise CppCoreError("invalid RTFR packet layout")
+            buffer = (c_uint8 * packet.size_bytes).from_address(ctypes.addressof(packet.data.contents))
+            return memoryview(buffer).cast("B").toreadonly()
 
     def poll_latest_view(self):
         """Return the next frame or None when no new frame is published."""

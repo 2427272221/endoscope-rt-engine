@@ -77,6 +77,21 @@ The C++ ring uses a fixed capacity of 4 and favors fresh results over complete f
 
 `rt_engine_cli.exe` accepts `--ep auto|cpu|openvino|dml`. Auto probes OpenVINO, DirectML, and CPU in that order and safely falls back to CPU when a provider is unavailable or session creation fails. The measured host exposed only `CPUExecutionProvider`, so `active_ep=CPUExecutionProvider` for all eight processes. Each process reported `io_binding=1` and `io_binding_fallback=0`. The input and output buffers are 64-byte aligned and bound to preallocated `Ort::Value` tensors; the implementation falls back to standard `session.Run` if an execution provider rejects prebound output.
 
+## 6. Right-frame packing and WebSocket transfer
+
+Run `.venv\Scripts\python.exe experiments\benchmark_rtfr.py` from the repository root with the Release DLL. The test uses `102.mp4` (560 x 480), Static QDQ INT8, `CPUExecutionProvider` and JPEG quality 75. Each of three sequential runs discards the first 10 of 242 frames, leaving 232 pairs per run. The 696 pairs cover 232 distinct frame indices. All paired JPEGs were byte-identical, averaging 33,719.5 bytes.
+
+| Method | Mean pack (ms) | Median pack (ms) | Mean JPEG (ms) | Mean other (ms) | Message (B) | WebSocket (B) | WebSocket (KB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python JPEG + Base64 JSON | 3.912 | 3.865 | 2.083 | 1.829 | 49,972.7 | 49,976.8 | 49.977 |
+| C++ JPEG + RTFR | 11.782 | 10.716 | 11.258 | 0.524 | 38,905.9 | 38,909.9 | 38.910 |
+
+Each pair uses the same unannotated BGR frame and telemetry. Python times `cv2.imencode`, Base64, compact JSON and UTF-8 encoding. C++ `pack_ms` includes `cv::imencode`, header formatting and the final JPEG copy. Other time is total minus JPEG. Decode, inference, tracking, overlay drawing, replay and browser work are outside the timer. Per-run mean pack times were 3.530, 4.016, 4.190 ms for Python and 9.872, 13.495, 11.980 ms for C++.
+
+The benchmark replays text and binary messages on a loopback WebSocket with compression disabled. It verifies each message and counts server-to-client socket bytes including WebSocket framing, excluding the handshake, lower-layer headers, controls and the left feed. KB is 1,000 bytes. RTFR reduced mean message size by 22.15% and WebSocket bytes by 22.14% at equal frame count. The UI's roughly 25% saving compares only JPEG with its Base64 representation.
+
+Mean total packing time increased by 201.19% on this host. Less time spent on serialization did not offset the slower native JPEG encode. The C++ OpenCV 4.10.0 and Python OpenCV 4.14.0 builds differ, and the host was under load. These results measure the installed paths, not language speed or end-to-end playback latency.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

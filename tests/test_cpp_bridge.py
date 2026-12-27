@@ -79,6 +79,43 @@ class CppBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.CppCoreError, "native error"):
             self.core.poll_latest_view()
 
+    def test_packet_borrows_readonly_buffer_and_reports_eof(self):
+        raw = b"RTFR\x02\0\0\0{}\xff\xd8\xff\xd9"
+        data = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+
+        def publish(handle, view):
+            ctypes.cast(view, ctypes.POINTER(bridge.RtPacketView))[0] = (
+                bridge.RtPacketView(data, len(raw), 2, 4)
+            )
+            return bridge.RT_RC_NEW_FRAME
+
+        poll = self.lib.rt_engine_poll_latest_packet
+        poll.side_effect = publish
+        packet = self.core.poll_latest_packet()
+        self.assertTrue(packet.readonly)
+        self.assertEqual(packet, raw)
+        self.assertEqual(ctypes.addressof(packet.obj), ctypes.addressof(data))
+        poll.side_effect = [bridge.RT_RC_OK, bridge.RT_RC_ENDED]
+        self.assertIsNone(self.core.poll_latest_packet())
+        self.assertFalse(self.core.packet_ended)
+        self.assertIsNone(self.core.poll_latest_packet())
+        self.assertTrue(self.core.packet_ended)
+        self.core.start("102.mp4")
+        self.assertFalse(self.core.packet_ended)
+
+    def test_packet_rejects_inconsistent_length(self):
+        data = (ctypes.c_uint8 * 14)()
+
+        def publish(handle, view):
+            ctypes.cast(view, ctypes.POINTER(bridge.RtPacketView))[0] = (
+                bridge.RtPacketView(data, 14, 2, 5)
+            )
+            return bridge.RT_RC_NEW_FRAME
+
+        self.lib.rt_engine_poll_latest_packet.side_effect = publish
+        with self.assertRaisesRegex(bridge.CppCoreError, "invalid RTFR"):
+            self.core.poll_latest_packet()
+
     def test_missing_library_is_unavailable(self):
         self.assertFalse(bridge.cpp_core_available(Path(__file__) / "missing.dll"))
 

@@ -39,6 +39,10 @@
     connectionText: document.getElementById("connectionText"),
     videoSelect: document.getElementById("videoSelect"),
     engineSelect: document.getElementById("engineSelect"),
+    precisionSelect: document.getElementById("precisionSelect"),
+    backendBadge: document.getElementById("backendBadge"),
+    packetSize: document.getElementById("packetSize"),
+    base64Saving: document.getElementById("base64Saving"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
     pauseBtn: document.getElementById("pauseBtn"),
@@ -101,6 +105,15 @@
   let leftView = null;
   let rightView = null;
   let actualEngine = null;
+  let modelPrecision = null;
+  let rightDone = false;
+  const headerDecoder = new TextDecoder("utf-8", { fatal: true });
+
+  function showBackend(ep, binding, protocol) {
+    const name = (ep || "--").replace(/ExecutionProvider$/, "");
+    const io = typeof binding === "boolean" ? (binding ? "IoBinding | " : "Run | ") : "";
+    dom.backendBadge.textContent = `EP: ${name} | ${io}${protocol}`;
+  }
 
   const overlayState = {
     fov: true,
@@ -147,6 +160,9 @@
       this.placeholder = placeholder;
       this.image = null;
       this.loadToken = 0;
+      this.pending = null;
+      this.decoding = false;
+      this.backing = document.createElement("canvas");
       this.cssWidth = 0;
       this.cssHeight = 0;
       this.dpr = 1;
@@ -181,12 +197,41 @@
 
     reset() {
       this.loadToken += 1;
+      this.pending = null;
       this.image = null;
       this.overlay = null;
       this.draw();
     }
 
-    update(base64Jpeg) {
+    async updatePacket(blob, overlay) {
+      this.pending = { blob, overlay, token: this.loadToken };
+      if (this.decoding) return;
+      this.decoding = true;
+      while (this.pending) {
+        const next = this.pending;
+        this.pending = null;
+        let bitmap;
+        try {
+          bitmap = await createImageBitmap(next.blob);
+          if (next.token !== this.loadToken) continue;
+          // Keep only a redraw surface for resize and debug layer toggles.
+          const surface = this.backing;
+          if (surface.width !== bitmap.width) surface.width = bitmap.width;
+          if (surface.height !== bitmap.height) surface.height = bitmap.height;
+          surface.getContext("2d").drawImage(bitmap, 0, 0);
+          this.image = surface;
+          this.overlay = next.overlay;
+          this.draw();
+        } catch (error) {
+          if (next.token === this.loadToken) addEvent("Unable to render RTFR image.", "warn");
+        } finally {
+          if (bitmap) bitmap.close();
+        }
+      }
+      this.decoding = false;
+    }
+
+    update(base64Jpeg, overlay = null) {
       if (!base64Jpeg) {
         return;
       }
@@ -197,6 +242,7 @@
           return;
         }
         this.image = image;
+        this.overlay = overlay;
         this.draw();
       };
       image.onerror = () => {
@@ -205,9 +251,30 @@
       image.src = `data:image/jpeg;base64,${base64Jpeg}`;
     }
 
-    setOverlay(overlay) {
-      this.overlay = overlay || null;
-      this.draw();
+    drawTracks(ctx, tracks, point, scale) {
+      ctx.save();
+      ctx.font = '12px ui-monospace, Consolas, monospace';
+      for (const track of tracks) {
+        const [x1, y1, x2, y2] = track.box;
+        const [x, y] = point(x1, y1);
+        const tag = !track.observed ? " PRED" : track.low_conf ? " LOW" : "";
+        ctx.strokeStyle = !track.observed ? "#B8C2CC" : track.low_conf ? COLOR.warn : "#55D6B7";
+        ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (const [tx, ty] of track.trajectory) ctx.lineTo(...point(tx, ty));
+        ctx.stroke();
+        ctx.lineWidth = 2;
+        if (!track.observed) ctx.setLineDash([6, 3]);
+        ctx.strokeRect(x, y, (x2 - x1) * scale, (y2 - y1) * scale);
+        const label = `${formatTrackId(track.id)}${tag}`;
+        const top = Math.max(0, y - 18);
+        ctx.fillStyle = "#0F1316";
+        ctx.fillRect(x, top, ctx.measureText(label).width + 8, 17);
+        ctx.fillStyle = "#E6EBEF";
+        ctx.fillText(label, x + 4, top + 13);
+      }
+      ctx.restore();
     }
 
     draw() {
@@ -261,6 +328,7 @@
         return;
       }
       const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
+      if (overlay.packet_bytes) this.drawTracks(ctx, overlay.tracks, point, scale);
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
         ctx.save();
@@ -343,7 +411,7 @@
   }
 
   function updateWaterfall(right) {
-    const stages = ["decode", "quality", "preprocess", "infer", "tracker"];
+    const stages = ["decode", "quality", "preprocess", "infer", "postprocess", "tracker", "pack"];
     const values = stages.map((stage) => right && right[`${stage}_ms`]);
     const max = Math.max(1, ...values.filter(isFiniteNumber));
     stages.forEach((stage, index) => {
@@ -353,6 +421,7 @@
       }
       const value = values[index];
       row.querySelector("b").textContent = formatMs(value);
+      row.title = isFiniteNumber(value) ? `${row.firstElementChild.textContent}: ${value.toFixed(3)} ms` : "";
       row.querySelector("i").style.width = isFiniteNumber(value) ? `${clamp(value / max, 0, 1) * 100}%` : "0%";
     });
     dom.e2eDetailVal.textContent = right && isFiniteNumber(right.e2e_latency_ms)
@@ -407,6 +476,8 @@
     dom.startBtnText.textContent = appState === "starting" ? "Starting..." : "Start";
     dom.videoSelect.disabled = !(connected && videos.length > 0 && settled);
     dom.engineSelect.disabled = !(connected && settled);
+    dom.precisionSelect.disabled = !connected || commandPending || appState === "starting" ||
+      (!settled && rightDone) || !modelPrecision;
     dom.pauseBtn.disabled =
       !connected ||
       commandPending ||
@@ -449,6 +520,12 @@
     dom.rightDwellVal.textContent = isFiniteNumber(right && right.dwell_sec)
       ? `${right.dwell_sec.toFixed(1)} s`
       : "--";
+    if (right && right.packet_bytes) {
+      const base64Bytes = 4 * Math.ceil(right.payload_bytes / 3);
+      dom.packetSize.textContent = `${(right.packet_bytes / 1000).toFixed(2)} KB`;
+      dom.base64Saving.textContent = `${((1 - right.payload_bytes / base64Bytes) * 100).toFixed(1)} %`;
+      showBackend(right.active_ep, right.io_binding, "BIN");
+    }
     if (right) {
       let tracking = "NO ACTIVE TRACK";
       if (isFiniteNumber(right.primary_track_id)) {
@@ -460,7 +537,7 @@
           tracking = "MEASURED";
         }
       }
-      const engineLabel = actualEngine === "cpp" ? "C++20 LOCK-FREE" : "PYTHON RING";
+      const engineLabel = actualEngine === "cpp" ? "C++20 RTFR" : "PYTHON RING";
       dom.rightFooter.textContent = `${engineLabel} · ${tracking} · SWITCHES ${formatInteger(right.id_switches)}`;
     }
     updateWaterfall(right);
@@ -478,6 +555,10 @@
     dom.rightFrameVal.textContent = "--";
     dom.rightDwellVal.textContent = "--";
     dom.rightFooter.textContent = "RIGHT ENGINE · WAITING";
+    dom.packetSize.textContent = "-- KB";
+    dom.base64Saving.textContent = "-- %";
+    showBackend(null, null, "--");
+    rightDone = false;
     updateWaterfall(null);
   }
 
@@ -838,16 +919,22 @@
     } else if (action === "start") {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · opening ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
-      addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 Lock-Free" : "Python Ring"}.`);
+      addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 RTFR" : "Python Ring"}.`);
+    } else if (action === "config") {
+      dom.precisionSelect.value = message.model_precision;
+      const label = dom.precisionSelect.selectedOptions[0].text;
+      setNotice(`Right model: ${label}. Takes effect on the next frame.`);
+      addEvent(`Right model changed to ${label}.`);
+      updateButtons();
     } else if (action === "pause") {
       applyState(state || "paused");
-      setNotice("Paused. Step +1 Frame advances exactly one unified capture frame.", "info");
+      setNotice("Paused. Step advances each active engine by one frame.", "info");
     } else if (action === "resume") {
       applyState(state || "running");
       setNotice("Capture clock resumed at 25 FPS.", "info");
     } else if (action === "step") {
       applyState(state || "paused");
-      setNotice("Stepped one unified capture frame. Baseline takes the next queued frame; optimized consumes the freshest frame.", "info");
+      setNotice("Stepped. Baseline takes the next queued frame.", "info");
     } else {
       updateButtons();
     }
@@ -855,6 +942,18 @@
 
   function handleStatus(message) {
     const previous = appState;
+    rightDone = Boolean(message.right_done);
+    if (Array.isArray(message.available_models)) {
+      for (const option of dom.precisionSelect.options) {
+        option.disabled = !message.available_models.includes(option.value);
+      }
+    }
+    const changed = modelPrecision !== message.model_precision;
+    modelPrecision = message.model_precision;
+    if (modelPrecision) dom.precisionSelect.value = modelPrecision;
+    if (message.active_ep && (changed || actualEngine !== message.active_engine)) {
+      showBackend(message.active_ep, null, message.active_engine === "cpp" ? "BIN" : "JSON");
+    }
     if (message.video) {
       latest.video = message.video;
     }
@@ -872,7 +971,7 @@
     if (message.active_engine) {
       actualEngine = message.active_engine;
       const requested = message.requested_engine === "cpp" ? "C++20" : "Python Ring";
-      const active = actualEngine === "cpp" ? "C++20 Lock-Free" : "Python Ring";
+      const active = actualEngine === "cpp" ? "C++20 RTFR" : "Python Ring";
       dom.engineReadout.textContent = `Requested ${requested} · active ${active}`;
       if (message.fallback_reason) {
         dom.engineReadout.textContent += ` · fallback: ${message.fallback_reason}`;
@@ -884,8 +983,8 @@
       applyState(message.state);
     }
     if (message.state === "running" && previous === "starting") {
-      const active = actualEngine === "cpp" ? "C++20 Lock-Free" : "Python Ring";
-      setNotice(`Shared 25 FPS capture active. Baseline queues frames; right side uses ${active}.`, "info");
+      const active = actualEngine === "cpp" ? "C++20 RTFR" : "Python Ring";
+      setNotice(`Baseline capture at 25 FPS. Right side uses ${active}.`, "info");
       addEvent(`Session running with ${active}.`);
     } else if (message.state === "finished" && previous !== "finished") {
       setNotice("Capture complete and both pipelines drained. Reset or Start to run again.", "good");
@@ -895,7 +994,29 @@
     }
   }
 
-  function handleFrame(message) {
+  function handlePacket(buffer) {
+    const view = new DataView(buffer);
+    if (buffer.byteLength < 12 || view.getUint32(0) !== 0x52544652) {
+      throw new Error("Invalid RTFR magic");
+    }
+    const length = view.getUint32(4, true);
+    const offset = 8 + length;
+    if (length < 2 || offset > buffer.byteLength - 4) throw new Error("Invalid RTFR length");
+    const header = JSON.parse(headerDecoder.decode(new Uint8Array(buffer, 8, length)));
+    const jpegSlice = new Uint8Array(buffer, offset);
+    if (!Number.isInteger(header.frame_index) || !header.telemetry ||
+        !Array.isArray(header.tracks) || !Array.isArray(header.flow_vectors) ||
+        header.payload_bytes !== jpegSlice.byteLength || view.getUint16(offset) !== 0xffd8 ||
+        view.getUint16(buffer.byteLength - 2) !== 0xffd9) {
+      throw new Error("Invalid RTFR payload");
+    }
+    const { telemetry, ...frame } = header;
+    const right = { ...telemetry, ...frame, packet_bytes: buffer.byteLength };
+    const blob = new Blob([jpegSlice], { type: "image/jpeg" });
+    handleFrame({ right }, blob);
+  }
+
+  function handleFrame(message, blob = null) {
     if (!message || (!message.left && !message.right)) {
       return;
     }
@@ -930,8 +1051,10 @@
     }
     if (right && right.frame_index !== latestRightFrame) {
       latestRightFrame = right.frame_index;
-      if (rightView) {
-        rightView.update(right.jpeg_base64);
+      if (blob) {
+        rightView.updatePacket(blob, right);
+      } else {
+        rightView.update(right.jpeg_base64, right);
       }
     }
 
@@ -989,12 +1112,11 @@
           quality: right.quality_ms,
           preprocess: right.preprocess_ms,
           infer: right.infer_ms,
+          postprocess: right.postprocess_ms,
           tracker: right.tracker_ms,
+          pack: right.pack_ms,
         },
       });
-    }
-    if (rightView && right && newRight) {
-      rightView.setOverlay(right);
     }
 
     updateLegends();
@@ -1008,6 +1130,7 @@
       commandTimer = null;
     }
     const text = message.message || "Request failed";
+    if (message.action === "config") dom.precisionSelect.value = modelPrecision;
     addEvent(text, "error");
     if (message.action === "start") {
       applyState("error");
@@ -1021,6 +1144,10 @@
   function handleMessage(raw) {
     let message;
     try {
+      if (raw instanceof ArrayBuffer) {
+        handlePacket(raw);
+        return;
+      }
       message = JSON.parse(raw);
     } catch (error) {
       setNotice("Received malformed telemetry message.", "error");
@@ -1072,7 +1199,10 @@
     }
     clearTelemetry();
     latest.video = dom.videoSelect.value;
-    if (sendControl({ type: "start", video: dom.videoSelect.value, right_engine: dom.engineSelect.value })) {
+    if (sendControl({
+      type: "start", video: dom.videoSelect.value, right_engine: dom.engineSelect.value,
+      model_precision: dom.precisionSelect.value,
+    })) {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · loading ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
     }
@@ -1119,7 +1249,7 @@
     const sorted = valid.map((item) => item.latency).sort((a, b) => a - b);
     const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
     const rows = valid.slice(-200).map((item) => `<tr><td>${escapeHtml(item.frame)}</td><td>${escapeHtml(formatMs(item.latency))}</td><td>${escapeHtml(formatPct(item.area))}</td><td>${escapeHtml(Object.values(item.stages).map((value) => formatMs(value)).join(" / "))}</td></tr>`).join("");
-    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p><table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Tracker</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
+    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p><table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1151,6 +1281,7 @@
     let current;
     try {
       current = new WebSocket(WS_URL);
+      current.binaryType = "arraybuffer";
     } catch (error) {
       setConnection("error", "Connection failed");
       scheduleReconnect();
@@ -1267,6 +1398,13 @@
     dom.kalmanToggle.addEventListener("change", () => {
       overlayState.kalman = dom.kalmanToggle.checked;
       if (rightView) rightView.draw();
+    });
+    dom.precisionSelect.addEventListener("change", () => {
+      if (appState === "running" || appState === "paused") {
+        if (!sendControl({ type: "config", model_precision: dom.precisionSelect.value })) {
+          dom.precisionSelect.value = modelPrecision;
+        }
+      }
     });
     dom.videoSelect.addEventListener("change", () => {
       if (!["running", "paused", "starting"].includes(appState)) {

@@ -19,6 +19,8 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -343,6 +345,64 @@ void test_execution_provider_fallback_order() {
     check(unavailable.size() == 1 &&
               unavailable.front() == rt::ExecutionProviderPreference::Cpu,
           "unavailable explicit EP must fall back to CPU");
+}
+
+void test_packet_view() {
+    static_assert(std::is_same_v<decltype(RtPacketView::data), const uint8_t*>);
+    constexpr auto model = "models/polyp_best.onnx";
+    constexpr auto video = "data/test_videos/102.mp4";
+    if (!std::filesystem::is_regular_file(model) || !std::filesystem::is_regular_file(video)) {
+        std::cout << "[SKIP] packet_view (local model or video not found)\n";
+        return;
+    }
+    std::unique_ptr<void, decltype(&rt_engine_destroy)> owner(
+        rt_engine_create(model, 560, 480, 4, 0), rt_engine_destroy);
+    void* engine = owner.get();
+    if (!engine || rt_engine_start(engine, video) != RT_RC_OK) {
+        throw std::runtime_error(rt_engine_last_error(engine));
+    }
+    RtPacketView packet{};
+    check(rt_engine_poll_latest_packet(engine, nullptr) == RT_RC_ERR_ARGUMENT, "null packet");
+    check(rt_engine_poll_latest_packet(engine, &packet) == RT_RC_OK, "no packet before step");
+    check(rt_engine_set_jpeg_quality(engine, 101) == RT_RC_ERR_ARGUMENT, "quality range");
+    std::set<const uint8_t*> addresses;
+    std::vector<uint8_t> saved;
+    for (int i = 0; i < 8; ++i) {
+        if (rt_engine_step(engine) != RT_RC_OK) {
+            throw std::runtime_error(rt_engine_last_error(engine));
+        }
+        if (!saved.empty()) {
+            check(std::equal(saved.begin(), saved.end(), packet.data), "borrow survives publish");
+        }
+        if (i == 1 || i == 2) continue;
+        if (rt_engine_poll_latest_packet(engine, &packet) != RT_RC_NEW_FRAME ||
+            !packet.data || packet.header_bytes < 2 || packet.jpeg_bytes < 4 ||
+            packet.size_bytes != 8 + packet.header_bytes + packet.jpeg_bytes) {
+            throw std::runtime_error("unexpected packet layout");
+        }
+        const auto* data = packet.data;
+        check(std::equal(data, data + 4, "RTFR"), "RTFR magic");
+        uint32_t length = 0;
+        for (int n = 0; n < 4; ++n) length |= static_cast<uint32_t>(data[4 + n]) << (8 * n);
+        check(length == static_cast<uint32_t>(packet.header_bytes), "little endian header length");
+        const std::string json(data + 8, data + 8 + packet.header_bytes);
+        check(json.front() == '{' && json.back() == '}' &&
+              json.find("\"frame_index\":" + std::to_string(i) + ",") != std::string::npos &&
+              json.find("\"payload_bytes\":" + std::to_string(packet.jpeg_bytes)) != std::string::npos,
+              "frame and payload metadata");
+        const auto* jpeg = data + 8 + packet.header_bytes;
+        check(jpeg[0] == 0xff && jpeg[1] == 0xd8 && data[packet.size_bytes - 2] == 0xff &&
+              data[packet.size_bytes - 1] == 0xd9, "JPEG SOI and EOI");
+        addresses.insert(data);
+        saved.assign(data, data + packet.size_bytes);
+        check(rt_engine_poll_latest_packet(engine, &packet) == RT_RC_OK, "no duplicate packet");
+        RtFrameView frame{};
+        RtTelemetry t{};
+        check(rt_engine_poll_latest_view(engine, &t, nullptr, 0, nullptr, nullptr, 0, nullptr,
+                                         &frame) == RT_RC_NEW_FRAME && t.frame_index == i,
+              "BGR cursor is independent");
+    }
+    check(addresses.size() <= 3, "packet buffers are reused");
 }
 
 void test_ort_io_binding_cpu() {
@@ -683,6 +743,7 @@ int main() {
         {"bad_inputs", test_bad_inputs},
         {"execution_provider_fallback_order", test_execution_provider_fallback_order},
         {"ort_io_binding_cpu", test_ort_io_binding_cpu},
+        {"packet_view", test_packet_view},
         {"optical_flow_tracker_basic", test_optical_flow_tracker_basic},
         {"optical_flow_translation_keeps_id", test_optical_flow_tracker_translation_keeps_id},
         {"optical_flow_transient_noise_filter", test_optical_flow_tracker_filters_transient_noise},

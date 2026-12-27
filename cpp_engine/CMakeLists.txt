@@ -89,10 +89,9 @@ target_include_directories(test_cpp_core PRIVATE
     ${OpenCV_INCLUDE_DIRS}
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
-target_link_libraries(test_cpp_core PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
-
 add_library(rt_core SHARED
     src/c_api.cpp
+    src/execution_provider.cpp
     src/preprocessor.cpp
     src/detection_decoder.cpp
     src/optical_flow_tracker.cpp
@@ -104,6 +103,7 @@ target_include_directories(rt_core PRIVATE
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
 target_link_libraries(rt_core PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+target_link_libraries(test_cpp_core PRIVATE rt_core ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 set_target_properties(rt_core PROPERTIES
     PREFIX ""
     OUTPUT_NAME "rt_core"
