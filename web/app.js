@@ -24,14 +24,19 @@
   };
 
   const COLOR = {
-    plotBg: "#14191D",
-    grid: "rgba(255, 255, 255, 0.055)",
-    axis: "#2C333A",
-    tick: "#7C8893",
-    caption: "#66727D",
-    baseline: "#E5484D",
-    optimized: "#2FBF9F",
-    warn: "#D9A441",
+    plotBg: "#0D1119",
+    grid: "rgba(148, 163, 184, 0.10)",
+    axis: "rgba(148, 163, 184, 0.22)",
+    tick: "#94A5BB",
+    caption: "#94A5BB",
+    baseline: "#F43F5E",
+    chartOptimized: "#0D9488",
+    chartMask: "#9070ED",
+    optimizedBright: "#2DD4BF",
+    warn: "#F59E0B",
+    kalman: "#A78BFA",
+    surface: "#0B0E14",
+    text: "#E7EDF4",
   };
 
   const dom = {
@@ -88,6 +93,17 @@
     eventStream: document.getElementById("eventStream"),
     engineReadout: document.getElementById("engineReadout"),
     exportBtn: document.getElementById("exportBtn"),
+    eventCount: document.getElementById("eventCount"),
+    leftFpsVal: document.getElementById("leftFpsVal"),
+    rightFpsVal: document.getElementById("rightFpsVal"),
+    e2eFreshnessVal: document.getElementById("e2eFreshnessVal"),
+    legendMaskVal: document.getElementById("legendMaskVal"),
+    effectiveFpsVal: document.getElementById("effectiveFpsVal"),
+    staleDropVal: document.getElementById("staleDropVal"),
+    switchesVal: document.getElementById("switchesVal"),
+    pipelineSegments: document.querySelectorAll(".pipeline-bar i"),
+    latencyTableBody: document.getElementById("latencyTableBody"),
+    areaTableBody: document.getElementById("areaTableBody"),
   };
 
   let socket = null;
@@ -102,9 +118,7 @@
   let latencySamples = [];
   let areaSamples = [];
   let sessionTelemetry = [];
-  let lastLatencyLeftFrame = null;
-  let lastLatencyRightFrame = null;
-  let lastAreaFrame = null;
+  let latencyUpdate = 0;
   let lastObservedId = null;
   let lastDegraded = null;
   let eventLog = [];
@@ -117,6 +131,9 @@
   let actualEngine = null;
   let modelPrecision = null;
   let rightDone = false;
+  const fpsWindow = { left: [], right: [] };
+  let elapsedMs = 0;
+  let runningSince = null;
   const headerDecoder = new TextDecoder("utf-8", { fatal: true });
 
   function showBackend(ep, binding, protocol) {
@@ -264,29 +281,76 @@
     }
 
     drawTracks(ctx, tracks, point, scale) {
-      ctx.save();
-      ctx.font = '12px ui-monospace, Consolas, monospace';
+      const drawCornerBrackets = (x, y, width, height, color, lineWidth = 1.4) => {
+        const armX = Math.min(width / 3, Math.max(6, width * 0.22));
+        const armY = Math.min(height / 3, Math.max(6, height * 0.22));
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = "square";
+        ctx.beginPath();
+        ctx.moveTo(x, y + armY); ctx.lineTo(x, y); ctx.lineTo(x + armX, y);
+        ctx.moveTo(x + width - armX, y); ctx.lineTo(x + width, y); ctx.lineTo(x + width, y + armY);
+        ctx.moveTo(x, y + height - armY); ctx.lineTo(x, y + height); ctx.lineTo(x + armX, y + height);
+        ctx.moveTo(x + width - armX, y + height); ctx.lineTo(x + width, y + height); ctx.lineTo(x + width, y + height - armY);
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      const drawLabel = (x, y, text, color) => {
+        ctx.save();
+        ctx.font = '10px "Cascadia Code", Consolas, monospace';
+        const paddingX = 6;
+        const labelHeight = 18;
+        const labelWidth = ctx.measureText(text).width + paddingX * 2;
+        const left = clamp(x, 2, Math.max(2, this.cssWidth - labelWidth - 2));
+        const top = clamp(y - labelHeight - 5, 2, Math.max(2, this.cssHeight - labelHeight - 2));
+        ctx.fillStyle = "rgba(11, 14, 20, 0.82)";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(left, top, labelWidth, labelHeight, 4);
+        } else {
+          ctx.rect(left, top, labelWidth, labelHeight);
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = COLOR.text;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, left + paddingX, top + labelHeight / 2 + 0.5);
+        ctx.restore();
+      };
+
       for (const track of tracks) {
+        if (!Array.isArray(track.box) || track.box.length < 4) continue;
         const [x1, y1, x2, y2] = track.box;
         const [x, y] = point(x1, y1);
+        const width = Math.max(1, (x2 - x1) * scale);
+        const height = Math.max(1, (y2 - y1) * scale);
+        const confidence = isFiniteNumber(track.conf) ? track.conf : track.confidence;
+        const confidenceLabel = isFiniteNumber(confidence) ? ` ${(confidence * 100).toFixed(0)}%` : "";
         const tag = !track.observed ? " PRED" : track.low_conf ? " LOW" : "";
-        ctx.strokeStyle = !track.observed ? "#B8C2CC" : track.low_conf ? COLOR.warn : "#55D6B7";
-        ctx.setLineDash([]);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (const [tx, ty] of track.trajectory) ctx.lineTo(...point(tx, ty));
-        ctx.stroke();
-        ctx.lineWidth = 2;
-        if (!track.observed) ctx.setLineDash([6, 3]);
-        ctx.strokeRect(x, y, (x2 - x1) * scale, (y2 - y1) * scale);
-        const label = `${formatTrackId(track.id)}${tag}`;
-        const top = Math.max(0, y - 18);
-        ctx.fillStyle = "#0F1316";
-        ctx.fillRect(x, top, ctx.measureText(label).width + 8, 17);
-        ctx.fillStyle = "#E6EBEF";
-        ctx.fillText(label, x + 4, top + 13);
+        const color = !track.observed ? COLOR.kalman : track.low_conf ? COLOR.warn : COLOR.optimizedBright;
+
+        if (Array.isArray(track.trajectory) && track.trajectory.length > 1) {
+          ctx.save();
+          ctx.strokeStyle = `${color}99`;
+          ctx.lineWidth = 0.9;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          track.trajectory.forEach(([tx, ty], index) => {
+            const [px, py] = point(tx, ty);
+            if (index === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          });
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        drawCornerBrackets(x, y, width, height, color, track.observed ? 1.45 : 1.15);
+        drawLabel(x, y, `#${String(Math.round(track.id)).padStart(2, "0")}${confidenceLabel}${tag}`, color);
       }
-      ctx.restore();
     }
 
     draw() {
@@ -298,7 +362,7 @@
       const height = this.cssHeight;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = "#0F1316";
+      ctx.fillStyle = COLOR.surface;
       ctx.fillRect(0, 0, width, height);
 
       if (!this.image) {
@@ -310,7 +374,7 @@
         ctx.moveTo(0, height / 2 + 0.5);
         ctx.lineTo(width, height / 2 + 0.5);
         ctx.stroke();
-        ctx.fillStyle = "#6E7B86";
+        ctx.fillStyle = COLOR.tick;
         ctx.font = '11px ui-monospace, "Cascadia Mono", Consolas, monospace';
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -347,12 +411,15 @@
             Array.isArray(xy) && xy.length === 2 && xy.every((v) => isFiniteNumber(v) && v >= 0 && v <= 1))) {
         ctx.save();
         ctx.beginPath();
-        for (const [x, y] of polygon) ctx.lineTo(...point(x * imageWidth, y * imageHeight));
+        polygon.forEach(([x, y], index) => {
+          const position = point(x * imageWidth, y * imageHeight);
+          if (index === 0) ctx.moveTo(position[0], position[1]); else ctx.lineTo(position[0], position[1]);
+        });
         ctx.closePath();
-        ctx.fillStyle = "rgba(32, 174, 141, 0.25)";
+        ctx.fillStyle = "rgba(20, 184, 166, 0.16)";
         ctx.fill();
-        ctx.strokeStyle = "#20AE8D";
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = COLOR.optimizedBright;
+        ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.restore();
       }
@@ -360,17 +427,17 @@
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
         ctx.save();
-        ctx.strokeStyle = "rgba(108, 173, 211, 0.9)";
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = "rgba(181, 200, 228, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
         ctx.strokeRect(offsetX + fov.x * scale, offsetY + fov.y * scale, fov.width * scale, fov.height * scale);
         ctx.restore();
       }
       if (overlayState.flow && Array.isArray(overlay.flow_vectors)) {
         ctx.save();
-        ctx.strokeStyle = "rgba(98, 221, 224, 0.72)";
-        ctx.fillStyle = "rgba(98, 221, 224, 0.82)";
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+        ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
+        ctx.lineWidth = 0.8;
         for (const vector of overlay.flow_vectors) {
           const [x1, y1] = point(vector.x, vector.y);
           const [x2, y2] = point(vector.x + vector.dx, vector.y + vector.dy);
@@ -391,15 +458,29 @@
       }
       if (overlayState.kalman && Array.isArray(overlay.tracks)) {
         ctx.save();
-        ctx.strokeStyle = "rgba(217, 164, 65, 0.95)";
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([6, 3]);
+        ctx.strokeStyle = COLOR.kalman;
+        ctx.lineWidth = 1;
+        ctx.lineCap = "round";
+        ctx.setLineDash([5, 4]);
         for (const track of overlay.tracks) {
           const box = track.predicted_bbox;
           if (!Array.isArray(box) || box.length < 4) {
             continue;
           }
-          ctx.strokeRect(offsetX + box[0] * scale, offsetY + box[1] * scale, (box[2] - box[0]) * scale, (box[3] - box[1]) * scale);
+          const predicted = point(box[0], box[1]);
+          const predictedWidth = (box[2] - box[0]) * scale;
+          const predictedHeight = (box[3] - box[1]) * scale;
+          ctx.strokeRect(predicted[0], predicted[1], predictedWidth, predictedHeight);
+          if (Array.isArray(track.box) && track.box.length >= 4) {
+            const observed = point((track.box[0] + track.box[2]) / 2, (track.box[1] + track.box[3]) / 2);
+            const target = point((box[0] + box[2]) / 2, (box[1] + box[3]) / 2);
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(observed[0], observed[1]);
+            ctx.lineTo(target[0], target[1]);
+            ctx.stroke();
+            ctx.setLineDash([5, 4]);
+          }
         }
         ctx.restore();
       }
@@ -418,9 +499,7 @@
     if (eventLog.length > 200) {
       eventLog.shift();
     }
-    if (!dom.eventStream) {
-      return;
-    }
+    dom.eventCount.textContent = eventLog.length;
     const item = document.createElement("div");
     item.className = "event-item";
     item.dataset.level = level;
@@ -439,18 +518,22 @@
   }
 
   function updateWaterfall(right) {
-    const stages = ["decode", "quality", "preprocess", "infer", "postprocess", "tracker", "pack"];
-    const values = stages.map((stage) => right && right[`${stage}_ms`]);
+    // Only the five core stages form the proportional bar. Keep the extra timings below.
+    const rows = dom.waterfall.querySelectorAll("[data-stage]");
+    const values = Array.from(rows, row => right?.[`${row.dataset.stage}_ms`]);
     const max = Math.max(1, ...values.filter(isFiniteNumber));
-    stages.forEach((stage, index) => {
-      const row = dom.waterfall && dom.waterfall.querySelector(`[data-stage="${stage}"]`);
-      if (!row) {
-        return;
-      }
+    rows.forEach((row, index) => {
       const value = values[index];
+      const available = isFiniteNumber(value);
       row.querySelector("b").textContent = formatMs(value);
-      row.title = isFiniteNumber(value) ? `${row.firstElementChild.textContent}: ${value.toFixed(3)} ms` : "";
-      row.querySelector("i").style.width = isFiniteNumber(value) ? `${clamp(value / max, 0, 1) * 100}%` : "0%";
+      row.title = available ? `${row.firstElementChild.textContent}: ${value.toFixed(3)} ms` : "";
+      row.querySelector("i").style.width = available ? `${clamp(value / max, 0, 1) * 100}%` : "0%";
+      const segment = dom.pipelineSegments[index];
+      if (segment) {
+        segment.hidden = !available || value <= 0;
+        segment.style.flexGrow = available ? value : 0;
+        segment.title = row.title;
+      }
     });
     dom.e2eDetailVal.textContent = right && isFiniteNumber(right.e2e_latency_ms)
       ? `${right.e2e_latency_ms.toFixed(1)} ms E2E`
@@ -521,6 +604,10 @@
     if (!STATE_LABELS[state]) {
       state = "idle";
     }
+    if (state !== appState) {
+      elapsedMs = activeTime();
+      runningSince = state === "running" ? performance.now() : null;
+    }
     appState = state;
     dom.statePill.textContent = STATE_LABELS[state];
     dom.statePill.dataset.state = state;
@@ -564,14 +651,41 @@
     }
   }
 
+  function activeTime() {
+    return elapsedMs + (runningSince === null ? 0 : performance.now() - runningSince);
+  }
+
+  function updateFps() {
+    if (runningSince === null) return;
+    const now = activeTime();
+    const windowMs = Math.min(now, 2000);
+    for (const side of ["left", "right"]) {
+      const times = fpsWindow[side];
+      while (times.length && times[0] <= now - 2000) times.shift();
+      const fps = windowMs < 250 ? null : times.length * 1000 / windowMs;
+      dom[`${side}FpsVal`].textContent = formatFixed(fps, 1);
+    }
+    dom.effectiveFpsVal.textContent = dom.rightFpsVal.textContent;
+  }
+
+  function updateInspectorMetrics(right) {
+    dom.e2eFreshnessVal.textContent = right ? formatMs(right.e2e_latency_ms) : "--";
+    dom.switchesVal.textContent = formatInteger(right?.id_switches);
+    const captured = right?.packet_bytes ? right.frame_index + 1 : latest.capturedFrames;
+    const dropped = right?.dropped_frames;
+    const dropRate = isFiniteNumber(dropped) && captured > 0 ? (dropped / captured) * 100 : null;
+    dom.staleDropVal.textContent = formatPct(dropRate);
+  }
+
   function updateHud(left, right) {
     updateScanQc(right);
     dom.leftLatencyVal.textContent = formatFixed(left && left.e2e_latency_ms, 1);
     dom.leftBacklogVal.textContent = formatInteger(left && left.backlog_frames);
+    dom.leftBacklogVal.toggleAttribute("data-empty", !left?.backlog_frames);
     dom.leftFrameVal.textContent = padFrame(left && left.frame_index);
     if (left) {
       const detections = formatInteger(left.detections);
-      dom.leftFooter.textContent = `FIFO QUEUE · FRAME ${padFrame(left.frame_index)} · DETECTIONS ${detections}`;
+      dom.leftFooter.textContent = `FIFO QUEUE · DETECTIONS ${detections}`;
     }
 
     dom.rightLatencyVal.textContent = formatFixed(right && right.e2e_latency_ms, 1);
@@ -600,9 +714,10 @@
         }
       }
       const engineLabel = actualEngine === "cpp" ? "C++20 RTFR" : "PYTHON RING";
-      dom.rightFooter.textContent = `${engineLabel} · ${tracking} · SWITCHES ${formatInteger(right.id_switches)}`;
+      dom.rightFooter.textContent = `${engineLabel} · ${tracking}`;
     }
     updateWaterfall(right);
+    updateInspectorMetrics(right);
   }
 
   function clearHud() {
@@ -621,6 +736,11 @@
     dom.packetSize.textContent = "-- KB";
     dom.base64Saving.textContent = "-- %";
     showBackend(null, null, "--");
+    dom.leftBacklogVal.toggleAttribute("data-empty", true);
+    dom.leftFpsVal.textContent = "--";
+    dom.rightFpsVal.textContent = "--";
+    dom.effectiveFpsVal.textContent = "--";
+    updateInspectorMetrics(null);
     rightDone = false;
     updateWaterfall(null);
   }
@@ -629,29 +749,24 @@
     const lastLatency = latencySamples[latencySamples.length - 1];
     dom.legendBaselineVal.textContent = formatMs(lastLatency && lastLatency.baseline);
     dom.legendOptimizedVal.textContent = formatMs(lastLatency && lastLatency.optimized);
-    let lastArea = null;
-    for (let i = areaSamples.length - 1; i >= 0; i -= 1) {
-      if (isFiniteNumber(areaSamples[i].value)) {
-        lastArea = areaSamples[i];
-        break;
-      }
-    }
-    dom.legendAreaVal.textContent = formatPct(lastArea && lastArea.value);
+    const lastArea = areaSamples.at(-1);
+    dom.legendAreaVal.textContent = formatPct(lastArea?.value);
+    dom.legendMaskVal.textContent = formatPct(lastArea?.mask);
   }
 
   function clearTelemetry() {
     latencySamples = [];
     areaSamples = [];
     sessionTelemetry = [];
-    lastLatencyLeftFrame = null;
-    lastLatencyRightFrame = null;
-    lastAreaFrame = null;
+    latencyUpdate = 0;
     lastObservedId = null;
     lastDegraded = null;
     eventLog = [];
-    if (dom.eventStream) {
-      dom.eventStream.textContent = "";
-    }
+    elapsedMs = 0;
+    runningSince = null;
+    fpsWindow.left.length = fpsWindow.right.length = 0;
+    dom.eventStream.textContent = "";
+    dom.eventCount.textContent = "0";
     actualEngine = null;
     dom.engineReadout.textContent = `Requested ${dom.engineSelect.value === "cpp" ? "C++20" : "Python Ring"} · waiting for session`;
     latestLeftFrame = null;
@@ -659,6 +774,8 @@
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
     clearHud();
     updateLegends();
+    dom.latencyTableBody.replaceChildren();
+    dom.areaTableBody.replaceChildren();
     updateSessionReadout();
     updatePipelineStatus();
     if (leftView) {
@@ -782,10 +899,12 @@
     return geo.left + (geo.plotWidth * clamp(slot, 0, WINDOW_LIMIT - 1)) / (WINDOW_LIMIT - 1);
   }
 
-  function drawSeries(ctx, points, getter, geo, yMax, color, lineWidth) {
+  function drawSeries(ctx, points, getter, geo, yMax, color, dashed = false) {
+    ctx.save();
+    if (dashed) ctx.setLineDash([5, 4]);
     ctx.beginPath();
     ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth;
+    ctx.lineWidth = 2;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     let started = false;
@@ -800,7 +919,7 @@
       const x = xForSlot(offset + i, geo);
       const ratio = clamp(value / yMax, 0, 1);
       const y = geo.bottom - ratio * geo.plotHeight;
-      if (!started) {
+      if (!started || points[i].id !== points[i - 1]?.id) {
         ctx.moveTo(x, y);
         started = true;
       } else {
@@ -809,10 +928,15 @@
       lastPoint = { x, y };
     }
     ctx.stroke();
+    ctx.restore();
     if (lastPoint) {
+      ctx.fillStyle = COLOR.surface;
+      ctx.beginPath();
+      ctx.arc(lastPoint.x, lastPoint.y, 6, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(lastPoint.x, lastPoint.y, lineWidth + 0.5, 0, Math.PI * 2);
+      ctx.arc(lastPoint.x, lastPoint.y, 4, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -859,7 +983,7 @@
       ctx.font = '9px ui-monospace, "Cascadia Mono", Consolas, monospace';
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
-      ctx.fillText("150 ms target", geo.right - 4, targetY - 3);
+      ctx.fillText("150 ms reference", geo.right - 4, targetY - 3);
       ctx.restore();
     }
 
@@ -867,8 +991,8 @@
       drawNoData(ctx, geo, "No samples yet");
       return;
     }
-    drawSeries(ctx, latencySamples, (sample) => sample.baseline, geo, yMax, COLOR.baseline, 1.7);
-    drawSeries(ctx, latencySamples, (sample) => sample.optimized, geo, yMax, COLOR.optimized, 2.1);
+    drawSeries(ctx, latencySamples, (sample) => sample.baseline, geo, yMax, COLOR.baseline, true);
+    drawSeries(ctx, latencySamples, (sample) => sample.optimized, geo, yMax, COLOR.chartOptimized);
   }
 
   function drawAreaChart() {
@@ -881,9 +1005,11 @@
     let maxValue = 0;
     let hasValue = false;
     for (const sample of areaSamples) {
-      if (isFiniteNumber(sample.value)) {
-        hasValue = true;
-        maxValue = Math.max(maxValue, sample.value);
+      for (const value of [sample.value, sample.mask]) {
+        if (isFiniteNumber(value)) {
+          hasValue = true;
+          maxValue = Math.max(maxValue, value);
+        }
       }
     }
     const yMax = maxValue <= 16 ? 16 : niceCeil(maxValue * 1.08);
@@ -930,13 +1056,63 @@
       drawNoData(ctx, geo, "No lesion area while no confirmed track");
       return;
     }
-    drawSeries(ctx, areaSamples, (sample) => sample.value, geo, yMax, COLOR.optimized, 2.1);
+    drawSeries(ctx, areaSamples, sample => sample.value, geo, yMax, COLOR.chartOptimized);
+    drawSeries(ctx, areaSamples, sample => sample.mask, geo, yMax, COLOR.chartMask, true);
   }
 
-  function renderCharts() {
-    drawLatencyChart();
-    drawAreaChart();
+  function appendSample(samples, sample, tableBody, cells) {
+    samples.push(sample);
+    const row = tableBody.insertRow();
+    for (const value of cells) row.insertCell().textContent = value;
+    if (samples.length > WINDOW_LIMIT) {
+      samples.shift();
+      tableBody.deleteRow(0);
+    }
   }
+
+  function bindChart(canvas, getSamples, describe) {
+    const wrap = canvas.parentElement;
+    const tooltip = wrap.querySelector(".chart-tooltip");
+    let slot = null;
+    const inspect = (next) => {
+      slot = next;
+      scheduleChartRender();
+    };
+    canvas.addEventListener("pointermove", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const geo = chartGeometry(rect.width, rect.height);
+      const ratio = (event.clientX - rect.left - geo.left) / geo.plotWidth;
+      inspect(Math.round(clamp(ratio, 0, 1) * (WINDOW_LIMIT - 1)));
+    });
+    canvas.addEventListener("pointerleave", () => inspect(null));
+    canvas.addEventListener("focus", () => inspect(WINDOW_LIMIT - 1));
+    canvas.addEventListener("blur", () => inspect(null));
+    canvas.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") return inspect(null);
+      if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.stopPropagation();
+      event.preventDefault();
+      const delta = event.key === "ArrowLeft" ? -1 : 1;
+      inspect(clamp((slot ?? WINDOW_LIMIT - 1) + delta, WINDOW_LIMIT - getSamples().length, WINDOW_LIMIT - 1));
+    });
+    return () => {
+      const samples = getSamples();
+      const sample = slot === null ? null : samples[slot - WINDOW_LIMIT + samples.length];
+      tooltip.hidden = !sample;
+      if (!sample) return;
+      const { width, height } = canvas.getBoundingClientRect();
+      const x = xForSlot(slot, chartGeometry(width, height));
+      wrap.style.setProperty("--cursor-x", `${x}px`);
+      tooltip.style.left = x > width / 2 ? "8px" : "auto";
+      tooltip.style.right = x > width / 2 ? "auto" : "8px";
+      tooltip.textContent = describe(sample);
+    };
+  }
+
+  const inspectLatency = bindChart(dom.latencyChart, () => latencySamples, sample =>
+    `Update ${sample.update}\nFIFO ${formatMs(sample.baseline)}\nRing ${formatMs(sample.optimized)}`);
+  const inspectArea = bindChart(dom.areaChart, () => areaSamples, sample =>
+    `Frame ${padFrame(sample.frame)} · ${formatTrackId(sample.id)}\nBBox ${formatPct(sample.value)}\nMask ${formatPct(sample.mask)} · ${padFrame(sample.source)}`);
 
   function scheduleChartRender() {
     if (chartFrameRequested) {
@@ -945,7 +1121,10 @@
     chartFrameRequested = true;
     window.requestAnimationFrame(() => {
       chartFrameRequested = false;
-      renderCharts();
+      drawLatencyChart();
+      drawAreaChart();
+      inspectLatency();
+      inspectArea();
     });
   }
 
@@ -1028,6 +1207,7 @@
     }
     updateSessionReadout();
     if (message.state === "error") {
+      addEvent(message.error || "Pipeline error", "error");
       applyState("error", message.error || "Pipeline error");
       return;
     }
@@ -1052,8 +1232,6 @@
     } else if (message.state === "finished" && previous !== "finished") {
       setNotice("Capture complete and both pipelines drained. Reset or Start to run again.", "good");
       addEvent("Session finished; both pipelines drained.", "good");
-    } else if (message.state === "error") {
-      setNotice(message.error || "Pipeline error", "error");
     }
   }
 
@@ -1107,14 +1285,18 @@
     updateSessionReadout();
     updatePipelineStatus();
 
-    if (left && left.frame_index !== latestLeftFrame) {
+    const newLeft = left && left.frame_index !== latestLeftFrame;
+    const newRight = right && right.frame_index !== latestRightFrame;
+    if (newLeft) {
       latestLeftFrame = left.frame_index;
+      if (appState === "running") fpsWindow.left.push(activeTime());
       if (leftView) {
         leftView.update(left.jpeg_base64);
       }
     }
-    if (right && right.frame_index !== latestRightFrame) {
+    if (newRight) {
       latestRightFrame = right.frame_index;
+      if (appState === "running") fpsWindow.right.push(activeTime());
       if (blob) {
         rightView.updatePacket(blob, right);
       } else {
@@ -1124,34 +1306,29 @@
 
     updateHud(latest.left, latest.right);
 
-    const newLeft = left && left.frame_index !== lastLatencyLeftFrame;
-    const newRight = right && right.frame_index !== lastLatencyRightFrame;
     if (newLeft || newRight) {
-      if (newLeft) {
-        lastLatencyLeftFrame = left.frame_index;
-      }
-      if (newRight) {
-        lastLatencyRightFrame = right.frame_index;
-      }
-      latencySamples.push({
-        baseline: isFiniteNumber(latest.left && latest.left.e2e_latency_ms) ? latest.left.e2e_latency_ms : null,
-        optimized: isFiniteNumber(latest.right && latest.right.e2e_latency_ms) ? latest.right.e2e_latency_ms : null,
-      });
-      if (latencySamples.length > WINDOW_LIMIT) {
-        latencySamples.shift();
-      }
+      const sample = {
+        update: ++latencyUpdate,
+        baseline: latest.left?.e2e_latency_ms,
+        optimized: latest.right?.e2e_latency_ms,
+      };
+      appendSample(latencySamples, sample, dom.latencyTableBody, [
+        sample.update, formatMs(sample.baseline), formatMs(sample.optimized),
+      ]);
     }
 
-    if (right && right.frame_index !== lastAreaFrame) {
-      lastAreaFrame = right.frame_index;
-      areaSamples.push({
+    if (newRight) {
+      const sample = {
         frame: right.frame_index,
-        value: isFiniteNumber(right.norm_area_pct) ? right.norm_area_pct : null,
-        id: isFiniteNumber(right.primary_track_id) ? right.primary_track_id : null,
-      });
-      if (areaSamples.length > WINDOW_LIMIT) {
-        areaSamples.shift();
-      }
+        value: right.norm_area_pct,
+        mask: right.mask_area_pct,
+        source: right.mask_frame_index,
+        id: right.primary_track_id,
+      };
+      appendSample(areaSamples, sample, dom.areaTableBody, [
+        padFrame(sample.frame), formatTrackId(sample.id), formatPct(sample.value),
+        formatPct(sample.mask), padFrame(sample.source),
+      ]);
       if (isFiniteNumber(right.primary_track_id)) {
         if (lastObservedId !== null && right.primary_track_id !== lastObservedId) {
           addEvent(`Primary track switched from ID ${lastObservedId} to ID ${right.primary_track_id}.`, "warn");
@@ -1164,9 +1341,7 @@
         }
         lastDegraded = Boolean(right.is_degraded);
       }
-    }
 
-    if (right && newRight) {
       dom.exportBtn.disabled = false;
       sessionTelemetry.push({
         frame: right.frame_index,
@@ -1313,6 +1488,7 @@
   }
 
   function exportSummary() {
+    if (!sessionTelemetry.length) return;
     const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     }[char]));
@@ -1339,7 +1515,22 @@
       <p>Mask estimates may repeat across frames. Area uses FOV area; diameter uses the FOV diagonal.</p>
       <h2>Load Governor</h2>
       <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>`;
-    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p>${summary}<table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Endoscope Summary</title><style>
+      :root{--bg:#0B0E14;--surface:#111620;--inset:#0D1119;--line:rgba(148,163,184,.16);--text:#E7EDF4;--muted:#8190A2;--teal:#2DD4BF;--amber:#FBBF24;--coral:#FB7185;--font:Segoe UI,Arial,sans-serif;--mono:Cascadia Code,Consolas,monospace}
+      *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;padding:32px} .report-shell{max-width:1220px;margin:auto}
+      .report-header,.report-card,.report-stat{border:1px solid var(--line);border-radius:10px;background:var(--surface);box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
+      .report-header{padding:24px 26px;margin-bottom:14px}.eyebrow{color:var(--teal);font:700 10px var(--mono);letter-spacing:.14em;text-transform:uppercase}.report-header h1{margin:5px 0 4px;font-size:24px}.report-header p{margin:0;color:var(--muted)}
+      .report-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}.report-stat{padding:14px 16px}.report-stat span{display:block;color:var(--muted);font-size:11px}.report-stat strong{display:block;margin-top:5px;color:var(--teal);font:600 22px var(--mono)}
+      .report-card{padding:18px;margin-bottom:14px}.report-card h2{margin:0 0 8px;font-size:15px}.report-card p{margin:5px 0;color:var(--muted)}.report-card p+h2{margin-top:18px}code{color:var(--teal);font-family:var(--mono)}
+      .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--inset)}table{width:100%;min-width:1050px;border-collapse:collapse}th,td{padding:9px 10px;border-bottom:1px solid rgba(148,163,184,.1);text-align:left;white-space:nowrap}th{color:var(--muted);font:600 10px var(--mono);letter-spacing:.04em;text-transform:uppercase}td{font:12px var(--mono);color:var(--text)}tr:last-child td{border-bottom:0}ul{margin:0;padding-left:20px}li{padding:4px 0;color:var(--muted)}
+      @media(max-width:700px){body{padding:16px}.report-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}}
+    </style></head><body><main class="report-shell">
+      <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
+      <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
+      <section class="report-card">${summary}</section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
+    </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1348,7 +1539,8 @@
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    // Give the browser time to open the download before releasing the blob.
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
     addEvent("Offline HTML summary exported.", "good");
   }
 
@@ -1503,6 +1695,7 @@
     dom.videoSelect.addEventListener("change", () => {
       if (!["running", "paused", "starting"].includes(appState)) {
         clearTelemetry();
+        updateButtons();
         latest.video = dom.videoSelect.value;
         updatePipelineStatus();
         setNotice(`Selected ${dom.videoSelect.value}. Press Start to run the comparison.`, "info");
@@ -1519,7 +1712,7 @@
         return;
       }
       if (event.code === "Space") {
-        if (tag === "button") {
+        if (tag === "button" || tag === "summary") {
           return;
         }
         event.preventDefault();
@@ -1551,16 +1744,11 @@
   function init() {
     leftView = new VideoView(document.getElementById("leftFrameCanvas"), "BASELINE FEED · STANDBY");
     rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY");
-    // Assign the declared frame trackers after views are ready.
-    latestLeftFrame = null;
-    latestRightFrame = null;
+    window.setInterval(updateFps, 250);
     bindEvents();
     initChartsResize();
     clearTelemetry();
     applyState("idle");
-    updateLegends();
-    updateSessionReadout();
-    scheduleChartRender();
     loadVideos();
     connectSocket();
   }

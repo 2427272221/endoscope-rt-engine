@@ -13,7 +13,9 @@
 - C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
 - C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
-- Web 控制台使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、暂停、单步、重置、查看分阶段耗时和报文大小、切换调试图层、导出 HTML 摘要。
+- Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、暂停、单步、重置和导出离线 HTML 摘要。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
+- C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
+- 页面 FPS 统计最近 2 秒播放时间内浏览器收到的不同帧，暂停及手动单步不计入；与下文离线实验的全程有效 FPS 口径不同。五段耗时条按解码、质控、预处理、推理、跟踪耗时的相对比例绘制，后处理和封包耗时单列，不把各段之和当作 E2E。
 
 ## 2. C++20 + Python 混合流水线
 

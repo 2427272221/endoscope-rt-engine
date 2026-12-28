@@ -1,6 +1,8 @@
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
@@ -179,6 +181,11 @@ class VideoListTests(unittest.TestCase):
         self.assertIn("Re-ID Recoveries", response.text)
         self.assertNotIn("https://", response.text)
         self.assertNotIn("http://", response.text)
+        ids = re.findall(r'\bid="([^"]+)"', response.text)
+        self.assertEqual(len(ids), len(set(ids)), "duplicate DOM ID")
+        bindings = set(re.findall(r'getElementById\("([^"]+)"\)', script.text))
+        self.assertTrue({"eventCount", "legendMaskVal", "switchesVal"} <= bindings)
+        self.assertEqual(bindings.difference(ids), set(), "missing workstation DOM ID")
 
 
 class CompareWebSocketTests(unittest.TestCase):
@@ -218,6 +225,8 @@ class CompareWebSocketTests(unittest.TestCase):
             model.with_name("polyp_best_int8_qdq.onnx").touch()
             engine = CompareEngine(model_path=model)
             native = Mock(active_ep="CPUExecutionProvider", packet_ended=False)
+            destroyed = Event()
+            native.destroy.side_effect = destroyed.set
             packet = memoryview(b"RTFR\x02\0\0\0{}\xff\xd8\xff\xd9")
             packets = iter([packet])
             native.poll_latest_packet.side_effect = lambda: next(packets, None)
@@ -238,6 +247,10 @@ class CompareWebSocketTests(unittest.TestCase):
                     native.pause.assert_called_once()
                     native.set_model.assert_called_once_with(model)
                     native.resume.assert_called_once()
+                    # TestClient cancels the ASGI task on context exit. Let disconnect
+                    # reach the worker thread that releases the native handle first.
+                    ws.close()
+                    self.assertTrue(destroyed.wait(timeout=5), "native teardown timed out")
             native.destroy.assert_called_once()
 
     def test_model_selection_without_int8(self):

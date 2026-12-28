@@ -10,38 +10,32 @@
 </head>
 <body>
   <div class="app-shell">
-    <header class="topbar">
+    <header class="topbar control-bar" aria-label="Session controls">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <span class="brand-mark-ring"></span>
-        </div>
-        <div class="brand-copy">
-          <h1>Endoscope Real-Time Lesion Tracking Console</h1>
-          <p>Video tracking demonstration · 25 FPS baseline capture</p>
-        </div>
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <circle class="brand-mark-ring" cx="16" cy="16" r="10.5"/>
+          <path d="M16 1v8m0 14v8M1 16h8m14 0h8"/>
+          <circle cx="16" cy="16" r="3" fill="currentColor"/>
+        </svg>
+        <div class="brand-copy"><h1>Clinical Edge <span>Cockpit</span></h1></div>
+        <div class="session-state"><span class="state-pill" id="statePill" data-state="idle" role="status">IDLE</span></div>
+        <span class="backend-badge mono" id="backendBadge">EP: -- | --</span>
       </div>
-      <div class="connection" id="connection" data-state="connecting" aria-live="polite">
-        <span class="connection-dot" aria-hidden="true"></span>
-        <span id="connectionText">Connecting</span>
-      </div>
-    </header>
-
-    <main class="workspace">
-      <section class="control-bar panel" aria-label="Session controls">
+      <div class="selectors">
         <div class="control-group">
           <label class="field-label" for="videoSelect">Test video</label>
           <div class="select-wrap">
-            <select id="videoSelect" aria-label="Select test video" disabled>
-              <option value="">Loading videos</option>
-            </select>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M8 7l5 3-5 3Z"/></svg>
+            <select id="videoSelect" aria-label="Select test video" disabled><option value="">Loading videos</option></select>
           </div>
         </div>
         <div class="control-group engine-control">
           <label class="field-label" for="engineSelect">Right engine</label>
           <div class="select-wrap">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/><path d="M8 8h4v4H8zM8 2v2m4-2v2M8 16v2m4-2v2M2 8h2m-2 4h2m12-4h2m-2 4h2"/></svg>
             <select id="engineSelect" aria-label="Select right-side engine">
               <option value="cpp" selected>C++20 RTFR</option>
-              <option value="python">Python Ring Buffer</option>
+              <option value="python">Python Ring</option>
             </select>
           </div>
         </div>
@@ -49,226 +43,189 @@
           <label class="field-label" for="precisionSelect">Right model</label>
           <div class="select-wrap">
             <select id="precisionSelect" disabled>
-              <option value="int8_qdq" selected>Static QDQ INT8</option>
+              <option value="int8_qdq" selected>INT8 QDQ</option>
               <option value="fp32">FP32</option>
             </select>
           </div>
         </div>
-        <div class="control-actions" role="group" aria-label="Playback controls">
-          <button id="startBtn" class="btn btn-primary" type="button" disabled>
-            <span class="btn-dot" aria-hidden="true"></span>
-            <span id="startBtnText">Start</span>
-          </button>
-          <button id="pauseBtn" class="btn" type="button" disabled>Pause</button>
-          <button id="stepBtn" class="btn" type="button" disabled>Step +1 Frame</button>
-          <button id="resetBtn" class="btn btn-quiet" type="button" disabled>Reset</button>
-        </div>
-        <div class="session-readout">
-          <div class="session-state">
-            <span class="readout-label">Session</span>
-            <span class="state-pill" id="statePill" data-state="idle">IDLE</span>
-          </div>
-          <div class="session-progress">
-            <span class="readout-label">Capture</span>
-            <span class="mono" id="captureReadout">-- / --</span>
-          </div>
-        </div>
-        <div class="notice" id="notice" role="status" aria-live="polite">Select a video and press Start.</div>
-        <div class="debug-controls" role="group" aria-label="Debug overlays">
-          <span class="field-label">Debug layers</span>
-          <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV valid area</span></label>
-          <label class="check-control"><input id="flowToggle" type="checkbox"><span>Background optical flow</span></label>
-          <label class="check-control"><input id="kalmanToggle" type="checkbox" checked><span>Kalman prediction</span></label>
-          <label class="check-control"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
-          <span class="backend-badge mono" id="backendBadge" aria-live="polite">EP: -- | --</span>
-        </div>
-      </section>
+      </div>
+      <div class="control-actions" role="group" aria-label="Playback controls">
+        <button id="startBtn" class="btn btn-primary" type="button" disabled>
+          <svg class="btn-dot" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11L13 8Z" fill="currentColor"/></svg>
+          <span id="startBtnText">Start</span>
+        </button>
+        <button id="pauseBtn" class="btn" type="button" title="Pause or resume (Space)" disabled>Pause</button>
+        <button id="stepBtn" class="btn" type="button" title="Step one frame (Right arrow)" disabled>Step</button>
+        <button id="resetBtn" class="btn btn-quiet" type="button" title="Reset (R)" disabled>Reset</button>
+        <button id="exportBtn" class="btn btn-quiet" type="button" title="Export Summary HTML" aria-label="Export HTML" disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
+          <span>Export HTML</span>
+        </button>
+      </div>
+    </header>
 
-      <section class="comparison-grid" aria-label="Side-by-side pipeline comparison">
-        <article class="feed-panel panel" id="baselinePanel">
-          <header class="panel-head">
-            <div>
-              <h2>Baseline: Unbounded FIFO Queue</h2>
-              <p>Single-frame detection · no frame dropping · backlog accumulates</p>
-            </div>
-            <span class="mode-tag mode-tag-baseline">BASELINE</span>
-          </header>
-          <div class="viewport" id="leftViewport">
-            <canvas id="leftFrameCanvas" aria-label="Baseline video feed"></canvas>
-            <div class="hud hud-baseline" aria-live="off">
-              <div class="hud-row">
-                <span class="hud-label">E2E Latency (ms)</span>
-                <span class="hud-value mono" id="leftLatencyVal">--</span>
+    <main class="workspace">
+      <section class="left-column" aria-label="Comparison workbench">
+        <section class="comparison-grid" aria-label="Side-by-side pipeline comparison">
+          <article class="feed-panel panel" id="baselinePanel">
+            <header class="panel-head">
+              <h2 class="mode-tag mode-tag-baseline" title="Single-frame detection, unbounded queue">Baseline FIFO</h2>
+              <div class="hud hud-baseline">
+                <span class="hud-row"><strong class="hud-value mono" id="leftFpsVal">--</strong> FPS</span>
+                <span class="hud-row"><span class="hud-label">E2E</span> <strong class="hud-value mono" id="leftLatencyVal">--</strong> ms</span>
               </div>
-              <div class="hud-row">
-                <span class="hud-label">Queue Backlog</span>
-                <span class="hud-value mono" id="leftBacklogVal">--</span>
-              </div>
-              <div class="hud-foot">
-                <span>FRAME</span>
-                <span class="mono" id="leftFrameVal">--</span>
-              </div>
+            </header>
+            <div class="viewport" id="leftViewport">
+              <canvas id="leftFrameCanvas" aria-label="Baseline video feed"></canvas>
             </div>
             <div class="viewport-footer">
               <span class="mono" id="leftFooter">FIFO QUEUE · WAITING</span>
+              <div class="hud-foot">Frame <b id="leftFrameVal">--</b> <span class="hud-foot-sep">/</span> Backlog <b id="leftBacklogVal">--</b></div>
             </div>
-          </div>
-        </article>
-
-        <article class="feed-panel panel" id="optimizedPanel">
-          <header class="panel-head">
-            <div>
-              <h2>Optimized: Latest Frame + Tracking</h2>
-              <p>Latest result only · persistent lesion tracking</p>
-            </div>
-            <span class="mode-tag mode-tag-optimized">OPTIMIZED</span>
-          </header>
-          <div class="viewport" id="rightViewport">
-            <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
-            <div class="hud hud-optimized" aria-live="off">
-              <div class="hud-row">
-                <span class="hud-label">E2E Latency (ms)</span>
-                <span class="hud-value mono" id="rightLatencyVal">--</span>
+          </article>
+          <article class="feed-panel panel" id="optimizedPanel">
+            <header class="panel-head">
+              <h2 class="mode-tag mode-tag-optimized" title="Latest frame with persistent identity tracking">Ring + Tracking</h2>
+              <div class="hud hud-optimized">
+                <span class="hud-row"><strong class="hud-value mono" id="rightFpsVal">--</strong> FPS</span>
+                <span class="hud-row"><span class="hud-label">E2E</span> <strong class="hud-value mono" id="rightLatencyVal">--</strong> ms</span>
               </div>
-              <div class="hud-row">
-                <span class="hud-label">Active ID</span>
-                <span class="hud-value mono" id="rightTrackVal">--</span>
-              </div>
-              <div class="hud-row">
-                <span class="hud-label">BBox Area (%)</span>
-                <span class="hud-value mono" id="rightAreaVal">--</span>
-              </div>
-              <div class="hud-row">
-                <span class="hud-label">Dropped Stale</span>
-                <span class="hud-value mono mono-optimized" id="rightDroppedVal">--</span>
-              </div>
-              <div class="hud-row">
-                <span class="hud-label">RTFR packet</span>
-                <span class="hud-value mono wire-value" id="packetSize">-- KB</span>
-              </div>
-              <div class="hud-row">
-                <span class="hud-label">JPEG saved vs Base64</span>
-                <span class="hud-value mono wire-value" id="base64Saving">-- %</span>
-              </div>
-              <div class="hud-foot">
-                <span>FRAME</span>
-                <span class="mono" id="rightFrameVal">--</span>
-                <span class="hud-foot-sep">|</span>
-                <span>DWELL</span>
-                <span class="mono" id="rightDwellVal">--</span>
-              </div>
+            </header>
+            <div class="viewport" id="rightViewport">
+              <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
             </div>
             <div class="viewport-footer">
-              <span class="mono" id="rightFooter">RING BUFFER + BYTETRACK · WAITING</span>
+              <span class="mono" id="rightFooter">RIGHT ENGINE · WAITING</span>
+              <div class="hud-foot">Frame <b id="rightFrameVal">--</b> <span class="hud-foot-sep">/</span> Dwell <b id="rightDwellVal">--</b> <span class="hud-foot-sep">/</span> Box <b><span id="rightAreaVal">--</span>%</b></div>
             </div>
+          </article>
+        </section>
+
+        <section class="debug-controls panel" role="group" aria-label="Debug overlays">
+          <span class="field-label">Layers</span>
+          <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV</span></label>
+          <label class="check-control flow-layer"><input id="flowToggle" type="checkbox"><span>Optical Flow</span></label>
+          <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox" checked><span>Kalman</span></label>
+          <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
+          <div class="wire" title="RTFR packet size and JPEG bytes saved vs Base64, excluding packet headers from the savings comparison">
+            <span>RTFR <b class="mono wire-value" id="packetSize">-- KB</b></span>
+            <span>JPEG saved vs Base64 <b class="mono wire-value" id="base64Saving">-- %</b></span>
           </div>
-          <div class="qc-readout" aria-label="Right engine quality control">
-            <div>Scan Speed QC <strong id="scanStatus" role="status">--</strong>
-              <span class="mono" id="scanSpeed">-- px/s</span></div>
-            <div>Re-ID Recoveries <strong class="mono" id="reidCount">--</strong></div>
-          </div>
-          <div class="qc-readout refinement" aria-label="Right engine mask and load">
-            <div title="Area EMA relative to FOV. Lower circularity indicates a less regular outline.">Mask Area / Circularity <strong class="mono" id="maskShape">--</strong></div>
-            <div>BBox overestimate <strong class="mono" id="bboxExcess">--</strong></div>
-            <div title="Equivalent circle diameter relative to FOV diagonal">Mask diameter <strong class="mono" id="maskDiameter">--</strong></div>
-            <div>Mask source frame <strong class="mono" id="maskFrame">--</strong></div>
-            <div>Load Governor <strong class="mono" id="governorLevel">--</strong></div>
-            <div>Stage 2 runs <strong class="mono" id="stage2Runs">--</strong></div>
-          </div>
-        </article>
+        </section>
+
+        <section class="charts-grid" aria-label="Real-time telemetry charts">
+          <article class="chart-card panel">
+            <header class="chart-head">
+              <h2>End-to-End Freshness</h2>
+              <div class="chart-legend" aria-label="Latency legend">
+                <span class="legend-item"><i class="legend-swatch swatch-baseline"></i><span class="legend-label">FIFO</span><b class="mono legend-value" id="legendBaselineVal">-- ms</b></span>
+                <span class="legend-item"><i class="legend-swatch swatch-optimized"></i><span class="legend-label">Ring</span><b class="mono legend-value" id="legendOptimizedVal">-- ms</b></span>
+              </div>
+            </header>
+            <div class="chart-wrap">
+              <canvas id="latencyChart" aria-label="Latency comparison in milliseconds, last 120 updates. Use arrow keys to inspect." aria-describedby="chartTooltip" tabindex="0"></canvas>
+              <div id="chartTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
+            </div>
+            <details class="chart-table">
+              <summary>Samples</summary>
+              <div><table><thead><tr><th>Update</th><th>FIFO</th><th>Ring</th></tr></thead><tbody id="latencyTableBody"></tbody></table></div>
+            </details>
+          </article>
+          <article class="chart-card panel">
+            <header class="chart-head">
+              <h2>Lesion Area <span class="mono" id="rightTrackVal">--</span></h2>
+              <div class="chart-legend" aria-label="Area ratio legend">
+                <span class="legend-item"><i class="legend-swatch swatch-optimized"></i><span class="legend-label">BBox</span><b class="mono legend-value" id="legendAreaVal">-- %</b></span>
+                <span class="legend-item"><i class="legend-swatch swatch-mask"></i><span class="legend-label">Mask</span><b class="mono legend-value" id="legendMaskVal">-- %</b></span>
+              </div>
+            </header>
+            <div class="chart-wrap">
+              <canvas id="areaChart" aria-label="Normalized lesion BBox and mask area in percent, last 120 right frames. Use arrow keys to inspect." aria-describedby="areaChartTooltip" tabindex="0"></canvas>
+              <div id="areaChartTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
+            </div>
+            <details class="chart-table">
+              <summary>Samples</summary>
+              <div><table><thead><tr><th>Frame</th><th>Track</th><th>BBox</th><th>Mask</th><th>Source</th></tr></thead><tbody id="areaTableBody"></tbody></table></div>
+            </details>
+          </article>
+        </section>
       </section>
 
-      <section class="charts-grid" aria-label="Real-time telemetry charts">
-        <article class="chart-card panel">
-          <header class="chart-head">
-            <div>
-              <h2>End-to-End Freshness Latency</h2>
-              <p>Most recent 120 samples · milliseconds</p>
-            </div>
-            <div class="chart-legend" aria-label="Latency legend">
-              <span class="legend-item">
-                <span class="legend-swatch swatch-baseline" aria-hidden="true"></span>
-                <span class="legend-label">Baseline</span>
-                <span class="mono legend-value" id="legendBaselineVal">-- ms</span>
-              </span>
-              <span class="legend-item">
-                <span class="legend-swatch swatch-optimized" aria-hidden="true"></span>
-                <span class="legend-label">Optimized</span>
-                <span class="mono legend-value" id="legendOptimizedVal">-- ms</span>
-              </span>
-            </div>
-          </header>
-          <div class="chart-wrap">
-            <canvas id="latencyChart" aria-label="Latency comparison line chart"></canvas>
-          </div>
-        </article>
+      <aside class="telemetry-grid telemetry-inspector" aria-label="Right engine telemetry and quality inspector">
+        <section class="bento-grid" aria-label="Right engine metrics">
+          <article class="metric-card panel">
+            <h2>E2E Freshness</h2>
+            <strong class="metric-value mono" id="e2eFreshnessVal">--</strong>
+            <span>Latest inference</span>
+          </article>
+          <article class="metric-card panel" title="Distinct results received per second of active playback over the last two seconds">
+            <h2>Effective FPS</h2>
+            <strong class="metric-value mono" id="effectiveFpsVal">--</strong>
+            <span>Right feed · last 2 s</span>
+          </article>
+          <article class="metric-card panel">
+            <h2>Stale Drop</h2>
+            <strong class="metric-value mono" id="staleDropVal">--</strong>
+            <span><b class="mono mono-optimized" id="rightDroppedVal">--</b> frames dropped</span>
+          </article>
+          <article class="metric-card panel">
+            <h2>ID Switches / Re-ID</h2>
+            <strong class="metric-value mono"><span id="switchesVal">--</span> / <span id="reidCount">--</span></strong>
+            <span>Switches / Re-ID Recoveries</span>
+          </article>
+        </section>
 
-        <article class="chart-card panel">
-          <header class="chart-head">
-            <div>
-              <h2>Primary Lesion BBox Area Ratio</h2>
-              <p>EMA smoothed · most recent 120 samples · percent</p>
-            </div>
-            <div class="chart-legend" aria-label="Area ratio legend">
-              <span class="legend-item">
-                <span class="legend-swatch swatch-optimized" aria-hidden="true"></span>
-                <span class="legend-label">Area Ratio</span>
-                <span class="mono legend-value" id="legendAreaVal">-- %</span>
-              </span>
-            </div>
-          </header>
-          <div class="chart-wrap">
-            <canvas id="areaChart" aria-label="Normalized lesion area ratio line chart"></canvas>
+        <section class="pipeline-card panel">
+          <header class="chart-head"><h2>Pipeline Timing</h2><span class="mono" id="e2eDetailVal">-- ms E2E</span></header>
+          <div class="pipeline-bar" aria-label="Time split across five core stages" role="img">
+            <i data-stage="decode"></i><i data-stage="quality"></i><i data-stage="preprocess"></i><i data-stage="infer"></i><i data-stage="tracker"></i>
           </div>
-        </article>
-      </section>
-
-      <section class="telemetry-grid" aria-label="Pipeline detail and tracking events">
-        <article class="pipeline-card panel">
-          <header class="chart-head">
-            <div>
-              <h2>Pipeline Stage Timing</h2>
-              <p>Fresh right-engine frame · milliseconds</p>
-            </div>
-            <span class="mono" id="e2eDetailVal">-- ms E2E</span>
-          </header>
-          <div class="waterfall" id="waterfall" aria-live="polite">
+          <div class="waterfall" id="waterfall">
             <div class="waterfall-row" data-stage="decode"><span>Decode</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="quality"><span>Quality</span><div class="waterfall-track"><i></i></div><b>--</b></div>
-            <div class="waterfall-row" data-stage="preprocess"><span>AVX2 Preprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="preprocess"><span>AVX2 Prep</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="infer"><span>ORT Infer</span><div class="waterfall-track"><i></i></div><b>--</b></div>
-            <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="pack"><span>JPEG + RTFR</span><div class="waterfall-track"><i></i></div><b>--</b></div>
           </div>
-        </article>
-        <article class="events-card panel">
-          <header class="chart-head">
-            <div>
-              <h2>Target Tracking Events</h2>
-              <p id="engineReadout">Requested C++20 · waiting for session</p>
-            </div>
-            <button id="exportBtn" class="btn btn-quiet" type="button">Export Summary HTML</button>
-          </header>
-          <div class="event-stream" id="eventStream" role="log" aria-live="polite" aria-relevant="additions"></div>
-        </article>
-      </section>
+        </section>
 
-      <footer class="status-strip panel" aria-live="polite">
-        <div class="status-block">
-          <span class="readout-label">Pipeline</span>
-          <span class="status-text" id="pipelineStatus">No active session</span>
-        </div>
-        <div class="status-block">
-          <span class="readout-label">Transport</span>
-          <span class="status-text mono" id="transportStatus">OFFLINE</span>
-        </div>
-        <div class="status-block status-block-wide">
-          <span class="readout-label">Last Event</span>
-          <span class="status-text" id="eventStatus">Standby.</span>
-        </div>
-      </footer>
+        <section class="quality-card panel">
+          <header class="chart-head"><h2>Clinical Morphology &amp; QC</h2></header>
+          <div class="qc-readout">
+            <div title="Image motion only, not a physical withdrawal speed">Scan Speed QC <strong id="scanStatus" role="status">--</strong><span class="mono" id="scanSpeed">-- px/s</span></div>
+            <div>Load Governor <strong id="governorLevel">--</strong><span>Stage 2 runs <b class="mono" id="stage2Runs">--</b></span></div>
+          </div>
+          <div class="qc-readout refinement">
+            <div title="Mask area EMA relative to FOV, and boundary circularity">Mask Area / Circularity <strong class="mono" id="maskShape">--</strong></div>
+            <div title="Source box area not covered by the estimated mask">BBox overestimate <strong class="mono" id="bboxExcess">--</strong></div>
+            <div title="Equivalent circle diameter relative to FOV diagonal">Mask diameter <strong class="mono" id="maskDiameter">--</strong></div>
+            <div>Mask source frame <strong class="mono" id="maskFrame">--</strong></div>
+          </div>
+        </section>
+
+        <section class="events-card panel">
+          <header class="chart-head"><h2>Live Event Stream</h2><span class="mono" id="eventCount">0</span></header>
+          <p id="engineReadout">Requested C++20 · waiting for session</p>
+          <div class="event-stream" id="eventStream" role="log" aria-live="polite" aria-relevant="additions"></div>
+        </section>
+      </aside>
     </main>
+
+    <footer class="status-strip session-readout">
+      <div class="status-block connection" id="connection" data-state="connecting" aria-live="polite">
+        <span class="connection-dot" aria-hidden="true"></span><span class="mono" id="connectionText">Connecting</span>
+        <span class="sr-only" id="transportStatus">OFFLINE</span>
+      </div>
+      <div class="status-block session-progress"><span class="readout-label">Capture</span><span class="mono" id="captureReadout">-- / --</span></div>
+      <div class="status-block"><span class="status-text" id="pipelineStatus">No active session</span></div>
+      <div class="status-block status-block-wide">
+        <span class="notice" id="notice" role="status">Select a video and press Start.</span>
+        <span class="status-text sr-only" id="eventStatus">Standby.</span>
+      </div>
+      <span class="demo-label">Research demo</span>
+    </footer>
   </div>
   <script src="/app.js"></script>
 </body>
