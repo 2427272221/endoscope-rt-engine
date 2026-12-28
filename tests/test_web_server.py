@@ -163,6 +163,8 @@ class VideoListTests(unittest.TestCase):
         self.assertIn("Endoscope Real-Time Lesion Tracking Console", response.text)
         self.assertEqual(script.status_code, 200)
         self.assertEqual(styles.status_code, 200)
+        self.assertIn("Scan Speed QC", response.text)
+        self.assertIn("Re-ID Recoveries", response.text)
         self.assertNotIn("https://", response.text)
         self.assertNotIn("http://", response.text)
 

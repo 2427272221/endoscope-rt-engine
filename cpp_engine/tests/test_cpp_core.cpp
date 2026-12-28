@@ -540,6 +540,98 @@ void test_optical_flow_tracker_translation_keeps_id() {
     }
 }
 
+void test_similarity_zoom() {
+    const auto base = make_tracker_texture(320, 240, 0, 0);
+    rt::OpticalFlowTracker tracker(320, 240);
+    const rt::TrackDetection target{{195, 90, 245, 130}, 0.9f};
+    for (int i = 0; i < 3; ++i) tracker.update({target}, i, base, 500, 0, i / 25.0);
+    cv::Mat zoom;
+    cv::warpAffine(base, zoom, cv::getRotationMatrix2D({160, 120}, 2, 1.10), base.size());
+    const auto gap = tracker.update({}, 5, zoom, 500, 0, 0.2);
+    check(std::abs(gap.cam_scale - 1.10f) < 0.02f && std::abs(gap.cam_dtheta + 0.035f) < 0.01f,
+          "recover zoom and rotation from background matches");
+    const auto box = gap.tracks.at(0).predicted_box;
+    check(std::abs(box.x2 - box.x1 - 55) < 1 && std::abs(box.y2 - box.y1 - 44) < 1 &&
+              std::abs((box.x1 + box.x2) / 2 - 225.6f) < 1,
+          "off-axis prior must scale once across the entire source gap");
+    const auto found = tracker.update({{{198, 85, 253, 129}, 0.88f}}, 6, zoom, 500, 0, 0.24);
+    check(found.primary_track_measured && found.primary_track_id == gap.primary_track_id &&
+              found.id_switches == 0, "zoom must retain the original ID");
+    rt::TrackerOptions few;
+    few.max_flow_points = 5;
+    rt::OpticalFlowTracker fallback(320, 240, few);
+    fallback.update({}, 0, base, 500, 0, 0);
+    auto shift = fallback.update({}, 1, make_tracker_texture(320, 240, 4, 0), 500, 0, 0.04);
+    check(shift.cam_scale == 1 && shift.cam_dtheta == 0 && std::abs(shift.cam_dx - 4) < 1,
+          "fewer than six points use median translation");
+}
+
+void test_appearance_reid() {
+    const cv::Mat gray(160, 240, CV_8UC1, cv::Scalar(100));
+    const cv::Mat red(gray.size(), CV_8UC3, cv::Scalar(40, 50, 190));
+    const cv::Mat blue(gray.size(), CV_8UC3, cv::Scalar(190, 60, 40));
+    const rt::TrackDetection target{{40, 40, 80, 80}, 0.9f};
+    const auto replay = [&](int start, const cv::Mat& color, rt::TrackDetection candidate,
+                            bool skip, double blur) {
+        rt::TrackerOptions options;
+        options.max_flow_points = 0;
+        rt::OpticalFlowTracker tracker(240, 160, options);
+        for (int i = 0; i < 4; ++i) {
+            tracker.update({target}, i, gray, 500, 0, i / 25.0, {}, red);
+        }
+        for (int i = 4; i < 8; ++i) {
+            tracker.update({target}, i, gray, 10, 0, i / 25.0, {}, blue);
+        }
+        if (!skip) {
+            for (int i = 8; i < start; ++i) {
+                auto f = tracker.update({}, i, gray, 20, 0, i / 25.0, {}, blue);
+                if (i >= 53) check(f.tracks.empty(), "expired tracks must not be visible");
+            }
+        }
+        rt::TrackerFrame result;
+        for (int i = start; i < start + 3; ++i) {
+            result = tracker.update({candidate}, i, gray, blur, 0, i / 25.0, {}, color);
+            if (i < start + 2) check(!result.reid_recoveries, "wait for confirmation");
+        }
+        return result;
+    };
+    const auto restored = replay(60, red, target, false, 500);
+    check(restored.primary_track_id == 1 && restored.reid_recoveries == 1 &&
+              restored.gallery_recoveries == 1 && restored.id_switches == 0 &&
+              restored.confirmed_tracks == 1,
+          "HSV must recover a confirmed ID after washing without counting a new identity");
+    const auto early = replay(20, red, {{84, 40, 124, 80}, 0.9f}, false, 500);
+    check(early.primary_track_id == 1 && early.primary_track_measured &&
+              early.reid_recoveries == 1 && early.gallery_recoveries == 0 &&
+              early.tracks.size() == 1, "consume the unobserved prior before publishing a recovered ID");
+    check(replay(60, blue, target, true, 500).primary_track_id == 2 &&
+              replay(60, red, {{180, 40, 220, 80}, 0.9f}, true, 500).primary_track_id == 2 &&
+              replay(60, red, target, true, 10).primary_track_id == 2,
+          "reject color, position or quality mismatches");
+    check(replay(126, red, target, true, 500).reid_recoveries == 1 &&
+              replay(127, red, target, true, 500).reid_recoveries == 0,
+          "gallery must expire after 75 source frames even on skipped inputs");
+}
+
+void test_rapid_sweep() {
+    rt::OpticalFlowTracker tracker(320, 240);
+    rt::TrackerFrame result;
+    for (int i = 0; i < 13; ++i) {
+        const auto gray = make_tracker_texture(320, 240, i * 18, 0);
+        cv::Mat bgr, measured(gray.size(), CV_8UC1);
+        cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
+        const auto q = rt::eval_frame_quality(bgr.data, gray.cols, gray.rows, measured.data);
+        result = tracker.update({}, i, measured, i < 4 ? 150 : q.blur_score, q.glare_ratio, i / 25.0);
+        if (i < 6) check(result.withdrawal_status != 2, "require sustained blur and speed");
+        if (i == 3) check(result.withdrawal_status == 1, "sharp sweep is caution only");
+    }
+    check(result.withdrawal_status == 2 && std::abs(result.camera_sweep_px_s - 450) < 45,
+          "sustained fast blurred motion should trigger rapid");
+    const auto still = make_tracker_texture(320, 240, 12 * 18, 0);
+    for (int i = 13; i < 21; ++i) result = tracker.update({}, i, still, 500, 0, i / 25.0);
+    check(result.withdrawal_status == 0, "clear rapid after stopping");
+}
+
 void test_optical_flow_tracker_filters_transient_noise() {
     rt::OpticalFlowTracker tracker(rt::kFrameWidth, rt::kFrameHeight);
     const cv::Mat frame = make_tracker_texture(rt::kFrameWidth, rt::kFrameHeight, 0, 0);
@@ -746,6 +838,9 @@ int main() {
         {"packet_view", test_packet_view},
         {"optical_flow_tracker_basic", test_optical_flow_tracker_basic},
         {"optical_flow_translation_keeps_id", test_optical_flow_tracker_translation_keeps_id},
+        {"similarity_zoom", test_similarity_zoom},
+        {"appearance_reid", test_appearance_reid},
+        {"rapid_sweep", test_rapid_sweep},
         {"optical_flow_transient_noise_filter", test_optical_flow_tracker_filters_transient_noise},
         {"optical_flow_fov_morphology", test_optical_flow_tracker_fov_and_morphology},
         {"source_frame_age_and_recall", test_source_frame_age_and_recall},

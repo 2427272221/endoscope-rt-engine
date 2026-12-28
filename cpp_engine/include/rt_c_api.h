@@ -123,6 +123,18 @@ typedef struct RtTelemetry {
     double last_total_ms;
 } RtTelemetry;
 
+/* Optional full-precision extension. The v1 polls write only RtTelemetry. */
+typedef struct RtTelemetryEx {
+    RtTelemetry base;
+    float cam_scale;
+    float camera_sweep_px_s;
+    int32_t withdrawal_status;  /* 0 normal, 1 caution, 2 rapid */
+    int32_t reid_recoveries;
+    int32_t caution_frames;
+    int32_t rapid_frames;
+    int32_t rapid_events;
+} RtTelemetryEx;
+
 RT_CORE_API void* RT_CORE_CALL rt_engine_create(const char* model_path,
                                                 int32_t width,
                                                 int32_t height,
@@ -176,6 +188,18 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view(
     void* engine,
     RtTelemetry* telemetry,
+    RtTrackInfo* tracks,
+    int32_t track_capacity,
+    int32_t* track_count,
+    RtFlowVec* flow_vectors,
+    int32_t flow_capacity,
+    int32_t* flow_count,
+    RtFrameView* view);
+
+/* Same cursor and borrowing rules as rt_engine_poll_latest_view. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_ex(
+    void* engine,
+    RtTelemetryEx* telemetry,
     RtTrackInfo* tracks,
     int32_t track_capacity,
     int32_t* track_count,

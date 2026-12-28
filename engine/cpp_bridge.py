@@ -137,6 +137,18 @@ class RtTelemetry(Structure):
     ]
 
 
+class RtTelemetryEx(RtTelemetry):
+    _fields_ = [
+        ("cam_scale", c_float),
+        ("camera_sweep_px_s", c_float),
+        ("withdrawal_status", c_int32),
+        ("reid_recoveries", c_int32),
+        ("caution_frames", c_int32),
+        ("rapid_frames", c_int32),
+        ("rapid_events", c_int32),
+    ]
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -230,6 +242,11 @@ class _CoreLibrary:
             POINTER(RtFrameView),
         ]
         lib.rt_engine_poll_latest_view.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_ex"):
+            lib.rt_engine_poll_latest_view_ex.argtypes = [
+                c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_ex.restype = c_int32
         lib.rt_engine_poll_latest_packet.argtypes = [c_void_p, POINTER(RtPacketView)]
         lib.rt_engine_poll_latest_packet.restype = c_int32
         lib.rt_engine_set_model.argtypes = [c_void_p, c_char_p]
@@ -292,7 +309,10 @@ class CppCoreEngine:
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        self._telemetry = RtTelemetry()
+        self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view_ex", None)
+        self._telemetry = RtTelemetryEx() if self._poll_view else RtTelemetry()
+        if self._poll_view is None:
+            self._poll_view = self._lib.rt_engine_poll_latest_view
         self._tracks = (RtTrackInfo * RT_MAX_TRACKS)()
         self._flows = (RtFlowVec * RT_MAX_FLOW_VECTORS)()
         self._track_count = c_int32()
@@ -464,7 +484,7 @@ class CppCoreEngine:
         with self._lock:
             handle = self._require_handle()
             self._borrowed = None
-            rc = self._lib.rt_engine_poll_latest_view(
+            rc = self._poll_view(
                 handle,
                 byref(self._telemetry),
                 self._tracks,

@@ -7,7 +7,8 @@
 ## 1. 工程目标与实现要点
 
 - 用有界的覆盖式缓冲区优先保证画面新鲜度：新帧到达满槽位时覆盖最旧帧，而不是无限积压。
-- 用 ByteTrack 风格的 `PolypTrackerAnalyzer` 关联检测框，维护稳定目标 ID、轨迹、卡尔曼预测、低置信度保持和短时噪声过滤。
+- Python 基线用 `PolypTrackerAnalyzer` 做两阶段关联。C++ `OpticalFlowTracker` 用光流和 RANSAC 估计平移、旋转和等比缩放，内点不足 6 个时回退到中位平移。新轨迹确认时，结合位置与 16 × 8 色相、饱和度直方图恢复旧 ID。
+- C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 用于三线程调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。
 - C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
 - C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
@@ -28,7 +29,7 @@ Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`e
 
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。量化数据来自 CPU 基准。Web 传输单独使用 `102.mp4` 配对测试，方法见 `experiments/ablation_report.md`。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -65,14 +66,31 @@ Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`e
 
 Static QDQ INT8 相对刷新后的 FP32 ring 运行将平均单帧推理延迟降低 59.00%，有效 FPS 提升 2.44 倍，陈旧帧丢弃率从 72.638% 降到 36.319%。校准使用 128 帧，自动排除 17 个尾部坐标解码节点；最大置信度框 IoU 平均值为 0.814729，P05 为 0.000000，最小值为 0.000000。
 
-### 3.3 跨帧追踪策略消融
+### 3.3 P1 追踪与扫查质控
 
-| Strategy | Frames | ID Switches | Filtered transient noise (<3 frames) | Valid trajectory coverage (%) |
-| --- | ---: | ---: | ---: | ---: |
-| Detection only (frame-local temporary IDs) | 614 | 399 | 0 | 0.000 |
-| Detection + PolypTrackerAnalyzer (ByteTrack) | 614 | 4 | 8 | 64.495 |
+CPU 上用 FP32 ONNX 逐帧检测一次，三组共用 NMS 后的检测框，顺序回放，不丢帧。两组 C++ 使用相同的高低阈值 `0.45/0.15`、`min_hits=3`、`max_age=45`。旧版 Python 基线（`max_age=15`，4 次切换）保留在 CSV 的 `tracking_legacy` 中，不作为 P1 对照。
 
-追踪参数为 `HIGH_CONF=0.45`、`LOW_CONF=0.15`、`MIN_HITS=3`、`MAX_AGE=15`，逐帧顺序评估，不启用环形缓冲区丢帧。ByteTrack 关联将 ID Switches 从 399 降到 4，过滤 8 个未达到确认门槛的短生命周期 ID，并在 64.495% 的源帧上维持已确认主轨迹。汇总分配 15 个 tracker ID，确认 7 条轨迹。
+| 指标 | 仅检测 | C++ 平移光流 | C++ 4-DoF 光流 + 外观 Re-ID |
+| --- | ---: | ---: | ---: |
+| 主轨迹 ID Switches | 399 | 2 | 0 |
+| Re-ID Recoveries | 不适用 | 0 | 1 |
+| 主轨迹覆盖率（含预测） | 不适用 | 65.472% | 65.472% |
+| 阳性标注匹配帧 | 45/68 | 42/68 | 43/68 |
+| 平均 TTFD（ms，均命中 3/4 段） | 426.667 | 640.000 | 640.000 |
+| 标注阴性 FPM（0.44 s） | 136.364 | 0.000 | 0.000 |
+| 合成阴性视频 FPM（10 s） | 6.000 | 0.000 | 0.000 |
+| 注入短时误报 FPM（10 s） | 60.000 | 0.000 | 0.000 |
+| 平均扫查速度（px/s） | 不适用 | 113.514 | 96.783 |
+| NORMAL / CAUTION / RAPID（帧） | 不适用 | 455 / 159 / 0 | 498 / 116 / 0 |
+| 进入 RAPID（次） | 不适用 | 0 | 0 |
+
+ID Switches 按每段视频相邻非空主 ID 的变化计数，仅检测组逐帧分配临时 ID。两次切换都发生在 `101.mp4`，P1 在该段恢复了 1 条仍处于预测期的轨迹，过期库恢复为 0。外观阶段平均 0.1398 ms/帧，最大 25.7464 ms，4/614 帧超过 0.5 ms。
+
+TTFD 从首个阳性标注到首次实测框匹配（IoU ≥ 0.5），追踪组还须已确认。按源帧计时，25 FPS、每 8 帧标注一次，分辨率为 320 ms。`103.mp4` 未命中，不按零耗时计入均值。
+
+FPM 按连续阴性帧上的误报合并计次，除以阴性时长（分钟）。未标注帧和纯预测框不计。仅 11 帧有阴性标注，不能据此推断长期误报率。合成视频和 10 组短时误报注入分别统计，两组 C++ 都已滤除这些误报。
+
+退镜扫查监测按光流内点位移和源帧间隔估算图像速度，结合清晰度分级。两组内点不同，读数降低不代表实际退镜变慢，也不能判断运动方向。独立的快速模糊平移测试末帧为 448.2 px/s，16 帧中 10 帧为 RAPID，触发 1 次告警。
 
 ### 3.4 Python 与 C++20 系统端到端对比
 
@@ -129,7 +147,7 @@ cmake -S cpp_engine -B cpp_engine/build-vs -G "Visual Studio 17 2022" -A x64
 cmake --build cpp_engine/build-vs --config Release --parallel
 ```
 
-C++ 构建目标包括 `rt_engine_cli`、`rt_core`、`test_cpp_core` 和 `smoke_infer`。默认 Web bridge 查找 `cpp_engine/build/rt_core.dll`；使用 Visual Studio 多配置目录时，将 Release 目录中的 DLL 放到该位置，或在启动前按实际目录调整 bridge 的 DLL 路径。
+C++ 构建目标包括 `rt_engine_cli`、`rt_core`、`tracker_replay`、`test_cpp_core` 和 `smoke_infer`。Web bridge 默认查找 `cpp_engine/build/rt_core.dll`，消融脚本查找 `cpp_engine/build/tracker_replay.exe`。使用 Visual Studio 多配置目录时，将 Release 目录中的相应文件和运行时 DLL 放到 `cpp_engine/build/`。
 
 ### 4.3 全量测试与演示台
 
@@ -163,7 +181,15 @@ C++ CLI 的调度复现实验示例：
 
 该命令从 `data/test_videos/*.mp4` 均匀抽取 128 帧校准，生成被 Git 忽略的 `models\polyp_best_int8_qdq.onnx`，并写入 `experiments\quantize_static_qdq_validation.csv` 与 `experiments\onnx_benchmark.csv`。
 
-重新生成四维报告：
+单独复测 P1，保留其他实验表格。准备 `models/polyp_best.onnx`、`data/test_videos/` 下的四段视频和 `data/ldpolyp_yolo/labels/val/` 下对应的 `val_seq_*.txt` 标注。停止其他推理、编译和测试任务后运行：
+
+```powershell
+$env:OPENCV_FFMPEG_THREADS = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.venv\Scripts\python.exe experiments\run_ablation.py --tracking-only
+```
+
+重新生成调度、推理、追踪与系统对比报告：
 
 ```powershell
 .venv\Scripts\python.exe experiments\run_ablation.py

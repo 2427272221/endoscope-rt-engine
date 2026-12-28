@@ -1,4 +1,7 @@
 import ctypes
+import json
+import struct
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -6,9 +9,67 @@ from unittest.mock import Mock, call, patch
 from engine import cpp_bridge as bridge
 
 
+class TrackingTelemetryTests(unittest.TestCase):
+    def test_telemetry_preserves_v1_offsets(self):
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetry), 216)
+        self.assertEqual(bridge.RtTelemetryEx.cam_scale.offset, 216)
+        self.assertEqual(bridge.RtTelemetryEx.last_total_ms.offset, 208)
+        self.assertEqual(bridge.RtTelemetryEx.norm_area_pct.offset, 88)
+        self.assertEqual(bridge.RtTelemetryEx.reserved_padding.offset, 156)
+
+    def test_scan_qc_matches_rtfr_through_skipped_polls_and_restart(self):
+        import cv2
+        import numpy as np
+
+        model = bridge.PROJECT_ROOT / "models/polyp_best.onnx"
+        if not bridge.DEFAULT_DLL_PATH.is_file() or not model.is_file():
+            self.skipTest("Build rt_core.dll and provide the local model")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.avi"
+            source = np.random.default_rng(13).integers(0, 256, (240, 320), dtype=np.uint8)
+            blurred = cv2.GaussianBlur(source, (9, 9), 2.5)
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"FFV1"), 25, (320, 240))
+            self.assertTrue(writer.isOpened())
+            try:
+                for i in range(16):
+                    gray = np.roll(blurred, 18 * i, axis=1)
+                    writer.write(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+            finally:
+                writer.release()
+            with bridge.CppCoreEngine(model, 320, 240, render_annotations=False) as core:
+                core.start(path)
+                for i in range(16):
+                    self.assertEqual(core.step(), bridge.RT_RC_OK)
+                    if i not in (0, 2, 15):
+                        continue
+                    packet = core.poll_latest_packet()
+                    magic, length = struct.unpack_from("<4sI", packet)
+                    self.assertEqual(magic, b"RTFR")
+                    header = json.loads(bytes(packet[8:8 + length]))
+                    self.assertEqual(header["frame_index"], core.poll_latest_view().frame_index)
+                    data = core.telemetry()
+                    for name, _ in bridge.RtTelemetryEx._fields_:
+                        self.assertAlmostEqual(header["telemetry"][name], getattr(data, name), places=4)
+                    self.assertTrue(0.849 <= data.cam_scale <= 1.181)
+                    self.assertEqual(data.reid_recoveries, 0)
+                self.assertEqual(data.withdrawal_status, 2)
+                self.assertEqual(data.rapid_events, 1)
+                self.assertGreater(data.rapid_frames, 1)
+                self.assertAlmostEqual(data.camera_sweep_px_s, 450, delta=45)
+                print(f"\nSynthetic sweep: {data.camera_sweep_px_s:.1f} px/s, "
+                      f"RAPID {data.rapid_frames}/16, entries={data.rapid_events}")
+                core.stop()
+                core.start(path)
+                core.step()
+                core.poll_latest_view()
+                self.assertEqual(core.telemetry().rapid_events, 0)
+                self.assertEqual(core.telemetry().camera_sweep_px_s, 0)
+
+
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_ex = None  # Previous v1 library.
         self.lib.rt_engine_create.return_value = 17
         self.lib.rt_engine_last_error.return_value = b"native error"
         for action in ("start", "pause", "resume", "stop"):

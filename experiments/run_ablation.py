@@ -17,6 +17,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from experiments.tracking_metrics import MODES, run_cases
+
 EXPERIMENTS = PROJECT_ROOT / "experiments"
 VIDEO_DIR = PROJECT_ROOT / "data/test_videos"
 DEFAULT_MODEL = PROJECT_ROOT / "models/polyp_best.onnx"
@@ -65,6 +67,11 @@ SUMMARY_FIELDS = (
     "io_binding",
     "io_binding_fallback",
     *CPP_COUNTERS,
+    "reid_recoveries", "gallery_recoveries", "track_fragmentation", "primary_frames",
+    "matched_id_switches", "matched_frames", "positive_frames", "matched_coverage_pct",
+    "ttfd_ms", "ttfd_videos", "negative_frames", "negative_seconds", "false_events", "fpm",
+    "avg_sweep_px_s", "caution_frames", "rapid_frames", "rapid_events",
+    "avg_reid_ms", "max_reid_ms", "reid_over_budget_frames",
 )
 
 
@@ -104,7 +111,7 @@ def format_summary_row(row):
             "tracker_confirmed_tracks",
         ):
             formatted[field] = format_value(value, 0)
-        elif field == "val_map50":
+        elif field in ("val_map50", "avg_reid_ms", "max_reid_ms"):
             formatted[field] = format_value(value, 6)
         elif field in (
             "effective_fps",
@@ -116,6 +123,7 @@ def format_summary_row(row):
             "stale_drop_pct",
             "peak_mem_increment_mb",
             "valid_trajectory_coverage_pct",
+            "matched_coverage_pct", "ttfd_ms", "negative_seconds", "fpm", "avg_sweep_px_s",
             "avg_infer_ms",
             "p95_infer_ms",
             "p99_infer_ms",
@@ -535,126 +543,30 @@ def load_engine_benchmark(path):
 
 
 def run_tracking_ablation(videos, model_path):
-    import cv2
-
-    from engine.pipeline import (
-        create_session,
-        decode_detections,
-        detect_roi_box,
-        prepare_frame,
-        probe_video,
-    )
-    from engine.tracker_analyzer import PolypTrackerAnalyzer
-
-    cpu_count = os.cpu_count() or 4
-    intra_threads = max(1, cpu_count - 2)
-    session = create_session(model_path, intra_threads)
-    input_meta = session.get_inputs()[0]
-    input_name = input_meta.name
-    image_size = (
-        int(input_meta.shape[2]) if isinstance(input_meta.shape[2], int) else 416
-    )
-
-    results = {}
-    for video_path in videos:
-        fps, width, height, _ = probe_video(video_path)
-        roi_box = detect_roi_box(video_path, width, height)
-        tracker = PolypTrackerAnalyzer(roi_box=roi_box, fps=fps)
-        capture = cv2.VideoCapture(str(video_path))
-        if not capture.isOpened():
-            raise RuntimeError(f"Unable to open video: {video_path}")
-        frame_index = 0
-        detection_frames = 0
-        tracker_present_frames = 0
-        tracker_measured_frames = 0
-        try:
-            while True:
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                tensor = prepare_frame(frame, image_size)
-                outputs = session.run(None, {input_name: tensor})
-                detections = decode_detections(outputs[0], image_size, width, height)
-                if len(detections):
-                    detection_frames += 1
-                snapshot = tracker.update(detections, frame_index, width, height)
-                if snapshot["primary_track_id"] is not None:
-                    tracker_present_frames += 1
-                if snapshot["primary_track_measured"]:
-                    tracker_measured_frames += 1
-                frame_index += 1
-        finally:
-            capture.release()
-
-        allocated_ids = int(tracker._next_id - 1)
-        confirmed_tracks = int(tracker.confirmed_tracks)
-        filtered_noise = max(0, allocated_ids - confirmed_tracks)
-        raw_id_switches = max(0, detection_frames - 1)
-        tracker_switches = int(tracker.id_switches)
-        coverage = tracker_present_frames / frame_index * 100.0 if frame_index else 0.0
-        measured_coverage = (
-            tracker_measured_frames / frame_index * 100.0 if frame_index else 0.0
-        )
-        results[video_path.name] = {
-            "total_frames": frame_index,
-            "detection_frames": detection_frames,
-            "raw_id_switches": raw_id_switches,
-            "tracker_id_switches": tracker_switches,
-            "tracker_allocated_ids": allocated_ids,
-            "tracker_confirmed_tracks": confirmed_tracks,
-            "filtered_transient_noise": filtered_noise,
-            "tracker_present_frames": tracker_present_frames,
-            "tracker_measured_frames": tracker_measured_frames,
-            "valid_trajectory_coverage_pct": coverage,
-            "tracker_measured_coverage_pct": measured_coverage,
-            "raw_detection_coverage_pct": (
-                detection_frames / frame_index * 100.0 if frame_index else 0.0
-            ),
-        }
-    return results
+    with tempfile.TemporaryDirectory(prefix="endoscope_replay_") as temp_dir:
+        rows = run_cases(videos, model_path, TEST_FRAMES, temp_dir)
+    print(tracking_report(rows), flush=True)
+    return rows
 
 
-def aggregate_tracking(per_video):
-    total_frames = sum(item["total_frames"] for item in per_video.values())
-    detection_frames = sum(item["detection_frames"] for item in per_video.values())
-    present_frames = sum(item["tracker_present_frames"] for item in per_video.values())
-    measured_frames = sum(
-        item["tracker_measured_frames"] for item in per_video.values()
-    )
-    return {
-        "total_frames": total_frames,
-        "detection_frames": detection_frames,
-        "raw_id_switches": sum(item["raw_id_switches"] for item in per_video.values()),
-        "tracker_id_switches": sum(
-            item["tracker_id_switches"] for item in per_video.values()
-        ),
-        "tracker_allocated_ids": sum(
-            item["tracker_allocated_ids"] for item in per_video.values()
-        ),
-        "tracker_confirmed_tracks": sum(
-            item["tracker_confirmed_tracks"] for item in per_video.values()
-        ),
-        "filtered_transient_noise": sum(
-            item["filtered_transient_noise"] for item in per_video.values()
-        ),
-        "tracker_present_frames": present_frames,
-        "tracker_measured_frames": measured_frames,
-        "valid_trajectory_coverage_pct": present_frames / total_frames * 100.0
-        if total_frames
-        else 0.0,
-        "tracker_measured_coverage_pct": measured_frames / total_frames * 100.0
-        if total_frames
-        else 0.0,
-        "raw_detection_coverage_pct": detection_frames / total_frames * 100.0
-        if total_frames
-        else 0.0,
-    }
+def refresh_tracking(rows):
+    # Keep the separately measured P0-A/P0-B sections and all non-tracking CSV rows.
+    prior = read_csv_rows(SUMMARY_PATH)
+    for item in prior:
+        if item["experiment"] == "tracking" and not item.get("reid_recoveries"):
+            item["experiment"] = "tracking_legacy"
+    report = REPORT_PATH.read_text(encoding="utf-8")
+    start = report.index("## 3. Cross-Frame Tracking")
+    end = report.index("## 4.", start)
+    report = report[:start] + tracking_report(rows) + "\n\n" + report[end:]
+    write_summary_rows([r for r in prior if r["experiment"] != "tracking"] + rows)
+    REPORT_PATH.write_text(report, encoding="utf-8")
 
 
 def write_summary_rows(rows):
     SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
     with SUMMARY_PATH.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS)
+        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, lineterminator="\n")
         writer.writeheader()
         for row in rows:
             writer.writerow(format_summary_row(row))
@@ -670,14 +582,75 @@ def markdown_table(headers, rows):
     return "\n".join(lines)
 
 
+def tracking_report(rows):
+    by_case = {(r["video"], r["variant"]): r for r in rows}
+    totals = [by_case["all_4", label] for label in MODES.values()]
+    p1 = totals[-1]
+    continuity = markdown_table(
+        ["Strategy", "ID Switches", "Matched switches", "Re-ID Recoveries (expired)", "Fragments",
+         "Primary coverage (%)", "Matched positives", "TTFD (ms)", "Videos hit"],
+        [[r["variant"], r["id_switches"], r["matched_id_switches"],
+          f"{r['reid_recoveries']} ({r['gallery_recoveries']})", r["track_fragmentation"],
+          format_value(r["valid_trajectory_coverage_pct"]),
+          f"{r['matched_frames']}/{r['positive_frames']}", format_value(r["ttfd_ms"]) or "N/A",
+          f"{r['ttfd_videos']}/{len(TEST_FRAMES)}"] for r in totals],
+    )
+    times = markdown_table(
+        ["Video", *MODES.values()],
+        [[name, *(format_value(by_case[name, label]["ttfd_ms"], 0) or "N/A"
+                  for label in MODES.values())] for name in TEST_FRAMES],
+    )
+    negative = []
+    for key, name in [("all_4", "Labeled negatives"), ("synthetic", "Synthetic video"),
+                      ("injected", "Injected detector pulses")]:
+        group = [by_case[key, label] for label in MODES.values()]
+        raw = group[0]["false_events"]
+        reduction = 100 * (1 - group[-1]["false_events"] / raw) if raw else None
+        negative.append([name, group[0]["negative_frames"], format_value(group[0]["negative_seconds"]),
+                         *(f"{r['false_events']} / {format_value(r['fpm']) or 'N/A'}" for r in group),
+                         format_value(reduction, 1) or "N/A"])
+    fpm = markdown_table(["Source", "Frames", "Seconds", *MODES.values(), "P1 vs detection only: reduction (%)"], negative)
+    qc = markdown_table(
+        ["Replay", "Mean px/s", "Normal", "Caution", "Rapid", "Rapid entries"],
+        [[r["variant"], format_value(r["avg_sweep_px_s"]),
+          r["frames_inferred"] - r["caution_frames"] - r["rapid_frames"],
+          r["caution_frames"], r["rapid_frames"], r["rapid_events"]] for r in totals[1:]],
+    )
+    labels = p1["positive_frames"] + p1["negative_frames"]
+    return f"""## 3. Cross-Frame Tracking and Scan QC
+
+`python experiments/run_ablation.py --tracking-only` runs FP32 ONNX on CPU once per source, then replays the same post-NMS boxes sequentially through `tracker_replay.exe` without ring drops. Both native modes use high/low = 0.45/0.15, min_hits = 3, max_age = 45. The older Python result (4 switches, max_age = 15) is not the translation control.
+
+{continuity}
+
+ID switches count primary changes across nonempty outputs per clip. Detection uses a fresh temporary ID per nonempty frame and has no persistent coverage. Primary coverage includes predictions. Matched switches compare successive observed matches to the single labeled lesion, not ground-truth identity IDs. A fragment is a matched / missed / rematched sequence on positive labels, reset at negatives. Re-ID counts both expired gallery matches and unobserved coasting priors; parentheses isolate the former. P1 appearance stage mean / max: {p1['avg_reid_ms']:.4f} / {p1['max_reid_ms']:.4f} ms per frame, including frames without a valid crop. Frames above 0.5 ms: {p1['reid_over_budget_frames']}/{p1['frames_inferred']}.
+
+### 3.1 Sampled TTFD (ms)
+
+{times}
+
+Only {labels}/{p1['frames_captured']} source frames have local YOLO labels. Time starts at the first labeled positive and ends at the first labeled IoU >= 0.5 match (observed CONFIRMED for trackers; first detection for raw). Use source FPS, not wall time. N/A means no match and is excluded from the video mean. At stride 8 and 25 FPS this is a 320 ms sampled proxy, not exact onset latency; zero means both occurred at the same sample.
+
+### 3.2 False events / FPM
+
+{fpm}
+
+One alarm per contiguous run of negative source frames with any observed output. FPM = 60 times events divided by negative seconds. Missing labels and predicted-only boxes are not counted. Sparse negatives are isolated samples, not a continuous negative exam; the extrapolated rate is unstable. The 10 s synthetic stream renders folds, bubbles and highlights and runs the detector. The separate injection control replaces detections with ten 0.9-confidence one- or two-frame pulses to isolate temporal confirmation. Neither is pooled with real video.
+
+### 3.3 Withdrawal speed monitor
+
+{qc}
+
+Both modes use the same monitor on their own inliers. Mean flow magnitude is converted to px/s using the source gap. Speed and sharpness use EMA 0.3. Caution: smoothed speed >= 150 or smoothed sharpness < 80. Rapid: three consecutive gap-free updates with at least four vectors, raw and smoothed speed >= 300 and both sharpness scores < 80. These are demonstration thresholds, not a direction estimate, physical withdrawal speed or clinical limits."""
+
+
 def render_report(
     videos,
     schedule_per_video,
     schedule_aggregates,
     legacy,
     engine_rows,
-    tracking_per_video,
-    tracking_aggregate,
+    tracking_rows,
 ):
     serial = schedule_aggregates["serial"]
     queue = schedule_aggregates["queue"]
@@ -741,23 +714,6 @@ def render_report(
                 "N/A" if row["val_map50"] is None else f"{row['val_map50']:.6f}",
             ]
         )
-
-    table3_rows = [
-        [
-            "Detection only (frame-local temporary IDs)",
-            tracking_aggregate["total_frames"],
-            tracking_aggregate["raw_id_switches"],
-            0,
-            "0.000",
-        ],
-        [
-            "Detection + PolypTrackerAnalyzer (ByteTrack)",
-            tracking_aggregate["total_frames"],
-            tracking_aggregate["tracker_id_switches"],
-            tracking_aggregate["filtered_transient_noise"],
-            f"{tracking_aggregate['valid_trajectory_coverage_pct']:.3f}",
-        ],
-    ]
 
     queue_latency_drop = (
         (queue["avg_e2e_ms"] - ring["avg_e2e_ms"]) / queue["avg_e2e_ms"] * 100.0
@@ -874,46 +830,7 @@ Source: `experiments/onnx_benchmark.csv`. All runs use CPU execution, 416 input 
 {chr(10).join(engine_analysis)}
 - Dynamic INT8 regression is attributable to the dynamic quantization path inserting `DynamicQuantizeLinear` and dequantization work around convolution-heavy operators. Dynamic activation scale computation and added memory traffic can outweigh the reduced weight bandwidth on this YOLO-style network. Static QDQ calibration, FP16, or hardware-native INT8 execution should be evaluated instead of assuming dynamic INT8 helps convolutional detectors.
 
-## 3. Cross-Frame Tracking Ablation
-
-{
-        markdown_table(
-            [
-                "Strategy",
-                "Frames",
-                "ID Switches",
-                "Filtered transient noise (<3 frames)",
-                "Valid trajectory coverage (%)",
-            ],
-            table3_rows,
-        )
-    }
-
-Definitions:
-- Detection-only outputs receive frame-local temporary IDs. A new nonempty frame therefore starts a distinct ID; ID switches equal nonempty transitions minus one, and no cross-frame trajectory exists, so valid trajectory coverage is 0%.
-- Tracking rows use `PolypTrackerAnalyzer` with `HIGH_CONF=0.45`, `LOW_CONF=0.15`, `MIN_HITS=3`, and `MAX_AGE=15`, evaluated sequentially on every source frame without ring-buffer frame dropping.
-- Filtered transient noise is the number of allocated tracker IDs that never reached confirmation at `MIN_HITS=3`. These IDs never enter confirmed outputs.
-- Valid trajectory coverage is the percentage of source frames where a confirmed primary track exists, including short held states. Measured-only primary coverage was {
-        tracking_aggregate[
-            "tracker_measured_coverage_pct"
-        ]:.3f}%; raw single-frame detection coverage was {
-        tracking_aggregate["raw_detection_coverage_pct"]:.3f}%.
-- Aggregate totals: {tracking_aggregate["tracker_allocated_ids"]} allocated track IDs, {
-        tracking_aggregate["tracker_confirmed_tracks"]
-    } confirmed tracks, {
-        tracking_aggregate["filtered_transient_noise"]
-    } filtered short-lived IDs.
-
-Tracking observations:
-- Replacing frame-local detection IDs with ByteTrack association reduced ID switches from {
-        tracking_aggregate["raw_id_switches"]
-    } to {tracking_aggregate["tracker_id_switches"]}.
-- The tracker removed {
-        tracking_aggregate["filtered_transient_noise"]
-    } transient track IDs before confirmation while establishing a confirmed primary trajectory on {
-        tracking_aggregate[
-            "valid_trajectory_coverage_pct"
-        ]:.3f}% of source frames in this measurement.
+{tracking_report(tracking_rows)}
 
 ## 4. Native pipeline versus Python
 
@@ -949,8 +866,7 @@ def build_summary_rows(
     schedule_aggregates,
     legacy_row,
     engine_rows,
-    tracking_per_video,
-    tracking_aggregate,
+    tracking_rows,
 ):
     rows = []
     for mode, label in SCHEDULE_VARIANTS:
@@ -1016,71 +932,7 @@ def build_summary_rows(
 
     rows.extend(engine_rows)
 
-    for video in videos:
-        item = tracking_per_video[video.name]
-        rows.append(
-            {
-                "experiment": "tracking",
-                "variant": "Detection only",
-                "scope": "video",
-                "video": video.name,
-                "frames_captured": item["total_frames"],
-                "frames_inferred": item["total_frames"],
-                "id_switches": item["raw_id_switches"],
-                "filtered_transient_noise": 0,
-                "valid_trajectory_coverage_pct": 0.0,
-                "source": "experiments/run_ablation.py",
-            }
-        )
-        rows.append(
-            {
-                "experiment": "tracking",
-                "variant": "Detection + PolypTrackerAnalyzer",
-                "scope": "video",
-                "video": video.name,
-                "frames_captured": item["total_frames"],
-                "frames_inferred": item["total_frames"],
-                "id_switches": item["tracker_id_switches"],
-                "filtered_transient_noise": item["filtered_transient_noise"],
-                "valid_trajectory_coverage_pct": item["valid_trajectory_coverage_pct"],
-                "tracker_allocated_ids": item["tracker_allocated_ids"],
-                "tracker_confirmed_tracks": item["tracker_confirmed_tracks"],
-                "source": "experiments/run_ablation.py",
-            }
-        )
-
-    rows.append(
-        {
-            "experiment": "tracking",
-            "variant": "Detection only",
-            "scope": "aggregate",
-            "video": "all_4",
-            "frames_captured": tracking_aggregate["total_frames"],
-            "frames_inferred": tracking_aggregate["total_frames"],
-            "id_switches": tracking_aggregate["raw_id_switches"],
-            "filtered_transient_noise": 0,
-            "valid_trajectory_coverage_pct": 0.0,
-            "source": "experiments/run_ablation.py",
-        }
-    )
-    rows.append(
-        {
-            "experiment": "tracking",
-            "variant": "Detection + PolypTrackerAnalyzer",
-            "scope": "aggregate",
-            "video": "all_4",
-            "frames_captured": tracking_aggregate["total_frames"],
-            "frames_inferred": tracking_aggregate["total_frames"],
-            "id_switches": tracking_aggregate["tracker_id_switches"],
-            "filtered_transient_noise": tracking_aggregate["filtered_transient_noise"],
-            "valid_trajectory_coverage_pct": tracking_aggregate[
-                "valid_trajectory_coverage_pct"
-            ],
-            "tracker_allocated_ids": tracking_aggregate["tracker_allocated_ids"],
-            "tracker_confirmed_tracks": tracking_aggregate["tracker_confirmed_tracks"],
-            "source": "experiments/run_ablation.py",
-        }
-    )
+    rows.extend(tracking_rows)
     return rows
 
 
@@ -1100,13 +952,16 @@ def main():
         return
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
-    if not CPP_CLI.is_file():
-        raise FileNotFoundError(f"Build rt_engine_cli first: {CPP_CLI}")
     for video in videos:
         if video_frame_count(video) != TEST_FRAMES[video.name]:
             raise RuntimeError(f"Unexpected source length: {video}")
     if not DEFAULT_MODEL.is_file():
         raise FileNotFoundError(f"Model not found: {DEFAULT_MODEL}")
+    if sys.argv[1:] == ["--tracking-only"]:
+        refresh_tracking(run_tracking_ablation(videos, DEFAULT_MODEL))
+        return
+    if not CPP_CLI.is_file():
+        raise FileNotFoundError(f"Build rt_engine_cli first: {CPP_CLI}")
     missing = [
         path.name
         for path in (ONNX_BENCHMARK_PATH, SERIAL_REFERENCE_PATH)
@@ -1157,22 +1012,7 @@ def main():
     }
 
     print("[ablation] running tracking strategy comparison", flush=True)
-    tracking_per_video = run_tracking_ablation(videos, DEFAULT_MODEL)
-    tracking_aggregate = aggregate_tracking(tracking_per_video)
-    for name, item in tracking_per_video.items():
-        if item["total_frames"] != TEST_FRAMES[name]:
-            raise RuntimeError(f"Incomplete tracking pass: {name}")
-        print(
-            f"[ablation] tracking {name}: frames={item['total_frames']} "
-            f"raw_switches={item['raw_id_switches']} "
-            f"tracker_switches={item['tracker_id_switches']} "
-            f"allocated={item['tracker_allocated_ids']} "
-            f"confirmed={item['tracker_confirmed_tracks']} "
-            f"filtered_noise={item['filtered_transient_noise']} "
-            f"coverage_pct={item['valid_trajectory_coverage_pct']:.3f}",
-            flush=True,
-        )
-
+    tracking_rows = run_tracking_ablation(videos, DEFAULT_MODEL)
     legacy_row = load_legacy_serial_reference(SERIAL_REFERENCE_PATH)
     engine_rows = load_engine_benchmark(ONNX_BENCHMARK_PATH)
     summary_rows = build_summary_rows(
@@ -1181,8 +1021,7 @@ def main():
         schedule_aggregates,
         legacy_row,
         engine_rows,
-        tracking_per_video,
-        tracking_aggregate,
+        tracking_rows,
     )
     report = render_report(
         videos,
@@ -1190,8 +1029,7 @@ def main():
         schedule_aggregates,
         legacy_row,
         engine_rows,
-        tracking_per_video,
-        tracking_aggregate,
+        tracking_rows,
     )
     write_summary_rows(summary_rows)
     REPORT_PATH.write_text(report, encoding="utf-8")

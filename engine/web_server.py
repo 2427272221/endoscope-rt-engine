@@ -812,6 +812,10 @@ class CompareEngine:
                     "blur_score": None,
                     "glare_ratio": None,
                     "is_degraded": None,
+                    "cam_scale": None,
+                    "camera_sweep_px_s": None,
+                    "withdrawal_status": None,
+                    "reid_recoveries": None,
                     "tracks": list(snapshot.get("tracks", ())),
                     "jpeg_base64": _jpeg_base64(canvas),
                 }

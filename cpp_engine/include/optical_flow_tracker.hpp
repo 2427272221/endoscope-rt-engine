@@ -35,6 +35,8 @@ struct TrackerOptions {
     int max_flow_points = 80;  // Zero disables camera compensation for comparisons.
     float fps = 25.0f;
     float low_conf_r = 4.0f;
+    bool similarity_flow = true;
+    bool appearance_reid = true;
 };
 
 enum class TrackState : std::int32_t {
@@ -96,6 +98,12 @@ struct TrackerFrame {
     float fov_diag = 0.0f;
     float cam_dx = 0.0f;
     float cam_dy = 0.0f;
+    float cam_dtheta = 0.0f;  // Radians in image coordinates.
+    float cam_scale = 1.0f;
+    float camera_sweep_px_s = 0.0f;
+    int withdrawal_status = 0;  // 0 normal, 1 caution, 2 rapid.
+    int reid_recoveries = 0;
+    int gallery_recoveries = 0;  // Subset recovered after max_age.
     std::vector<TrackInfo> tracks;
     std::vector<FlowVector> flow_vectors;
 };
@@ -121,7 +129,8 @@ public:
                         double blur_score,
                         double glare_ratio,
                         double timestamp_s,
-                        const TrackerTraceCallback& trace = {});
+                        const TrackerTraceCallback& trace = {},
+                        const cv::Mat& bgr = {});  // Optional, borrowed for Re-ID only.
 
 private:
     struct Impl;

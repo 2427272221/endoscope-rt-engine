@@ -23,9 +23,10 @@ struct FramePacket {
         return {data.data(), size, header_bytes, size - 8 - header_bytes};
     }
 
-    void pack(const RtTelemetry& t, const std::vector<RtTrackInfo>& tracks,
+    void pack(const RtTelemetryEx& qc, const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms) {
+        const auto& t = qc.base;
         const auto start = std::chrono::steady_clock::now();
         data.resize(8);
         auto out = std::back_inserter(data);
@@ -43,6 +44,11 @@ struct FramePacket {
             t.is_degraded != 0, t.cam_dx, t.cam_dy, t.tentative_tracks, t.active_tracks,
             t.confirmed_tracks, t.coasting_tracks, t.id_switches, t.filtered_noise,
             t.primary_track_measured != 0, t.primary_low_conf != 0);
+        std::format_to(out,
+            R"("cam_scale":{},"camera_sweep_px_s":{},"withdrawal_status":{},"reid_recoveries":{},)"
+            R"("caution_frames":{},"rapid_frames":{},"rapid_events":{},)",
+            qc.cam_scale, qc.camera_sweep_px_s, qc.withdrawal_status, qc.reid_recoveries,
+            qc.caution_frames, qc.rapid_frames, qc.rapid_events);
         if (t.primary_track_id > 0) {
             const auto primary = std::find_if(tracks.begin(), tracks.end(),
                 [&](const auto& track) { return track.id == t.primary_track_id; });

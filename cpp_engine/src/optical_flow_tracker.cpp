@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -140,16 +141,35 @@ Kalman8 initialize_kalman(const BBox& box) {
     return filter;
 }
 
-void predict_kalman(Kalman8& filter, int frame_gap, double cam_dx, double cam_dy) {
-    const double dt = static_cast<double>(std::max(1, frame_gap));
-    Mat8 transition{};
-    for (int index = 0; index < 8; ++index) {
-        entry(transition, index, index) = 1.0;
+struct FlowResult {
+    float dx = 0.0f;
+    float dy = 0.0f;
+    float angle = 0.0f;
+    float scale = 1.0f;
+    float a = 1.0f;
+    float b = 0.0f;
+    std::vector<FlowVector> vectors;
+
+    cv::Point2f warp(cv::Point2f p) const {
+        return {a * p.x - b * p.y + dx, b * p.x + a * p.y + dy};
     }
-    entry(transition, 0, 4) = dt;
-    entry(transition, 1, 5) = dt;
-    entry(transition, 2, 6) = dt;
-    entry(transition, 3, 7) = dt;
+};
+
+void predict_kalman(Kalman8& filter, int frame_gap, const FlowResult& flow) {
+    // LK spans the whole source gap. Only the residual velocity needs dt.
+    Mat8 transition{};
+    for (int i : {0, 4}) {
+        entry(transition, i, i) = entry(transition, i + 1, i + 1) = flow.a;
+        entry(transition, i, i + 1) = -flow.b;
+        entry(transition, i + 1, i) = flow.b;
+        entry(transition, i + 2, i + 2) = entry(transition, i + 3, i + 3) = flow.scale;
+    }
+    const double dt = static_cast<double>(std::max(1, frame_gap));
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            entry(transition, row, col + 4) = dt * entry(transition, row, col);
+        }
+    }
 
     Vec8 predicted{};
     for (int row = 0; row < 8; ++row) {
@@ -159,8 +179,8 @@ void predict_kalman(Kalman8& filter, int frame_gap, double cam_dx, double cam_dy
         }
         predicted[row] = total;
     }
-    predicted[0] += cam_dx;
-    predicted[1] += cam_dy;
+    predicted[0] += flow.dx;
+    predicted[1] += flow.dy;
     // Size rates estimated during a zoom must not collapse a box across a gap.
     for (int i : {2, 3}) {
         predicted[i] = std::clamp(predicted[i], std::max(1.0, filter.state[i] * 0.75),
@@ -417,19 +437,18 @@ struct OpticalFlowTracker::Impl {
         float smooth_area_px = 0.0f;
         float smooth_aspect = 1.0f;
         float velocity_px_s = 0.0f;
-        float prev_cx = 0.0f;
-        float prev_cy = 0.0f;
-        double prev_cam_accum_x = 0.0;
-        double prev_cam_accum_y = 0.0;
+        cv::Point2f previous_center;
+        BBox last_detection;
+        cv::Mat appearance;
         double last_obs_timestamp_s = 0.0;
-        bool has_center = false;
         std::deque<cv::Point2f> trail;
     };
 
-    struct FlowResult {
-        float dx = 0.0f;
-        float dy = 0.0f;
-        std::vector<FlowVector> vectors;
+    struct LostTrack {
+        int id;
+        int expired_at;
+        BBox box;
+        cv::Mat appearance;
     };
 
     Impl(int width, int height, TrackerOptions options)
@@ -530,7 +549,7 @@ struct OpticalFlowTracker::Impl {
         std::vector<cv::Point2f> previous_points;
         cv::goodFeaturesToTrack(previous, previous_points, options_.max_flow_points,
                                 0.01, 8.0, mask, 3, false, 0.04);
-        if (previous_points.size() < 4) {
+        if (previous_points.empty()) {
             return result;
         }
         std::vector<cv::Point2f> next_points;
@@ -556,8 +575,34 @@ struct OpticalFlowTracker::Impl {
             }
             raw.push_back({from.x, from.y, to.x - from.x, to.y - from.y});
         }
-        if (raw.size() < 4) {
-            return result;
+        if (options_.similarity_flow && raw.size() >= 6) {
+            std::vector<cv::Point2f> from, to;
+            for (const auto& v : raw) {
+                from.emplace_back(v.x, v.y);
+                to.emplace_back(v.x + v.dx, v.y + v.dy);
+            }
+            cv::Mat inliers;
+            const cv::Mat fit = cv::estimateAffinePartial2D(from, to, inliers, cv::RANSAC);
+            if (!fit.empty() && cv::checkRange(fit) && cv::countNonZero(inliers) >= 6) {
+                const double a = fit.at<double>(0, 0), b = fit.at<double>(1, 0);
+                const double scale = std::hypot(a, b);
+                if (scale > 1e-6) {
+                    result.scale = static_cast<float>(std::clamp(scale, 0.85, 1.18));
+                    result.angle = static_cast<float>(std::atan2(b, a));
+                    result.a = static_cast<float>(a * result.scale / scale);
+                    result.b = static_cast<float>(b * result.scale / scale);
+                    // Preserve the motion of the image center when limiting zoom.
+                    const double da = a - result.a, db = b - result.b;
+                    result.dx = static_cast<float>(fit.at<double>(0, 2) +
+                                                   (da * width_ - db * height_) * 0.5);
+                    result.dy = static_cast<float>(fit.at<double>(1, 2) +
+                                                   (db * width_ + da * height_) * 0.5);
+                    for (std::size_t i = 0; i < raw.size(); ++i) {
+                        if (inliers.ptr<uchar>()[i]) result.vectors.push_back(raw[i]);
+                    }
+                    return result;
+                }
+            }
         }
 
         std::vector<float> raw_dx;
@@ -590,13 +635,127 @@ struct OpticalFlowTracker::Impl {
             inlier_dy.push_back(vector.dy);
             result.vectors.push_back(vector);
         }
-        if (inlier_dx.size() < 4) {
-            result.vectors.clear();
-            return result;
-        }
         result.dx = median_of(inlier_dx);
         result.dy = median_of(inlier_dy);
         return result;
+    }
+
+    void monitor_sweep(const std::vector<FlowVector>& vectors, TrackerFrame& frame) {
+        float speed = 0.0f;
+        for (const auto& v : vectors) speed += std::hypot(v.dx, v.dy);
+        if (!vectors.empty()) {
+            speed *= options_.fps / (frame.frame_gap * static_cast<float>(vectors.size()));
+        }
+        constexpr float alpha = 0.3f;
+        sweep_ema_ += alpha * (speed - sweep_ema_);
+        const bool valid_blur = std::isfinite(frame.blur_score);
+        if (valid_blur) {
+            blur_ema_ = has_frame_ ? blur_ema_ + alpha * (frame.blur_score - blur_ema_)
+                                   : frame.blur_score;
+        }
+        const bool blurred = valid_blur && blur_ema_ < options_.blur_threshold;
+        const bool fast_blur = frame.frame_gap == 1 && vectors.size() >= 4 &&
+                               speed >= 300 && sweep_ema_ >= 300 && blurred &&
+                               frame.blur_score < options_.blur_threshold;
+        rapid_streak_ = fast_blur ? rapid_streak_ + 1 : 0;
+        frame.camera_sweep_px_s = sweep_ema_;
+        frame.withdrawal_status = rapid_streak_ >= 3 ? 2 : (sweep_ema_ >= 150 || blurred ? 1 : 0);
+    }
+
+    static cv::Point2f center(const BBox& box) {
+        return {(box.x1 + box.x2) * 0.5f, (box.y1 + box.y2) * 0.5f};
+    }
+
+    void retire(const Track& track) {
+        if (!track.confirmed) {
+            ++filtered_noise_;
+        } else if (!track.appearance.empty()) {
+            if (gallery_.size() == 64) gallery_.erase(gallery_.begin());
+            gallery_.push_back({track.id, track.last_observed_frame + options_.max_age + 1,
+                                track.last_detection, track.appearance});
+        }
+    }
+
+    bool recover_coasting(Track& track, const cv::Mat& hist) {
+        // A new confirmation can precede expiry of the old, drifting prior.
+        Track* best = nullptr;
+        double distance = 0.38;
+        const auto& box = track.last_detection;
+        const float w = box.x2 - box.x1, h = box.y2 - box.y1;
+        for (auto& old : tracks_) {
+            if (old.observed || old.appearance.empty() || old.missed < 3 ||
+                old.last_observed_frame >= track.start_frame) continue;
+            const float dw = old.box.x2 - old.box.x1, dh = old.box.y2 - old.box.y1;
+            if (dw < 0.5f * w || dw > 2 * w || dh < 0.5f * h || dh > 2 * h) continue;
+            const float span = std::max(std::hypot(w, h), std::hypot(dw, dh));
+            if (cv::norm(center(box) - center(old.box)) >
+                std::min(0.20f * fov_diagonal_, 1.25f * span)) continue;
+            const double d = cv::compareHist(hist, old.appearance, cv::HISTCMP_BHATTACHARYYA);
+            if (d <= distance) {
+                distance = d;
+                best = &old;
+            }
+        }
+        if (!best) return false;
+        track.id = std::exchange(best->id, 0);
+        track.appearance = std::move(best->appearance);
+        return true;
+    }
+
+    bool update_appearance(Track& track, const cv::Mat& bgr, bool just_confirmed) {
+        const auto& box = track.last_detection;
+        const auto c = center(box);
+        const float w = (box.x2 - box.x1) * 0.4f, h = (box.y2 - box.y1) * 0.4f;
+        const cv::Rect roi(cv::Point(cvFloor(c.x - w), cvFloor(c.y - h)),
+                           cv::Point(cvCeil(c.x + w), cvCeil(c.y + h)));
+        cv::Mat core = bgr(roi & cv::Rect(0, 0, width_, height_));
+        if (core.empty()) return false;
+        if (core.total() > 48 * 48) {
+            cv::resize(core, sampled_, {48, 48}, 0, 0, cv::INTER_NEAREST);
+            core = sampled_;
+        }
+        cv::cvtColor(core, hsv_, cv::COLOR_BGR2HSV);
+        // H is in [0,180), S in [0,256). Each sampled pixel votes exactly once.
+        float bins[16][8]{};
+        for (int y = 0; y < hsv_.rows; ++y) {
+            const auto* row = hsv_.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < hsv_.cols; ++x) {
+                ++bins[row[x][0] * 16 / 180][row[x][1] / 32];
+            }
+        }
+        cv::Mat hist(16, 8, CV_32F, bins);
+        hist *= 1.0 / static_cast<double>(hsv_.total());
+
+        bool recovered = false;
+        if (just_confirmed) {
+            auto best = gallery_.end();
+            double distance = 0.38;
+            for (auto it = gallery_.begin(); it != gallery_.end(); ++it) {
+                if (it->expired_at - options_.max_age - 1 >= track.start_frame ||
+                    cv::norm(c - center(it->box)) > 0.25 * fov_diagonal_) continue;
+                const double d = cv::compareHist(hist, it->appearance, cv::HISTCMP_BHATTACHARYYA);
+                if (d <= distance) {
+                    distance = d;
+                    best = it;
+                }
+            }
+            if (best != gallery_.end()) {
+                track.id = best->id;
+                track.appearance = best->appearance;
+                gallery_.erase(best);
+                ++gallery_recoveries_;
+                recovered = true;
+            } else {
+                recovered = recover_coasting(track, hist);
+            }
+            if (recovered) ++reid_recoveries_;
+        }
+        if (track.appearance.empty()) {
+            track.appearance = hist.clone();
+        } else {
+            cv::addWeighted(track.appearance, 0.75, hist, 0.25, 0, track.appearance);
+        }
+        return recovered;
     }
 
     float clipped_area(const BBox& box) const {
@@ -731,12 +890,10 @@ struct OpticalFlowTracker::Impl {
     }
 
     Track& create_track(const TrackDetection& detection, int frame_index,
-                        double timestamp_s,
-                        float cam_accum_x, float cam_accum_y) {
+                        double timestamp_s) {
         Track track;
         track.id = next_id_++;
         track.filter = initialize_kalman(detection.box);
-        track.confirmed = options_.min_hits <= 1;
         track.hits = 1;
         track.missed = 0;
         track.start_frame = frame_index;
@@ -752,23 +909,16 @@ struct OpticalFlowTracker::Impl {
             std::max(1.0f, track.box.x2 - track.box.x1) /
             std::max(1.0f, track.box.y2 - track.box.y1);
         track.velocity_px_s = 0.0f;
-        track.prev_cx = (track.box.x1 + track.box.x2) * 0.5f;
-        track.prev_cy = (track.box.y1 + track.box.y2) * 0.5f;
-        track.has_center = true;
-        track.prev_cam_accum_x = cam_accum_x;
-        track.prev_cam_accum_y = cam_accum_y;
+        track.last_detection = detection.box;
+        track.previous_center = center(detection.box);
         track.last_obs_timestamp_s = timestamp_s;
-        track.trail.push_back(cv::Point2f(track.prev_cx, track.prev_cy));
-        if (track.confirmed) {
-            ++confirmed_tracks_;
-        }
+        track.trail.push_back(track.previous_center);
         tracks_.push_back(std::move(track));
         return tracks_.back();
     }
 
     void apply_observation(Track& track, const TrackDetection& detection,
-                           int frame_index, bool low_conf, double timestamp_s,
-                           float cam_accum_x, float cam_accum_y) {
+                           int frame_index, bool low_conf, double timestamp_s) {
         update_kalman(track.filter, detection.box, low_conf, options_.low_conf_r);
         track.box = box_from_state(track.filter.state, width_, height_);
         track.raw_area_px = clipped_area(detection.box);
@@ -782,33 +932,17 @@ struct OpticalFlowTracker::Impl {
             options_.ema_alpha * aspect +
             (1.0f - options_.ema_alpha) * track.smooth_aspect;
 
-        const float new_cx = (detection.box.x1 + detection.box.x2) * 0.5f;
-        const float new_cy = (detection.box.y1 + detection.box.y2) * 0.5f;
-        if (track.has_center) {
-            double delta_time = timestamp_s - track.last_obs_timestamp_s;
-            if (!std::isfinite(delta_time) || delta_time <= 1e-6 ||
-                delta_time > 10.0) {
-                const int frame_delta =
-                    std::max(1, frame_index - track.last_observed_frame);
-                delta_time = static_cast<double>(frame_delta) / options_.fps;
-            }
-            const double relative_dx =
-                static_cast<double>(new_cx - track.prev_cx) -
-                (static_cast<double>(cam_accum_x) - track.prev_cam_accum_x);
-            const double relative_dy =
-                static_cast<double>(new_cy - track.prev_cy) -
-                (static_cast<double>(cam_accum_y) - track.prev_cam_accum_y);
-            const float speed =
-                static_cast<float>(std::hypot(relative_dx, relative_dy) / delta_time);
-            track.velocity_px_s =
-                options_.ema_alpha * speed +
-                (1.0f - options_.ema_alpha) * track.velocity_px_s;
+        double delta_time = timestamp_s - track.last_obs_timestamp_s;
+        if (!std::isfinite(delta_time) || delta_time <= 1e-6 || delta_time > 10.0) {
+            const int delta = std::max(1, frame_index - track.last_observed_frame);
+            delta_time = static_cast<double>(delta) / options_.fps;
         }
-        track.prev_cx = new_cx;
-        track.prev_cy = new_cy;
-        track.has_center = true;
-        track.prev_cam_accum_x = cam_accum_x;
-        track.prev_cam_accum_y = cam_accum_y;
+        const auto observed = center(detection.box);
+        const float speed = static_cast<float>(cv::norm(observed - track.previous_center) / delta_time);
+        track.velocity_px_s = options_.ema_alpha * speed +
+                              (1.0f - options_.ema_alpha) * track.velocity_px_s;
+        track.last_detection = detection.box;
+        track.previous_center = observed;
         track.last_obs_timestamp_s = timestamp_s;
         track.last_observed_frame = frame_index;
         track.observed = true;
@@ -816,7 +950,7 @@ struct OpticalFlowTracker::Impl {
         track.confidence = detection.score;
         track.hits += 1;
         track.missed = 0;
-        track.trail.push_back(cv::Point2f(new_cx, new_cy));
+        track.trail.push_back(observed);
         while (static_cast<int>(track.trail.size()) > options_.trajectory_length) {
             track.trail.pop_front();
         }
@@ -855,9 +989,12 @@ struct OpticalFlowTracker::Impl {
                         int frame_index, const cv::Mat& gray,
                         double blur_score, double glare_ratio,
                         double timestamp_s,
-                        const TrackerTraceCallback& trace) {
+                        const TrackerTraceCallback& trace, const cv::Mat& bgr) {
         if (gray.empty() || gray.type() != CV_8UC1) {
             throw std::invalid_argument("tracker requires a CV_8UC1 gray frame");
+        }
+        if (!bgr.empty() && (bgr.size() != gray.size() || bgr.type() != CV_8UC3)) {
+            throw std::invalid_argument("Re-ID requires a matching BGR frame");
         }
         width_ = gray.cols;
         height_ = gray.rows;
@@ -876,8 +1013,6 @@ struct OpticalFlowTracker::Impl {
         if (has_previous_gray_ && options_.max_flow_points > 0) {
             flow = estimate_flow(previous_gray_, gray);
         }
-        cam_accum_x_ += flow.dx;
-        cam_accum_y_ += flow.dy;
         const std::uint64_t flow_done_ns = steady_now_ns();
         if (trace) {
             trace("LK_OpticalFlow", flow_start_ns, flow_done_ns);
@@ -906,13 +1041,12 @@ struct OpticalFlowTracker::Impl {
             if (track.missed <= options_.max_age) {
                 return false;
             }
-            if (!track.confirmed) {
-                ++filtered_noise_;
-            }
+            retire(track);
             return true;
         });
         for (Track& track : tracks_) {
-            predict_kalman(track.filter, frame_gap, flow.dx, flow.dy);
+            predict_kalman(track.filter, frame_gap, flow);
+            track.previous_center = flow.warp(track.previous_center);
             track.predicted_box = box_from_state(track.filter.state, width_, height_);
             track.box = track.predicted_box;
             track.observed = false;
@@ -929,8 +1063,7 @@ struct OpticalFlowTracker::Impl {
              associate(all_tracks, high, effective_min_iou)) {
             Track& track = *all_tracks[static_cast<std::size_t>(assignment.row)];
             apply_observation(track, high[static_cast<std::size_t>(assignment.col)],
-                              frame_index, false, timestamp_s,
-                              cam_accum_x_, cam_accum_y_);
+                              frame_index, false, timestamp_s);
             matched_high[static_cast<std::size_t>(assignment.col)] = 1;
         }
 
@@ -946,8 +1079,7 @@ struct OpticalFlowTracker::Impl {
              associate(low_candidates, low, effective_min_iou)) {
             Track& track = *low_candidates[static_cast<std::size_t>(assignment.row)];
             apply_observation(track, low[static_cast<std::size_t>(assignment.col)],
-                              frame_index, true, timestamp_s,
-                              cam_accum_x_, cam_accum_y_);
+                              frame_index, true, timestamp_s);
         }
 
         std::erase_if(tracks_, [&](Track& track) {
@@ -964,22 +1096,34 @@ struct OpticalFlowTracker::Impl {
             track.filter.state[4] *= damping;
             track.filter.state[5] *= damping;
             track.missed = frame_index - track.last_observed_frame;
-            return track.missed > options_.max_age;
+            if (track.missed <= options_.max_age) return false;
+            retire(track);
+            return true;
         });
 
         for (std::size_t index = 0; index < high.size(); ++index) {
             if (matched_high[index]) {
                 continue;
             }
-            create_track(high[index], frame_index, timestamp_s,
-                         cam_accum_x_, cam_accum_y_);
+            create_track(high[index], frame_index, timestamp_s);
         }
+        const auto reid_start = steady_now_ns();
+        std::erase_if(gallery_, [frame_index](const LostTrack& lost) {
+            return frame_index - lost.expired_at > 75;
+        });
         for (Track& track : tracks_) {
-            if (!track.confirmed && track.hits >= options_.min_hits) {
-                track.confirmed = true;
-                ++confirmed_tracks_;
+            if (track.hits < options_.min_hits) continue;
+            const bool just_confirmed = !track.confirmed;
+            track.confirmed = true;
+            bool recovered = false;
+            if (options_.appearance_reid && !bgr.empty() && track.observed &&
+                !is_degraded && !track.low_conf) {
+                recovered = update_appearance(track, bgr, just_confirmed);
             }
+            if (just_confirmed && !recovered) ++confirmed_tracks_;
         }
+        std::erase_if(tracks_, [](const Track& t) { return t.id == 0; });
+        if (trace) trace("Appearance_ReID", reid_start, steady_now_ns());
 
         Track* primary = nullptr;
         for (Track& track : tracks_) {
@@ -1031,6 +1175,11 @@ struct OpticalFlowTracker::Impl {
         frame.fov_diag = fov_diagonal_;
         frame.cam_dx = flow.dx;
         frame.cam_dy = flow.dy;
+        frame.cam_scale = flow.scale;
+        frame.cam_dtheta = flow.angle;
+        frame.reid_recoveries = reid_recoveries_;
+        frame.gallery_recoveries = gallery_recoveries_;
+        monitor_sweep(flow.vectors, frame);
         frame.flow_vectors = std::move(flow.vectors);
         for (const Track& track : tracks_) {
             if (!track.confirmed) {
@@ -1072,8 +1221,13 @@ struct OpticalFlowTracker::Impl {
     bool has_previous_gray_ = false;
     bool has_frame_ = false;
     int last_frame_index_ = 0;
-    float cam_accum_x_ = 0.0f;
-    float cam_accum_y_ = 0.0f;
+    float sweep_ema_ = 0.0f;
+    float blur_ema_ = 0.0f;
+    int rapid_streak_ = 0;
+    int reid_recoveries_ = 0;
+    int gallery_recoveries_ = 0;
+    std::vector<LostTrack> gallery_;
+    cv::Mat sampled_, hsv_;
     int next_id_ = 1;
     int confirmed_tracks_ = 0;
     int id_switches_ = 0;
@@ -1094,9 +1248,9 @@ OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept
 TrackerFrame OpticalFlowTracker::update(
     const std::vector<TrackDetection>& detections, int frame_index,
     const cv::Mat& gray, double blur_score, double glare_ratio,
-    double timestamp_s, const TrackerTraceCallback& trace) {
+    double timestamp_s, const TrackerTraceCallback& trace, const cv::Mat& bgr) {
     return impl_->update(detections, frame_index, gray, blur_score,
-                         glare_ratio, timestamp_s, trace);
+                         glare_ratio, timestamp_s, trace, bgr);
 }
 
 }  // namespace rt

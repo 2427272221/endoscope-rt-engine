@@ -151,6 +151,11 @@ struct FrameRow {
     double tracker_ms = 0.0;
     double cam_dx = 0.0;
     double cam_dy = 0.0;
+    float cam_dtheta = 0.0f;
+    float cam_scale = 1.0f;
+    float camera_sweep_px_s = 0.0f;
+    int withdrawal_status = 0;
+    int reid_recoveries = 0;
 };
 
 double percentile(std::vector<double> values, double p) {
@@ -221,7 +226,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "coasting_tracks,id_switches,filtered_noise,primary_track_id,"
               "is_degraded,norm_area_pct,eq_diameter_pct,aspect_ratio,"
               "velocity_px_s,tracker_ms,cam_dx,cam_dy,frame_gap,primary_track_measured,"
-              "primary_low_conf,primary_missed\n";
+              "primary_low_conf,primary_missed,cam_dtheta,cam_scale,camera_sweep_px_s,"
+              "withdrawal_status,reid_recoveries\n";
     for (const FrameRow& row : rows) {
         output << active_ep << ',' << model_variant_name << ','
                << (io_binding_enabled ? 1 : 0) << ','
@@ -250,7 +256,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
         output << ',' << std::setprecision(3) << row.tracker_ms << ','
                << row.cam_dx << ',' << row.cam_dy << ',' << row.frame_gap << ','
                << row.primary_measured << ',' << row.primary_low_conf << ','
-               << row.primary_missed << '\n';
+               << row.primary_missed << ',' << std::setprecision(6) << row.cam_dtheta << ','
+               << row.cam_scale << ',' << row.camera_sweep_px_s << ','
+               << row.withdrawal_status << ',' << row.reid_recoveries << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -680,7 +688,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         [&](const char* name, std::uint64_t start_ns,
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
-                        });
+                        }, cv::Mat(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr));
                     const std::uint64_t tracker_done_ns = steady_now_ns();
                     trace.record(
                         "Postprocess", 2, postprocess_start_ns, tracker_start_ns);
@@ -732,6 +740,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         static_cast<double>(tracker_done_ns - tracker_start_ns) / 1e6;
                     row.cam_dx = tracked.cam_dx;
                     row.cam_dy = tracked.cam_dy;
+                    row.cam_dtheta = tracked.cam_dtheta;
+                    row.cam_scale = tracked.cam_scale;
+                    row.camera_sweep_px_s = tracked.camera_sweep_px_s;
+                    row.withdrawal_status = tracked.withdrawal_status;
+                    row.reid_recoveries = tracked.reid_recoveries;
                     rows.push_back(row);
                 } catch (...) {
                     state.fail(std::current_exception());

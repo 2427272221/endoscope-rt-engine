@@ -109,14 +109,19 @@ set_target_properties(rt_core PROPERTIES
     OUTPUT_NAME "rt_core"
 )
 
+add_executable(tracker_replay src/tracker_replay.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
+target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS})
+
 if(MSVC)
+    target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(rt_engine_cli PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(test_cpp_core PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(rt_core PRIVATE /W4 /permissive- /arch:AVX2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli test_cpp_core rt_core)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay test_cpp_core rt_core)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

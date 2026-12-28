@@ -43,6 +43,9 @@
     backendBadge: document.getElementById("backendBadge"),
     packetSize: document.getElementById("packetSize"),
     base64Saving: document.getElementById("base64Saving"),
+    scanStatus: document.getElementById("scanStatus"),
+    scanSpeed: document.getElementById("scanSpeed"),
+    reidCount: document.getElementById("reidCount"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
     pauseBtn: document.getElementById("pauseBtn"),
@@ -503,7 +506,32 @@
     updatePipelineStatus();
   }
 
+  function updateScanQc(right) {
+    const status = ["NORMAL", "CAUTION", "RAPID"][right?.withdrawal_status];
+    dom.scanStatus.textContent = status || "--";
+    if (status) dom.scanStatus.dataset.level = status;
+    else delete dom.scanStatus.dataset.level;
+    dom.scanSpeed.textContent = `${formatFixed(right?.camera_sweep_px_s, 1)} px/s`;
+    dom.reidCount.textContent = formatInteger(right?.reid_recoveries);
+  }
+
+  function recordScanEvents(right, previous) {
+    const enteredRapid = right.withdrawal_status === 2 && previous?.withdrawal_status !== 2;
+    const alarms = (right.rapid_events ?? 0) - (previous?.rapid_events ?? 0);
+    if (enteredRapid || alarms > 0) {
+      const detail = right.withdrawal_status === 2
+        ? `${formatFixed(right.camera_sweep_px_s, 1)} px/s with blur`
+        : "between received frames";
+      addEvent(`Scan Speed QC: RAPID (${detail}). Total alerts: ${formatInteger(right.rapid_events)}.`, "warn");
+    }
+    const recovered = (right.reid_recoveries ?? 0) - (previous?.reid_recoveries ?? 0);
+    if (recovered > 0) {
+      addEvent(`Re-ID recovered ${recovered} after occlusion. Total: ${right.reid_recoveries}.`, "good");
+    }
+  }
+
   function updateHud(left, right) {
+    updateScanQc(right);
     dom.leftLatencyVal.textContent = formatFixed(left && left.e2e_latency_ms, 1);
     dom.leftBacklogVal.textContent = formatInteger(left && left.backlog_frames);
     dom.leftFrameVal.textContent = padFrame(left && left.frame_index);
@@ -544,6 +572,7 @@
   }
 
   function clearHud() {
+    updateScanQc(null);
     dom.leftLatencyVal.textContent = "--";
     dom.leftBacklogVal.textContent = "--";
     dom.leftFrameVal.textContent = "--";
@@ -1026,6 +1055,7 @@
       latest.left = left;
     }
     if (right) {
+      if (right.frame_index !== latestRightFrame) recordScanEvents(right, latest.right);
       latest.right = right;
     }
     if (message.video) {
@@ -1103,6 +1133,7 @@
     }
 
     if (right && newRight) {
+      dom.exportBtn.disabled = false;
       sessionTelemetry.push({
         frame: right.frame_index,
         latency: right.e2e_latency_ms,
@@ -1249,7 +1280,13 @@
     const sorted = valid.map((item) => item.latency).sort((a, b) => a - b);
     const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
     const rows = valid.slice(-200).map((item) => `<tr><td>${escapeHtml(item.frame)}</td><td>${escapeHtml(formatMs(item.latency))}</td><td>${escapeHtml(formatPct(item.area))}</td><td>${escapeHtml(Object.values(item.stages).map((value) => formatMs(value)).join(" / "))}</td></tr>`).join("");
-    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p><table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
+    const qc = latest.right;
+    const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
+    const summary = `<h2>Scan Speed QC</h2>
+      <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
+      <p>Rapid alerts: ${formatInteger(qc?.rapid_events)} · Re-ID Recoveries: ${formatInteger(qc?.reid_recoveries)}</p>
+      <p>Image motion only. Not a physical withdrawal speed. Missing native metrics are shown as --.</p>`;
+    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p>${summary}<table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");

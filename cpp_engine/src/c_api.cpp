@@ -32,6 +32,10 @@
 
 namespace {
 
+static_assert(sizeof(RtTelemetry) == 216 && offsetof(RtTelemetry, norm_area_pct) == 88 &&
+              offsetof(RtTelemetry, last_preprocess_ms) == 160 &&
+              offsetof(RtTelemetryEx, cam_scale) == sizeof(RtTelemetry));
+
 constexpr int kModelSize = 416;
 constexpr int kOutputChannels = 5;
 constexpr int kOutputBoxes = 3549;
@@ -294,7 +298,7 @@ public:
             publish_version_ = 0;
             last_poll_version_ = 0;
             last_packet_version_ = 0;
-            latest_telemetry_ = RtTelemetry{};
+            latest_telemetry_ = current_ = RtTelemetryEx{};
             latest_tracks_.clear();
             latest_flows_.clear();
             latest_slot_ = view_slot_ = kFramePoolCount;
@@ -428,7 +432,8 @@ public:
                         int32_t track_capacity, int32_t* track_count,
                         RtFlowVec* flow_vectors, int32_t flow_capacity,
                         int32_t* flow_count, uint8_t* bgr_frame,
-                        int32_t bgr_bytes, RtFrameView* view = nullptr) {
+                        int32_t bgr_bytes, RtFrameView* view = nullptr,
+                        RtTelemetryEx* extended = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -449,7 +454,11 @@ public:
             return fail(RT_RC_ERR_ARGUMENT,
                         "bgr frame buffer is smaller than frame size");
         }
-        *telemetry = latest_telemetry_;
+        if (extended) {
+            *extended = latest_telemetry_;
+        } else {
+            *telemetry = latest_telemetry_.base;
+        }
         const auto written_tracks = std::min(track_capacity, telemetry->track_count);
         const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
         if (written_tracks) {
@@ -651,7 +660,7 @@ private:
         const rt::TrackerFrame tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.blur_score, quality.glare_ratio,
-            static_cast<double>(frame_index_) / fps_);
+            static_cast<double>(frame_index_) / fps_, {}, frame);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
         if (render_annotations_) {
@@ -659,7 +668,15 @@ private:
         }
         const std::uint64_t render_done_ns = steady_now_ns();
 
-        RtTelemetry telemetry{};
+        current_.cam_scale = tracked.cam_scale;
+        current_.camera_sweep_px_s = tracked.camera_sweep_px_s;
+        current_.reid_recoveries = tracked.reid_recoveries;
+        current_.caution_frames += tracked.withdrawal_status == 1;
+        current_.rapid_frames += tracked.withdrawal_status == 2;
+        current_.rapid_events += tracked.withdrawal_status == 2 && current_.withdrawal_status != 2;
+        current_.withdrawal_status = tracked.withdrawal_status;
+        RtTelemetry& telemetry = current_.base;
+        telemetry = {};
         telemetry.api_version = RT_CORE_API_VERSION;
         telemetry.frame_index = static_cast<int32_t>(frame_index_);
         telemetry.frame_gap = tracked.frame_gap;
@@ -754,13 +771,13 @@ private:
         }
         const double jpeg_ms = ms_between(jpeg_start, steady_now_ns());
         dropped_ += std::max(0, telemetry.frame_gap - 1);
-        pending_packet_.pack(telemetry, track_snapshot, flow_snapshot,
+        pending_packet_.pack(current_, track_snapshot, flow_snapshot,
                              model_->runtime.active_ep, model_->binding != nullptr,
                              dropped_, jpeg_, jpeg_ms);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = telemetry;
+            latest_telemetry_ = current_;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -810,7 +827,8 @@ private:
     std::string last_error_;
 
     std::mutex publish_mutex_;
-    RtTelemetry latest_telemetry_{};
+    RtTelemetryEx current_{};  // Worker-owned, includes cumulative QC counters.
+    RtTelemetryEx latest_telemetry_{};
     std::vector<RtTrackInfo> latest_tracks_;
     std::vector<RtFlowVec> latest_flows_;
     std::uint64_t publish_version_ = 0;
@@ -1001,6 +1019,20 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view(
         return handle->poll_latest(
             telemetry, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_ex(
+    void* engine, RtTelemetryEx* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, telemetry);
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
     }

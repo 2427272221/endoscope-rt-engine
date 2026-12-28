@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-The report retains the architecture and tracking baselines and refreshes the native ring and quantization measurements. The four-video comparison uses `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` sequentially, for 614 source frames.
+Section 3 reports the P1 replay of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 frames). It ran separately from compilation and tests with `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture, quantization and RTFR tables retain the P0 measurements.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -52,14 +52,47 @@ Per-video ring measurements:
 
 Relative to the refreshed FP32 ring run, static QDQ INT8 reduced average inference latency by 59.00%, increased aggregate effective FPS by 2.44 times, and reduced stale drop from 72.638% to 36.319%. The QDQ run retained a 0.019638 absolute mAP@50 decrease on the local validation split.
 
-## 3. Cross-Frame Tracking Ablation
+## 3. Cross-Frame Tracking and Scan QC
 
-| Strategy | Frames | ID Switches | Filtered transient noise (<3 frames) | Valid trajectory coverage (%) |
-| --- | ---: | ---: | ---: | ---: |
-| Detection only (frame-local temporary IDs) | 614 | 399 | 0 | 0.000 |
-| Detection + PolypTrackerAnalyzer (ByteTrack) | 614 | 4 | 8 | 64.495 |
+`python experiments/run_ablation.py --tracking-only` runs FP32 ONNX on CPU once per source, then replays the same post-NMS boxes sequentially through `tracker_replay.exe` without ring drops. Both native modes use high/low = 0.45/0.15, min_hits = 3, max_age = 45. The older Python result (4 switches, max_age = 15) is not the translation control.
 
-Tracking rows use `PolypTrackerAnalyzer` with `HIGH_CONF=0.45`, `LOW_CONF=0.15`, `MIN_HITS=3`, and `MAX_AGE=15`, evaluated sequentially on every source frame without ring-buffer frame dropping. Replacing frame-local detection IDs with ByteTrack association reduced ID switches from 399 to 4. The tracker allocated 15 IDs, confirmed 7 tracks, and filtered 8 short-lived IDs.
+| Strategy | ID Switches | Matched switches | Re-ID Recoveries (expired) | Fragments | Primary coverage (%) | Matched positives | TTFD (ms) | Videos hit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Detection only | 399 | 42 | 0 (0) | 4 | 0.000 | 45/68 | 426.667 | 3/4 |
+| C++ translation | 2 | 2 | 0 (0) | 4 | 65.472 | 42/68 | 640.000 | 3/4 |
+| C++ 4-DoF + Re-ID | 0 | 0 | 1 (0) | 4 | 65.472 | 43/68 | 640.000 | 3/4 |
+
+ID switches count primary changes across nonempty outputs per clip. Detection uses a fresh temporary ID per nonempty frame and has no persistent coverage. Primary coverage includes predictions. Matched switches compare successive observed matches to the single labeled lesion, not ground-truth identity IDs. A fragment is a matched / missed / rematched sequence on positive labels, reset at negatives. Re-ID counts both expired gallery matches and unobserved coasting priors; parentheses isolate the former. P1 appearance stage mean / max: 0.1398 / 25.7464 ms per frame, including frames without a valid crop. Frames above 0.5 ms: 4/614.
+
+### 3.1 Sampled TTFD (ms)
+
+| Video | Detection only | C++ translation | C++ 4-DoF + Re-ID |
+| --- | --- | --- | --- |
+| 101.mp4 | 960 | 960 | 960 |
+| 102.mp4 | 0 | 0 | 0 |
+| 103.mp4 | N/A | N/A | N/A |
+| 117.mp4 | 320 | 960 | 960 |
+
+Only 79/614 source frames have local YOLO labels. Time starts at the first labeled positive and ends at the first labeled IoU >= 0.5 match (observed CONFIRMED for trackers; first detection for raw). Use source FPS, not wall time. N/A means no match and is excluded from the video mean. At stride 8 and 25 FPS this is a 320 ms sampled proxy, not exact onset latency; zero means both occurred at the same sample.
+
+### 3.2 False events / FPM
+
+| Source | Frames | Seconds | Detection only | C++ translation | C++ 4-DoF + Re-ID | P1 vs detection only: reduction (%) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Labeled negatives | 11 | 0.440 | 1 / 136.364 | 0 / 0.000 | 0 / 0.000 | 100.0 |
+| Synthetic video | 250 | 10.000 | 1 / 6.000 | 0 / 0.000 | 0 / 0.000 | 100.0 |
+| Injected detector pulses | 250 | 10.000 | 10 / 60.000 | 0 / 0.000 | 0 / 0.000 | 100.0 |
+
+One alarm per contiguous run of negative source frames with any observed output. FPM = 60 times events divided by negative seconds. Missing labels and predicted-only boxes are not counted. Sparse negatives are isolated samples, not a continuous negative exam; the extrapolated rate is unstable. The 10 s synthetic stream renders folds, bubbles and highlights and runs the detector. The separate injection control replaces detections with ten 0.9-confidence one- or two-frame pulses to isolate temporal confirmation. Neither is pooled with real video.
+
+### 3.3 Withdrawal speed monitor
+
+| Replay | Mean px/s | Normal | Caution | Rapid | Rapid entries |
+| --- | --- | --- | --- | --- | --- |
+| C++ translation | 113.514 | 455 | 159 | 0 | 0 |
+| C++ 4-DoF + Re-ID | 96.783 | 498 | 116 | 0 | 0 |
+
+Both modes use the same monitor on their own inliers. Mean flow magnitude is converted to px/s using the source gap. Speed and sharpness use EMA 0.3. Caution: smoothed speed >= 150 or smoothed sharpness < 80. Rapid: three consecutive gap-free updates with at least four vectors, raw and smoothed speed >= 300 and both sharpness scores < 80. These are demonstration thresholds, not a direction estimate, physical withdrawal speed or clinical limits.
 
 ## 4. Native Pipeline Versus Python
 
