@@ -1,6 +1,9 @@
 #include "rt_c_api.h"
 
 #include "async_roi_refiner.hpp"
+#include "execution_profiler.hpp"
+#include "jpeg_encoder.hpp"
+#include "optical_modality.hpp"
 #include "load_governor.hpp"
 #include "detection_decoder.hpp"
 #include "frame_packet.hpp"
@@ -33,6 +36,8 @@
 #include <vector>
 
 namespace {
+
+using rt::ScopedTraceEvent;
 
 static_assert(sizeof(RtTelemetry) == 216 && offsetof(RtTelemetry, norm_area_pct) == 88 &&
               offsetof(RtTelemetry, last_preprocess_ms) == 160 &&
@@ -289,13 +294,16 @@ public:
         }
 
         fps_ = fps;
+        profiler_.reset();
+        modality_detector_.reset();
         rt::TrackerOptions tracker_options;
         tracker_options.fps = static_cast<float>(fps_);
         tracker_ = std::make_unique<rt::OpticalFlowTracker>(
             width_, height_, tracker_options);
+        tracker_->set_profiler(&profiler_);
         governor_ = rt::LoadGovernor{latency_target_ms_};
         try {
-            refiner_ = std::make_unique<rt::AsyncRoiRefiner>(seg_model_);
+            refiner_ = std::make_unique<rt::AsyncRoiRefiner>(seg_model_, true, &profiler_);
         } catch (const std::exception& e) {
             return fail(RT_RC_ERR_RUNTIME, std::string("Stage 2: ") + e.what());
         }
@@ -430,6 +438,34 @@ public:
         }
         jpeg_quality_.store(quality);
         return RT_RC_OK;
+    }
+
+    int32_t set_optical_modality_mode(const char* mode) {
+        try {
+            const auto parsed = rt::parse_optical_modality_mode(mode);
+            modality_mode_.store(static_cast<int>(parsed), std::memory_order_release);
+            return RT_RC_OK;
+        } catch (const std::exception& error) {
+            return fail(RT_RC_ERR_ARGUMENT, error.what());
+        }
+    }
+
+    int32_t export_perfetto_trace(const char* path) {
+        if (path == nullptr || !*path) {
+            return fail(RT_RC_ERR_ARGUMENT, "Perfetto trace path is empty");
+        }
+        try {
+            profiler_.export_chrome_trace_json(path);
+            return RT_RC_OK;
+        } catch (const std::exception& error) {
+            return fail(RT_RC_ERR_RUNTIME, error.what());
+        }
+    }
+
+    const char* perfetto_trace_json() const {
+        thread_local std::string json;
+        json = profiler_.export_chrome_trace_json();
+        return json.c_str();
     }
 
     int32_t poll_latest_packet(RtPacketView* packet) {
@@ -633,10 +669,12 @@ private:
     ProcessResult process_one() {
         const std::uint64_t total_start_ns = steady_now_ns();
         const std::uint64_t decode_start_ns = steady_now_ns();
+        ScopedTraceEvent decode_trace(&profiler_, "decode", "pipeline", frame_index_);
         const auto render_slot = reserve_frame_slot();
         cv::Mat& frame = frame_pool_[render_slot];
         const bool read_ok = capture_.read(frame);
         const std::uint64_t decode_done_ns = steady_now_ns();
+        decode_trace.end();
         if (!read_ok || frame.empty()) {
             return ProcessResult::End;
         }
@@ -651,9 +689,11 @@ private:
         }
 
         const std::uint64_t preprocess_start_ns = steady_now_ns();
+        ScopedTraceEvent preprocess_trace(&profiler_, "avx2_prep", "pipeline", frame_index_);
         rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
                                  resized_.data(), model_->tensor.data());
         const std::uint64_t preprocess_done_ns = steady_now_ns();
+        preprocess_trace.end();
 
         const std::uint64_t quality_start_ns = steady_now_ns();
         const rt::FrameQuality quality =
@@ -661,10 +701,13 @@ private:
         const std::uint64_t quality_done_ns = steady_now_ns();
 
         const std::uint64_t infer_start_ns = steady_now_ns();
+        ScopedTraceEvent infer_trace(&profiler_, "ort_infer", "pipeline", frame_index_);
         model_->run();
         const std::uint64_t infer_done_ns = steady_now_ns();
+        infer_trace.end();
 
         const std::uint64_t postprocess_start_ns = steady_now_ns();
+        ScopedTraceEvent postprocess_trace(&profiler_, "postprocess", "pipeline", frame_index_);
         rt::DetectionScratch detection_scratch;
         rt::decode_detections(model_->output.data(), kOutputChannels, kOutputBoxes,
                               width_, height_, kModelSize, detection_scratch);
@@ -677,6 +720,7 @@ private:
             track_detections.push_back(converted);
         }
         const std::uint64_t postprocess_done_ns = steady_now_ns();
+        postprocess_trace.end();
 
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const std::uint64_t tracker_start_ns = steady_now_ns();
@@ -687,7 +731,14 @@ private:
             static_cast<double>(frame_index_) / fps_, {}, frame);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
-        const auto refinement = refiner_->update(frame, tracked, governor_.level());
+        const int requested_modality = modality_mode_.load(std::memory_order_acquire);
+        const auto requested_mode = static_cast<rt::OpticalModalityMode>(requested_modality);
+        if (modality_detector_.mode() != requested_mode) {
+            modality_detector_.set_mode(requested_mode);
+        }
+        const int optical_modality = modality_detector_.update(frame, tracked.fov_rect);
+        const auto refinement = refiner_->update(
+            frame, tracked, governor_.level(), optical_modality);
         if (render_annotations_) {
             draw_annotations(frame, tracked, width_, height_);
         }
@@ -742,6 +793,9 @@ private:
             ms_between(postprocess_start_ns, postprocess_done_ns);
         telemetry.last_tracker_ms = ms_between(tracker_start_ns, tracker_done_ns);
         telemetry.last_total_ms = ms_between(total_start_ns, render_done_ns);
+        current_.optical_modality = optical_modality;
+        current_.nice_type = refinement.nice_type;
+        current_.nice_confidence = refinement.nice_confidence;
 
         std::vector<RtTrackInfo> track_snapshot;
         const std::size_t track_limit =
@@ -789,12 +843,14 @@ private:
         telemetry.track_count = static_cast<int32_t>(track_snapshot.size());
         telemetry.flow_count = static_cast<int32_t>(flow_snapshot.size());
 
-        jpeg_params_[1] = jpeg_quality_.load();
         const auto jpeg_start = steady_now_ns();
-        if (!cv::imencode(".jpg", frame, jpeg_, jpeg_params_)) {
+        ScopedTraceEvent jpeg_trace(&profiler_, "jpeg_encode", "pipeline", frame_index_);
+        if (!jpeg_encoder_.encode(frame, jpeg_, jpeg_quality_.load(std::memory_order_relaxed))) {
             throw std::runtime_error("JPEG encoding failed");
         }
+        jpeg_trace.end();
         const double jpeg_ms = ms_between(jpeg_start, steady_now_ns());
+        current_.jpeg_encode_ms = jpeg_ms;
         dropped_ += std::max(0, telemetry.frame_gap - 1);
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
         pending_packet_.pack(current_, refinement, track_snapshot, flow_snapshot,
@@ -822,7 +878,7 @@ private:
     std::vector<std::uint8_t> resized_;
     std::vector<std::uint8_t> gray_;
     std::atomic<int> jpeg_quality_{75};
-    std::vector<int> jpeg_params_{cv::IMWRITE_JPEG_QUALITY, 75};
+    rt::FastJpegEncoder jpeg_encoder_;
     std::vector<uint8_t> jpeg_;
     int dropped_ = 0;
     rt::FramePacket pending_packet_;
@@ -830,6 +886,9 @@ private:
     rt::FramePacket borrowed_packet_;
     std::uint64_t last_packet_version_ = 0;
     std::array<cv::Mat, kFramePoolCount> frame_pool_;
+    rt::ExecutionProfiler profiler_;
+    rt::OpticalModalityDetector modality_detector_;
+    std::atomic<int> modality_mode_{static_cast<int>(rt::OpticalModalityMode::Auto)};
     std::unique_ptr<rt::OpticalFlowTracker> tracker_;
     cv::VideoCapture capture_;
     double fps_ = 25.0;
@@ -1003,6 +1062,34 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_
         return engine ? static_cast<Engine*>(engine)->set_jpeg_quality(quality) : RT_RC_ERR_ARGUMENT;
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_optical_modality_mode(
+    void* engine, const char* mode) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_optical_modality_mode(mode)
+                      : RT_RC_ERR_ARGUMENT;
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_perfetto_trace(
+    void* engine, const char* path) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->export_perfetto_trace(path)
+                      : RT_RC_ERR_ARGUMENT;
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_perfetto_trace_json(void* engine) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->perfetto_trace_json() : nullptr;
+    } catch (...) {
+        return nullptr;
     }
 }
 

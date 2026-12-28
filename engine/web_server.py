@@ -16,7 +16,7 @@ import onnxruntime as ort
 import uvicorn
 
 cv2.setNumThreads(1)
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -264,6 +264,8 @@ class _RunContext:
         self.active_ep = None
         self.available_models = []
         self.model_precision = None
+        self.optical_modality_mode = "auto"
+        self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
 
 
 class CompareEngine:
@@ -321,12 +323,16 @@ class CompareEngine:
             raise FileNotFoundError(f"model not found: {self.models[requested]}")
         return requested
 
-    def start(self, video_name, right_engine="cpp", model_precision=None):
+    def start(self, video_name, right_engine="cpp", model_precision=None,
+              optical_modality="auto"):
         video_name = str(video_name or "").strip()
         right_engine = str(right_engine or "cpp").strip().lower()
+        optical_modality = str(optical_modality or "auto").strip().lower()
         right_engine = {"cpp_ring": "cpp", "py_ring": "python"}.get(right_engine, right_engine)
         if right_engine not in {"cpp", "python"}:
             raise ValueError("right_engine must be cpp or python")
+        if optical_modality not in {"auto", "wli", "nbi"}:
+            raise ValueError("optical_modality must be auto, wli or nbi")
         videos = self.list_videos()
         if video_name not in videos:
             raise ValueError(f"video not available: {video_name}")
@@ -341,6 +347,7 @@ class CompareEngine:
         )
         ctx.requested_engine = right_engine
         ctx.model_precision = precision
+        ctx.optical_modality_mode = optical_modality
         with self._lock:
             self._ctx = ctx
             self._threads = []
@@ -390,6 +397,21 @@ class CompareEngine:
             ctx.model_precision = precision
             ctx.condition.notify_all()
             return precision
+
+    def configure_modality(self, optical_modality):
+        mode = str(optical_modality or "auto").strip().lower()
+        if mode not in {"auto", "wli", "nbi"}:
+            raise ValueError("optical_modality must be auto, wli or nbi")
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.state not in ("idle", "running", "paused"):
+                raise RuntimeError("optical modality is not configurable in this state")
+            if ctx.native_engine is not None:
+                ctx.native_engine.set_optical_modality(mode)
+            ctx.optical_modality_mode = mode
+            ctx.condition.notify_all()
+        return mode
 
     def pause(self):
         with self._lock:
@@ -480,6 +502,10 @@ class CompareEngine:
 
     def _close_native(self, ctx):
         if ctx.native_engine is not None:
+            try:
+                ctx.perfetto_trace = ctx.native_engine.export_perfetto_trace()
+            except Exception:
+                pass
             ctx.native_engine.destroy()
             ctx.native_engine = None
             ctx.right_done = True
@@ -511,6 +537,7 @@ class CompareEngine:
                 "active_ep": ctx.active_ep,
                 "model_precision": ctx.model_precision,
                 "available_models": ctx.available_models,
+                "optical_modality_mode": ctx.optical_modality_mode,
                 "packet": packet,
                 "right_done": ctx.right_done,
                 "state": ctx.state,
@@ -528,6 +555,14 @@ class CompareEngine:
                 "left": left,
                 "right": right,
             }
+
+    def export_perfetto_trace(self):
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.native_engine is not None:
+                return ctx.native_engine.export_perfetto_trace()
+            return ctx.perfetto_trace
 
     def _bootstrap(self, ctx):
         left_session = None
@@ -557,6 +592,7 @@ class CompareEngine:
                         seg_model=self.seg_model,
                         latency_target_ms=self.latency_target_ms,
                     )
+                    native_engine.set_optical_modality(ctx.optical_modality_mode)
                     native_engine.start(ctx.video_path)
                     native_engine.resume()
                     active_engine = "cpp"
@@ -731,6 +767,9 @@ class CompareEngine:
                     outputs[0], image_size, ctx.width, ctx.height
                 )
                 canvas = draw_baseline_frame(frame, detections)
+                jpeg_start_ns = time.perf_counter_ns()
+                jpeg_base64 = _jpeg_base64(canvas)
+                jpeg_encode_ms = (time.perf_counter_ns() - jpeg_start_ns) / 1e6
                 payload = {
                     "frame_index": frame_index,
                     "e2e_latency_ms": round(
@@ -741,7 +780,8 @@ class CompareEngine:
                     ),
                     "backlog_frames": int(ctx.left_queue.qsize()),
                     "detections": int(len(detections)),
-                    "jpeg_base64": _jpeg_base64(canvas),
+                    "jpeg_base64": jpeg_base64,
+                    "jpeg_encode_ms": jpeg_encode_ms,
                 }
                 self._publish(ctx, "left", payload)
         except BaseException as exc:
@@ -791,6 +831,9 @@ class CompareEngine:
                 canvas = draw_optimized_frame(frame, snapshot)
                 area = snapshot.get("primary_norm_area_pct")
                 dwell = snapshot.get("primary_track_duration_sec")
+                jpeg_start_ns = time.perf_counter_ns()
+                jpeg_base64 = _jpeg_base64(canvas)
+                jpeg_encode_ms = (time.perf_counter_ns() - jpeg_start_ns) / 1e6
                 payload = {
                     "frame_index": frame_index,
                     "e2e_latency_ms": round(
@@ -834,7 +877,11 @@ class CompareEngine:
                     "bbox_overestimation_pct": None,
                     "contour": [],
                     "tracks": list(snapshot.get("tracks", ())),
-                    "jpeg_base64": _jpeg_base64(canvas),
+                    "optical_modality": 1 if ctx.optical_modality_mode == "nbi" else 0,
+                    "nice_type": 0,
+                    "nice_confidence": 0.0,
+                    "jpeg_encode_ms": jpeg_encode_ms,
+                    "jpeg_base64": jpeg_base64,
                 }
                 with ctx.condition:
                     if session is ctx.right_session[0]:
@@ -862,6 +909,8 @@ async def _handle_command(websocket, engine, message):
                 options["right_engine"] = right_engine
             if "model_precision" in message:
                 options["model_precision"] = message["model_precision"]
+            if "optical_modality" in message:
+                options["optical_modality"] = message["optical_modality"]
             await asyncio.to_thread(engine.start, video, **options)
             await websocket.send_json(
                 {
@@ -876,6 +925,13 @@ async def _handle_command(websocket, engine, message):
             precision = await asyncio.to_thread(engine.configure, message.get("model_precision"))
             await websocket.send_json(
                 {"type": "ack", "action": "config", "model_precision": precision}
+            )
+        elif message_type == "modality":
+            mode = await asyncio.to_thread(
+                engine.configure_modality, message.get("optical_modality", "auto")
+            )
+            await websocket.send_json(
+                {"type": "ack", "action": "modality", "optical_modality": mode}
             )
         elif message_type == "pause":
             state = await asyncio.to_thread(engine.pause)
@@ -945,15 +1001,29 @@ def create_app(
     )
     app.state.video_dir = resolved_video_dir
     app.state.model_path = resolved_model_path
+    app.state.active_engine = None
 
     @app.get("/api/videos")
     def api_videos():
         return {"videos": list_test_videos(resolved_video_dir)}
 
+    @app.get("/api/trace/perfetto")
+    def api_perfetto_trace():
+        engine = app.state.active_engine
+        trace = engine.export_perfetto_trace() if engine is not None else (
+            '{"traceEvents":[],"displayTimeUnit":"ms"}'
+        )
+        return Response(
+            content=trace,
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="endoscope_perfetto_trace.json"'},
+        )
+
     @app.websocket("/ws/compare")
     async def ws_compare(websocket: WebSocket):
         await websocket.accept()
         engine = engine_factory()
+        app.state.active_engine = engine
         receiver = asyncio.create_task(websocket.receive_json())
         last_version = -1
         last_status = None
@@ -985,13 +1055,15 @@ def create_app(
                 state = snapshot.get("state", "idle")
                 error = snapshot.get("error")
                 status = (state, error, snapshot.get("model_precision"),
-                          snapshot.get("active_ep"), snapshot.get("right_done"))
+                          snapshot.get("active_ep"), snapshot.get("right_done"),
+                          snapshot.get("optical_modality_mode"))
                 if status != last_status:
                     await websocket.send_json(
                         {
                             "type": "status",
                             "model_precision": snapshot.get("model_precision"),
                             "available_models": snapshot.get("available_models", []),
+                            "optical_modality_mode": snapshot.get("optical_modality_mode", "auto"),
                             "active_ep": snapshot.get("active_ep"),
                             "right_done": snapshot.get("right_done", False),
                             "state": state,
@@ -1023,6 +1095,7 @@ def create_app(
                             "video": snapshot.get("video"),
                             "total_frames": snapshot.get("total_frames", 0),
                             "captured_frames": snapshot.get("captured_frames", 0),
+                            "optical_modality_mode": snapshot.get("optical_modality_mode", "auto"),
                             "requested_engine": snapshot.get("requested_engine"),
                             "active_engine": snapshot.get("active_engine"),
                             "fallback_reason": snapshot.get("fallback_reason"),
@@ -1047,6 +1120,8 @@ def create_app(
             except BaseException:
                 pass
             await asyncio.to_thread(engine.stop)
+            if app.state.active_engine is engine:
+                app.state.active_engine = None
 
     if resolved_web_dir.is_dir():
         app.mount(

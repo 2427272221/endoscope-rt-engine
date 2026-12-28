@@ -48,6 +48,16 @@
             </select>
           </div>
         </div>
+        <div class="control-group modality-control">
+          <label class="field-label" for="modalitySelect">Optical modality</label>
+          <div class="select-wrap">
+            <select id="modalitySelect" aria-label="Select optical imaging modality">
+              <option value="auto" selected>Auto</option>
+              <option value="wli">WLI</option>
+              <option value="nbi">NBI</option>
+            </select>
+          </div>
+        </div>
       </div>
       <div class="control-actions" role="group" aria-label="Playback controls">
         <button id="startBtn" class="btn btn-primary" type="button" disabled>
@@ -60,6 +70,10 @@
         <button id="exportBtn" class="btn btn-quiet" type="button" title="Export Summary HTML" aria-label="Export HTML" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
+        </button>
+        <button id="traceExportBtn" class="btn btn-quiet" type="button" title="Export Perfetto trace JSON" aria-label="Export Perfetto trace" disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h4"/></svg>
+          <span>Export Trace</span>
         </button>
       </div>
     </header>
@@ -202,6 +216,11 @@
             <div title="Source box area not covered by the estimated mask">BBox overestimate <strong class="mono" id="bboxExcess">--</strong></div>
             <div title="Equivalent circle diameter relative to FOV diagonal">Mask diameter <strong class="mono" id="maskDiameter">--</strong></div>
             <div>Mask source frame <strong class="mono" id="maskFrame">--</strong></div>
+          </div>
+          <div class="qc-readout clinical-routing" aria-label="Optical modality, NICE classification and JPEG timing">
+            <div>Optical Modality <strong id="opticalModalityVal" data-level="WLI">WLI</strong></div>
+            <div>NICE Classification <strong class="mono" id="niceTypeVal">N/A</strong><span class="mono" id="niceConfidenceVal">--</span></div>
+            <div>JPEG encode <strong class="mono" id="jpegEncodeVal">-- ms</strong></div>
           </div>
         </section>
 

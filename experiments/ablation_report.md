@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture, quantization and RTFR tables retain the P0 measurements; RTFR sizes predate the P2 header fields.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 is the latest sequential P3 RTFR benchmark after the native WIC JPEG encoder and telemetry header update.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -112,18 +112,18 @@ The C++ ring uses a fixed capacity of 4 and favors fresh results over complete f
 
 ## 6. Right-frame packing and WebSocket transfer
 
-Run `.venv\Scripts\python.exe experiments\benchmark_rtfr.py` from the repository root with the Release DLL. The test uses `102.mp4` (560 x 480), Static QDQ INT8, `CPUExecutionProvider` and JPEG quality 75. Each of three sequential runs discards the first 10 of 242 frames, leaving 232 pairs per run. The 696 pairs cover 232 distinct frame indices. All paired JPEGs were byte-identical, averaging 33,719.5 bytes.
+Run `.venv\Scripts\python.exe experiments\benchmark_rtfr.py` from the repository root with the Release DLL. The test uses `102.mp4` (560 x 480), Static QDQ INT8, `CPUExecutionProvider` and JPEG quality 75. Each of three sequential runs discards the first 10 of 242 frames, leaving 232 pairs per run. The 696 pairs cover 232 distinct frame indices. The paired messages use the same unannotated BGR frames and telemetry, but WIC and Python OpenCV produce different JPEG byte streams; the mean encoded sizes were 33,505.3 B for C++ and 33,719.5 B for Python.
 
-| Method | Mean pack (ms) | Median pack (ms) | Mean JPEG (ms) | Mean other (ms) | Message (B) | WebSocket (B) | WebSocket (KB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Python JPEG + Base64 JSON | 3.912 | 3.865 | 2.083 | 1.829 | 49,972.7 | 49,976.8 | 49.977 |
-| C++ JPEG + RTFR | 11.782 | 10.716 | 11.258 | 0.524 | 38,905.9 | 38,909.9 | 38.910 |
+| Method | Mean pack (ms) | Median pack (ms) | Mean JPEG (ms) | Mean other (ms) | JPEG B | Message (B) | WebSocket (B) | WebSocket (KB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python JPEG + Base64 JSON | 6.772 | 5.607 | 3.573 | 3.199 | 33,719.5 | 48,759.8 | 48,763.8 | 48.764 |
+| C++ WIC JPEG + RTFR | 10.920 | 7.049 | 10.080 | 0.841 | 33,505.3 | 37,393.9 | 37,397.9 | 37.398 |
 
-Each pair uses the same unannotated BGR frame and telemetry. Python times `cv2.imencode`, Base64, compact JSON and UTF-8 encoding. C++ `pack_ms` includes `cv::imencode`, header formatting and the final JPEG copy. Other time is total minus JPEG. Decode, inference, tracking, overlay drawing, replay and browser work are outside the timer. Per-run mean pack times were 3.530, 4.016, 4.190 ms for Python and 9.872, 13.495, 11.980 ms for C++.
+Each pair uses the same unannotated BGR frame and telemetry. Python times `cv2.imencode`, Base64, compact JSON and UTF-8 encoding. C++ `pack_ms` includes the native WIC JPEG encode, header formatting and the final JPEG copy. Other time is total minus JPEG. Decode, inference, tracking, overlay drawing, replay and browser work are outside the timer. The three per-run mean pack times were 6.118, 6.002 and 8.196 ms for Python, and 13.988, 11.045 and 7.727 ms for C++.
 
-The benchmark replays text and binary messages on a loopback WebSocket with compression disabled. It verifies each message and counts server-to-client socket bytes including WebSocket framing, excluding the handshake, lower-layer headers, controls and the left feed. KB is 1,000 bytes. RTFR reduced mean message size by 22.15% and WebSocket bytes by 22.14% at equal frame count. The UI's roughly 25% saving compares only JPEG with its Base64 representation.
+The benchmark replays text and binary messages on a loopback WebSocket with compression disabled. It verifies each message and counts server-to-client socket bytes including WebSocket framing, excluding the handshake, lower-layer headers, controls and the left feed. KB is 1,000 bytes. RTFR reduced mean message and WebSocket bytes by 23.31% at equal frame count. The WIC and OpenCV JPEG byte streams are intentionally not compared for byte identity; both decode to the same source dimensions.
 
-Mean total packing time increased by 201.19% on this host. Less time spent on serialization did not offset the slower native JPEG encode. The C++ OpenCV 4.10.0 and Python OpenCV 4.14.0 builds differ, and the host was under load. These results measure the installed paths, not language speed or end-to-end playback latency.
+Mean total packing time increased by 61.25% on this host. Less time spent on serialization reduced the wire size, but the native WIC JPEG encode remained slower than Python OpenCV in this run. These results measure the installed paths, not language speed or end-to-end playback latency.
 
 ## 7. P2 asynchronous ROI and load control
 

@@ -133,6 +133,10 @@ typedef struct RtTelemetryEx {
     int32_t caution_frames;
     int32_t rapid_frames;
     int32_t rapid_events;
+    int32_t optical_modality;   /* 0 WLI, 1 NBI */
+    int32_t nice_type;           /* 0 N/A, 1 Type 1, 2 Type 2 */
+    float nice_confidence;
+    double jpeg_encode_ms;
 } RtTelemetryEx;
 
 #define RT_MAX_CONTOUR_POINTS 24
@@ -151,6 +155,8 @@ typedef struct RtRefinement {
     int32_t contour_count;  /* zero means no valid measurement */
     float contour_x[RT_MAX_CONTOUR_POINTS];  /* frame-normalized */
     float contour_y[RT_MAX_CONTOUR_POINTS];
+    int32_t nice_type;       /* 0 N/A, 1 Type 1, 2 Type 2 */
+    float nice_confidence;
 } RtRefinement;
 
 /* A separate poll keeps both earlier caller-allocated buffers ABI stable. */
@@ -192,6 +198,9 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_model(void* engine, const char* m
 RT_CORE_API const char* RT_CORE_CALL rt_engine_active_ep(void* engine);
 /* Quality 1..100, default 75. Takes effect at the next encode. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_t quality);
+/* Set automatic or forced WLI/NBI routing. May be changed while paused or running. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_optical_modality_mode(
+    void* engine, const char* mode);
 
 /* RTFR | uint32 LE JSON byte count | UTF-8 JSON | JPEG. The packet has its
  * own cursor. NEW_FRAME borrows data until the next successful packet poll,
@@ -199,6 +208,11 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_
  * Serialize packet consumers; never free the returned buffer. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_packet(
     void* engine, RtPacketView* packet);
+
+/* Export the completed fixed-capacity event ring as Chrome Trace JSON. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_perfetto_trace(
+    void* engine, const char* path);
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_perfetto_trace_json(void* engine);
 
 /* Both BGR polls share one cursor per engine. Only RT_RC_NEW_FRAME consumes a
  * snapshot. Pass NULL and zero to omit a buffer. Counts return entries written;

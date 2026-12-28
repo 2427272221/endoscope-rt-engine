@@ -1,4 +1,5 @@
 #include "async_roi_refiner.hpp"
+#include "optical_modality.hpp"
 
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
@@ -29,6 +30,7 @@ struct Request {
     cv::Mat bgr;
     cv::Rect box;
     int id, index;
+    int optical_modality = 0;
     float fov_area, fov_diag;
 };
 
@@ -171,11 +173,12 @@ struct AsyncRoiRefiner::Impl {
     std::unique_ptr<Results> latest = std::make_unique<Results>();
     int last_index = -8;
     std::unique_ptr<SegModel> model;
+    ExecutionProfiler* profiler = nullptr;
     std::thread worker;
 
-    explicit Impl(const std::string& path)
+    explicit Impl(const std::string& path, ExecutionProfiler* trace_profiler)
         : model(path.empty() ? nullptr : std::make_unique<SegModel>(path)),
-          worker([this] { run(); }) {}
+          profiler(trace_profiler), worker([this] { run(); }) {}
 
     ~Impl() {
         requests.post(std::move(stop));
@@ -190,6 +193,8 @@ struct AsyncRoiRefiner::Impl {
         for (;;) {
             auto job = requests.wait();
             if (job->bgr.empty()) break;
+            ScopedTraceEvent trace(profiler, "stage2_refine", "clinical",
+                                   static_cast<std::uint64_t>(std::max(0, job->index)));
             std::erase_if(results.by_id, [&](const auto& entry) {
                 return job->index - entry.second.mask_frame_index > kMaxAge;
             });
@@ -198,6 +203,11 @@ struct AsyncRoiRefiner::Impl {
                 const auto binary = model ? model->run(job->bgr) : adaptive_mask(job->bgr, job->box);
                 if (!binary.empty()) {
                     mask = measure_mask(binary(job->box), job->fov_area, job->fov_diag);
+                }
+                if (job->optical_modality == 1) {
+                    const NiceClassification nice = classify_nbi_nice(job->bgr, job->box);
+                    mask.nice_type = nice.type;
+                    mask.nice_confidence = nice.confidence;
                 }
                 ++results.runs;
             } catch (const std::exception& e) {
@@ -217,18 +227,20 @@ struct AsyncRoiRefiner::Impl {
     }
 };
 
-AsyncRoiRefiner::AsyncRoiRefiner(const std::string& path, bool enabled) {
+AsyncRoiRefiner::AsyncRoiRefiner(const std::string& path, bool enabled,
+                                 ExecutionProfiler* profiler) {
     if (!enabled) return;
     if (path.empty()) {
         // Build OpenCV's Lab lookup tables once before lowering worker priority.
         cv::Mat lab;
         cv::cvtColor(cv::Mat::zeros(1, 1, CV_8UC3), lab, cv::COLOR_BGR2Lab);
     }
-    impl_ = std::make_unique<Impl>(path);
+    impl_ = std::make_unique<Impl>(path, profiler);
 }
 AsyncRoiRefiner::~AsyncRoiRefiner() = default;
 
-RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& frame, int level) {
+RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& frame,
+                                     int level, int optical_modality) {
     RtRefinement result{};
     result.governor_level = level;
     if (!impl_) return result;
@@ -254,7 +266,8 @@ RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& fra
         const cv::Size pad(cvCeil(0.1 * box.width), cvCeil(0.1 * box.height));
         const cv::Rect roi = cv::Rect(box.tl() - cv::Point(pad), box.size() + pad * 2) & bounds;
         state.requests.post(std::make_unique<Request>(Request{
-            bgr(roi).clone(), box - roi.tl(), id, frame.frame_index, frame.fov_area, frame.fov_diag}));
+            bgr(roi).clone(), box - roi.tl(), id, frame.frame_index,
+            optical_modality, frame.fov_area, frame.fov_diag}));
         state.last_index = frame.frame_index;
     }
     const auto found = state.latest->by_id.find(id);
@@ -265,6 +278,10 @@ RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& fra
     result = found->second;
     result.governor_level = level;
     result.stage2_runs = state.latest->runs;
+    if (optical_modality != 1) {
+        result.nice_type = 0;
+        result.nice_confidence = 0.0f;
+    }
     for (int i = 0; i < result.contour_count; ++i) {
         result.contour_x[i] = (box.x + result.contour_x[i] * box.width) / bgr.cols;
         result.contour_y[i] = (box.y + result.contour_y[i] * box.height) / bgr.rows;

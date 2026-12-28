@@ -147,6 +147,10 @@ class RtTelemetryEx(RtTelemetry):
         ("caution_frames", c_int32),
         ("rapid_frames", c_int32),
         ("rapid_events", c_int32),
+        ("optical_modality", c_int32),
+        ("nice_type", c_int32),
+        ("nice_confidence", c_float),
+        ("jpeg_encode_ms", c_double),
     ]
 
 
@@ -165,6 +169,8 @@ class RtTelemetryP2(RtTelemetryEx):
         ("contour_count", c_int32),
         ("contour_x", c_float * RT_MAX_CONTOUR_POINTS),
         ("contour_y", c_float * RT_MAX_CONTOUR_POINTS),
+        ("nice_type", c_int32),
+        ("nice_confidence", c_float),
     ]
 
     @property
@@ -285,6 +291,15 @@ class _CoreLibrary:
         lib.rt_engine_active_ep.restype = c_char_p
         lib.rt_engine_set_jpeg_quality.argtypes = [c_void_p, c_int32]
         lib.rt_engine_set_jpeg_quality.restype = c_int32
+        if hasattr(lib, "rt_engine_set_optical_modality_mode"):
+            lib.rt_engine_set_optical_modality_mode.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_set_optical_modality_mode.restype = c_int32
+        if hasattr(lib, "rt_engine_export_perfetto_trace"):
+            lib.rt_engine_export_perfetto_trace.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_export_perfetto_trace.restype = c_int32
+        if hasattr(lib, "rt_engine_get_perfetto_trace_json"):
+            lib.rt_engine_get_perfetto_trace_json.argtypes = [c_void_p]
+            lib.rt_engine_get_perfetto_trace_json.restype = c_char_p
 
 
 _LIBRARY_CACHE = {}
@@ -435,6 +450,40 @@ class CppCoreEngine:
                 self._lib.rt_engine_set_jpeg_quality(self._require_handle(), quality),
                 "rt_engine_set_jpeg_quality",
             )
+
+    def set_optical_modality(self, mode):
+        mode = str(mode).strip().lower()
+        if mode not in {"auto", "wli", "nbi"}:
+            raise ValueError("optical modality must be auto, wli or nbi")
+        function = getattr(self._lib, "rt_engine_set_optical_modality_mode", None)
+        if function is None:
+            raise CppCoreError("rt_core.dll does not expose optical modality routing")
+        with self._lock:
+            return self._check(
+                function(self._require_handle(), os.fsencode(mode)),
+                "rt_engine_set_optical_modality_mode",
+            )
+
+    def export_perfetto_trace(self, path=None):
+        """Return the current Chrome Trace JSON, or export it to a local path."""
+        with self._lock:
+            handle = self._require_handle()
+            if path is not None:
+                function = getattr(self._lib, "rt_engine_export_perfetto_trace", None)
+                if function is None:
+                    raise CppCoreError("rt_core.dll does not expose Perfetto export")
+                self._check(function(handle, os.fsencode(str(path))),
+                            "rt_engine_export_perfetto_trace")
+            function = getattr(self._lib, "rt_engine_get_perfetto_trace_json", None)
+            if function is None:
+                return '{"traceEvents":[],"displayTimeUnit":"ms"}'
+            raw = function(handle)
+            return raw.decode("utf-8", errors="replace") if raw else (
+                '{"traceEvents":[],"displayTimeUnit":"ms"}'
+            )
+
+    def get_perfetto_trace_json(self):
+        return self.export_perfetto_trace()
 
     def set_model(self, model_path):
         """Replace the session while stopped or paused, without rewinding video."""

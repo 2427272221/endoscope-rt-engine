@@ -45,6 +45,7 @@
     videoSelect: document.getElementById("videoSelect"),
     engineSelect: document.getElementById("engineSelect"),
     precisionSelect: document.getElementById("precisionSelect"),
+    modalitySelect: document.getElementById("modalitySelect"),
     backendBadge: document.getElementById("backendBadge"),
     packetSize: document.getElementById("packetSize"),
     base64Saving: document.getElementById("base64Saving"),
@@ -57,6 +58,10 @@
     bboxExcess: document.getElementById("bboxExcess"),
     governorLevel: document.getElementById("governorLevel"),
     stage2Runs: document.getElementById("stage2Runs"),
+    opticalModalityVal: document.getElementById("opticalModalityVal"),
+    niceTypeVal: document.getElementById("niceTypeVal"),
+    niceConfidenceVal: document.getElementById("niceConfidenceVal"),
+    jpegEncodeVal: document.getElementById("jpegEncodeVal"),
     reidCount: document.getElementById("reidCount"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
@@ -93,6 +98,7 @@
     eventStream: document.getElementById("eventStream"),
     engineReadout: document.getElementById("engineReadout"),
     exportBtn: document.getElementById("exportBtn"),
+    traceExportBtn: document.getElementById("traceExportBtn"),
     eventCount: document.getElementById("eventCount"),
     leftFpsVal: document.getElementById("leftFpsVal"),
     rightFpsVal: document.getElementById("rightFpsVal"),
@@ -130,6 +136,7 @@
   let rightView = null;
   let actualEngine = null;
   let modelPrecision = null;
+  let opticalModalityMode = "auto";
   let rightDone = false;
   const fpsWindow = { left: [], right: [] };
   let elapsedMs = 0;
@@ -589,6 +596,7 @@
     dom.engineSelect.disabled = !(connected && settled);
     dom.precisionSelect.disabled = !connected || commandPending || appState === "starting" ||
       (!settled && rightDone) || !modelPrecision;
+    dom.modalitySelect.disabled = !connected || commandPending || appState === "starting";
     dom.pauseBtn.disabled =
       !connected ||
       commandPending ||
@@ -598,6 +606,7 @@
       !connected || commandPending || appState !== "paused";
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
     dom.exportBtn.disabled = sessionTelemetry.length === 0;
+    dom.traceExportBtn.disabled = !connected;
   }
 
   function applyState(state, errorText) {
@@ -616,6 +625,24 @@
     }
     updateButtons();
     updatePipelineStatus();
+  }
+
+  function setModalityMode(mode) {
+    if (!["auto", "wli", "nbi"].includes(mode)) return;
+    opticalModalityMode = mode;
+    dom.modalitySelect.value = mode;
+  }
+
+  function updateOpticalRouting(right) {
+    const modality = right?.optical_modality === 1 ? "NBI" : right ? "WLI" : "--";
+    dom.opticalModalityVal.textContent = modality;
+    if (modality === "WLI" || modality === "NBI") dom.opticalModalityVal.dataset.level = modality;
+    else delete dom.opticalModalityVal.dataset.level;
+    const niceType = ["N/A", "NICE Type 1", "NICE Type 2"][right?.nice_type] || "N/A";
+    dom.niceTypeVal.textContent = niceType;
+    dom.niceConfidenceVal.textContent = isFiniteNumber(right?.nice_confidence)
+      && right.nice_type > 0 ? `${(right.nice_confidence * 100).toFixed(1)} %` : "--";
+    dom.jpegEncodeVal.textContent = formatMs(right?.jpeg_encode_ms);
   }
 
   function updateScanQc(right) {
@@ -679,6 +706,7 @@
 
   function updateHud(left, right) {
     updateScanQc(right);
+    updateOpticalRouting(right);
     dom.leftLatencyVal.textContent = formatFixed(left && left.e2e_latency_ms, 1);
     dom.leftBacklogVal.textContent = formatInteger(left && left.backlog_frames);
     dom.leftBacklogVal.toggleAttribute("data-empty", !left?.backlog_frames);
@@ -722,6 +750,7 @@
 
   function clearHud() {
     updateScanQc(null);
+    updateOpticalRouting(null);
     dom.leftLatencyVal.textContent = "--";
     dom.leftBacklogVal.textContent = "--";
     dom.leftFrameVal.textContent = "--";
@@ -1130,6 +1159,7 @@
 
   function handleHello(message) {
     clearTelemetry();
+    setModalityMode("auto");
     commandPending = false;
     latest.video = dom.videoSelect.value || "";
     applyState("idle");
@@ -1156,12 +1186,19 @@
     const state = STATE_LABELS[message.state] ? message.state : null;
     if (action === "reset") {
       clearTelemetry();
+      setModalityMode("auto");
       applyState("idle");
       setNotice("Session reset. Ready for a new comparison.", "info");
     } else if (action === "start") {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · opening ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
       addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 RTFR" : "Python Ring"}.`);
+    } else if (action === "modality") {
+      const mode = typeof message.optical_modality === "string"
+        ? message.optical_modality.toLowerCase() : opticalModalityMode;
+      setModalityMode(mode);
+      setNotice(`Optical modality set to ${mode.toUpperCase()}.`, "info");
+      addEvent(`Optical modality routing changed to ${mode.toUpperCase()}.`);
     } else if (action === "config") {
       dom.precisionSelect.value = message.model_precision;
       const label = dom.precisionSelect.selectedOptions[0].text;
@@ -1185,6 +1222,9 @@
   function handleStatus(message) {
     const previous = appState;
     rightDone = Boolean(message.right_done);
+    if (typeof message.optical_modality_mode === "string") {
+      setModalityMode(message.optical_modality_mode.toLowerCase());
+    }
     if (Array.isArray(message.available_models)) {
       for (const option of dom.precisionSelect.options) {
         option.disabled = !message.available_models.includes(option.value);
@@ -1273,6 +1313,9 @@
     if (message.video) {
       latest.video = message.video;
     }
+    if (typeof message.optical_modality_mode === "string") {
+      setModalityMode(message.optical_modality_mode.toLowerCase());
+    }
     if (isFiniteNumber(message.total_frames)) {
       latest.totalFrames = message.total_frames;
     }
@@ -1352,6 +1395,10 @@
         diameter: right.mask_eq_diameter_pct,
         circularity: right.circularity,
         excess: right.bbox_overestimation_pct,
+        opticalModality: right.optical_modality,
+        niceType: right.nice_type,
+        niceConfidence: right.nice_confidence,
+        jpegEncode: right.jpeg_encode_ms,
         level: right.governor_level,
         runs: right.stage2_runs,
         stages: {
@@ -1378,6 +1425,7 @@
     }
     const text = message.message || "Request failed";
     if (message.action === "config") dom.precisionSelect.value = modelPrecision;
+    if (message.action === "modality") dom.modalitySelect.value = opticalModalityMode;
     addEvent(text, "error");
     if (message.action === "start") {
       applyState("error");
@@ -1449,6 +1497,7 @@
     if (sendControl({
       type: "start", video: dom.videoSelect.value, right_engine: dom.engineSelect.value,
       model_precision: dom.precisionSelect.value,
+      optical_modality: dom.modalitySelect.value,
     })) {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · loading ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
@@ -1487,6 +1536,27 @@
     }
   }
 
+  async function exportPerfettoTrace() {
+    if (!socketConnected) return;
+    try {
+      const response = await fetch(`${API_ORIGIN}/api/trace/perfetto`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "endoscope_perfetto_trace.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      addEvent("Perfetto trace exported.", "good");
+    } catch (error) {
+      addEvent(`Perfetto trace export failed: ${error.message}`, "error");
+      setNotice(`Unable to export Perfetto trace: ${error.message}`, "error");
+    }
+  }
+
   function exportSummary() {
     if (!sessionTelemetry.length) return;
     const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -1496,11 +1566,23 @@
     const average = valid.length ? valid.reduce((sum, item) => sum + item.latency, 0) / valid.length : null;
     const sorted = valid.map((item) => item.latency).sort((a, b) => a - b);
     const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
+    const jpegSamples = sessionTelemetry.filter((item) => isFiniteNumber(item.jpegEncode));
+    const averageJpeg = jpegSamples.length
+      ? jpegSamples.reduce((sum, item) => sum + item.jpegEncode, 0) / jpegSamples.length
+      : null;
+    const latestRouting = latest.right;
+    const modality = latestRouting
+      ? (latestRouting.optical_modality === 1 ? "NBI" : "WLI")
+      : "--";
+    const niceType = ["N/A", "NICE Type 1", "NICE Type 2"][latestRouting?.nice_type] || "N/A";
+    const niceConfidence = latestRouting?.nice_type > 0
+      ? formatPct((latestRouting.nice_confidence ?? 0) * 100)
+      : "--";
     const rows = valid.slice(-200).map((item) => {
       const values = [item.frame, formatMs(item.latency), formatPct(item.area), padFrame(item.maskFrame),
         `${formatPct(item.maskArea)} / ${formatFixed(item.circularity, 3)}`, formatPct(item.diameter),
         formatPct(item.excess), GOVERNOR[item.level] || "--", formatInteger(item.runs),
-        Object.values(item.stages).map(formatMs).join(" / ")];
+        formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / ")];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const lastMask = valid.filter((item) => isFiniteNumber(item.maskArea)).at(-1);
@@ -1514,7 +1596,10 @@
       <p>Last mask source: ${padFrame(lastMask?.maskFrame)} · Area EMA: ${formatPct(lastMask?.maskArea)} · Circularity: ${formatFixed(lastMask?.circularity, 3)} · Diameter: ${formatPct(lastMask?.diameter)} · BBox overestimate: ${formatPct(lastMask?.excess)}</p>
       <p>Mask estimates may repeat across frames. Area uses FOV area; diameter uses the FOV diagonal.</p>
       <h2>Load Governor</h2>
-      <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>`;
+      <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>
+      <h2>Optical routing and JPEG</h2>
+      <p>Latest modality: ${escapeHtml(modality)} · NICE: ${escapeHtml(niceType)} · Confidence: ${escapeHtml(niceConfidence)}</p>
+      <p>JPEG encode: latest ${escapeHtml(formatMs(latestRouting?.jpeg_encode_ms))} · Average ${escapeHtml(formatMs(averageJpeg))}</p>`;
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Endoscope Summary</title><style>
       :root{--bg:#0B0E14;--surface:#111620;--inset:#0D1119;--line:rgba(148,163,184,.16);--text:#E7EDF4;--muted:#8190A2;--teal:#2DD4BF;--amber:#FBBF24;--coral:#FB7185;--font:Segoe UI,Arial,sans-serif;--mono:Cascadia Code,Consolas,monospace}
       *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;padding:32px} .report-shell{max-width:1220px;margin:auto}
@@ -1528,7 +1613,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
       <section class="report-card">${summary}</section>
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -1669,6 +1754,15 @@
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
     dom.exportBtn.addEventListener("click", exportSummary);
+    dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
+    dom.modalitySelect.addEventListener("change", () => {
+      const requested = dom.modalitySelect.value;
+      if (sendControl({ type: "modality", optical_modality: requested })) {
+        setNotice(`Optical modality change requested: ${requested.toUpperCase()}.`, "info");
+      } else {
+        dom.modalitySelect.value = opticalModalityMode;
+      }
+    });
     dom.contourToggle.addEventListener("change", () => {
       overlayState.contour = dom.contourToggle.checked;
       if (rightView) rightView.draw();

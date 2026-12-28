@@ -2,6 +2,7 @@
 
 #include "optical_flow_tracker.hpp"
 #include "rt_c_api.h"
+#include "execution_profiler.hpp"
 
 #include <atomic>
 #include <memory>
@@ -41,11 +42,13 @@ RtRefinement measure_mask(const cv::Mat& bbox_mask, double fov_area, double fov_
 
 class AsyncRoiRefiner {
 public:
-    explicit AsyncRoiRefiner(const std::string& seg_model = {}, bool enabled = true);
+    explicit AsyncRoiRefiner(const std::string& seg_model = {}, bool enabled = true,
+                             ExecutionProfiler* profiler = nullptr);
     ~AsyncRoiRefiner();
 
     // Single Stage 1 caller. No frame storage is borrowed after return.
-    RtRefinement update(const cv::Mat& bgr, const TrackerFrame& frame, int level);
+    RtRefinement update(const cv::Mat& bgr, const TrackerFrame& frame, int level,
+                        int optical_modality = 0);
 
 private:
     struct Impl;

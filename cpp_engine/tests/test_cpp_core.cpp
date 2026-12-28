@@ -1,9 +1,13 @@
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
+#include "execution_profiler.hpp"
+#include "../src/frame_packet.hpp"
+#include "jpeg_encoder.hpp"
 #include "load_governor.hpp"
 #include <chrono>
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
+#include "optical_modality.hpp"
 #include "pipeline_engine.hpp"
 #include "preprocessor.hpp"
 #include "rt_c_api.h"
@@ -11,6 +15,7 @@
 #include <onnxruntime_cxx_api.h>
 #include <cpu_provider_factory.h>
 #include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -18,9 +23,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
@@ -82,6 +90,147 @@ std::vector<std::uint8_t> make_pattern(std::size_t count, std::uint32_t seed) {
         data[i] = static_cast<std::uint8_t>((i * 37u + seed * 13u) & 0xFFu);
     }
     return data;
+}
+
+void test_fast_jpeg_encoder() {
+    constexpr int width = 64;
+    constexpr int height = 48;
+    cv::Mat image(height, width, CV_8UC3);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            image.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                static_cast<std::uint8_t>((x * 3 + y) & 0xff),
+                static_cast<std::uint8_t>((x + y * 5) & 0xff),
+                static_cast<std::uint8_t>((x * 7 + y * 11) & 0xff));
+        }
+    }
+
+    rt::FastJpegEncoder encoder(75);
+    std::vector<std::uint8_t> encoded;
+    check(encoder.encode(image, encoded), "FastJpegEncoder must encode a BGR image");
+    check(encoded.size() >= 4 && encoded[0] == 0xff && encoded[1] == 0xd8 &&
+              encoded[encoded.size() - 2] == 0xff && encoded.back() == 0xd9,
+          "JPEG output must have SOI and EOI markers");
+    const cv::Mat decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+    check(!decoded.empty() && decoded.cols == width && decoded.rows == height,
+          "JPEG output must decode to the source dimensions");
+
+    const std::size_t stride = static_cast<std::size_t>(width * 3 + 16);
+    std::vector<std::uint8_t> strided(static_cast<std::size_t>(height) * stride, 0);
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(strided.data() + static_cast<std::size_t>(y) * stride,
+                    image.ptr(y), static_cast<std::size_t>(width) * 3);
+    }
+    std::vector<std::uint8_t> strided_encoded;
+    check(encoder.encode_bgr(strided.data(), width, height, stride, strided_encoded),
+          "FastJpegEncoder must accept a strided BGR view");
+    check(!strided_encoded.empty(), "strided JPEG output must not be empty");
+    check(!encoder.encode(cv::Mat(), encoded), "empty images must be rejected by JPEG encoder");
+    check(!encoder.encode_bgr(nullptr, width, height, stride, encoded),
+          "null BGR data must be rejected by JPEG encoder");
+}
+
+void test_execution_profiler_perfetto_export() {
+    rt::ExecutionProfiler profiler(2);
+    profiler.record("first", "pipeline", 100, 125, 1);
+    profiler.record("quote\"line", "quality", 200, 220, 2);
+    profiler.record("last", "pipeline", 300, 315, 3);
+    check(profiler.event_count() == 2, "profiler must retain only the fixed-capacity tail");
+    const std::string json = profiler.export_chrome_trace_json();
+    check(json.find("\"traceEvents\":[") != std::string::npos &&
+              json.find("\"name\":\"quote\\\"line\"") != std::string::npos &&
+              json.find("\"name\":\"last\"") != std::string::npos &&
+              json.find("\"name\":\"first\"") == std::string::npos &&
+              json.find("\"ph\":\"X\"") != std::string::npos &&
+              json.find("\"dur\":20") != std::string::npos,
+          "profiler must export escaped Chrome Trace / Perfetto events");
+
+    const auto path = std::filesystem::temp_directory_path() /
+                      "endoscope_rt_engine_perfetto_test.json";
+    profiler.export_chrome_trace_json(path.string());
+    std::ifstream input(path, std::ios::binary);
+    const std::string file_json((std::istreambuf_iterator<char>(input)),
+                                std::istreambuf_iterator<char>());
+    check(input.good() || input.eof(), "profiler trace file must be readable");
+    check(file_json == json, "file and in-memory trace exports must match");
+    input.close();
+    std::filesystem::remove(path);
+    profiler.reset();
+    check(profiler.event_count() == 0 &&
+              profiler.export_chrome_trace_json().find("\"traceEvents\":[]") != std::string::npos,
+          "profiler reset must clear the trace ring");
+}
+
+void test_frame_packet_p3_metadata() {
+    rt::FramePacket packet;
+    RtTelemetryEx telemetry{};
+    telemetry.base.frame_index = 7;
+    telemetry.base.frame_gap = 1;
+    telemetry.base.last_total_ms = 42.5;
+    telemetry.base.last_decode_ms = 1.0;
+    telemetry.base.last_quality_ms = 2.0;
+    telemetry.base.last_preprocess_ms = 3.0;
+    telemetry.base.last_infer_ms = 30.0;
+    telemetry.base.last_postprocess_ms = 4.0;
+    telemetry.base.last_tracker_ms = 1.5;
+    telemetry.optical_modality = 1;
+    telemetry.nice_type = 2;
+    telemetry.nice_confidence = 0.875f;
+    telemetry.jpeg_encode_ms = 1.25;
+    RtRefinement refinement{};
+    refinement.governor_level = 1;
+    refinement.stage2_runs = 4;
+    const std::vector<RtTrackInfo> tracks;
+    const std::vector<RtFlowVec> flows;
+    const std::vector<std::uint8_t> jpeg{0xff, 0xd8, 0xff, 0xd9};
+    packet.pack(telemetry, refinement, tracks, flows, "CPUExecutionProvider", true,
+                2, jpeg, 1.25);
+    const RtPacketView view = packet.view();
+    const std::string header(reinterpret_cast<const char*>(view.data + 8),
+                             static_cast<std::size_t>(view.header_bytes));
+    check(view.size_bytes == 8 + view.header_bytes + view.jpeg_bytes &&
+              view.jpeg_bytes == static_cast<int32_t>(jpeg.size()),
+          "RTFR packet view must report header and JPEG sizes");
+    check(header.find("\"jpeg_encode_ms\":1.250000") != std::string::npos &&
+              header.find("\"optical_modality\":1") != std::string::npos &&
+              header.find("\"nice_type\":2") != std::string::npos &&
+              header.find("\"nice_confidence\":0.875") != std::string::npos,
+          "RTFR header must carry JPEG, modality and NICE metadata");
+}
+
+void test_optical_modality_and_nice() {
+    const cv::Mat wli(64, 64, CV_8UC3, cv::Scalar(30, 40, 150));
+    const cv::Mat nbi(64, 64, CV_8UC3, cv::Scalar(180, 180, 30));
+    rt::OpticalModalityDetector detector;
+    check(detector.observe(wli).modality == 0, "red-dominant WLI sample must classify as WLI");
+    check(detector.observe(nbi).modality == 1, "blue-green NBI sample must classify as NBI");
+    for (int i = 0; i < 4; ++i) {
+        check(detector.update(nbi) == 0, "auto modality must hold until hysteresis is met");
+    }
+    check(detector.update(nbi) == 1 && detector.stable_modality() == 1,
+          "auto modality must switch to NBI after stable observations");
+    detector.set_mode(rt::OpticalModalityMode::Wli);
+    check(detector.update(nbi) == 0, "forced WLI mode must override image routing");
+    detector.set_mode(rt::OpticalModalityMode::Nbi);
+    check(detector.update(wli) == 1, "forced NBI mode must override image routing");
+    check(std::string(rt::optical_modality_name(detector.stable_modality())) == "NBI",
+          "NBI modality name must be stable");
+
+    const cv::Mat type1(64, 64, CV_8UC3, cv::Scalar(80, 70, 70));
+    cv::Mat type2(64, 64, CV_8UC3);
+    for (int y = 0; y < type2.rows; ++y) {
+        for (int x = 0; x < type2.cols; ++x) {
+            type2.at<cv::Vec3b>(y, x) = ((x + y) & 1)
+                ? cv::Vec3b(10, 20, 190) : cv::Vec3b(90, 100, 255);
+        }
+    }
+    const auto nice1 = rt::classify_nbi_nice(type1, {0, 0, type1.cols, type1.rows});
+    const auto nice2 = rt::classify_nbi_nice(type2, {0, 0, type2.cols, type2.rows});
+    check(nice1.type == static_cast<int>(rt::NiceType::Type1) && nice1.confidence > 0.0f,
+          "low-contrast NBI sample must classify as NICE Type 1");
+    check(nice2.type == static_cast<int>(rt::NiceType::Type2) &&
+              nice2.confidence >= 0.50f && nice2.confidence <= 0.99f,
+          "textured brown NBI sample must classify as NICE Type 2");
 }
 
 void test_ring_basic_overwrite() {
@@ -924,6 +1073,10 @@ void test_load_governor() {
 
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
+        {"fast_jpeg_encoder", test_fast_jpeg_encoder},
+        {"execution_profiler_perfetto_export", test_execution_profiler_perfetto_export},
+        {"frame_packet_p3_metadata", test_frame_packet_p3_metadata},
+        {"optical_modality_and_nice", test_optical_modality_and_nice},
         {"async_roi_mailbox", test_async_roi_mailbox},
         {"pixel_morphology", test_pixel_morphology},
         {"load_governor", test_load_governor},

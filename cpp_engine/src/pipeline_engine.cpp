@@ -408,13 +408,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         static_cast<std::size_t>(config.capacity));
 
     TraceRecorder trace(32768);
+    ExecutionProfiler profiler;
     SharedState state;
     std::vector<FrameRow> rows;
     rows.reserve(1024);
     std::uint64_t first_capture_ns = 0;
     std::size_t captured_frames = 0;
     LoadGovernor governor(config.latency_target_ms);
-    AsyncRoiRefiner refiner(config.seg_model, config.stage2);
+    AsyncRoiRefiner refiner(config.seg_model, config.stage2, &profiler);
     const std::uint64_t pipeline_start_ns = steady_now_ns();
 
     double video_fps = 25.0;
@@ -433,6 +434,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         tracker_options.max_flow_points = 0;
     }
     OpticalFlowTracker tracker(kFrameWidth, kFrameHeight, tracker_options);
+    tracker.set_profiler(&profiler);
 
     int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
@@ -440,6 +442,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         slot->infer_start_ns = infer_start_ns;
 
         const std::uint64_t preprocess_start_ns = steady_now_ns();
+        ScopedTraceEvent preprocess_trace(&profiler, "avx2_prep", "pipeline", slot->frame_index);
         fused_preprocess_avx2(
             slot->bgr,
             kFrameWidth,
@@ -448,12 +451,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             slot->resized,
             slot->tensor);
         const std::uint64_t preprocess_done_ns = steady_now_ns();
+        preprocess_trace.end();
         slot->preprocess_done_ns = preprocess_done_ns;
         trace.record(
             "AVX2_Preprocess", 1, preprocess_start_ns, preprocess_done_ns);
 
         const std::uint64_t run_start_ns = steady_now_ns();
+        ScopedTraceEvent infer_trace(&profiler, "ort_infer", "pipeline", slot->frame_index);
         run_slot(slot);
+        infer_trace.end();
         ++infer_count;
         if (config.inject_infer_ms > 0 && infer_count >= 4 && infer_count <= 8) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config.inject_infer_ms));
@@ -497,6 +503,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
                 const std::uint64_t capture_ns = steady_now_ns();
                 trace.record("Decode", 0, read_start_ns, capture_ns);
+                profiler.record("decode", "pipeline", read_start_ns / 1000,
+                                capture_ns / 1000, frame_index);
                 if (frame.empty() || frame.cols != kFrameWidth ||
                     frame.rows != kFrameHeight || frame.type() != CV_8UC3 ||
                     !frame.isContinuous()) {
@@ -580,6 +588,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 pin_current_thread(1);
             }
             while (!state.failed.load(std::memory_order_acquire)) {
+                const std::uint64_t ring_pop_start_us = profiler_now_us();
                 FrameSlot* incoming = nullptr;
                 if (is_ring) {
                     const auto acquired = input_ring.wait_acquire_latest();
@@ -604,6 +613,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 if (incoming == nullptr) {
                     continue;
                 }
+                profiler.record("ring_pop", "pipeline", ring_pop_start_us,
+                                profiler_now_us(), incoming->frame_index);
                 if (state.failed.load(std::memory_order_acquire)) {
                     arena.release(incoming);
                     break;
@@ -612,6 +623,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot = incoming;
                 process_slot(slot);
 
+                const std::uint64_t ring_push_start_us = profiler_now_us();
+                const std::uint64_t published_frame = slot->frame_index;
                 if (is_ring) {
                     const auto overwritten = output_ring.publish(slot);
                     slot = nullptr;
@@ -627,6 +640,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     }
                     slot = nullptr;
                 }
+                profiler.record("ring_push", "pipeline", ring_push_start_us,
+                                profiler_now_us(), published_frame);
             }
         } catch (...) {
             state.fail(std::current_exception());
@@ -806,7 +821,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     std::exception_ptr error = state.take_error();
     try {
-        trace.export_json(trace_path);
+        profiler.export_chrome_trace_json(trace_path);
     } catch (...) {
         if (!error) {
             error = std::current_exception();

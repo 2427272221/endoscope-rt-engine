@@ -22,15 +22,18 @@ class FakeEngine:
         self.steps = 0
         self.stopped = 0
         self.requested_engine = None
+        self.optical_modality = "auto"
 
     def _bump(self):
         self.version += 1
 
-    def start(self, video, right_engine="cpp"):
+    def start(self, video, right_engine="cpp", model_precision=None,
+              optical_modality="auto"):
         if video != "102.mp4":
             raise ValueError(f"video not available: {video}")
         self.video = video
         self.requested_engine = right_engine
+        self.optical_modality = optical_modality
         self.state = "running"
         self.left = {
             "frame_index": 0,
@@ -58,10 +61,26 @@ class FakeEngine:
             "active_tracks": 0,
             "confirmed_tracks": 0,
             "id_switches": 0,
+            "optical_modality": 1 if optical_modality == "nbi" else 0,
+            "nice_type": 2,
+            "nice_confidence": 0.81,
+            "jpeg_encode_ms": 1.25,
             "jpeg_base64": "",
         }
         self._bump()
         return "starting"
+
+    def configure_modality(self, optical_modality):
+        if optical_modality not in {"auto", "wli", "nbi"}:
+            raise ValueError("invalid optical modality")
+        self.optical_modality = optical_modality
+        if self.right is not None:
+            self.right["optical_modality"] = 1 if optical_modality == "nbi" else 0
+        self._bump()
+        return optical_modality
+
+    def export_perfetto_trace(self):
+        return '{"traceEvents":[{"name":"fake","ph":"X"}],"displayTimeUnit":"ms"}'
 
     def pause(self):
         if self.state != "running":
@@ -91,6 +110,7 @@ class FakeEngine:
     def reset(self):
         self.state = "idle"
         self.video = None
+        self.optical_modality = "auto"
         self.left = None
         self.right = None
         self._bump()
@@ -103,6 +123,7 @@ class FakeEngine:
         return {
             "state": self.state,
             "requested_engine": self.requested_engine,
+            "optical_modality_mode": self.optical_modality,
             "active_engine": self.requested_engine if self.video else None,
             "error": None,
             "video": self.video,
@@ -166,6 +187,19 @@ class VideoListTests(unittest.TestCase):
         self.assertIn("overlay.mask_track_id === overlay.primary_track_id", js)
         self.assertIn('"FULL", "BALANCED", "DEGRADED"', js)
 
+    def test_trace_and_modality_controls_are_wired(self):
+        with TestClient(create_app(engine_factory=FakeEngine)) as client:
+            page = client.get("/").text
+            js = client.get("/app.js").text
+        self.assertIn('id="traceExportBtn"', page)
+        self.assertIn('id="modalitySelect"', page)
+        self.assertIn("/api/trace/perfetto", js)
+        self.assertIn('endoscope_perfetto_trace.json', js)
+        self.assertIn('type: "modality"', js)
+        for field in ("optical_modality", "nice_type", "nice_confidence", "jpeg_encode_ms"):
+            self.assertIn(field, js)
+        self.assertIn("Optical routing and JPEG", js)
+
     def test_static_shell_is_served_from_root(self):
         app = create_app(engine_factory=FakeEngine)
         with TestClient(app) as client:
@@ -194,6 +228,46 @@ class CompareWebSocketTests(unittest.TestCase):
         (folder / "102.mp4").write_bytes(b"stub")
         app = create_app(video_dir=folder, engine_factory=FakeEngine)
         return TestClient(app)
+
+    def test_perfetto_trace_endpoint_returns_downloadable_json(self):
+        app = create_app(engine_factory=FakeEngine)
+        app.state.active_engine = FakeEngine()
+        with TestClient(app) as client:
+            response = client.get("/api/trace/perfetto")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["traceEvents"][0]["name"], "fake")
+        self.assertIn("endoscope_perfetto_trace.json", response.headers["content-disposition"])
+
+    def test_modality_start_and_runtime_switch_are_forwarded(self):
+        with tempfile.TemporaryDirectory() as tmp, self._build_client(tmp) as client:
+            with client.websocket_connect("/ws/compare") as ws:
+                ws.receive_json()
+                ws.send_json({
+                    "type": "start",
+                    "video": "102.mp4",
+                    "optical_modality": "nbi",
+                })
+                _receive_until(ws, lambda message: message.get("action") == "start")
+                status = _receive_until(
+                    ws,
+                    lambda message: message.get("type") == "status"
+                    and message.get("optical_modality_mode") == "nbi",
+                )
+                self.assertEqual(status["optical_modality_mode"], "nbi")
+                frame = _receive_until(ws, lambda message: message.get("type") == "frame")
+                self.assertEqual(frame["right"]["optical_modality"], 1)
+
+                ws.send_json({"type": "modality", "optical_modality": "wli"})
+                ack = _receive_until(ws, lambda message: message.get("action") == "modality")
+                self.assertEqual(ack["optical_modality"], "wli")
+                status = _receive_until(
+                    ws,
+                    lambda message: message.get("type") == "status"
+                    and message.get("optical_modality_mode") == "wli",
+                )
+                self.assertEqual(status["optical_modality_mode"], "wli")
+                frame = _receive_until(ws, lambda message: message.get("type") == "frame")
+                self.assertEqual(frame["right"]["optical_modality"], 0)
 
     def test_rtfr_contour_and_load_forwarded_without_repacking(self):
         import json

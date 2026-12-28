@@ -1009,11 +1009,14 @@ struct OpticalFlowTracker::Impl {
             options_.min_iou * (is_degraded ? 0.5f : 1.0f);
 
         const std::uint64_t flow_start_ns = steady_now_ns();
+        ScopedTraceEvent flow_trace(profiler_, "flow_4dof", "tracker",
+                                    static_cast<std::uint64_t>(std::max(0, frame_index)));
         FlowResult flow;
         if (has_previous_gray_ && options_.max_flow_points > 0) {
             flow = estimate_flow(previous_gray_, gray);
         }
         const std::uint64_t flow_done_ns = steady_now_ns();
+        flow_trace.end();
         if (trace) {
             trace("LK_OpticalFlow", flow_start_ns, flow_done_ns);
         }
@@ -1213,6 +1216,7 @@ struct OpticalFlowTracker::Impl {
     int width_ = 0;
     int height_ = 0;
     TrackerOptions options_;
+    ExecutionProfiler* profiler_ = nullptr;
     cv::Rect2f fov_rect_;
     float fov_area_ = 0.0f;
     float fov_diagonal_ = 0.0f;
@@ -1247,6 +1251,10 @@ OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept
 
 void OpticalFlowTracker::set_flow_limit(int points) {
     impl_->options_.max_flow_points = std::clamp(points, 0, 80);
+}
+
+void OpticalFlowTracker::set_profiler(ExecutionProfiler* profiler) noexcept {
+    impl_->profiler_ = profiler;
 }
 
 TrackerFrame OpticalFlowTracker::update(

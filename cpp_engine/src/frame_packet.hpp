@@ -35,14 +35,17 @@ struct FramePacket {
             R"({{"frame_index":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
             R"("telemetry":{{"frame_gap":{},"dropped_frames":{},"e2e_latency_ms":{:.3f},)"
             R"("decode_ms":{:.3f},"quality_ms":{:.3f},"preprocess_ms":{:.3f},)"
-            R"("infer_ms":{:.3f},"postprocess_ms":{:.3f},"tracker_ms":{:.3f},"jpeg_ms":{:.3f},)"
+            R"("infer_ms":{:.3f},"postprocess_ms":{:.3f},"tracker_ms":{:.3f},"jpeg_ms":{:.3f},"jpeg_encode_ms":{:.6f},)"
             R"("blur_score":{},"glare_ratio":{},"is_degraded":{},"cam_dx":{},"cam_dy":{},)"
+            R"("optical_modality":{},"nice_type":{},"nice_confidence":{},)"
             R"("tentative_tracks":{},"active_tracks":{},"confirmed_tracks":{},"coasting_tracks":{},)"
             R"("id_switches":{},"filtered_noise":{},"primary_track_measured":{},"primary_low_conf":{},)",
             t.frame_index, ep, binding, jpeg.size(), t.frame_gap, dropped, t.last_total_ms,
             t.last_decode_ms, t.last_quality_ms, t.last_preprocess_ms, t.last_infer_ms,
-            t.last_postprocess_ms, t.last_tracker_ms, jpeg_ms, t.blur_score, t.glare_ratio,
-            t.is_degraded != 0, t.cam_dx, t.cam_dy, t.tentative_tracks, t.active_tracks,
+            t.last_postprocess_ms, t.last_tracker_ms, jpeg_ms, qc.jpeg_encode_ms,
+            t.blur_score, t.glare_ratio,
+            t.is_degraded != 0, t.cam_dx, t.cam_dy, qc.optical_modality,
+            qc.nice_type, qc.nice_confidence, t.tentative_tracks, t.active_tracks,
             t.confirmed_tracks, t.coasting_tracks, t.id_switches, t.filtered_noise,
             t.primary_track_measured != 0, t.primary_low_conf != 0);
         std::format_to(out,

@@ -8,6 +8,8 @@
 
 #include <opencv2/core.hpp>
 
+#include "execution_profiler.hpp"
+
 namespace rt {
 
 struct BBox {
@@ -124,6 +126,7 @@ public:
     OpticalFlowTracker& operator=(const OpticalFlowTracker&) = delete;
 
     void set_flow_limit(int points);
+    void set_profiler(ExecutionProfiler* profiler) noexcept;
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index,
                         const cv::Mat& gray,

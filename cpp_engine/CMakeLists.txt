@@ -65,6 +65,9 @@ target_link_libraries(smoke_infer PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}
 
 add_executable(rt_engine_cli
     src/main_cli.cpp
+    src/execution_profiler.cpp
+    src/jpeg_encoder.cpp
+    src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
     src/pipeline_engine.cpp
@@ -81,6 +84,9 @@ target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRAR
 
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
+    src/execution_profiler.cpp
+    src/jpeg_encoder.cpp
+    src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
     src/preprocessor.cpp
@@ -93,6 +99,9 @@ target_include_directories(test_cpp_core PRIVATE
 )
 add_library(rt_core SHARED
     src/c_api.cpp
+    src/execution_profiler.cpp
+    src/jpeg_encoder.cpp
+    src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
     src/preprocessor.cpp
@@ -107,12 +116,17 @@ target_include_directories(rt_core PRIVATE
 )
 target_link_libraries(rt_core PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 target_link_libraries(test_cpp_core PRIVATE rt_core ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+if(WIN32)
+    foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
+        target_link_libraries(${target} PRIVATE windowscodecs ole32)
+    endforeach()
+endif()
 set_target_properties(rt_core PROPERTIES
     PREFIX ""
     OUTPUT_NAME "rt_core"
 )
 
-add_executable(tracker_replay src/tracker_replay.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
+add_executable(tracker_replay src/tracker_replay.cpp src/execution_profiler.cpp src/optical_modality.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
 target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS})
 

@@ -12,8 +12,8 @@
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 用于调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
 - C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
-- DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
-- Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、暂停、单步、重置和导出离线 HTML 摘要。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
+- DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
+- Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
 - C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
 - 页面 FPS 统计最近 2 秒播放时间内浏览器收到的不同帧，暂停及手动单步不计入；与下文离线实验的全程有效 FPS 口径不同。五段耗时条按解码、质控、预处理、推理、跟踪耗时的相对比例绘制，后处理和封包耗时单列，不把各段之和当作 E2E。
 
@@ -23,7 +23,7 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 
 右路模型优先使用 `models/polyp_best_int8_qdq.onnx`，缺失时使用 `models/polyp_best.onnx`。`start` 和 `config` 接受 `model_precision`，取值为 `int8_qdq` 或 `fp32`。运行中切换时先暂停原生工作线程，替换推理会话后恢复；已暂停时保持暂停。视频位置和追踪器不重置。
 
-每个原生二进制消息为 `RTFR` 四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和 JPEG。头部包含帧号、执行提供方、各阶段耗时、跟踪框、轨迹、光流和 JPEG 字节数 `payload_bytes`。浏览器以 `ArrayBuffer` 接收，用 `DataView` 校验长度，异步 `createImageBitmap` 解码并在 Canvas 绘制图层。`RTFR packet` 显示整条消息大小，`JPEG saved vs Base64` 仅比较图像部分。
+每个原生二进制消息为 `RTFR` 四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和 JPEG。头部包含帧号、执行提供方、各阶段耗时、`jpeg_encode_ms`、`optical_modality`、`nice_type`、`nice_confidence`、跟踪框、轨迹、光流和 JPEG 字节数 `payload_bytes`。浏览器以 `ArrayBuffer` 接收，用 `DataView` 校验长度，异步 `createImageBitmap` 解码并在 Canvas 绘制图层。`RTFR packet` 显示整条消息大小，`JPEG saved vs Base64` 仅比较图像部分。
 
 `rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
@@ -52,7 +52,7 @@ Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制�
 
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.6 为 P2 消融，其余表格保留 P0 实测。3.5 的报文大小不包含新增的 P2 字段。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.6 为 P2 消融，其余表格保留 P0 实测。3.5 为当前 Release DLL 的 P3 WIC JPEG + RTFR 复测，包含最新报文字段。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -129,16 +129,16 @@ FPM 按连续阴性帧上的误报合并计次，除以阴性时长（分钟）�
 
 ### 3.5 右路 WebSocket 单帧打包与传输
 
-`102.mp4`，560 x 480，Static QDQ INT8，CPU，JPEG 质量 75。每轮剔除前 10 帧，连续 3 轮各 232 对。两条路径使用同一未绘制标注的 BGR 帧和相同遥测字段，696 对 JPEG 均逐字节一致。
+`102.mp4`，560 x 480，Static QDQ INT8，CPU，JPEG 质量 75。每轮剔除前 10 帧，连续 3 轮各 232 对。两条路径使用同一未绘制标注的 BGR 帧和相同遥测字段；Windows WIC 与 Python OpenCV 的 JPEG 字节流不同，但覆盖相同 232 个源帧。
 
 | 路径 | 平均打包 (ms) | 中位数 (ms) | JPEG 编码 (ms) | 其余打包 (ms) | 消息 (B/帧) | WebSocket (KB/帧) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Python JPEG + Base64 JSON | 3.912 | 3.865 | 2.083 | 1.829 | 49,972.7 | 49.977 |
-| C++ JPEG + RTFR | 11.782 | 10.716 | 11.258 | 0.524 | 38,905.9 | 38.910 |
+| Python JPEG + Base64 JSON | 6.772 | 5.607 | 3.573 | 3.199 | 48,759.8 | 48.764 |
+| C++ WIC JPEG + RTFR | 10.920 | 7.049 | 10.080 | 0.841 | 37,393.9 | 37.398 |
 
-相同帧率下，右路 WebSocket 带宽需求降低 22.14%。按本机回环连接实收字节统计，关闭消息压缩，含 WebSocket 帧头，不含握手、TCP/IP 头、左路和控制消息。1 KB = 1,000 B。
+相同帧率下，右路 WebSocket 带宽需求降低 23.31%。按本机回环连接实收字节统计，关闭消息压缩，含 WebSocket 帧头，不含握手、TCP/IP 头、左路和控制消息。1 KB = 1,000 B。
 
-本机平均打包总耗时增加 201.19%。去掉 Base64 后，其余打包从 1.829 ms 降到 0.524 ms，但 C++ JPEG 编码更慢。两端 OpenCV 版本不同（C++ 4.10.0、Python 4.14.0），测试时主机负载较高。以上不含推理、网络等待和浏览器渲染，不能据此推断端到端延迟下降。
+本机平均打包总耗时增加 61.25%。去掉 Base64 后，C++ 其余打包从 Python 的 3.199 ms 降到 0.841 ms，但原生 WIC JPEG 编码更慢。以上不含推理、网络等待和浏览器渲染，不能据此推断端到端延迟下降。
 
 ### 3.6 P2 异步精修、形态学与负载保护
 

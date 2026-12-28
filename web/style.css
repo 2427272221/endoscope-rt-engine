@@ -393,6 +393,7 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .qc-readout [data-level="RAPID"]::before, .qc-readout [data-level="DEGRADED"]::before { border-radius: 0 !important; }
 .qc-readout span { color: var(--soft); }
 .refinement { margin-top: 6px; }
+.clinical-routing { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .refinement > div { gap: 2px; }
 .refinement strong { font-size: 13px; color: var(--text); }
 .events-card { display: flex; flex-direction: column; flex: 1 0 164px; min-height: 0; }
