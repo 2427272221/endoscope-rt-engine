@@ -45,6 +45,13 @@
     base64Saving: document.getElementById("base64Saving"),
     scanStatus: document.getElementById("scanStatus"),
     scanSpeed: document.getElementById("scanSpeed"),
+    contourToggle: document.getElementById("contourToggle"),
+    maskShape: document.getElementById("maskShape"),
+    maskDiameter: document.getElementById("maskDiameter"),
+    maskFrame: document.getElementById("maskFrame"),
+    bboxExcess: document.getElementById("bboxExcess"),
+    governorLevel: document.getElementById("governorLevel"),
+    stage2Runs: document.getElementById("stage2Runs"),
     reidCount: document.getElementById("reidCount"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
@@ -118,7 +125,9 @@
     dom.backendBadge.textContent = `EP: ${name} | ${io}${protocol}`;
   }
 
+  const GOVERNOR = ["FULL", "BALANCED", "DEGRADED"];
   const overlayState = {
+    contour: dom.contourToggle.checked,
     fov: true,
     flow: false,
     kalman: true,
@@ -331,6 +340,22 @@
         return;
       }
       const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
+      const polygon = overlay.contour;
+      if (overlayState.contour && overlay.primary_track_measured &&
+          overlay.mask_track_id === overlay.primary_track_id && Array.isArray(polygon) &&
+          polygon.length >= 3 && polygon.length <= 24 && polygon.every((xy) =>
+            Array.isArray(xy) && xy.length === 2 && xy.every((v) => isFiniteNumber(v) && v >= 0 && v <= 1))) {
+        ctx.save();
+        ctx.beginPath();
+        for (const [x, y] of polygon) ctx.lineTo(...point(x * imageWidth, y * imageHeight));
+        ctx.closePath();
+        ctx.fillStyle = "rgba(32, 174, 141, 0.25)";
+        ctx.fill();
+        ctx.strokeStyle = "#20AE8D";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
       if (overlay.packet_bytes) this.drawTracks(ctx, overlay.tracks, point, scale);
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
@@ -513,6 +538,15 @@
     else delete dom.scanStatus.dataset.level;
     dom.scanSpeed.textContent = `${formatFixed(right?.camera_sweep_px_s, 1)} px/s`;
     dom.reidCount.textContent = formatInteger(right?.reid_recoveries);
+    dom.maskShape.textContent = `${formatPct(right?.mask_area_pct)} / ${formatFixed(right?.circularity, 3)}`;
+    dom.maskDiameter.textContent = formatPct(right?.mask_eq_diameter_pct);
+    dom.maskFrame.textContent = padFrame(right?.mask_frame_index);
+    dom.bboxExcess.textContent = formatPct(right?.bbox_overestimation_pct);
+    dom.stage2Runs.textContent = formatInteger(right?.stage2_runs);
+    const level = GOVERNOR[right?.governor_level];
+    dom.governorLevel.textContent = level || "--";
+    if (level) dom.governorLevel.dataset.level = level;
+    else delete dom.governorLevel.dataset.level;
   }
 
   function recordScanEvents(right, previous) {
@@ -1138,6 +1172,13 @@
         frame: right.frame_index,
         latency: right.e2e_latency_ms,
         area: right.norm_area_pct,
+        maskFrame: right.mask_frame_index,
+        maskArea: right.mask_area_pct,
+        diameter: right.mask_eq_diameter_pct,
+        circularity: right.circularity,
+        excess: right.bbox_overestimation_pct,
+        level: right.governor_level,
+        runs: right.stage2_runs,
         stages: {
           decode: right.decode_ms,
           quality: right.quality_ms,
@@ -1279,14 +1320,26 @@
     const average = valid.length ? valid.reduce((sum, item) => sum + item.latency, 0) / valid.length : null;
     const sorted = valid.map((item) => item.latency).sort((a, b) => a - b);
     const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
-    const rows = valid.slice(-200).map((item) => `<tr><td>${escapeHtml(item.frame)}</td><td>${escapeHtml(formatMs(item.latency))}</td><td>${escapeHtml(formatPct(item.area))}</td><td>${escapeHtml(Object.values(item.stages).map((value) => formatMs(value)).join(" / "))}</td></tr>`).join("");
+    const rows = valid.slice(-200).map((item) => {
+      const values = [item.frame, formatMs(item.latency), formatPct(item.area), padFrame(item.maskFrame),
+        `${formatPct(item.maskArea)} / ${formatFixed(item.circularity, 3)}`, formatPct(item.diameter),
+        formatPct(item.excess), GOVERNOR[item.level] || "--", formatInteger(item.runs),
+        Object.values(item.stages).map(formatMs).join(" / ")];
+      return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
+    }).join("");
+    const lastMask = valid.filter((item) => isFiniteNumber(item.maskArea)).at(-1);
     const qc = latest.right;
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
     const summary = `<h2>Scan Speed QC</h2>
       <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
       <p>Rapid alerts: ${formatInteger(qc?.rapid_events)} · Re-ID Recoveries: ${formatInteger(qc?.reid_recoveries)}</p>
-      <p>Image motion only. Not a physical withdrawal speed. Missing native metrics are shown as --.</p>`;
-    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p>${summary}<table><thead><tr><th>Frame</th><th>E2E</th><th>Area</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
+      <p>Image motion only. Not a physical withdrawal speed. Missing native metrics are shown as --.</p>
+      <h2>Mask Area / Circularity</h2>
+      <p>Last mask source: ${padFrame(lastMask?.maskFrame)} · Area EMA: ${formatPct(lastMask?.maskArea)} · Circularity: ${formatFixed(lastMask?.circularity, 3)} · Diameter: ${formatPct(lastMask?.diameter)} · BBox overestimate: ${formatPct(lastMask?.excess)}</p>
+      <p>Mask estimates may repeat across frames. Area uses FOV area; diameter uses the FOV diagonal.</p>
+      <h2>Load Governor</h2>
+      <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>`;
+    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Endoscope Summary</title><style>body{background:#181c20;color:#e6ebef;font:14px Segoe UI,Arial;padding:28px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #38424b;padding:8px;text-align:left}code{color:#55d6b7}</style><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code> · Samples: <code>${valid.length}</code></p><p>Average E2E: <code>${escapeHtml(formatMs(average))}</code> · P95: <code>${escapeHtml(formatMs(p95))}</code></p>${summary}<table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1424,6 +1477,10 @@
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
     dom.exportBtn.addEventListener("click", exportSummary);
+    dom.contourToggle.addEventListener("change", () => {
+      overlayState.contour = dom.contourToggle.checked;
+      if (rightView) rightView.draw();
+    });
     dom.fovToggle.addEventListener("change", () => {
       overlayState.fov = dom.fovToggle.checked;
       if (rightView) rightView.draw();

@@ -9,7 +9,7 @@
 - 用有界的覆盖式缓冲区优先保证画面新鲜度：新帧到达满槽位时覆盖最旧帧，而不是无限积压。
 - Python 基线用 `PolypTrackerAnalyzer` 做两阶段关联。C++ `OpticalFlowTracker` 用光流和 RANSAC 估计平移、旋转和等比缩放，内点不足 6 个时回退到中位平移。新轨迹确认时，结合位置与 16 × 8 色相、饱和度直方图恢复旧 ID。
 - C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
-- 保留 Python/ONNX Runtime 基线。C++20 CLI 用于三线程调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。
+- 保留 Python/ONNX Runtime 基线。C++20 CLI 用于调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
 - C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
@@ -27,9 +27,30 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 
 Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`engine/tracker_analyzer.py`、`engine/cpp_bridge.py` 和 `engine/web_server.py`；C++ 侧位于 `cpp_engine/include/` 与 `cpp_engine/src/`。
 
+### 2.1 异步轮廓与负载控制
+
+Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制检测框四边各扩展 10% 的 BGR 裁剪，不借用原始帧槽。单槽位邮箱通过原子交换覆盖尚未消费的请求。Stage 2 在独立的低优先级线程上分割，按 ID 保存结果，原子发布结果表快照。主干不等待旁路；已开始的任务可以完成，未消费的任务可被丢弃。`stage2_runs` 是截至本帧发布时的完成次数，包含未找到有效前景的任务。
+
+默认分割器用框外边缘估计局部黏膜背景，计算 LAB 色度、亮度和 HSV 饱和度对比，抑制高光和暗区，经高斯平滑、Otsu 阈值及形态学开闭处理后，在有效 FOV 内取框中最大的前景连通域。CLI 和 `engine/web_server.py` 可通过 `--seg-model path.onnx` 换用本地二值分割模型。要求单输入、单输出、静态 float32：RGB `[1,3,H,W]` 缩放至 `[0,1]`，输出 `[1,1,h,w]` 前景概率，缩放回 ROI 后按 0.5 二值化。模型由服务启动参数指定，不接收浏览器传入的路径。
+
+- `mask_area_pct` 是像素数占有效 FOV 面积的百分比，按同一 ID 的新测量做 EMA（α=0.3）。`mask_raw_area_pct` 和 `mask_bbox_area_pct` 是来源帧的未平滑掩码和矩形面积占比。
+- `mask_eq_diameter_pct` 为 `100 × sqrt(4A/π) / FOV 对角线`；`circularity` 为 `min(1, 4πA/P²)`，P 用完整外轮廓周长。`bbox_overestimation_pct` 为 `100 × (B-A)/B`，A、B 分别是掩码和裁剪后矩形的像素数。
+- RTFR 的 `telemetry.contour` 最多含 24 个 `[x,y]` 点，按当前同 ID 实测框对齐后归一化到整帧。`mask_frame_index` 保留测量来源。无匹配、仅预测、超过 12 个源帧或暂停精修时不显示旧轮廓。右路 `Polyp Contour` 默认开启，关闭仅影响绘制。离线报告列出来源帧、面积、直径、圆度、框选高估率和负载档位。Python Ring 不提供原生指标，显示 `--`。
+- `rt_engine_poll_latest_view_p2()` 提供同帧 BGR 和 `RtTelemetryP2`。旧的 `RtTelemetry`、`RtTelemetryEx` 布局与接口不变。C 端通过 `contour_count` 判断测量是否有效；RTFR 无效值为 `null` 和空数组。
+
+控制器用最近 12 个发布结果的 E2E 均值与源帧缺口估计负载。CLI 的缺口包含输入和输出环上的覆盖与跳过；DLL 顺序解码，不把客户端漏轮询算作丢帧。误差取 `均值 / 目标 - 1` 与 `丢帧率 - 0.60` 的较大值，按帧计算 PID（增益 1、0.08、0.2，积分限幅 0 至 4）。默认目标 120 ms，正误差下依次越过 0.06 和 0.32 时降级。均值连续 6 次低于目标的 80% 且丢帧率不超过 60% 时恢复一级。决策从下一帧生效。
+
+| governor_level | Stage 2 最小源帧间隔 | 光流角点上限 |
+| --- | ---: | ---: |
+| 0 FULL | 3 | 80 |
+| 1 BALANCED | 8 | 40 |
+| 2 DEGRADED | 暂停 | 40 |
+
+负载档位与图像质量 `is_degraded` 相互独立。不能靠关掉精修消除主干推理本身的延迟。
+
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.6 为 P2 消融，其余表格保留 P0 实测。3.5 的报文大小不包含新增的 P2 字段。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -117,6 +138,26 @@ FPM 按连续阴性帧上的误报合并计次，除以阴性时长（分钟）�
 
 本机平均打包总耗时增加 201.19%。去掉 Base64 后，其余打包从 1.829 ms 降到 0.524 ms，但 C++ JPEG 编码更慢。两端 OpenCV 版本不同（C++ 4.10.0、Python 4.14.0），测试时主机负载较高。以上不含推理、网络等待和浏览器渲染，不能据此推断端到端延迟下降。
 
+### 3.6 P2 异步精修、形态学与负载保护
+
+四段视频各跑一次开关对照，按视频交替顺序。两组均为 CPU、4 个 ORT 线程、Static QDQ INT8、IoBinding、容量 4 的 ring，用 `--no-governor` 固定光流上限 80。精修开启时最短间隔为 3 个源帧。
+
+| 旁路 | 采集 / 发布 | 平均 freshness (ms) | 平均结果 E2E (ms) | 有效 FPS | 精修完成次数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 关闭 | 614 / 231 | 219.095 | 259.099 | 5.748 | 0 |
+| 异步开启 | 614 / 318 | 138.499 | 174.962 | 9.033 | 68 |
+
+主干只交换任务与结果，不等待分割。两组的主机负载和实际处理帧集合不同，不能把延迟下降或 FPS 上升归因于开启了精修。另用有界 FIFO 不丢帧回放，614 帧上主干调用精修器平均耗时 **0.012860 ms**，P95 **0.051515 ms**。计时包含查表、触发时的裁剪与投递，也包含未触发帧，不含旁路线程计算或其 CPU 竞争。
+
+| 样本来源 | 有效配对 | 矩形 / FOV | 掩码 / FOV | 掩码 EMA | 等效直径 / 对角线 | 平均框选高估率 | 平均圆度 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ring 异步开启 | 67 | 4.624% | 1.109% | 1.022% | 7.571% | 76.768% | 0.323 |
+| FIFO 全帧回放 | 100 | 4.014% | 0.998% | 0.993% | 7.363% | 73.790% | 0.345 |
+
+全帧回放完成 102 次精修，按视频、ID 和来源帧去重后，四段分别得到 39、58、0、3 个成功合并的测量。没有有效掩码不按零面积计入。高估率先在同一帧用未平滑面积计算，再对样本取均值。**这里比较的是框与算法掩码，不是人工真值。** 色度阈值可能只分出病灶的一部分，也可能选中背景，不能据此认定检测框的真实误差或分割准确率。
+
+压力测试在预热后第 4 至 8 次推理内注入等待。默认 120 ms 目标、每次加 200 ms 时，四段均进入 `DEGRADED`，259 个结果中 243 个处于该档，片尾前均未恢复。部分降级在注入前已经开始。另用 240 ms 目标、每次加 400 ms 测试恢复余量：`101.mp4` 在源帧 15、26 逐级降级，在 93、102 逐级恢复至 `FULL`，其余三段结束前未完全恢复。注入模拟服务时间变长，不等同于实际 CPU 抢占。逐段变化见[报告第 7 节](experiments/ablation_report.md#7-p2-asynchronous-roi-and-load-control)。
+
 ## 4. 环境、构建与启动
 
 ### 4.1 依赖
@@ -189,13 +230,22 @@ $env:OPENBLAS_NUM_THREADS = "1"
 .venv\Scripts\python.exe experiments\run_ablation.py --tracking-only
 ```
 
-重新生成调度、推理、追踪与系统对比报告：
+单独复测 P2 需准备 Static QDQ INT8 检测器和四段视频，不需要分割权重。停止并行的编译和测试后运行：
+
+```powershell
+$env:OPENCV_FFMPEG_THREADS = "1"
+$env:OPENCV_FOR_THREADS_NUM = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.venv\Scripts\python.exe experiments\run_ablation.py --p2-only
+```
+
+CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engine/web_server.py` 均可用 `--latency-target-ms N` 调整目标。CLI 的 `--inject-infer-ms N` 仅用于实验，在预热后的第 4 至 8 次推理各额外等待 N 毫秒。完整消融命令：
 
 ```powershell
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，不包含独立的 RTFR 实测。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring 和 RTFR 对照。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

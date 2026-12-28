@@ -1,6 +1,8 @@
 #include "pipeline_engine.hpp"
 
 #include "aligned_arena.hpp"
+#include "async_roi_refiner.hpp"
+#include "load_governor.hpp"
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
 #include "lockfree_ring.hpp"
@@ -156,6 +158,10 @@ struct FrameRow {
     float camera_sweep_px_s = 0.0f;
     int withdrawal_status = 0;
     int reid_recoveries = 0;
+    RtRefinement refinement{};
+    double stage2_dispatch_ms = 0;
+    double window_ms = 0;
+    double drop_rate = 0;
 };
 
 double percentile(std::vector<double> values, double p) {
@@ -227,7 +233,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "is_degraded,norm_area_pct,eq_diameter_pct,aspect_ratio,"
               "velocity_px_s,tracker_ms,cam_dx,cam_dy,frame_gap,primary_track_measured,"
               "primary_low_conf,primary_missed,cam_dtheta,cam_scale,camera_sweep_px_s,"
-              "withdrawal_status,reid_recoveries\n";
+              "withdrawal_status,reid_recoveries,governor_level,stage2_runs,stage2_dispatch_ms,window_ms,drop_rate,"
+              "mask_track_id,mask_frame_index,mask_bbox_area_pct,mask_raw_area_pct,mask_area_pct,"
+              "mask_eq_diameter_pct,circularity,bbox_overestimation_pct\n";
     for (const FrameRow& row : rows) {
         output << active_ep << ',' << model_variant_name << ','
                << (io_binding_enabled ? 1 : 0) << ','
@@ -258,7 +266,18 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << row.primary_measured << ',' << row.primary_low_conf << ','
                << row.primary_missed << ',' << std::setprecision(6) << row.cam_dtheta << ','
                << row.cam_scale << ',' << row.camera_sweep_px_s << ','
-               << row.withdrawal_status << ',' << row.reid_recoveries << '\n';
+               << row.withdrawal_status << ',' << row.reid_recoveries << ',';
+        const auto& m = row.refinement;
+        output << m.governor_level << ',' << m.stage2_runs << ',' << row.stage2_dispatch_ms
+               << ',' << row.window_ms << ',' << row.drop_rate;
+        if (m.contour_count) {
+            output << ',' << m.mask_track_id << ',' << m.mask_frame_index << ','
+                   << m.mask_bbox_area_pct << ',' << m.mask_raw_area_pct << ',' << m.mask_area_pct
+                   << ',' << m.mask_eq_diameter_pct << ',' << m.circularity << ',' << m.bbox_overestimation_pct;
+        } else {
+            output << ",,,,,,,,";
+        }
+        output << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -394,6 +413,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     rows.reserve(1024);
     std::uint64_t first_capture_ns = 0;
     std::size_t captured_frames = 0;
+    LoadGovernor governor(config.latency_target_ms);
+    AsyncRoiRefiner refiner(config.seg_model, config.stage2);
     const std::uint64_t pipeline_start_ns = steady_now_ns();
 
     double video_fps = 25.0;
@@ -413,6 +434,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     OpticalFlowTracker tracker(kFrameWidth, kFrameHeight, tracker_options);
 
+    int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
         const std::uint64_t infer_start_ns = steady_now_ns();
         slot->infer_start_ns = infer_start_ns;
@@ -432,6 +454,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
         const std::uint64_t run_start_ns = steady_now_ns();
         run_slot(slot);
+        ++infer_count;
+        if (config.inject_infer_ms > 0 && infer_count >= 4 && infer_count <= 8) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(config.inject_infer_ms));
+        }
         const std::uint64_t run_end_ns = steady_now_ns();
         trace.record("ORT_Infer", 1, run_start_ns, run_end_ns);
         slot->infer_done_ns = run_end_ns;
@@ -677,6 +703,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     }
                     const cv::Mat gray_view(
                         kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
+                    const cv::Mat bgr(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr);
+                    if (config.governor) tracker.set_flow_limit(governor.flow_limit(tracker_options.max_flow_points));
                     const std::uint64_t tracker_start_ns = steady_now_ns();
                     const TrackerFrame tracked = tracker.update(
                         track_detections,
@@ -688,7 +716,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         [&](const char* name, std::uint64_t start_ns,
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
-                        }, cv::Mat(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr));
+                        }, bgr);
                     const std::uint64_t tracker_done_ns = steady_now_ns();
                     trace.record(
                         "Postprocess", 2, postprocess_start_ns, tracker_start_ns);
@@ -712,8 +740,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         static_cast<double>(slot->infer_done_ns - slot->preprocess_done_ns) / 1e6;
                     row.e2e_freshness_ms =
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
-                    row.e2e_result_ms =
-                        static_cast<double>(tracker_done_ns - slot->capture_ns) / 1e6;
+                    const auto dispatch_start = steady_now_ns();
+                    row.refinement = refiner.update(bgr, tracked, config.governor ? governor.level() : 0);
+                    const auto result_ns = steady_now_ns();
+                    row.stage2_dispatch_ms = static_cast<double>(result_ns - dispatch_start) / 1e6;
+                    row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
+                    governor.observe(row.e2e_result_ms, rows.empty() ? tracked.frame_index : tracked.frame_gap - 1);
+                    row.window_ms = governor.mean_ms();
+                    row.drop_rate = governor.drop_rate();
                     row.decode_ms = slot->video_decode_ms;
                     row.quality_ms = slot->quality_ms;
                     row.postprocess_ms =
@@ -842,6 +876,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         last_infer_done_ns = std::max(last_infer_done_ns, row.infer_done_ns);
     }
     if (!rows.empty()) {
+        summary.governor_level = rows.back().refinement.governor_level;
+        summary.stage2_runs = rows.back().refinement.stage2_runs;
         summary.confirmed_tracks = rows.back().confirmed_tracks;
         summary.id_switches = rows.back().id_switches;
         summary.filtered_noise = rows.back().filtered_noise;

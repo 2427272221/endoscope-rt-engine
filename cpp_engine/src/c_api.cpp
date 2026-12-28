@@ -1,5 +1,7 @@
 #include "rt_c_api.h"
 
+#include "async_roi_refiner.hpp"
+#include "load_governor.hpp"
 #include "detection_decoder.hpp"
 #include "frame_packet.hpp"
 #include "optical_flow_tracker.hpp"
@@ -291,6 +293,12 @@ public:
         tracker_options.fps = static_cast<float>(fps_);
         tracker_ = std::make_unique<rt::OpticalFlowTracker>(
             width_, height_, tracker_options);
+        governor_ = rt::LoadGovernor{latency_target_ms_};
+        try {
+            refiner_ = std::make_unique<rt::AsyncRoiRefiner>(seg_model_);
+        } catch (const std::exception& e) {
+            return fail(RT_RC_ERR_RUNTIME, std::string("Stage 2: ") + e.what());
+        }
         frame_index_ = 0;
         dropped_ = 0;
         {
@@ -298,7 +306,8 @@ public:
             publish_version_ = 0;
             last_poll_version_ = 0;
             last_packet_version_ = 0;
-            latest_telemetry_ = current_ = RtTelemetryEx{};
+            latest_telemetry_ = {};
+            current_ = {};
             latest_tracks_.clear();
             latest_flows_.clear();
             latest_slot_ = view_slot_ = kFramePoolCount;
@@ -381,6 +390,17 @@ public:
 
     int32_t stop() { stop_worker(); return RT_RC_OK; }
 
+    int32_t configure_stage2(const char* path, double target_ms) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring Stage 2");
+        if (!path || !std::isfinite(target_ms) || target_ms <= 0) {
+            return fail(RT_RC_ERR_ARGUMENT, "invalid Stage 2 path or latency target");
+        }
+        seg_model_ = path;
+        latency_target_ms_ = target_ms;
+        return RT_RC_OK;
+    }
+
     int32_t set_model(const char* path) {
         std::lock_guard<std::mutex> lock(control_mutex_);
         if (!path || !*path) {
@@ -433,7 +453,8 @@ public:
                         RtFlowVec* flow_vectors, int32_t flow_capacity,
                         int32_t* flow_count, uint8_t* bgr_frame,
                         int32_t bgr_bytes, RtFrameView* view = nullptr,
-                        RtTelemetryEx* extended = nullptr) {
+                        RtTelemetryEx* extended = nullptr,
+                        RtRefinement* refinement = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -455,10 +476,11 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         if (extended) {
-            *extended = latest_telemetry_;
+            *extended = latest_telemetry_.qc;
         } else {
-            *telemetry = latest_telemetry_.base;
+            *telemetry = latest_telemetry_.qc.base;
         }
+        if (refinement) *refinement = latest_telemetry_.refinement;
         const auto written_tracks = std::min(track_capacity, telemetry->track_count);
         const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
         if (written_tracks) {
@@ -532,6 +554,7 @@ private:
         if (to_join.joinable()) {
             to_join.join();
         }
+        refiner_.reset();
         capture_.release();
         std::lock_guard<std::mutex> lock(control_mutex_);
         started_ = false;
@@ -657,12 +680,14 @@ private:
 
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const std::uint64_t tracker_start_ns = steady_now_ns();
+        tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
         const rt::TrackerFrame tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.blur_score, quality.glare_ratio,
             static_cast<double>(frame_index_) / fps_, {}, frame);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
+        const auto refinement = refiner_->update(frame, tracked, governor_.level());
         if (render_annotations_) {
             draw_annotations(frame, tracked, width_, height_);
         }
@@ -771,13 +796,14 @@ private:
         }
         const double jpeg_ms = ms_between(jpeg_start, steady_now_ns());
         dropped_ += std::max(0, telemetry.frame_gap - 1);
-        pending_packet_.pack(current_, track_snapshot, flow_snapshot,
+        governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
+        pending_packet_.pack(current_, refinement, track_snapshot, flow_snapshot,
                              model_->runtime.active_ep, model_->binding != nullptr,
                              dropped_, jpeg_, jpeg_ms);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = current_;
+            latest_telemetry_ = {current_, refinement};
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -828,7 +854,11 @@ private:
 
     std::mutex publish_mutex_;
     RtTelemetryEx current_{};  // Worker-owned, includes cumulative QC counters.
-    RtTelemetryEx latest_telemetry_{};
+    rt::LoadGovernor governor_;
+    double latency_target_ms_ = 120.0;
+    std::string seg_model_;
+    std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
+    RtTelemetryP2 latest_telemetry_{};
     std::vector<RtTrackInfo> latest_tracks_;
     std::vector<RtFlowVec> latest_flows_;
     std::uint64_t publish_version_ = 0;
@@ -1033,6 +1063,29 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_ex(
         return static_cast<Engine*>(engine)->poll_latest(
             &telemetry->base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, telemetry);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_stage2(
+    void* engine, const char* path, double target_ms) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->configure_stage2(path, target_ms) : RT_RC_ERR_ARGUMENT;
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p2(
+    void* engine, RtTelemetryP2* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, &telemetry->qc, &telemetry->refinement);
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
     }

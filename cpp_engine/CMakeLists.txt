@@ -66,6 +66,7 @@ target_link_libraries(smoke_infer PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}
 add_executable(rt_engine_cli
     src/main_cli.cpp
     src/execution_provider.cpp
+    src/async_roi_refiner.cpp
     src/pipeline_engine.cpp
     src/preprocessor.cpp
     src/detection_decoder.cpp
@@ -81,6 +82,7 @@ target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRAR
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
     src/execution_provider.cpp
+    src/async_roi_refiner.cpp
     src/preprocessor.cpp
     src/optical_flow_tracker.cpp
 )
@@ -92,6 +94,7 @@ target_include_directories(test_cpp_core PRIVATE
 add_library(rt_core SHARED
     src/c_api.cpp
     src/execution_provider.cpp
+    src/async_roi_refiner.cpp
     src/preprocessor.cpp
     src/detection_decoder.cpp
     src/optical_flow_tracker.cpp

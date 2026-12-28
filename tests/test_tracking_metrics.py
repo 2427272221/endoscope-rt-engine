@@ -19,6 +19,23 @@ def frame(identity=None, observed=True, status=0, box=BOX):
 
 
 class TrackingMetricsTests(unittest.TestCase):
+    def test_mask_statistics_count_unique_sources_and_cumulative_runs(self):
+        from experiments.run_ablation import p2_stats
+
+        mask = {"mask_frame_index": "8", "primary_track_id": "3", "mask_track_id": "3",
+                "mask_bbox_area_pct": "4.0", "mask_raw_area_pct": "3.0", "mask_area_pct": "2.9",
+                "mask_eq_diameter_pct": "5.0", "bbox_overestimation_pct": "25.0", "circularity": "0.7",
+                "frame_index": "9", "window_ms": "80", "stage2_runs": "2", "governor_level": "0"}
+        a = [mask, dict(mask, frame_index="10"),
+             dict(mask, frame_index="13", mask_frame_index="", governor_level="2", stage2_runs="3")]
+        b = [dict(mask, circularity="0.5", stage2_runs="1")]
+        stats = p2_stats({"a": a, "b": b})
+        self.assertEqual((stats["stage2_runs"], stats["mask_samples"]), (4, 2))
+        self.assertAlmostEqual(stats["avg_circularity"], 0.6)
+        self.assertEqual(p2_stats({"a": a})["governor_trace"], "0@9 2@13")
+        with self.assertRaises(RuntimeError):
+            p2_stats({"invalid": [dict(mask, primary_track_id="4")]})
+
     def test_missing_labels_do_not_supply_negative_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

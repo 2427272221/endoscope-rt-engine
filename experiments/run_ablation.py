@@ -11,6 +11,7 @@ import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from statistics import fmean
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,16 @@ SCHEDULE_VARIANTS = (
     ("cpp_fifo", "C++20 Bounded FIFO"),
     ("cpp_ring", "C++20 Lock-Free Ring"),
 )
+
+P2_VARIANTS = {
+    "Stage 2 off": ("--no-governor", "--no-stage2"),
+    "Stage 2 async": ("--no-governor",),
+    "PID 120 ms": ("--inject-infer-ms", "200"),
+    "PID 240 ms": ("--latency-target-ms", "240", "--inject-infer-ms", "400"),
+    "Mask replay": ("--no-governor",),
+}
+MASK_FIELDS = ("mask_bbox_area_pct", "mask_raw_area_pct", "mask_area_pct",
+               "mask_eq_diameter_pct", "bbox_overestimation_pct", "circularity")
 
 SUMMARY_FIELDS = (
     "experiment",
@@ -72,6 +83,10 @@ SUMMARY_FIELDS = (
     "ttfd_ms", "ttfd_videos", "negative_frames", "negative_seconds", "false_events", "fpm",
     "avg_sweep_px_s", "caution_frames", "rapid_frames", "rapid_events",
     "avg_reid_ms", "max_reid_ms", "reid_over_budget_frames",
+    "avg_pack_ms", "avg_message_bytes", "avg_ws_bytes",
+    "avg_dispatch_ms", "p95_dispatch_ms",
+    "stage2_runs", "mask_samples", *(f"avg_{key}" for key in MASK_FIELDS),
+    "full_frames", "balanced_frames", "degraded_frames", "peak_window_ms", "governor_trace",
 )
 
 
@@ -111,7 +126,7 @@ def format_summary_row(row):
             "tracker_confirmed_tracks",
         ):
             formatted[field] = format_value(value, 0)
-        elif field in ("val_map50", "avg_reid_ms", "max_reid_ms"):
+        elif field in ("val_map50", "avg_reid_ms", "max_reid_ms", "avg_dispatch_ms", "p95_dispatch_ms"):
             formatted[field] = format_value(value, 6)
         elif field in (
             "effective_fps",
@@ -126,7 +141,7 @@ def format_summary_row(row):
             "matched_coverage_pct", "ttfd_ms", "negative_seconds", "fpm", "avg_sweep_px_s",
             "avg_infer_ms",
             "p95_infer_ms",
-            "p99_infer_ms",
+            "p99_infer_ms", "peak_window_ms", *(f"avg_{key}" for key in MASK_FIELDS),
         ):
             formatted[field] = format_value(value, 3)
         else:
@@ -394,7 +409,7 @@ def run_pipeline_case(mode, video_path, model_path, workdir):
     return run
 
 
-def run_cpp_case(mode, video_path, model_path, workdir):
+def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     prefix = Path(workdir) / f"{video_path.stem}_{mode}"
     metrics = prefix.with_suffix(".csv")
     completed = subprocess.run(
@@ -414,6 +429,7 @@ def run_cpp_case(mode, video_path, model_path, workdir):
             str(metrics),
             "--trace",
             str(prefix.with_suffix(".json")),
+            *extra_args,
         ],
         cwd=PROJECT_ROOT,
         capture_output=True,
@@ -424,6 +440,8 @@ def run_cpp_case(mode, video_path, model_path, workdir):
         raise RuntimeError(
             f"{mode} {video_path.name} exited {completed.returncode}: {completed.stderr}"
         )
+    if "Stage 2:" in completed.stderr:
+        raise RuntimeError(completed.stderr)
     counts = {
         key: int(value)
         for key, value in re.findall(r"\b(\w+)=(\d+)(?=\s|$)", completed.stdout)
@@ -436,6 +454,11 @@ def run_cpp_case(mode, video_path, model_path, workdir):
     if counts["inferred"] != run["frames_inferred"]:
         raise RuntimeError(f"CLI and CSV result counts differ for {prefix.name}")
     run.update({key: counts[key] for key in CPP_COUNTERS})
+    if extra_args:
+        run["frames"] = read_csv_rows(metrics)
+        # The CLI includes a possible dropped prefix before the first result.
+        run["effective_fps"] = float(re.search(r"effective_fps=([\d.]+)", completed.stdout)[1])
+        run["span_s"] = run["frames_inferred"] / run["effective_fps"]
     return run
 
 
@@ -470,6 +493,139 @@ def aggregate_schedule(per_video):
         )
         result.update({key: sum(run[key] for run in runs) for key in CPP_COUNTERS})
     return result
+
+
+def p2_stats(clips):
+    samples = {}
+    levels = []
+    transitions = []
+    runs = 0
+    peak = 0.0
+    for video, frames in clips.items():
+        previous = None
+        runs += int(frames[-1]["stage2_runs"])
+        for frame in frames:
+            level = int(frame["governor_level"])
+            levels.append(level)
+            peak = max(peak, float(frame["window_ms"]))
+            if level != previous:
+                transitions.append(f"{level}@{frame['frame_index']}")
+                previous = level
+            if frame["mask_frame_index"]:
+                if frame["mask_track_id"] != frame["primary_track_id"] or level == 2:
+                    raise RuntimeError(f"Mismatched mask: {video} frame {frame['frame_index']}")
+                samples[video, frame["mask_track_id"], frame["mask_frame_index"]] = frame
+    return {
+        "stage2_runs": runs, "mask_samples": len(samples),
+        "full_frames": levels.count(0), "balanced_frames": levels.count(1),
+        "degraded_frames": levels.count(2), "peak_window_ms": peak,
+        "governor_trace": " ".join(transitions) if len(clips) == 1 else None,
+        **{f"avg_{key}": fmean(float(r[key]) for r in samples.values()) if samples else None
+           for key in MASK_FIELDS},
+    }
+
+
+def run_p2(videos, variants=P2_VARIANTS):
+    model = DEFAULT_MODEL.with_name("polyp_best_int8_qdq.onnx")
+    trials = {variant: {} for variant in variants}
+    with tempfile.TemporaryDirectory(prefix="endoscope_p2_") as work:
+        for i, video in enumerate(videos):
+            order = list(trials)
+            if i % 2:
+                order[:2] = reversed(order[:2])
+            for variant in order:
+                print(f"[P2] {video.name}: {variant}", flush=True)
+                args = ("--ep", "cpu", "--threads", "4", *P2_VARIANTS[variant])
+                mode = "cpp_fifo" if variant == "Mask replay" else "cpp_ring"
+                run = run_cpp_case(mode, video, model, work, args)
+                if mode == "cpp_fifo" and run["frames_inferred"] != TEST_FRAMES[video.name]:
+                    raise RuntimeError(f"Incomplete mask replay: {video.name}")
+                if run["frames_captured"] != TEST_FRAMES[video.name] or any(
+                    r["io_binding"] != "1" or r["active_ep"] != "CPUExecutionProvider"
+                    for r in run["frames"]
+                ):
+                    raise RuntimeError(f"Invalid P2 run: {video.name} {variant}")
+                print(f"  results={run['frames_inferred']} E2E={run['avg_e2e_result_ms']:.3f} "
+                      f"runs={run['frames'][-1]['stage2_runs']}", flush=True)
+                trials[variant][video.name] = run
+    rows = []
+    for variant, cases in trials.items():
+        for name, run in [*cases.items(), ("all_4", aggregate_schedule(cases))]:
+            clips = {k: v["frames"] for k, v in cases.items() if name in ("all_4", k)}
+            if variant == "Mask replay":
+                times = [float(frame["stage2_dispatch_ms"]) for frames in clips.values() for frame in frames]
+                run.update(avg_dispatch_ms=fmean(times), p95_dispatch_ms=percentile(times, 95))
+            rows.append({**run, **p2_stats(clips), "experiment": "p2", "variant": variant,
+                         "video": name, "scope": "aggregate" if name == "all_4" else "video",
+                         "active_ep": "CPUExecutionProvider", "io_binding": 1, "io_binding_fallback": 0,
+                         "source": "rt_engine_cli / Static QDQ INT8"})
+    if not any(r["mask_samples"] for r in rows if r["variant"] in ("Stage 2 async", "Mask replay")):
+        raise RuntimeError("No valid P2 masks returned")
+    return rows
+
+
+def mask_table(rows, variant):
+    return markdown_table(
+        ["Video", "Samples", "Box %", "Mask %", "Mask EMA %", "Diameter %", "Excess %", "Circularity"],
+        [[r["video"], r["mask_samples"], *(format_value(r[f"avg_{k}"]) or "N/A" for k in MASK_FIELDS)]
+         for r in rows if r["variant"] == variant],
+    )
+
+
+def replay_report(rows):
+    replay = next(r for r in rows if r["variant"] == "Mask replay" and r["scope"] == "aggregate")
+    return f"""### 7.1 No-drop mask replay
+
+Use `--mode fifo --no-governor` with the same detector and thread count. All {replay['frames_inferred']} frames reach the tracker. This run measures morphology and dispatch, not ring latency. The worker completed {replay['stage2_runs']} refinements by final publication. Stage 1 spent a mean of {replay['avg_dispatch_ms']:.6f} ms (P95 {replay['p95_dispatch_ms']:.6f} ms) per result in the refiner call, including non-trigger frames. This covers lookup, any crop copy and submission, not background computation or its CPU contention.
+
+{mask_table(rows, 'Mask replay')}"""
+
+
+def p2_report(rows):
+    totals = [r for r in rows if r["scope"] == "aggregate" and r["variant"] != "Mask replay"]
+    off, on = totals[:2]
+    performance = markdown_table(
+        ["Variant", "Source / results", "Freshness ms", "Result E2E ms", "Effective FPS",
+         "Stage 2 runs", "Full / balanced / degraded"],
+        [[r["variant"], f"{r['frames_captured']} / {r['frames_inferred']}", format_value(r["avg_e2e_ms"]),
+          format_value(r["avg_e2e_result_ms"]), format_value(r["effective_fps"]), r["stage2_runs"],
+          f"{r['full_frames']} / {r['balanced_frames']} / {r['degraded_frames']}"] for r in totals],
+    )
+    masks = mask_table(rows, on["variant"])
+    stress = markdown_table(
+        ["Target", "Video", "Peak window ms", "Level @ source frame"],
+        [[r["variant"], r["video"], format_value(r["peak_window_ms"]), r["governor_trace"]]
+         for r in rows if r["scope"] == "video" and r["variant"].startswith("PID")],
+    )
+    return f"""## 7. P2 asynchronous ROI and load control
+
+`python experiments/run_ablation.py --p2-only` runs each clip sequentially using the CPU ring, four ORT threads, Static QDQ INT8 and IoBinding. Off and async alternate order by video. Both lock the flow budget at 80 points with `--no-governor`. Only off sets `--no-stage2`.
+
+{performance}
+
+Async minus off: {on['avg_e2e_result_ms'] - off['avg_e2e_result_ms']:+.3f} ms result E2E, {on['effective_fps'] - off['effective_fps']:+.3f} FPS. Result time includes tracking, ROI copy and result lookup, not waiting for segmentation. FPS uses summed first-capture to last-inference spans. Ring drops can change the frame mix. One pass per condition cannot establish zero overhead or a speedup.
+
+{masks}
+
+Deduplicate by video, track and mask source frame. Count only valid masks merged before the last publication. Runs also include completed attempts with no valid component. Box and raw mask use the same clipped pixel box and FOV; excess averages 100 × (box - mask) / box per pair, not the ratio of means. Area EMA uses alpha 0.3. Diameter is relative to the FOV diagonal. Circularity uses the full external perimeter. The built-in color estimate is not a pixel annotation or a clinical measurement.
+
+{stress}
+
+Sleep inside inference calls 4 through 8 (one-based): 200 ms at the default 120 ms target, 400 ms at 240 ms to test recovery with extra headroom. This models delayed service, not extra CPU work. Trace entries are level changes at zero-based source frames. Levels 0/1/2 use strides 3/8/paused and 80/40/40 flow points. Decisions apply to the next result. Recovery needs six consecutive window means below 80% of target per step without excess drops. A clip ending above zero did not fully recover by EOF.
+
+{replay_report(rows)}"""
+
+
+def refresh_p2(rows):
+    report = REPORT_PATH.read_text(encoding="utf-8")
+    end = report.index("## Engineering Limits")
+    start = report.find("## 7. P2")
+    section = p2_report(rows)
+    report = report[:end if start < 0 else start] + section + "\n\n" + report[end:]
+    prior = [r for r in read_csv_rows(SUMMARY_PATH) if r["experiment"] != "p2"]
+    write_summary_rows(prior + rows)
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    print(section, flush=True)
 
 
 def load_legacy_serial_reference(path):
@@ -955,6 +1111,9 @@ def main():
     for video in videos:
         if video_frame_count(video) != TEST_FRAMES[video.name]:
             raise RuntimeError(f"Unexpected source length: {video}")
+    if sys.argv[1:] == ["--p2-only"]:
+        refresh_p2(run_p2(videos))
+        return
     if not DEFAULT_MODEL.is_file():
         raise FileNotFoundError(f"Model not found: {DEFAULT_MODEL}")
     if sys.argv[1:] == ["--tracking-only"]:
@@ -1031,7 +1190,21 @@ def main():
         engine_rows,
         tracking_rows,
     )
-    write_summary_rows(summary_rows)
+    # The paired RTFR and QDQ tables are measured separately from the scheduling runs.
+    if SUMMARY_PATH.exists():
+        summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy"})
+    if REPORT_PATH.exists():
+        prior = REPORT_PATH.read_text(encoding="utf-8")
+        for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),
+                           ("## 5. Execution Provider", "## Engineering Limits")]:
+            if start in prior:
+                section = prior[prior.index(start):prior.index(end, prior.index(start))]
+                section = section.split("## 7. P2")[0]
+                report = report.replace(end, section + end, 1)
+    p2 = run_p2(videos)
+    report = report.replace("## Engineering Limits", p2_report(p2) + "\n\n## Engineering Limits")
+    write_summary_rows(summary_rows + p2)
     REPORT_PATH.write_text(report, encoding="utf-8")
     print(f"ablation summary csv: {SUMMARY_PATH}")
     print(f"ablation report md: {REPORT_PATH}")

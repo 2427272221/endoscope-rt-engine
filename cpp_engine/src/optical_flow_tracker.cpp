@@ -1245,6 +1245,10 @@ OpticalFlowTracker::~OpticalFlowTracker() = default;
 OpticalFlowTracker::OpticalFlowTracker(OpticalFlowTracker&&) noexcept = default;
 OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept = default;
 
+void OpticalFlowTracker::set_flow_limit(int points) {
+    impl_->options_.max_flow_points = std::clamp(points, 0, 80);
+}
+
 TrackerFrame OpticalFlowTracker::update(
     const std::vector<TrackDetection>& detections, int frame_index,
     const cv::Mat& gray, double blur_score, double glare_ratio,

@@ -1,4 +1,7 @@
 #include "aligned_arena.hpp"
+#include "async_roi_refiner.hpp"
+#include "load_governor.hpp"
+#include <chrono>
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
 #include "pipeline_engine.hpp"
@@ -822,10 +825,108 @@ void test_morphology_ema_and_relative_speed() {
           "speed must use the 10 px displacement over all five source frames and alpha 0.3");
 }
 
+void test_async_roi_mailbox() {
+    rt::OverwriteMailbox<int> slot;
+    slot.post(std::make_unique<int>(1));
+    slot.post(std::make_unique<int>(2));
+    check(*slot.wait() == 2 && !slot.take(), "only the latest unconsumed request survives");
+
+    rt::AsyncRoiRefiner worker;
+    cv::Mat bgr(160, 200, CV_8UC3, cv::Scalar(60, 80, 140));
+    cv::ellipse(bgr, {100, 80}, {44, 30}, 0, 0, 360, {50, 65, 225}, -1);
+    cv::circle(bgr, {100, 80}, 4, {255, 255, 255}, -1);
+    rt::TrackerFrame frame;
+    frame.fov_rect = {0, 0, 200, 160};
+    frame.fov_area = 32000;
+    frame.fov_diag = std::hypot(200.0f, 160.0f);
+    frame.primary_track_id = 7;
+    frame.primary_track_measured = true;
+    auto& track = frame.tracks.emplace_back();
+    track.id = 7;
+    track.observed = true;
+    track.box = {50, 45, 150, 115};
+    worker.update(bgr, frame, 0);  // Tentative: should not occupy the slot.
+    track.state = rt::TrackState::Confirmed;
+    worker.update(bgr, frame, 0);
+    bgr.setTo(cv::Scalar(0));
+    auto wait_for_run = [&](int n) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        RtRefinement r{};
+        do {
+            r = worker.update(bgr, frame, 0);
+            if (r.stage2_runs >= n) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return r;
+    };
+    const auto m = wait_for_run(1);
+    check(m.stage2_runs == 1 && m.mask_track_id == 7 && m.contour_count == 24 &&
+          std::abs(m.mask_area_pct - 13.0) < 1, "worker must own its crop and publish a complete snapshot");
+    for (int i = 0; i < m.contour_count; ++i) {
+        check(m.contour_x[i] >= 0.25f && m.contour_x[i] <= 0.75f &&
+              m.contour_y[i] >= 0.28f && m.contour_y[i] <= 0.72f, "normalized contour outside box");
+    }
+    frame.primary_track_id = track.id = 8;
+    check(!worker.update(bgr, frame, 0).contour_count, "must not transfer masks between IDs");
+    frame.primary_track_id = track.id = 7;
+    frame.frame_index = 3;
+    check(!worker.update(bgr, frame, 2).contour_count, "degraded mode must suppress masks");
+    bgr.setTo(cv::Scalar(60, 80, 140));
+    cv::circle(bgr, {100, 80}, 18, {50, 65, 225}, -1);
+    const auto next = wait_for_run(2);
+    check(next.stage2_runs == 2 && next.mask_frame_index == 3 && next.mask_raw_area_pct > 0 &&
+          std::abs(next.mask_area_pct - 0.7 * m.mask_area_pct - 0.3 * next.mask_raw_area_pct) < 1e-4,
+          "smooth once per completed mask, not once per poll");
+}
+
+void test_pixel_morphology() {
+    cv::Mat mask = cv::Mat::zeros(150, 210, CV_8U);
+    cv::ellipse(mask, {105, 75}, {90, 60}, 0, 0, 360, 255, -1);
+    const double area = cv::countNonZero(mask);
+    cv::circle(mask, {5, 5}, 3, 255, -1);
+    const auto ellipse = rt::measure_mask(mask, 120000, 500);
+    check(std::abs(ellipse.mask_area_pct - area / 1200) < 1e-4 &&
+          std::abs(ellipse.mask_eq_diameter_pct - 100 * std::sqrt(4 * area / 3.14159265) / 500) < 1e-4,
+          "only pixels in the largest component count");
+    check(std::abs(ellipse.bbox_overestimation_pct - (1 - area / mask.total()) * 100) < 1e-4 &&
+          ellipse.circularity > 0.80 && ellipse.circularity < 0.92, "ellipse metrics");
+    mask.setTo(0);
+    for (int x : {45, 105, 165}) cv::circle(mask, {x, 75}, 35, 255, -1);
+    const auto lobed = rt::measure_mask(mask, 120000, 500);
+    check(lobed.circularity > 0 && lobed.circularity < ellipse.circularity - 0.2 &&
+          std::abs(lobed.bbox_overestimation_pct - (1.0 - double(cv::countNonZero(mask)) / mask.total()) * 100) < 1e-4,
+          "lobes should lower circularity at the measured foreground area");
+    mask.setTo(0);
+    check(rt::measure_mask(mask, 120000, 500).contour_count == 0, "empty mask is not a measurement");
+}
+
+void test_load_governor() {
+    rt::LoadGovernor pid;
+    for (int i = 0; i < 12; ++i) pid.observe(40, 0);
+    check(pid.level() == 0 && pid.flow_limit(80) == 80, "full precision at low latency");
+    bool balanced = false;
+    for (int i = 0; i < 15; ++i) {
+        if (pid.observe(240, 0) == 1) balanced = pid.flow_limit(80) == 40;
+    }
+    check(balanced && pid.level() == 2 && pid.mean_ms() == 240, "sustained delay must shed work in steps");
+    for (int i = 0; i < 15; ++i) pid.observe(100, 0);
+    check(pid.level() == 2, "do not recover above 80 percent");
+    for (int i = 0; i < 6; ++i) pid.observe(40, 0);
+    check(pid.level() == 1, "recover one level at a time");
+    for (int i = 0; i < 6; ++i) pid.observe(40, 0);
+    check(pid.level() == 0 && pid.flow_limit(80) == 80, "restore full flow budget");
+    for (int i = 0; i < 12; ++i) pid.observe(40, 3);
+    check(pid.drop_rate() == 0.75 && pid.level() > 0 && pid.flow_limit(0) == 0,
+          "source gaps must trigger load shedding without enabling disabled flow");
+}
+
 }  // namespace
 
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
+        {"async_roi_mailbox", test_async_roi_mailbox},
+        {"pixel_morphology", test_pixel_morphology},
+        {"load_governor", test_load_governor},
         {"ring_basic_overwrite", test_ring_basic_overwrite},
         {"ring_wait_wakes_producer", test_ring_wait_wakes_producer},
         {"ring_concurrent_accounting", test_ring_concurrent_accounting},

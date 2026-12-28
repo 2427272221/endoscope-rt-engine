@@ -29,11 +29,21 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             std::cout
                 << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
                 << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
-                << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n";
+                << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
+                << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
+                << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n";
             std::exit(0);
         }
         if (flag == "--pin-cores") {
             config.pin_cores = true;
+            continue;
+        }
+        if (flag == "--no-governor") {
+            config.governor = false;
+            continue;
+        }
+        if (flag == "--no-stage2") {
+            config.stage2 = false;
             continue;
         }
         if (flag == "--no-flow") {
@@ -50,6 +60,13 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         const std::string value = argv[++i];
         if (flag == "--model") {
             config.model = value;
+        } else if (flag == "--seg-model") {
+            config.seg_model = value;
+        } else if (flag == "--latency-target-ms") {
+            config.latency_target_ms = to_int(value, "--latency-target-ms");
+        } else if (flag == "--inject-infer-ms") {
+            config.inject_infer_ms = to_int(value, "--inject-infer-ms");
+            if (config.inject_infer_ms < 0) throw std::invalid_argument("negative inference delay");
         } else if (flag == "--video") {
             config.video = value;
         } else if (flag == "--mode") {
@@ -145,6 +162,8 @@ int main(int argc, char** argv) {
                   << " is_degraded=" << summary.last_is_degraded << '\n';
         std::cout << "avg_norm_area_pct=" << summary.avg_norm_area_pct
                   << " avg_eq_diameter_pct=" << summary.avg_eq_diameter_pct << '\n';
+        std::cout << "governor_level=" << summary.governor_level
+                  << " stage2_runs=" << summary.stage2_runs << '\n';
         std::cout << "metrics_csv=" << metrics_path << '\n';
         std::cout << "trace_json=" << trace_path << '\n';
         return 0;

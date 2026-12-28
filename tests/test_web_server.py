@@ -152,6 +152,18 @@ class VideoListTests(unittest.TestCase):
             self.assertEqual(response.json(), {"videos": []})
             self.assertEqual(list_test_videos(folder), [])
 
+    def test_contour_controls_and_export(self):
+        with TestClient(create_app(engine_factory=FakeEngine)) as client:
+            page = client.get("/").text
+            js = client.get("/app.js").text
+        self.assertIn('id="contourToggle" type="checkbox" checked', page)
+        self.assertIn("Polyp Contour", page)
+        for label in ("Mask Area / Circularity", "Load Governor", "Stage 2 runs", "BBox overestimate"):
+            self.assertIn(label, page)
+            self.assertIn(label, js[js.index("function exportSummary"):])
+        self.assertIn("overlay.mask_track_id === overlay.primary_track_id", js)
+        self.assertIn('"FULL", "BALANCED", "DEGRADED"', js)
+
     def test_static_shell_is_served_from_root(self):
         app = create_app(engine_factory=FakeEngine)
         with TestClient(app) as client:
@@ -175,6 +187,29 @@ class CompareWebSocketTests(unittest.TestCase):
         (folder / "102.mp4").write_bytes(b"stub")
         app = create_app(video_dir=folder, engine_factory=FakeEngine)
         return TestClient(app)
+
+    def test_rtfr_contour_and_load_forwarded_without_repacking(self):
+        import json
+        import struct
+
+        telemetry = {"stage2_runs": 9, "governor_level": 1, "primary_track_id": 3,
+                     "mask_track_id": 3, "mask_frame_index": 21, "mask_area_pct": 1.7,
+                     "mask_eq_diameter_pct": 2.3, "circularity": 0.74,
+                     "bbox_overestimation_pct": 31.2, "contour": [[0.2, 0.4], [0.5, 0.6], [0.6, 0.1]]}
+        header = json.dumps({"frame_index": 22, "telemetry": telemetry, "payload_bytes": 4,
+                             "tracks": [], "flow_vectors": []}).encode()
+        packet = struct.pack("<4sI", b"RTFR", len(header)) + header + b"\xff\xd8\xff\xd9"
+        engine = CompareEngine()
+        packets = iter([memoryview(packet)])
+        native = Mock(packet_ended=False)
+        native.poll_latest_packet.side_effect = lambda: next(packets, None)
+        engine._ctx.native_engine = native
+        engine._ctx.active_engine = "cpp"
+        engine._ctx.state = "running"
+        with TestClient(create_app(engine_factory=lambda: engine)) as client:
+            with client.websocket_connect("/ws/compare") as ws:
+                _receive_until(ws, lambda msg: msg["type"] == "status")
+                self.assertEqual(ws.receive_bytes(), packet)
 
     def test_binary_packet_and_precision_switch(self):
         with tempfile.TemporaryDirectory() as tmp:

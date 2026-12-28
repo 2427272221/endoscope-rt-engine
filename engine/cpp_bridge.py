@@ -25,6 +25,7 @@ RT_CORE_API_VERSION = 1
 RT_MAX_TRACKS = 64
 RT_MAX_FLOW_VECTORS = 80
 RT_MAX_TRAIL_POINTS = 30
+RT_MAX_CONTOUR_POINTS = 24
 
 RT_RC_OK = 0
 RT_RC_NEW_FRAME = 1
@@ -149,6 +150,28 @@ class RtTelemetryEx(RtTelemetry):
     ]
 
 
+class RtTelemetryP2(RtTelemetryEx):
+    _fields_ = [
+        ("governor_level", c_int32),
+        ("stage2_runs", c_int32),
+        ("mask_track_id", c_int32),
+        ("mask_frame_index", c_int32),
+        ("mask_area_pct", c_float),
+        ("mask_eq_diameter_pct", c_float),
+        ("circularity", c_float),
+        ("bbox_overestimation_pct", c_float),
+        ("mask_bbox_area_pct", c_float),
+        ("mask_raw_area_pct", c_float),
+        ("contour_count", c_int32),
+        ("contour_x", c_float * RT_MAX_CONTOUR_POINTS),
+        ("contour_y", c_float * RT_MAX_CONTOUR_POINTS),
+    ]
+
+    @property
+    def contour(self):
+        return list(zip(self.contour_x[:self.contour_count], self.contour_y[:self.contour_count]))
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -247,6 +270,13 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p2"):
+            lib.rt_engine_poll_latest_view_p2.argtypes = [
+                c_void_p, POINTER(RtTelemetryP2), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p2.restype = c_int32
+            lib.rt_engine_configure_stage2.argtypes = [c_void_p, c_char_p, c_double]
+            lib.rt_engine_configure_stage2.restype = c_int32
         lib.rt_engine_poll_latest_packet.argtypes = [c_void_p, POINTER(RtPacketView)]
         lib.rt_engine_poll_latest_packet.restype = c_int32
         lib.rt_engine_set_model.argtypes = [c_void_p, c_char_p]
@@ -304,15 +334,18 @@ class CppCoreEngine:
         render_annotations=True,
         dll_path=None,
         jpeg_quality=75,
+        seg_model=None,
+        latency_target_ms=120.0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view_ex", None)
-        self._telemetry = RtTelemetryEx() if self._poll_view else RtTelemetry()
-        if self._poll_view is None:
-            self._poll_view = self._lib.rt_engine_poll_latest_view
+        for suffix, telemetry in (("_p2", RtTelemetryP2), ("_ex", RtTelemetryEx), ("", RtTelemetry)):
+            self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view" + suffix, None)
+            if self._poll_view:
+                self._telemetry = telemetry()
+                break
         self._tracks = (RtTrackInfo * RT_MAX_TRACKS)()
         self._flows = (RtFlowVec * RT_MAX_FLOW_VECTORS)()
         self._track_count = c_int32()
@@ -335,12 +368,19 @@ class CppCoreEngine:
         self.width = int(width)
         self.height = int(height)
         self.capacity = int(capacity)
-        if jpeg_quality != 75:
-            try:
+        try:
+            if jpeg_quality != 75:
                 self.set_jpeg_quality(jpeg_quality)
-            except Exception:
-                self.destroy()
-                raise
+            if seg_model is not None or latency_target_ms != 120.0:
+                if not isinstance(self._telemetry, RtTelemetryP2):
+                    raise CppCoreError("Stage 2 configuration requires the P2 DLL")
+                self._check(
+                    self._lib.rt_engine_configure_stage2(handle, os.fsencode(seg_model or ""), latency_target_ms),
+                    "rt_engine_configure_stage2",
+                )
+        except Exception:
+            self.destroy()
+            raise
 
     @classmethod
     def create(
@@ -352,8 +392,11 @@ class CppCoreEngine:
         render_annotations=True,
         dll_path=None,
         jpeg_quality=75,
+        seg_model=None,
+        latency_target_ms=120.0,
     ):
-        return cls(model_path, width, height, capacity, render_annotations, dll_path, jpeg_quality)
+        return cls(model_path, width, height, capacity, render_annotations, dll_path,
+                   jpeg_quality, seg_model, latency_target_ms)
 
     @property
     def alive(self):

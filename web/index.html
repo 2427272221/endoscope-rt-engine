@@ -79,6 +79,7 @@
           <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV valid area</span></label>
           <label class="check-control"><input id="flowToggle" type="checkbox"><span>Background optical flow</span></label>
           <label class="check-control"><input id="kalmanToggle" type="checkbox" checked><span>Kalman prediction</span></label>
+          <label class="check-control"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
           <span class="backend-badge mono" id="backendBadge" aria-live="polite">EP: -- | --</span>
         </div>
       </section>
@@ -134,7 +135,7 @@
                 <span class="hud-value mono" id="rightTrackVal">--</span>
               </div>
               <div class="hud-row">
-                <span class="hud-label">Area Ratio (%)</span>
+                <span class="hud-label">BBox Area (%)</span>
                 <span class="hud-value mono" id="rightAreaVal">--</span>
               </div>
               <div class="hud-row">
@@ -165,6 +166,14 @@
             <div>Scan Speed QC <strong id="scanStatus" role="status">--</strong>
               <span class="mono" id="scanSpeed">-- px/s</span></div>
             <div>Re-ID Recoveries <strong class="mono" id="reidCount">--</strong></div>
+          </div>
+          <div class="qc-readout refinement" aria-label="Right engine mask and load">
+            <div title="Area EMA relative to FOV. Lower circularity indicates a less regular outline.">Mask Area / Circularity <strong class="mono" id="maskShape">--</strong></div>
+            <div>BBox overestimate <strong class="mono" id="bboxExcess">--</strong></div>
+            <div title="Equivalent circle diameter relative to FOV diagonal">Mask diameter <strong class="mono" id="maskDiameter">--</strong></div>
+            <div>Mask source frame <strong class="mono" id="maskFrame">--</strong></div>
+            <div>Load Governor <strong class="mono" id="governorLevel">--</strong></div>
+            <div>Stage 2 runs <strong class="mono" id="stage2Runs">--</strong></div>
           </div>
         </article>
       </section>
@@ -197,7 +206,7 @@
         <article class="chart-card panel">
           <header class="chart-head">
             <div>
-              <h2>Primary Lesion Normalized Area Ratio</h2>
+              <h2>Primary Lesion BBox Area Ratio</h2>
               <p>EMA smoothed · most recent 120 samples · percent</p>
             </div>
             <div class="chart-legend" aria-label="Area ratio legend">

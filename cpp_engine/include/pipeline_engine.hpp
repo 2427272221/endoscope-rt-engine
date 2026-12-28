@@ -36,6 +36,11 @@ struct PipelineConfig {
     ExecutionProviderPreference execution_provider =
         ExecutionProviderPreference::Auto;
     bool io_binding = true;
+    bool stage2 = true;
+    bool governor = true;
+    std::string seg_model;
+    double latency_target_ms = 120.0;
+    int inject_infer_ms = 0;
 };
 
 struct PipelineSummary {
@@ -57,6 +62,8 @@ struct PipelineSummary {
     double avg_postprocess_ms = 0.0;
     double avg_tracker_ms = 0.0;
     double avg_e2e_result_ms = 0.0;
+    int governor_level = 0;
+    int stage2_runs = 0;
     int coasting_frames = 0;
     double pipeline_wall_s = 0.0;
     int confirmed_tracks = 0;

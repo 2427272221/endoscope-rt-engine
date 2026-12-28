@@ -23,7 +23,8 @@ struct FramePacket {
         return {data.data(), size, header_bytes, size - 8 - header_bytes};
     }
 
-    void pack(const RtTelemetryEx& qc, const std::vector<RtTrackInfo>& tracks,
+    void pack(const RtTelemetryEx& qc, const RtRefinement& mask,
+              const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms) {
         const auto& t = qc.base;
@@ -49,6 +50,27 @@ struct FramePacket {
             R"("caution_frames":{},"rapid_frames":{},"rapid_events":{},)",
             qc.cam_scale, qc.camera_sweep_px_s, qc.withdrawal_status, qc.reid_recoveries,
             qc.caution_frames, qc.rapid_frames, qc.rapid_events);
+        std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
+                       mask.governor_level, mask.stage2_runs);
+        if (mask.contour_count) {
+            std::format_to(out,
+                R"("mask_track_id":{},"mask_frame_index":{},"mask_area_pct":{},)"
+                R"("mask_eq_diameter_pct":{},"circularity":{},"bbox_overestimation_pct":{},)"
+                R"("mask_bbox_area_pct":{},"mask_raw_area_pct":{},"contour":[)",
+                mask.mask_track_id, mask.mask_frame_index, mask.mask_area_pct,
+                mask.mask_eq_diameter_pct, mask.circularity, mask.bbox_overestimation_pct,
+                mask.mask_bbox_area_pct, mask.mask_raw_area_pct);
+            for (int i = 0; i < mask.contour_count; ++i) {
+                if (i) data.push_back(',');
+                std::format_to(out, "[{:.6f},{:.6f}]", mask.contour_x[i], mask.contour_y[i]);
+            }
+            std::format_to(out, "],");
+        } else {
+            std::format_to(out,
+                R"("mask_track_id":null,"mask_frame_index":null,"mask_area_pct":null,)"
+                R"("mask_eq_diameter_pct":null,"circularity":null,"bbox_overestimation_pct":null,)"
+                R"("mask_bbox_area_pct":null,"mask_raw_area_pct":null,"contour":[],)");
+        }
         if (t.primary_track_id > 0) {
             const auto primary = std::find_if(tracks.begin(), tracks.end(),
                 [&](const auto& track) { return track.id == t.primary_track_id; });

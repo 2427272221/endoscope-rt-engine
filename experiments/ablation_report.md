@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Section 3 reports the P1 replay of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 frames). It ran separately from compilation and tests with `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture, quantization and RTFR tables retain the P0 measurements.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture, quantization and RTFR tables retain the P0 measurements; RTFR sizes predate the P2 header fields.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -124,6 +124,54 @@ Each pair uses the same unannotated BGR frame and telemetry. Python times `cv2.i
 The benchmark replays text and binary messages on a loopback WebSocket with compression disabled. It verifies each message and counts server-to-client socket bytes including WebSocket framing, excluding the handshake, lower-layer headers, controls and the left feed. KB is 1,000 bytes. RTFR reduced mean message size by 22.15% and WebSocket bytes by 22.14% at equal frame count. The UI's roughly 25% saving compares only JPEG with its Base64 representation.
 
 Mean total packing time increased by 201.19% on this host. Less time spent on serialization did not offset the slower native JPEG encode. The C++ OpenCV 4.10.0 and Python OpenCV 4.14.0 builds differ, and the host was under load. These results measure the installed paths, not language speed or end-to-end playback latency.
+
+## 7. P2 asynchronous ROI and load control
+
+`python experiments/run_ablation.py --p2-only` runs each clip sequentially using the CPU ring, four ORT threads, Static QDQ INT8 and IoBinding. Off and async alternate order by video. Both lock the flow budget at 80 points with `--no-governor`. Only off sets `--no-stage2`.
+
+| Variant | Source / results | Freshness ms | Result E2E ms | Effective FPS | Stage 2 runs | Full / balanced / degraded |
+| --- | --- | --- | --- | --- | --- | --- |
+| Stage 2 off | 614 / 231 | 219.095 | 259.099 | 5.748 | 0 | 231 / 0 / 0 |
+| Stage 2 async | 614 / 318 | 138.499 | 174.962 | 9.033 | 68 | 318 / 0 / 0 |
+| PID 120 ms | 614 / 259 | 184.329 | 214.725 | 6.786 | 0 | 12 / 4 / 243 |
+| PID 240 ms | 614 / 214 | 220.870 | 254.727 | 5.497 | 17 | 57 / 10 / 147 |
+
+Async minus off: -84.136 ms result E2E, +3.285 FPS. Result time includes tracking, ROI copy and result lookup, not waiting for segmentation. FPS uses summed first-capture to last-inference spans. Ring drops can change the frame mix. One pass per condition cannot establish zero overhead or a speedup.
+
+| Video | Samples | Box % | Mask % | Mask EMA % | Diameter % | Excess % | Circularity |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 101.mp4 | 23 | 4.541 | 0.685 | 0.796 | 6.130 | 84.429 | 0.302 |
+| 102.mp4 | 44 | 4.668 | 1.330 | 1.140 | 8.324 | 72.764 | 0.334 |
+| 103.mp4 | 0 | N/A | N/A | N/A | N/A | N/A | N/A |
+| 117.mp4 | 0 | N/A | N/A | N/A | N/A | N/A | N/A |
+| all_4 | 67 | 4.624 | 1.109 | 1.022 | 7.571 | 76.768 | 0.323 |
+
+Deduplicate by video, track and mask source frame. Count only valid masks merged before the last publication. Runs also include completed attempts with no valid component. Box and raw mask use the same clipped pixel box and FOV; excess averages 100 × (box - mask) / box per pair, not the ratio of means. Area EMA uses alpha 0.3. Diameter is relative to the FOV diagonal. Circularity uses the full external perimeter. The built-in color estimate is not a pixel annotation or a clinical measurement.
+
+| Target | Video | Peak window ms | Level @ source frame |
+| --- | --- | --- | --- |
+| PID 120 ms | 101.mp4 | 409.395 | 0@0 1@7 2@13 |
+| PID 120 ms | 102.mp4 | 342.253 | 0@0 1@6 2@15 |
+| PID 120 ms | 103.mp4 | 358.170 | 0@0 1@5 2@9 |
+| PID 120 ms | 117.mp4 | 325.325 | 0@0 1@8 2@13 |
+| PID 240 ms | 101.mp4 | 414.297 | 0@0 1@15 2@26 1@93 0@102 |
+| PID 240 ms | 102.mp4 | 481.888 | 0@0 1@15 2@21 |
+| PID 240 ms | 103.mp4 | 509.331 | 0@0 1@16 2@24 |
+| PID 240 ms | 117.mp4 | 459.683 | 0@0 1@15 2@23 |
+
+Sleep inside inference calls 4 through 8 (one-based): 200 ms at the default 120 ms target, 400 ms at 240 ms to test recovery with extra headroom. This models delayed service, not extra CPU work. Trace entries are level changes at zero-based source frames. Levels 0/1/2 use strides 3/8/paused and 80/40/40 flow points. Decisions apply to the next result. Recovery needs six consecutive window means below 80% of target per step without excess drops. A clip ending above zero did not fully recover by EOF.
+
+### 7.1 No-drop mask replay
+
+Use `--mode fifo --no-governor` with the same detector and thread count. All 614 frames reach the tracker. This run measures morphology and dispatch, not ring latency. The worker completed 102 refinements by final publication. Stage 1 spent a mean of 0.012860 ms (P95 0.051515 ms) per result in the refiner call, including non-trigger frames. This covers lookup, any crop copy and submission, not background computation or its CPU contention.
+
+| Video | Samples | Box % | Mask % | Mask EMA % | Diameter % | Excess % | Circularity |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 101.mp4 | 39 | 3.675 | 0.670 | 0.762 | 5.752 | 80.055 | 0.367 |
+| 102.mp4 | 58 | 4.354 | 1.222 | 1.149 | 8.431 | 70.839 | 0.318 |
+| 103.mp4 | 0 | N/A | N/A | N/A | N/A | N/A | N/A |
+| 117.mp4 | 3 | 1.846 | 0.933 | 0.969 | 7.657 | 49.396 | 0.564 |
+| all_4 | 100 | 4.014 | 0.998 | 0.993 | 7.363 | 73.790 | 0.345 |
 
 ## Engineering Limits
 

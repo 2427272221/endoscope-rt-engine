@@ -275,7 +275,11 @@ class CompareEngine:
         capacity=RING_CAPACITY,
         left_threads=None,
         right_threads=None,
+        seg_model=None,
+        latency_target_ms=120.0,
     ):
+        self.latency_target_ms = latency_target_ms
+        self.seg_model = seg_model
         self.video_dir = Path(video_dir)
         self.model_path = Path(model_path)
         self.models = {
@@ -550,6 +554,8 @@ class CompareEngine:
                         height,
                         capacity=self.capacity,
                         render_annotations=False,
+                        seg_model=self.seg_model,
+                        latency_target_ms=self.latency_target_ms,
                     )
                     native_engine.start(ctx.video_path)
                     native_engine.resume()
@@ -816,6 +822,17 @@ class CompareEngine:
                     "camera_sweep_px_s": None,
                     "withdrawal_status": None,
                     "reid_recoveries": None,
+                    "governor_level": None,
+                    "stage2_runs": None,
+                    "mask_track_id": None,
+                    "mask_frame_index": None,
+                    "mask_area_pct": None,
+                    "mask_raw_area_pct": None,
+                    "mask_bbox_area_pct": None,
+                    "mask_eq_diameter_pct": None,
+                    "circularity": None,
+                    "bbox_overestimation_pct": None,
+                    "contour": [],
                     "tracks": list(snapshot.get("tracks", ())),
                     "jpeg_base64": _jpeg_base64(canvas),
                 }
@@ -900,6 +917,8 @@ def create_app(
     model_path=None,
     engine_factory=None,
     web_dir=None,
+    seg_model=None,
+    latency_target_ms=120.0,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -911,6 +930,8 @@ def create_app(
             return CompareEngine(
                 video_dir=resolved_video_dir,
                 model_path=resolved_model_path,
+                seg_model=seg_model,
+                latency_target_ms=latency_target_ms,
             )
 
         engine_factory = build_engine
@@ -1036,8 +1057,14 @@ def create_app(
     return app
 
 
-app = create_app()
-
-
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
+    parser.add_argument("--latency-target-ms", type=float, default=120.0)
+    args = parser.parse_args()
+    app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms)
     uvicorn.run(app, host=HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
+else:
+    app = create_app()

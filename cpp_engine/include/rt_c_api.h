@@ -135,6 +135,39 @@ typedef struct RtTelemetryEx {
     int32_t rapid_events;
 } RtTelemetryEx;
 
+#define RT_MAX_CONTOUR_POINTS 24
+
+typedef struct RtRefinement {
+    int32_t governor_level;
+    int32_t stage2_runs;
+    int32_t mask_track_id;
+    int32_t mask_frame_index;
+    float mask_area_pct;
+    float mask_eq_diameter_pct;
+    float circularity;
+    float bbox_overestimation_pct;
+    float mask_bbox_area_pct;
+    float mask_raw_area_pct;
+    int32_t contour_count;  /* zero means no valid measurement */
+    float contour_x[RT_MAX_CONTOUR_POINTS];  /* frame-normalized */
+    float contour_y[RT_MAX_CONTOUR_POINTS];
+} RtRefinement;
+
+/* A separate poll keeps both earlier caller-allocated buffers ABI stable. */
+typedef struct RtTelemetryP2 {
+    RtTelemetryEx qc;
+    RtRefinement refinement;
+} RtTelemetryP2;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p2(
+    void* engine, RtTelemetryP2* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
+/* Configure before start. Empty path selects the built-in segmenter. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_stage2(
+    void* engine, const char* path, double latency_target_ms);
+
 RT_CORE_API void* RT_CORE_CALL rt_engine_create(const char* model_path,
                                                 int32_t width,
                                                 int32_t height,

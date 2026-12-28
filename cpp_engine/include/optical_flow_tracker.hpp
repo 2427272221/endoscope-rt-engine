@@ -123,6 +123,7 @@ public:
     OpticalFlowTracker(const OpticalFlowTracker&) = delete;
     OpticalFlowTracker& operator=(const OpticalFlowTracker&) = delete;
 
+    void set_flow_limit(int points);
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index,
                         const cv::Mat& gray,

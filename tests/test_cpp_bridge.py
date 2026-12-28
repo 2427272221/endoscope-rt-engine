@@ -2,6 +2,7 @@ import ctypes
 import json
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -16,6 +17,84 @@ class TrackingTelemetryTests(unittest.TestCase):
         self.assertEqual(bridge.RtTelemetryEx.last_total_ms.offset, 208)
         self.assertEqual(bridge.RtTelemetryEx.norm_area_pct.offset, 88)
         self.assertEqual(bridge.RtTelemetryEx.reserved_padding.offset, 156)
+
+    def test_p2_view_matches_rtfr_and_resets_with_onnx_roi(self):
+        import cv2
+        import numpy as np
+        import onnx
+        from onnx import helper, numpy_helper
+
+        if not bridge.DEFAULT_DLL_PATH.is_file():
+            self.skipTest("Build rt_core.dll first")
+        self.assertEqual(bridge.RtTelemetryP2.governor_level.offset, ctypes.sizeof(bridge.RtTelemetryEx))
+
+        def constant_model(path, size, data):
+            node = helper.make_node("Constant", [], ["out"], value=numpy_helper.from_array(data))
+            graph = helper.make_graph([node], "fixture", [
+                helper.make_tensor_value_info("rgb", onnx.TensorProto.FLOAT, [1, 3, size, size])
+            ], [helper.make_tensor_value_info("out", onnx.TensorProto.FLOAT, data.shape)])
+            onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)],
+                                        ir_version=8), path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            detector, seg, clip = (Path(tmp) / name for name in ("det.onnx", "seg.onnx", "clip.avi"))
+            boxes = np.zeros((1, 5, 3549), np.float32)
+            boxes[0, :, 0] = (208, 208, 208, 208, 0.98)
+            constant_model(detector, 416, boxes)
+            mask = np.zeros((1, 1, 32, 32), np.float32)
+            cv2.circle(mask[0, 0], (16, 16), 10, 1.0, -1)
+            constant_model(seg, 32, mask)
+            writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"FFV1"), 25, (160, 120))
+            self.assertTrue(writer.isOpened())
+            try:
+                for _ in range(48):
+                    writer.write(np.full((120, 160, 3), 110, np.uint8))
+            finally:
+                writer.release()
+            with bridge.CppCoreEngine(detector, 160, 120, seg_model=seg, latency_target_ms=1000) as core:
+                core.start(clip)
+                for _ in range(48):
+                    self.assertEqual(core.step(), bridge.RT_RC_OK)
+                    core.poll_latest_view()
+                    view = core.telemetry()
+                    packet = core.poll_latest_packet()
+                    length = struct.unpack_from("<I", packet, 4)[0]
+                    t = json.loads(bytes(packet[8:8 + length]))["telemetry"]
+                    if t["contour"]:
+                        break
+                    time.sleep(0.025)
+                else:
+                    self.fail("No ONNX contour received on constant-color input")
+                self.assertEqual(view.mask_track_id, view.primary_track_id)
+                self.assertGreater(view.stage2_runs, 0)
+                self.assertIn(view.governor_level, range(3))
+                self.assertTrue(3 <= len(view.contour) <= 24)
+                self.assertEqual(len(view.contour), len(t["contour"]))
+                for xy, point in zip(view.contour, t["contour"]):
+                    for v, w in zip(xy, point):
+                        self.assertAlmostEqual(v, w, delta=1e-6)
+                        self.assertTrue(0.25 <= v <= 0.75)
+                for name in ("governor_level", "stage2_runs", "mask_track_id", "mask_frame_index",
+                             "mask_area_pct", "mask_eq_diameter_pct", "circularity", "bbox_overestimation_pct"):
+                    self.assertAlmostEqual(getattr(view, name), t[name], places=4)
+                core.stop()
+                core.start(clip)
+                core.step()
+                core.poll_latest_view()
+                self.assertEqual((view.governor_level, view.stage2_runs, view.contour), (0, 0, []))
+                packet = core.poll_latest_packet()
+                length = struct.unpack_from("<I", packet, 4)[0]
+                self.assertIsNone(json.loads(bytes(packet[8:8 + length]))["telemetry"]["mask_area_pct"])
+            with bridge.CppCoreEngine(detector, 160, 120, latency_target_ms=0.001) as core:
+                core.start(clip)
+                for _ in range(6):
+                    core.step()
+                core.poll_latest_view()
+                self.assertEqual(core.telemetry().governor_level, 2)
+                self.assertEqual(core.telemetry().contour, [])
+            with bridge.CppCoreEngine(detector, 160, 120, seg_model=detector) as core:
+                with self.assertRaisesRegex(bridge.CppCoreError, "seg-model"):
+                    core.start(clip)
 
     def test_scan_qc_matches_rtfr_through_skipped_polls_and_restart(self):
         import cv2
@@ -69,6 +148,7 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p2 = None
         self.lib.rt_engine_poll_latest_view_ex = None  # Previous v1 library.
         self.lib.rt_engine_create.return_value = 17
         self.lib.rt_engine_last_error.return_value = b"native error"
