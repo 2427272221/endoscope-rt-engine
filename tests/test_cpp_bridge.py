@@ -15,6 +15,12 @@ class TrackingTelemetryTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetry), 216)
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryEx), 264)
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP2), 512)
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP7), 648)
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP8), 768)
+        self.assertEqual(bridge.RtTelemetryP8.demuxer_backend.offset, 648)
+        self.assertEqual(bridge.RtTelemetryP8.pts_us.offset, 712)
+        self.assertEqual(bridge.RtTelemetryP8.demux_ms.offset, 720)
+        self.assertEqual(bridge.RtTelemetryP8.video_encode_ms.offset, 760)
         self.assertEqual(bridge.RtTelemetryP4.quadrant_coverage.offset, 512)
         self.assertEqual(bridge.RtTelemetryEx.cam_scale.offset, 216)
         self.assertEqual(bridge.RtTelemetryEx.last_total_ms.offset, 208)
@@ -120,6 +126,7 @@ class TrackingTelemetryTests(unittest.TestCase):
                 writer.release()
             with bridge.CppCoreEngine(model, 320, 240, render_annotations=False) as core:
                 core.start(path)
+                last_pts_us = -1
                 for i in range(16):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     if i not in (0, 2, 15):
@@ -130,6 +137,13 @@ class TrackingTelemetryTests(unittest.TestCase):
                     header = json.loads(bytes(packet[8:8 + length]))
                     self.assertEqual(header["frame_index"], core.poll_latest_view().frame_index)
                     data = core.telemetry()
+                    media = core.media_telemetry()
+                    self.assertGreater(media["pts_us"], last_pts_us)
+                    last_pts_us = media["pts_us"]
+                    self.assertIn(media["demuxer_backend"], ("D3D11VA", "FFmpeg-CPU"))
+                    self.assertEqual(media["hw_decode_active"], media["demuxer_backend"] == "D3D11VA")
+                    for key, value in media.items():
+                        self.assertEqual(header["telemetry"][key], value)
                     for name, _ in bridge.RtTelemetryEx._fields_:
                         self.assertAlmostEqual(header["telemetry"][name], getattr(data, name), places=4)
                     radar = header["telemetry"]
@@ -161,6 +175,7 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p8 = None
         self.lib.rt_engine_poll_latest_view_p7 = None
         self.lib.rt_engine_poll_latest_view_p6 = None
         self.lib.rt_engine_poll_latest_view_p5 = None
@@ -236,6 +251,9 @@ class CppBridgeTests(unittest.TestCase):
         self.assertIsNone(self.core.poll_latest_view())
         with self.assertRaisesRegex(bridge.CppCoreError, "native error"):
             self.core.poll_latest_view()
+        poll.side_effect = [bridge.RT_RC_ENDED]
+        self.assertIsNone(self.core.poll_latest_view())
+        self.assertTrue(self.core.view_ended)
 
     def test_packet_borrows_readonly_buffer_and_reports_eof(self):
         raw = b"RTFR\x02\0\0\0{}\xff\xd8\xff\xd9"

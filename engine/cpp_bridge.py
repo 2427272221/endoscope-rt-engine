@@ -13,6 +13,8 @@ from ctypes import (
     c_double,
     c_float,
     c_int32,
+    c_int64,
+    c_uint64,
     c_uint8,
     c_void_p,
 )
@@ -220,6 +222,33 @@ class RtTelemetryP7(RtTelemetryP6):
     ]
 
 
+class RtTelemetryP8(RtTelemetryP7):
+    _fields_ = [
+        ("demuxer_backend", ctypes.c_char * 24),
+        ("video_encoder_backend", ctypes.c_char * 32),
+        ("hw_decode_active", c_int32), ("media_reserved", c_int32),
+        ("pts_us", c_int64), ("demux_ms", c_double),
+        ("media_decode_ms", c_double), ("sws_ms", c_double),
+        ("video_record_dropped", c_uint64), ("video_record_encoded", c_uint64),
+        ("video_encode_ms", c_double),
+    ]
+
+    def media_dict(self):
+        """JSON-compatible actual backend labels and per-frame media timings."""
+        return {
+            "demuxer_backend": self.demuxer_backend.decode("ascii"),
+            "video_encoder_backend": self.video_encoder_backend.decode("ascii"),
+            "hw_decode_active": bool(self.hw_decode_active),
+            "pts_us": int(self.pts_us),
+            "demux_ms": float(self.demux_ms),
+            "media_decode_ms": float(self.media_decode_ms),
+            "sws_ms": float(self.sws_ms),
+            "video_record_dropped": int(self.video_record_dropped),
+            "video_record_encoded": int(self.video_record_encoded),
+            "video_encode_ms": float(self.video_encode_ms),
+        }
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -318,6 +347,13 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p8"):
+            lib.rt_engine_poll_latest_view_p8.argtypes = [
+                c_void_p, POINTER(RtTelemetryP8), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p8.restype = c_int32
+            lib.rt_engine_configure_media.argtypes = [c_void_p, c_char_p, c_char_p]
+            lib.rt_engine_configure_media.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p7"):
             lib.rt_engine_poll_latest_view_p7.argtypes = [
                 c_void_p, POINTER(RtTelemetryP7), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -434,12 +470,15 @@ class CppCoreEngine:
         threads=0,
         phi_mask=None,
         mine_dir=None,
+        demuxer=None,
+        record_mp4_path=None,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p7", RtTelemetryP7), ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
+        for suffix, telemetry in (("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
+                                  ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
                                   ("_p2", RtTelemetryP2),
                                   ("_ex", RtTelemetryEx), ("", RtTelemetry)):
@@ -454,6 +493,7 @@ class CppCoreEngine:
         self._view = RtFrameView()
         self._packet = RtPacketView()
         self.packet_ended = False
+        self.view_ended = False
         self._borrowed = None
         model_bytes = os.fsencode(str(model_path))
         args = (model_bytes, int(width), int(height), int(capacity), int(bool(render_annotations)))
@@ -474,6 +514,8 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if demuxer is not None or record_mp4_path is not None:
+                self.configure_media("ffmpeg" if demuxer is None else demuxer, record_mp4_path)
             # Explicit configuration (including the web gateway's default auto)
             # must never silently fall back to an unmasked legacy DLL.
             if phi_mask is not None or mine_dir is not None:
@@ -515,10 +557,31 @@ class CppCoreEngine:
         threads=0,
         phi_mask=None,
         mine_dir=None,
+        demuxer=None,
+        record_mp4_path=None,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
-                   depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir)
+                   depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
+                   demuxer, record_mp4_path)
+
+    def configure_media(self, demuxer="ffmpeg", record_mp4_path=None):
+        """Configure while stopped; new native engines default to FFmpeg without a call."""
+        if demuxer not in {"ffmpeg", "opencv"}:
+            raise ValueError("demuxer must be ffmpeg or opencv")
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP8):
+                raise CppCoreError("Media configuration requires the P8 DLL")
+            return self._check(self._lib.rt_engine_configure_media(
+                self._require_handle(), demuxer.encode("ascii"), os.fsencode(record_mp4_path or "")),
+                "rt_engine_configure_media")
+
+    def media_telemetry(self):
+        """Return the last P8 snapshot; poll the view after EOF/stop for drained totals."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP8):
+                raise CppCoreError("Media telemetry requires the P8 DLL")
+            return self._telemetry.media_dict()
 
     def mining_stats(self):
         """Completed, dropped and failed cases. Call after stop for drained totals."""
@@ -640,6 +703,7 @@ class CppCoreEngine:
             if model_path is not None:
                 self.set_model(model_path)
             self.packet_ended = False
+            self.view_ended = False
             self._borrowed = None
             return self._check(
                 self._lib.rt_engine_start(handle, os.fsencode(str(video_path))),
@@ -728,7 +792,8 @@ class CppCoreEngine:
                 byref(self._flow_count),
                 byref(self._view),
             )
-            if rc == RT_RC_OK:
+            self.view_ended = rc == RT_RC_ENDED
+            if rc in (RT_RC_OK, RT_RC_ENDED):
                 return None
             if rc != RT_RC_NEW_FRAME:
                 self._check(rc, "rt_engine_poll_latest_view")

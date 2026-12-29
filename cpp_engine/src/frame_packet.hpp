@@ -24,11 +24,12 @@ struct FramePacket {
         return {data.data(), size, header_bytes, size - 8 - header_bytes};
     }
 
-    void pack(const RtTelemetryP7& p7,
+    void pack(const RtTelemetryP8& p8,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms,
               std::uint64_t capture_ns = 0) {
+        const auto& p7 = p8.p7;
         const auto& snapshot = p7.p6;
         const auto& qc = snapshot.p5.p4.p2.qc;
         const auto& mask = snapshot.p5.p4.p2.refinement;
@@ -75,6 +76,13 @@ struct FramePacket {
             R"("gallery_recoveries":{},"phi_mode":{},"phi_mask_ms":{},"frame_width":{},"frame_height":{},)",
             p7.phi_masked_regions, p7.hard_cases_mined, p7.hard_cases_dropped, p7.hard_case_errors,
             p7.gallery_recoveries, p7.phi_mode, p7.phi_mask_ms, t.frame_width, t.frame_height);
+        std::format_to(out,
+            R"("demuxer_backend":"{}","hw_decode_active":{},"pts_us":{},)"
+            R"("video_encoder_backend":"{}","demux_ms":{},"media_decode_ms":{},"sws_ms":{},)"
+            R"("video_record_dropped":{},"video_record_encoded":{},"video_encode_ms":{},)",
+            p8.demuxer_backend, p8.hw_decode_active != 0, p8.pts_us,
+            p8.video_encoder_backend, p8.demux_ms, p8.media_decode_ms, p8.sws_ms,
+            p8.video_record_dropped, p8.video_record_encoded, p8.video_encode_ms);
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);
         std::format_to(out,

@@ -405,8 +405,14 @@ void test_execution_profiler_perfetto_export() {
 
 void test_frame_packet_p3_metadata() {
     rt::FramePacket packet;
-    RtTelemetryP7 p7{};
-    auto& snapshot = p7.p6;
+    RtTelemetryP8 p8{};
+    std::copy_n("FFmpeg-CPU", 10, p8.demuxer_backend);
+    std::copy_n("libx264", 7, p8.video_encoder_backend);
+    p8.pts_us = 280000;
+    p8.demux_ms = 0.125;
+    p8.media_decode_ms = 0.5;
+    p8.sws_ms = 0.25;
+    auto& snapshot = p8.p7.p6;
     auto& telemetry = snapshot.p5.p4.p2.qc;
     telemetry.base.frame_index = 7;
     telemetry.base.frame_gap = 1;
@@ -427,7 +433,7 @@ void test_frame_packet_p3_metadata() {
     const std::vector<RtTrackInfo> tracks;
     const std::vector<RtFlowVec> flows;
     const std::vector<std::uint8_t> jpeg{0xff, 0xd8, 0xff, 0xd9};
-    packet.pack(p7, tracks, flows, "CPUExecutionProvider", true,
+    packet.pack(p8, tracks, flows, "CPUExecutionProvider", true,
                 2, jpeg, 1.25);
     const RtPacketView view = packet.view();
     const std::string header(reinterpret_cast<const char*>(view.data + 8),
@@ -440,6 +446,14 @@ void test_frame_packet_p3_metadata() {
               header.find("\"nice_type\":2") != std::string::npos &&
               header.find("\"nice_confidence\":0.875") != std::string::npos,
           "RTFR header must carry JPEG, modality and NICE metadata");
+    check(header.find("\"demuxer_backend\":\"FFmpeg-CPU\"") != std::string::npos &&
+              header.find("\"hw_decode_active\":false") != std::string::npos &&
+              header.find("\"video_encoder_backend\":\"libx264\"") != std::string::npos &&
+              header.find("\"pts_us\":280000") != std::string::npos &&
+              header.find("\"demux_ms\":0.125") != std::string::npos &&
+              header.find("\"media_decode_ms\":0.5") != std::string::npos &&
+              header.find("\"sws_ms\":0.25") != std::string::npos,
+          "RTFR header must carry actual media backends and presentation timing");
 }
 
 void test_optical_modality_and_nice() {

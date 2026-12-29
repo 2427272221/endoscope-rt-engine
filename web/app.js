@@ -2,6 +2,25 @@
   "use strict";
 
   const WINDOW_LIMIT = 120;
+  const CHART_INTERVAL_MS = 200;
+  const performanceStartedAt = performance.now();
+  const observedPerformance = {
+    rafFrames: 0, videoFrames: 0, leftVideoFrames: 0,
+    renderedVideoFrames: 0, leftRenderedVideoFrames: 0, chartRefreshes: 0,
+  };
+  Object.defineProperty(window, "av1Performance", {
+    value: () => Object.freeze({
+      ...observedPerformance,
+      timeOrigin: performance.timeOrigin,
+      startedAt: performanceStartedAt,
+      now: performance.now(),
+      elapsedMs: performance.now() - performanceStartedAt,
+      chartIntervalMs: CHART_INTERVAL_MS,
+      chartRenderer: clinicalCharts ? "ECharts" : "Canvas",
+    }),
+    writable: false, configurable: false,
+  });
+
   const backend = new URL(window.location.origin);
   if (backend.port === "1001") backend.port = "2001";
   const API_ORIGIN = backend.origin;
@@ -40,6 +59,12 @@
     precisionSelect: document.getElementById("precisionSelect"),
     modalitySelect: document.getElementById("modalitySelect"),
     backendBadge: document.getElementById("backendBadge"),
+    mediaBackendBadge: document.getElementById("mediaBackendBadge"),
+    chartRendererState: document.getElementById("chartRendererState"),
+    trendMetric: document.getElementById("trendMetric"),
+    latencyChartEcharts: document.getElementById("latencyChartEcharts"),
+    areaChartEcharts: document.getElementById("areaChartEcharts"),
+    mucosalRadarEcharts: document.getElementById("mucosalRadarEcharts"),
     packetSize: document.getElementById("packetSize"),
     base64Saving: document.getElementById("base64Saving"),
     scanStatus: document.getElementById("scanStatus"),
@@ -145,6 +170,11 @@
   let latestRightFrame = null;
   let latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: "" };
   let chartFrameRequested = false;
+  let lastChartRefresh = -Infinity;
+  let chartsNeedResize = true;
+  let clinicalCharts = null;
+  let echartsSourceReady = null;
+  let exportInProgress = false;
   let leftView = null;
   let rightView = null;
   let actualEngine = null;
@@ -161,6 +191,22 @@
     const io = typeof binding === "boolean" ? (binding ? "IoBinding | " : "Run | ") : "";
     dom.backendBadge.textContent = `EP: ${name} | ${io}${protocol}`;
     dom.backendBadge.title = `${ep || "--"} · ${name}`;
+  }
+
+  function mediaBackendLabel(right) {
+    if (right?.demuxer_backend === "OpenCV") return "OpenCV";
+    if (right?.demuxer_backend === "D3D11VA" &&
+        (right.hw_decode_active === true || right.hw_decode_active === 1)) return "FFmpeg:D3D11VA";
+    if (right?.demuxer_backend === "FFmpeg-CPU" &&
+        (right.hw_decode_active === false || right.hw_decode_active === 0)) return "FFmpeg:CPU";
+    return "Decoder: --";
+  }
+
+  function updateMediaBackend(right) {
+    dom.mediaBackendBadge.textContent = mediaBackendLabel(right);
+    const encoder = ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"].includes(right?.video_encoder_backend)
+      ? right.video_encoder_backend : "--";
+    dom.mediaBackendBadge.title = `Actual per-frame decoder · PTS ${formatInteger(right?.pts_us)} us · H.264 ${encoder}`;
   }
 
   const GOVERNOR = ["FULL", "BALANCED", "DEGRADED"];
@@ -204,8 +250,9 @@
   }
 
   class VideoView {
-    constructor(canvas, placeholder) {
+    constructor(canvas, placeholder, side) {
       this.canvas = canvas;
+      this.side = side;
       this.ctx = canvas.getContext("2d");
       this.placeholder = placeholder;
       this.image = null;
@@ -271,7 +318,7 @@
           surface.getContext("2d").drawImage(bitmap, 0, 0);
           this.image = surface;
           this.overlay = next.overlay;
-          this.draw();
+          if (this.draw()) observedPerformance[this.side === "right" ? "renderedVideoFrames" : "leftRenderedVideoFrames"] += 1;
         } catch (error) {
           if (next.token === this.loadToken) addEvent("Unable to render RTFR image.", "warn");
         } finally {
@@ -293,7 +340,7 @@
         }
         this.image = image;
         this.overlay = overlay;
-        this.draw();
+        if (this.draw()) observedPerformance[this.side === "right" ? "renderedVideoFrames" : "leftRenderedVideoFrames"] += 1;
       };
       image.onerror = () => {
         /* keep the previous frame if a single JPEG fails to decode */
@@ -417,6 +464,7 @@
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(this.image, offsetX, offsetY, drawWidth, drawHeight);
       this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
+      return true;
     }
 
     drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight) {
@@ -618,7 +666,7 @@
     dom.stepBtn.disabled =
       !connected || commandPending || appState !== "paused";
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
-    dom.exportBtn.disabled = sessionTelemetry.length === 0;
+    dom.exportBtn.disabled = exportInProgress || sessionTelemetry.length === 0;
     dom.traceExportBtn.disabled = !connected;
   }
 
@@ -817,6 +865,7 @@
   }
 
   function updateHud(left, right) {
+    updateMediaBackend(right);
     updateScanQc(right);
     updateMucosalRadar(right);
     updateOpticalRouting(right);
@@ -862,6 +911,7 @@
   }
 
   function clearHud() {
+    updateMediaBackend(null);
     updateScanQc(null);
     updateMucosalRadar(null);
     updateOpticalRouting(null);
@@ -893,7 +943,11 @@
     dom.legendBaselineVal.textContent = formatMs(lastLatency && lastLatency.baseline);
     dom.legendOptimizedVal.textContent = formatMs(lastLatency && lastLatency.optimized);
     const lastArea = areaSamples.at(-1);
-    dom.legendAreaVal.textContent = formatPct(lastArea?.value);
+    const diameter = clinicalCharts && dom.trendMetric.value === "diameter";
+    dom.legendAreaVal.previousElementSibling.textContent = diameter ? "Est. diameter" : "BBox";
+    dom.legendAreaVal.textContent = diameter
+      ? `${formatFixed(sessionTelemetry.at(-1)?.physicalDiameter, 1)} mm` : formatPct(lastArea?.value);
+    dom.legendMaskVal.parentElement.hidden = Boolean(diameter);
     dom.legendMaskVal.textContent = formatPct(lastArea?.mask);
   }
 
@@ -1259,18 +1313,183 @@
   const inspectArea = bindChart(dom.areaChart, () => areaSamples, sample =>
     `Frame ${padFrame(sample.frame)} · ${formatTrackId(sample.id)}\nBBox ${formatPct(sample.value)}\nMask ${formatPct(sample.mask)} · ${padFrame(sample.source)}`);
 
-  function scheduleChartRender() {
-    if (chartFrameRequested) {
-      return;
+  // Both live and exported charts consume this numeric-only allowlist.
+  function numericTrendSamples(samples) {
+    const number = value => isFiniteNumber(value) ? value : null;
+    return samples.map(sample => ({
+      update: number(sample.update), frame: number(sample.frame), track: number(sample.track),
+      baseline: number(sample.baseline), latency: number(sample.latency),
+      area: number(sample.area), maskArea: number(sample.maskArea),
+      physicalDiameter: number(sample.physicalDiameter), pts: number(sample.pts),
+      rapid: sample.rapid === 1 ? 1 : 0, degraded: sample.degraded === 1 ? 1 : 0,
+    })).filter(sample => sample.update !== null || sample.frame !== null);
+  }
+
+  function continuousIntervals(samples) {
+    const intervals = [];
+    for (const [key, label, color, position] of [
+      ["rapid", "RAPID", "rgba(245,158,11,.13)", "insideTopLeft"],
+      ["degraded", "DEGRADED", "rgba(244,63,94,.12)", "insideBottomLeft"],
+    ]) {
+      let start = null;
+      for (let index = 0; index <= samples.length; index += 1) {
+        const sample = samples[index];
+        if (sample?.[key] === 1 && start === null) start = sample.update ?? sample.frame;
+        if (start !== null && sample?.[key] !== 1) {
+          const previous = samples[index - 1];
+          const end = sample ? sample.update ?? sample.frame : (previous.update ?? previous.frame) + 1;
+          intervals.push([
+            { name: label, xAxis: start, itemStyle: { color }, label: { position } },
+            { xAxis: end },
+          ]);
+          start = null;
+        }
+      }
     }
+    return intervals;
+  }
+
+  function createTrendOption(samples, metric, comparison) {
+    const colors = { text: "#94A5BB", grid: "rgba(148,163,184,.10)", teal: "#2DD4BF", purple: "#A78BFA", red: "#FB7185" };
+    const diameter = metric === "diameter";
+    const x = sample => sample.update ?? sample.frame;
+    const line = (id, name, key, yAxisIndex, color, dashed = false) => {
+      const data = [];
+      const lesion = ["area", "maskArea", "physicalDiameter"].includes(key);
+      samples.forEach((sample, index) => {
+        // Never join measurements belonging to different session tracks.
+        if (lesion && index > 0 && sample.track !== samples[index - 1].track) data.push([x(sample), null]);
+        data.push([x(sample), sample[key]]);
+      });
+      return {
+        id, name, type: "line", yAxisIndex, showSymbol: false, connectNulls: false,
+        animation: false, lineStyle: { width: 1.5, color, type: dashed ? "dashed" : "solid" },
+        itemStyle: { color }, data, emphasis: { disabled: true },
+      };
+    };
+    const series = comparison ? [
+      line("fifo", "FIFO E2E (ms)", "baseline", 0, colors.red, true),
+      line("ring", "Ring E2E (ms)", "latency", 0, colors.teal),
+      line("area", "BBox area (%)", "area", 1, colors.purple, true),
+    ] : [
+      ...(diameter ? [line("diameter", "Estimated diameter (mm)", "physicalDiameter", 0, colors.teal)] : [
+        line("bbox", "BBox area (%)", "area", 0, colors.teal),
+        line("mask", "Mask area (%)", "maskArea", 0, colors.purple, true),
+      ]),
+      line("e2e", "Ring E2E (ms)", "latency", 1, colors.red),
+    ];
+    series[0].markArea = {
+      silent: true, animation: false, label: { color: colors.text, fontSize: 9 },
+      data: continuousIntervals(samples),
+    };
+    return {
+      animation: false, backgroundColor: "transparent", textStyle: { color: colors.text, fontFamily: "Consolas, monospace", fontSize: 10 },
+      aria: { enabled: true },
+      grid: { top: 28, bottom: 48, left: 48, right: 48 },
+      tooltip: { trigger: "axis", confine: true, backgroundColor: "#111620", borderColor: "#344258", textStyle: { color: "#E7EDF4", fontSize: 11 }, axisPointer: { type: "line", animation: false } },
+      xAxis: {
+        type: "value", name: "Update · latest result", nameLocation: "middle", nameGap: 20, minInterval: 1,
+        min: samples.length ? x(samples[0]) : 0,
+        max: samples.length ? Math.max(x(samples[0]) + 1, x(samples.at(-1))) : 1,
+        axisLabel: { color: colors.text, hideOverlap: true }, axisLine: { lineStyle: { color: "#344258" } }, splitLine: { show: false },
+      },
+      yAxis: [
+        { type: "value", name: comparison ? "E2E ms" : diameter ? "Est. mm" : "Area %", min: 0, splitNumber: 3, axisLabel: { color: colors.text }, splitLine: { lineStyle: { color: colors.grid } } },
+        { type: "value", name: comparison ? "Area %" : "E2E ms", min: 0, splitNumber: 3, axisLabel: { color: colors.text }, splitLine: { show: false } },
+      ],
+      dataZoom: [
+        { id: "inside", type: "inside", xAxisIndex: 0, filterMode: "none", throttle: 200 },
+        { id: "slider", type: "slider", xAxisIndex: 0, filterMode: "none", height: 13, bottom: 3, showDetail: false, borderColor: "#344258", fillerColor: "rgba(45,212,191,.13)", dataBackground: { lineStyle: { color: colors.teal }, areaStyle: { color: "#1B3740" } }, throttle: 200 },
+      ],
+      series,
+    };
+  }
+
+  function createRadarOption(coverage, mask) {
+    const values = coverage ? [coverage[0], coverage[2], coverage[1], coverage[3]] : [0, 0, 0, 0];
+    const color = mask ? "#FBBF24" : "#2DD4BF";
+    return {
+      animation: false, backgroundColor: "transparent", aria: { enabled: true },
+      tooltip: { trigger: "item", confine: true, backgroundColor: "#111620", borderColor: "#344258", textStyle: { color: "#E7EDF4", fontSize: 10 } },
+      radar: {
+        center: ["50%", "50%"], radius: "58%", shape: "circle", splitNumber: 3, startAngle: 90,
+        indicator: ["Superior", "Left", "Inferior", "Right"].map(name => ({ name, max: 100 })),
+        axisName: { color: "#94A5BB", fontSize: 8 }, axisNameGap: 5,
+        axisLine: { lineStyle: { color: "rgba(148,163,184,.25)" } },
+        splitLine: { lineStyle: { color: "rgba(148,163,184,.25)" } }, splitArea: { show: false },
+      },
+      series: [{ type: "radar", symbolSize: 3, lineStyle: { width: 1.5, color }, itemStyle: { color }, areaStyle: { color, opacity: .15 },
+        data: [{ name: coverage ? "Image-motion coverage (%)" : "No coverage data", value: values }] }],
+    };
+  }
+
+  function initClinicalCharts() {
+    const hosts = [dom.latencyChartEcharts, dom.areaChartEcharts, dom.mucosalRadarEcharts];
+    const fallbacks = [dom.latencyChart, dom.areaChart, dom.mucosalRadar];
+    const instances = [];
+    if (window.echarts) {
+      try {
+        hosts.forEach((host, index) => {
+          host.hidden = false;
+          fallbacks[index].hidden = true;
+          instances.push(window.echarts.init(host, null, { renderer: "canvas", devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2) }));
+        });
+        clinicalCharts = instances;
+        instances[0].group = instances[1].group = "av1-live-trends";
+        window.echarts.connect("av1-live-trends");
+      } catch (error) {
+        instances.forEach(chart => chart.dispose());
+        clinicalCharts = null;
+        hosts.forEach((host, index) => { host.hidden = true; fallbacks[index].hidden = false; });
+      }
+    }
+    document.body.classList.toggle("echarts-active", Boolean(clinicalCharts));
+    dom.chartRendererState.textContent = clinicalCharts ? "ECharts · 5 Hz" : "Canvas · 5 Hz";
+    dom.trendMetric.disabled = !clinicalCharts;
+    dom.trendMetric.title = clinicalCharts ? "Physical diameter requires a calibrated forceps reference." : "Canvas fallback shows normalized area.";
+  }
+
+  function scheduleChartRender() {
+    if (chartFrameRequested) return;
     chartFrameRequested = true;
-    window.requestAnimationFrame(() => {
+    const delay = Math.max(0, Math.ceil(CHART_INTERVAL_MS - (performance.now() - lastChartRefresh)));
+    window.setTimeout(() => window.requestAnimationFrame(() => {
       chartFrameRequested = false;
-      drawLatencyChart();
-      drawAreaChart();
-      inspectLatency();
-      inspectArea();
-    });
+      lastChartRefresh = performance.now();
+      if (clinicalCharts) {
+        if (chartsNeedResize) {
+          clinicalCharts.forEach(chart => {
+            const host = chart.getDom();
+            if (host.clientWidth > 0 && host.clientHeight > 0) chart.resize({ silent: true });
+          });
+          chartsNeedResize = false;
+        }
+        const samples = numericTrendSamples(latencySamples);
+        clinicalCharts[0].setOption(createTrendOption(samples, "area", true), { replaceMerge: ["series"], silent: true });
+        clinicalCharts[1].setOption(createTrendOption(samples, dom.trendMetric.value, false), { replaceMerge: ["series"], silent: true });
+        clinicalCharts[2].setOption(createRadarOption(radarCoverage(latest.right), Number(latest.right?.blind_spot_mask) & 15), { silent: true });
+      } else {
+        drawLatencyChart();
+        drawAreaChart();
+        inspectLatency();
+        inspectArea();
+      }
+      observedPerformance.chartRefreshes += 1;
+    }), delay);
+  }
+
+  async function loadEchartsSource() {
+    if (!window.echarts) return "";
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch("/vendor/echarts.min.js", { signal: controller.signal, cache: "force-cache" });
+      return response.ok ? await response.text() : "";
+    } catch (error) {
+      return "";
+    } finally {
+      window.clearTimeout(timeout);
+    }
   }
 
   function handleHello(message) {
@@ -1454,6 +1673,7 @@
     const newLeft = left && left.frame_index !== latestLeftFrame;
     const newRight = right && right.frame_index !== latestRightFrame;
     if (newLeft) {
+      observedPerformance.leftVideoFrames += 1;
       latestLeftFrame = left.frame_index;
       if (appState === "running") fpsWindow.left.push(activeTime());
       if (leftView) {
@@ -1461,6 +1681,7 @@
       }
     }
     if (newRight) {
+      observedPerformance.videoFrames += 1;
       latestRightFrame = right.frame_index;
       if (appState === "running") fpsWindow.right.push(activeTime());
       if (blob) {
@@ -1473,10 +1694,21 @@
     updateHud(latest.left, latest.right);
 
     if (newLeft || newRight) {
+      const current = latest.right;
       const sample = {
         update: ++latencyUpdate,
         baseline: latest.left?.e2e_latency_ms,
-        optimized: latest.right?.e2e_latency_ms,
+        optimized: current?.e2e_latency_ms,
+        frame: current?.frame_index,
+        track: current?.primary_track_id,
+        latency: current?.e2e_latency_ms,
+        area: current?.norm_area_pct,
+        maskArea: current?.mask_area_pct,
+        physicalDiameter: physicalReadout(current).calibrated && current.physical_diameter_mm > 0
+          ? current.physical_diameter_mm : null,
+        pts: current?.pts_us,
+        rapid: current?.withdrawal_status === 2 ? 1 : 0,
+        degraded: current?.governor_level === 2 || current?.is_degraded === true || current?.is_degraded === 1 ? 1 : 0,
       };
       appendSample(latencySamples, sample, dom.latencyTableBody, [
         sample.update, formatMs(sample.baseline), formatMs(sample.optimized),
@@ -1508,7 +1740,7 @@
         lastDegraded = Boolean(right.is_degraded);
       }
 
-      dom.exportBtn.disabled = false;
+      dom.exportBtn.disabled = exportInProgress;
       dom.dicomSrBtn.disabled = false;
       const measurement = lesionMeasurement(right);
       if (measurement) {
@@ -1516,34 +1748,45 @@
         const previous = lesionGroups.get(measurement.track);
         if (!previous?.area || measurement.area) lesionGroups.set(measurement.track, measurement);
       }
+      const number = value => isFiniteNumber(value) ? value : null;
       sessionTelemetry.push({
-        frame: right.frame_index,
-        latency: right.e2e_latency_ms,
-        area: right.norm_area_pct,
-        maskFrame: right.mask_frame_index,
-        maskArea: right.mask_area_pct,
-        diameter: right.mask_eq_diameter_pct,
-        circularity: right.circularity,
-        excess: right.bbox_overestimation_pct,
-        opticalModality: right.optical_modality,
-        niceType: right.nice_type,
-        niceConfidence: right.nice_confidence,
-        jpegEncode: right.jpeg_encode_ms,
+        update: latencyUpdate,
+        frame: number(right.frame_index),
+        track: number(right.primary_track_id),
+        baseline: number(latest.left?.e2e_latency_ms),
+        latency: number(right.e2e_latency_ms),
+        area: number(right.norm_area_pct),
+        maskFrame: number(right.mask_frame_index),
+        maskArea: number(right.mask_area_pct),
+        diameter: number(right.mask_eq_diameter_pct),
+        physicalDiameter: physicalReadout(right).calibrated && right.physical_diameter_mm > 0 ? number(right.physical_diameter_mm) : null,
+        pts: number(right.pts_us),
+        rapid: right.withdrawal_status === 2 ? 1 : 0,
+        degraded: right.governor_level === 2 || right.is_degraded === true || right.is_degraded === 1 ? 1 : 0,
+        circularity: number(right.circularity),
+        excess: number(right.bbox_overestimation_pct),
+        opticalModality: number(right.optical_modality),
+        niceType: number(right.nice_type),
+        niceConfidence: number(right.nice_confidence),
+        jpegEncode: number(right.jpeg_encode_ms),
         coverage: radarCoverage(right),
         blindSpotMask: Number(right.blind_spot_mask) || 0,
-        level: right.governor_level,
-        runs: right.stage2_runs,
+        level: number(right.governor_level),
+        runs: number(right.stage2_runs),
         physical: physicalReadout(right),
         device: safeDeviceLabel(right) || "--",
         sweep: sweepReadout(right),
         stages: {
-          decode: right.decode_ms,
-          quality: right.quality_ms,
-          preprocess: right.preprocess_ms,
-          infer: right.infer_ms,
-          postprocess: right.postprocess_ms,
-          tracker: right.tracker_ms,
-          pack: right.pack_ms,
+          decode: number(right.decode_ms),
+          quality: number(right.quality_ms),
+          preprocess: number(right.preprocess_ms),
+          infer: number(right.infer_ms),
+          postprocess: number(right.postprocess_ms),
+          tracker: number(right.tracker_ms),
+          pack: number(right.pack_ms),
+          demux: number(right.demux_ms),
+          mediaDecode: number(right.media_decode_ms),
+          sws: number(right.sws_ms),
         },
       });
     }
@@ -1802,8 +2045,60 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
-  function exportSummary() {
-    if (!sessionTelemetry.length) return;
+  function buildOfflineCharts(source, samples, coverage, mask) {
+    if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
+    const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
+    const data = JSON.stringify({ samples: numericTrendSamples(samples), coverage, blindSpotMask: mask & 15 });
+    function initOfflineReport() {
+      const data = JSON.parse(document.getElementById("offlineTelemetry").textContent);
+      const status = document.getElementById("offlineChartStatus");
+      if (!window.echarts) {
+        status.textContent = "Static report: the embedded chart library could not initialize. Numeric tables remain available below.";
+        return;
+      }
+      const comparison = window.echarts.init(document.getElementById("offlineLatency"));
+      const lesion = window.echarts.init(document.getElementById("offlineArea"));
+      const radar = window.echarts.init(document.getElementById("offlineRadar"));
+      comparison.group = lesion.group = "av1-offline-trends";
+      window.echarts.connect("av1-offline-trends");
+      const metric = document.getElementById("offlineMetric");
+      const renderLesion = () => lesion.setOption(createTrendOption(data.samples, metric.value, false), { replaceMerge: ["series"] });
+      comparison.setOption(createTrendOption(data.samples, "area", true));
+      renderLesion();
+      radar.setOption(createRadarOption(data.coverage, data.blindSpotMask));
+      metric.addEventListener("change", renderLesion);
+      const resize = () => [comparison, lesion, radar].forEach(chart => chart.resize({ silent: true }));
+      if (window.ResizeObserver) {
+        const observer = new ResizeObserver(resize);
+        ["offlineLatency", "offlineArea", "offlineRadar"].forEach(id => observer.observe(document.getElementById(id)));
+      } else {
+        window.addEventListener("resize", resize);
+      }
+      status.textContent = "Embedded ECharts: hover for values; scroll, pinch or drag the sliders to zoom linked trends. No network connection required.";
+    }
+    return `<section class="report-card"><h2>Interactive frame trends</h2>
+      <p id="offlineChartStatus">Static summary and numeric tables are available even when scripting is disabled.</p>
+      <p>RAPID: withdrawal QC alert. DEGRADED: image degradation or load-governor level 2. Shading spans continuous received alert samples. Updates may hold the latest right result while FIFO drains. Physical diameter is omitted when uncalibrated; lines break at track changes.</p>
+      <div class="report-trends"><div><h3>E2E freshness / normalized area</h3><div class="report-chart" id="offlineLatency" role="img" aria-label="Linked latency and normalized area chart"></div></div>
+      <div><h3>Lesion trend / E2E freshness</h3><label for="offlineMetric">Measure <select id="offlineMetric"><option value="area">Area (%)</option><option value="diameter">Diameter (mm)</option></select></label><div class="report-chart" id="offlineArea" role="img" aria-label="Linked lesion and end-to-end latency chart"></div></div></div>
+      <h3>Four-quadrant image-motion coverage</h3><div class="report-radar" id="offlineRadar" role="img" aria-label="Motion coverage radar"></div>
+      <noscript><p>JavaScript is disabled; use the static summary and numeric telemetry table.</p></noscript></section>
+      <script type="application/json" id="offlineTelemetry">${data}</script>
+      ${scriptTag(source)}
+      ${scriptTag(`${continuousIntervals.toString()}\n${createTrendOption.toString()}\n${createRadarOption.toString()}\n(${initOfflineReport.toString()})();`)}`;
+  }
+
+  async function exportSummary() {
+    if (!sessionTelemetry.length || exportInProgress) return;
+    exportInProgress = true;
+    dom.exportBtn.disabled = true;
+    const chartSource = await echartsSourceReady;
+    // Reset may run while the one-time source request is completing.
+    if (!sessionTelemetry.length) {
+      exportInProgress = false;
+      updateButtons();
+      return;
+    }
     const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     }[char]));
@@ -1863,7 +2158,8 @@
       <h2>Optical routing and JPEG</h2>
       <p>Latest modality: ${escapeHtml(modality)} · NICE: ${escapeHtml(niceType)} · Confidence: ${escapeHtml(niceConfidence)}</p>
       <p>JPEG encode: latest ${escapeHtml(formatMs(latestRouting?.jpeg_encode_ms))} · Average ${escapeHtml(formatMs(averageJpeg))}</p>`;
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Endoscope Summary</title><style>
+    const charts = buildOfflineCharts(chartSource, sessionTelemetry, latestCoverage, Number(latestRouting?.blind_spot_mask) || 0);
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Endoscope Summary</title><style>
       :root{--bg:#0B0E14;--surface:#111620;--inset:#0D1119;--line:rgba(148,163,184,.16);--text:#E7EDF4;--muted:#8190A2;--teal:#2DD4BF;--amber:#FBBF24;--coral:#FB7185;--font:Segoe UI,Arial,sans-serif;--mono:Cascadia Code,Consolas,monospace}
       *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;padding:32px} .report-shell{max-width:1220px;margin:auto}
       .report-header,.report-card,.report-stat{border:1px solid var(--line);border-radius:10px;background:var(--surface);box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
@@ -1871,12 +2167,14 @@
       .report-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}.report-stat{padding:14px 16px}.report-stat span{display:block;color:var(--muted);font-size:11px}.report-stat strong{display:block;margin-top:5px;color:var(--teal);font:600 22px var(--mono)}
       .report-card{padding:18px;margin-bottom:14px}.report-card h2{margin:0 0 8px;font-size:15px}.report-card p{margin:5px 0;color:var(--muted)}.report-card p+h2{margin-top:18px}code{color:var(--teal);font-family:var(--mono)}
       .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--inset)}table{width:100%;min-width:1050px;border-collapse:collapse}th,td{padding:9px 10px;border-bottom:1px solid rgba(148,163,184,.1);text-align:left;white-space:nowrap}th{color:var(--muted);font:600 10px var(--mono);letter-spacing:.04em;text-transform:uppercase}td{font:12px var(--mono);color:var(--text)}tr:last-child td{border-bottom:0}ul{margin:0;padding-left:20px}li{padding:4px 0;color:var(--muted)}
-      @media(max-width:700px){body{padding:16px}.report-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}}
+      .report-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.report-trends>div{min-width:0}.report-chart{height:300px;width:100%;background:var(--inset);border-radius:6px}.report-radar{width:280px;height:260px;max-width:100%}h3{color:var(--text);font-size:12px;font-weight:600}label{color:var(--muted);font-size:12px}select{background:var(--inset);border:1px solid var(--line);color:var(--text);border-radius:4px;padding:5px;margin-bottom:6px}#offlineLatency{margin-top:37px}
+      @media(max-width:700px){body{padding:16px}.report-stats,.report-trends{grid-template-columns:repeat(2,minmax(0,1fr))}.report-trends{grid-template-columns:minmax(0,1fr)}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}#offlineLatency{margin-top:0}}
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
-      <section class="report-card">${summary}</section>
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
+      ${charts}
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR / Demux / Media decode / Color convert</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -1889,7 +2187,9 @@
     anchor.remove();
     // Give the browser time to open the download before releasing the blob.
     window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-    addEvent("Offline HTML summary exported.", "good");
+    exportInProgress = false;
+    updateButtons();
+    addEvent(chartSource ? "Interactive offline HTML summary exported." : "Static offline HTML summary exported; local chart source unavailable.", chartSource ? "good" : "warn");
   }
 
   function scheduleReconnect() {
@@ -2012,6 +2312,14 @@
   }
 
   function bindEvents() {
+    dom.trendMetric.addEventListener("change", () => {
+      updateLegends();
+      scheduleChartRender();
+    });
+    document.querySelectorAll(".chart-table").forEach(details => details.addEventListener("toggle", () => {
+      chartsNeedResize = true;
+      scheduleChartRender();
+    }));
     dom.startBtn.addEventListener("click", requestStart);
     dom.pauseBtn.addEventListener("click", requestPauseToggle);
     dom.stepBtn.addEventListener("click", requestStep);
@@ -2091,17 +2399,29 @@
   }
 
   function initChartsResize() {
+    const resized = () => {
+      chartsNeedResize = true;
+      scheduleChartRender();
+    };
     if (window.ResizeObserver) {
-      const observer = new ResizeObserver(() => scheduleChartRender());
+      const observer = new ResizeObserver(resized);
       observer.observe(dom.latencyChart.parentElement);
       observer.observe(dom.areaChart.parentElement);
+      observer.observe(dom.mucosalRadar.parentElement);
     }
-    window.addEventListener("resize", scheduleChartRender);
+    window.addEventListener("resize", resized);
   }
 
   function init() {
-    leftView = new VideoView(document.getElementById("leftFrameCanvas"), "BASELINE FEED · STANDBY");
-    rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY");
+    const observeAnimationFrame = () => {
+      observedPerformance.rafFrames += 1;
+      window.requestAnimationFrame(observeAnimationFrame);
+    };
+    window.requestAnimationFrame(observeAnimationFrame);
+    initClinicalCharts();
+    echartsSourceReady = loadEchartsSource();
+    leftView = new VideoView(document.getElementById("leftFrameCanvas"), "BASELINE FEED · STANDBY", "left");
+    rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY", "right");
     window.setInterval(updateFps, 250);
     bindEvents();
     initChartsResize();

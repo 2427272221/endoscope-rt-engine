@@ -20,6 +20,7 @@
         <div class="brand-copy"><h1>Clinical Edge <span>Cockpit</span></h1></div>
         <div class="session-state"><span class="state-pill" id="statePill" data-state="idle" role="status">IDLE</span></div>
         <span class="backend-badge mono" id="backendBadge">EP: -- | --</span>
+        <span class="backend-badge media-badge mono" id="mediaBackendBadge" title="Actual per-frame media decoder">Decoder: --</span>
       </div>
       <div class="selectors">
         <div class="control-group">
@@ -131,14 +132,17 @@
         <section class="charts-grid" aria-label="Real-time telemetry charts">
           <article class="chart-card panel">
             <header class="chart-head">
-              <h2>End-to-End Freshness</h2>
+              <h2>End-to-End Freshness <span class="chart-engine mono" id="chartRendererState">Local charts</span></h2>
               <div class="chart-legend" aria-label="Latency legend">
                 <span class="legend-item"><i class="legend-swatch swatch-baseline"></i><span class="legend-label">FIFO</span><b class="mono legend-value" id="legendBaselineVal">-- ms</b></span>
                 <span class="legend-item"><i class="legend-swatch swatch-optimized"></i><span class="legend-label">Ring</span><b class="mono legend-value" id="legendOptimizedVal">-- ms</b></span>
+                <span class="legend-item echarts-only"><i class="legend-swatch swatch-mask"></i>Area % · right axis</span>
+                <span class="chart-status-key echarts-only" title="Continuous received alert samples; DEGRADED includes image degradation or governor level 2."><span>RAPID</span><span>DEGRADED</span></span>
               </div>
             </header>
             <div class="chart-wrap">
               <canvas id="latencyChart" aria-label="Latency comparison in milliseconds, last 120 updates. Use arrow keys to inspect." aria-describedby="chartTooltip" tabindex="0"></canvas>
+              <div id="latencyChartEcharts" class="echarts-host" role="img" aria-label="Linked end-to-end latency and normalized lesion area trend. Scroll to zoom; hover to inspect." hidden></div>
               <div id="chartTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
             </div>
             <details class="chart-table">
@@ -148,14 +152,19 @@
           </article>
           <article class="chart-card panel">
             <header class="chart-head">
-              <h2>Lesion Area <span class="mono" id="rightTrackVal">--</span></h2>
+              <h2>Lesion Trend <span class="mono" id="rightTrackVal">--</span></h2>
+              <label class="trend-metric-control" for="trendMetric">Measure
+                <select id="trendMetric" aria-label="Lesion trend measurement"><option value="area">Area (%)</option><option value="diameter">Diameter (mm)</option></select>
+              </label>
               <div class="chart-legend" aria-label="Area ratio legend">
                 <span class="legend-item"><i class="legend-swatch swatch-optimized"></i><span class="legend-label">BBox</span><b class="mono legend-value" id="legendAreaVal">-- %</b></span>
                 <span class="legend-item"><i class="legend-swatch swatch-mask"></i><span class="legend-label">Mask</span><b class="mono legend-value" id="legendMaskVal">-- %</b></span>
+                <span class="legend-item echarts-only"><i class="legend-swatch swatch-latency"></i>E2E ms · right axis</span>
               </div>
             </header>
             <div class="chart-wrap">
               <canvas id="areaChart" aria-label="Normalized lesion BBox and mask area in percent, last 120 right frames. Use arrow keys to inspect." aria-describedby="areaChartTooltip" tabindex="0"></canvas>
+              <div id="areaChartEcharts" class="echarts-host" role="img" aria-label="Linked normalized area or calibrated physical equivalent diameter and end-to-end latency trend. Scroll to zoom; hover to inspect." hidden></div>
               <div id="areaChartTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
             </div>
             <details class="chart-table">
@@ -203,6 +212,9 @@
             <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="pack"><span>JPEG + RTFR</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="demux"><span>Demux</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="media_decode"><span>Media decode</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="sws"><span>Color convert</span><div class="waterfall-track"><i></i></div><b>--</b></div>
           </div>
         </section>
 
@@ -243,6 +255,8 @@
           <section class="mucosal-radar" aria-labelledby="mucosalRadarTitle">
             <header class="chart-head"><h2 id="mucosalRadarTitle">Mucosal Coverage Radar</h2><span class="mono" id="blindSpotStatus">NO DATA</span></header>
             <div class="radar-layout">
+              <div class="radar-plot">
+                <div id="mucosalRadarEcharts" class="echarts-host" role="img" aria-label="Four-quadrant image-motion coverage radar, in percent" hidden></div>
               <svg id="mucosalRadar" viewBox="0 0 180 180" role="img" aria-labelledby="mucosalRadarTitle mucosalRadarDescription">
                 <title>Awaiting coverage data</title>
                 <desc id="mucosalRadarDescription">Four quadrant mucosal coverage from the background optical-flow field.</desc>
@@ -254,6 +268,7 @@
                 <polygon id="mucosalRadarOutline" points="90,90 90,90 90,90 90,90"></polygon>
                 <g class="radar-labels" aria-hidden="true"><text x="90" y="14">SUPERIOR</text><text x="90" y="174">INFERIOR</text><text x="8" y="94">LEFT</text><text x="172" y="94">RIGHT</text></g>
               </svg>
+              </div>
               <div class="radar-values" role="table" aria-label="Mucosal coverage by quadrant">
                 <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Superior</span><strong role="cell" class="mono" id="coverageSuperior">-- %</strong></div>
                 <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Inferior</span><strong role="cell" class="mono" id="coverageInferior">-- %</strong></div>
@@ -287,6 +302,7 @@
       <span class="demo-label">Research demo</span>
     </footer>
   </div>
+  <script src="/vendor/echarts.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

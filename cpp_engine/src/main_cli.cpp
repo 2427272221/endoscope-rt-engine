@@ -52,6 +52,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
+                << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -131,6 +132,14 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.metrics_path = value;
         } else if (flag == "--trace") {
             config.trace_path = value;
+        } else if (flag == "--demuxer") {
+            if (value != "ffmpeg" && value != "opencv") {
+                throw std::invalid_argument("--demuxer must be ffmpeg or opencv");
+            }
+            config.demuxer = value;
+        } else if (flag == "--record-mp4") {
+            if (value.empty()) throw std::invalid_argument("empty MP4 output path");
+            config.record_mp4_path = value;
         } else if (flag == "--record") {
             config.record_path = value;
         } else if (flag == "--replay") {
@@ -195,6 +204,8 @@ int main(int argc, char** argv) {
             server_config.model = config.model;
             server_config.seg_model = config.seg_model;
             server_config.depth_model = config.depth_model;
+            server_config.demuxer = config.demuxer;
+            server_config.record_mp4_path = config.record_mp4_path;
             server_config.ep = rt::execution_provider_preference_name(config.execution_provider);
             server_config.gpu_id = config.gpu_id;
             server_config.io_binding = config.io_binding;
@@ -230,6 +241,13 @@ int main(int argc, char** argv) {
                   << rt::execution_provider_preference_name(config.execution_provider)
                   << " optical_flow=" << config.optical_flow
                   << " pin_cores=" << (config.pin_cores ? 1 : 0) << '\n';
+        std::cout << "demuxer_backend=" << summary.demuxer_backend
+                  << " hw_decode_active=" << summary.hw_decode_active
+                  << " pts_us=" << summary.pts_us
+                  << " video_encoder_backend=" << summary.video_encoder_backend
+                  << " video_record_encoded=" << summary.video_record_encoded
+                  << " video_record_dropped=" << summary.video_record_dropped
+                  << " video_encode_ms=" << summary.video_encode_ms << '\n';
         std::cout << "active_ep=" << summary.active_ep
                   << " ep_device_label=" << summary.ep_device_label
                   << " ep_fallback=" << summary.ep_fallback

@@ -360,7 +360,7 @@ The host was already approximately 100% CPU-loaded in the control. Every conditi
 
 These are wall-clock timings across 13 passes over the same source, not independent patient observations. P50 is at the requested 0.15 ms scale; P95 and the per-frame budget fail that threshold. Scheduling contention is included, and its share is not isolated. **No hard real-time guarantee is established.** Implementation acceptance passed 45 C++ and 106 Python tests (151 total, no skips), including old ABI canaries and the 94 legacy DOM IDs. Actual browser playback, privacy counters, report download, reset and 1920/1536/1280/390-width layouts were checked. Temporary mining directories, load workers and UI service were cleaned up.
 
-## 12. P0-P7 architecture evolution
+## 12. P0-P8 architecture evolution
 
 These stages describe capability evolution. Metrics were collected in separate experiments with different frame mixes, host load and timing boundaries; they are not a single additive speedup curve.
 
@@ -374,6 +374,64 @@ These stages describe capability evolution. Metrics were collected in separate e
 | P5 | Local ONNX segmentation and forceps-referenced size estimate | Weak-reference ONNX Dice 0.31838; calibration-only scale MAPE 1.0584% | No manual pixel truth; full-open same-plane assumption; scale error is not size error |
 | P6 | Execution-provider probing and depth-aware image-speed QC | Only CPU:AVX2 available; final binding 68.8513 ms mean inference; synthetic far RAPID 76/96 | No GPU benchmark; depth fits synthetic illumination, not physical distance |
 | P7 | Corner PHI masking, asynchronous hard-case mining, research SR JSON and chaos replay | 151/151 implementation tests; 13 conditions / 3146 frames; 3 mined candidates; 94 legacy DOM IDs retained | PHI P95 0.5625 ms; HSV recovery 0; governor 2/2/2; semantic JSON not conformant DICOM SR |
+| P8 / AV-1 | Native FFmpeg, bounded H.264 fMP4 recording, local ECharts and interactive offline reports | 242 decoder/recording frames; actual QSV encoder; offline wheel zoom and missing-vendor fallback passed | CPU decoding on this host; truncated fragments are not power-loss safety; chart throttling is not zero overhead |
+
+## 13. AV-1 / P8 native media and offline cockpit
+
+Source: [`av1_20261229T120809702631Z.json`](av1_20261229T120809702631Z.json). Run `.venv/Scripts/python.exe experiments/benchmark_av1.py` after the Release build. The archive retains every frame's PTS, actual decoder label and stage timings, the recording pass, and real headless Chromium observations. This adds five AV-1 observations and one qualitative P8 architecture row; all prior 150 CSV records retain their original field values (156 records total). The P7 JSONL and its limits remain unchanged. Full, tracking-only and P2-only ablation refreshes retain AV-1 records and this report section.
+
+### 13.1 Decoder comparison
+
+All passes decode the complete `102.mp4`: 242 frames, 560 × 480, 25 source FPS, auto corner masking, no inference and no playback pacing. Recording is a separate fourth pass, not included in the decoder comparison. Open-through-EOF wall time includes input opening, PHI, queue consumption and metadata work; native stage times execute in the asynchronous worker and overlap the consumer. OpenCV exposes only combined read/decode/conversion time, so its demux and swscale cells are unavailable, not measured zeros. These are single, sequential workstation passes, not repeated controlled trials or an inference E2E speedup measurement.
+
+| Requested decoder | Actual decoder | Frames | Hardware frames | Open → EOF (ms) | Mean demux (ms) | Mean decode (ms) | Mean swscale/download (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| OpenCV | OpenCV | 242 | 0 | 1650.5937 | unavailable | 6.425450 combined | unavailable |
+| FFmpeg CPU | FFmpeg-CPU | 242 | 0 | 768.3305 | 0.409468 | 1.017475 | 1.513945 |
+| FFmpeg prefer D3D11VA | FFmpeg-CPU | 242 | 0 | 802.5705 | 0.285209 | 0.934288 | 1.781473 |
+
+Every archived sequence has strictly increasing microsecond PTS. This host did **not** produce D3D11VA frames; the UI and telemetry correctly showed `FFmpeg:CPU`. No hardware-decoding throughput claim is established. Deterministic FFV1 fixtures also exercise the unsupported-hardware CPU fallback and frame-count agreement with OpenCV. Missing or repeated source timestamps are repaired monotonically; reported PTS are media time, not wall-clock capture time. Hardware runtime recovery reopens stable file input and skips already published display-order frames; it is not a live-camera reconnect guarantee.
+
+### 13.2 H.264 fragmented MP4 and truncation
+
+The encoder was actually opened and used as **h264_qsv** after the earlier probe candidate failed. This is independent of CPU decoding. The benchmark's finite 512-slot recording queue accommodates the complete 242-frame pass without drops; production defaults to eight pending frames and can drop recording work rather than wait for queue space. Both RTRC and MP4 receive default-PHI-processed BGR frames. RTRC remains raw BGR with timestamps and CRC, while H.264 is lossy and does not replace RTRC's byte-exact replay contract.
+
+| Measurement | Result |
+|---|---:|
+| Accepted / encoded / dropped MP4 frames | 242 / 242 / 0 |
+| Raw P4 RTRC bytes | 195152712 |
+| H.264 fMP4 bytes | 5004608 |
+| RTRC / fMP4 size ratio | 38.994605 × |
+| Mean encoder send/receive wall time | 13.157596 ms/frame |
+| Mean RTRC append wall time | 13.500984 ms/frame |
+| Mean MP4 admission/copy wall time | 0.738274 ms/frame |
+| Standard OpenCV decode of complete MP4 | 242 frames |
+| Cut file size | 4826459 bytes |
+| Complete fragments preceding cut fragment | 9 |
+| Standard decoder returned after cut | 233 frames |
+
+Encoder timing covers `avcodec_send_frame` / `avcodec_receive_packet` only: it excludes BGR conversion, queue delay, muxing and disk writes. RTRC append includes copying and may wait for its bounded writer; these costs are **not like-for-like encode benchmarks**. Whole recording-pass wall time was 10599.8474 ms, including encoder startup/probing, both recorders and drain. MP4 admission cost is separately recorded. No isolated disk-throughput or per-frame total compression-latency claim is made.
+
+The simulation cuts **inside the final mdat**, after nine complete prior fragments, with `+frag_keyframe+empty_moov+default_base_moof`. The standard decoder returned 233 frames including any readable part of the incomplete tail; those 233 must not all be described as complete-fragment frames. Partial-file / invalid-final-NAL diagnostics are expected for this deliberately damaged tail. Earlier complete fragments remained parseable. This does not prove recovery from arbitrary truncation, lost filesystem metadata, storage-controller caches or power loss; userspace flush is not fsync or hardware durability.
+
+### 13.3 Real offline ECharts browser observations
+
+ECharts 6.1.0 is vendored from its official npm distribution, with Apache license and NOTICE. Both local HTTP servers serve it. The real headless Chromium run starts the native QDQ CPU right stream, waits for at least eight unique received frames, then differences read-only counters over **4.2204 seconds**. Animation is disabled and telemetry chart updates are capped at 200 ms intervals. Counts represent different boundaries; they are not interchangeable FPS measurements.
+
+| Browser boundary | Count | Observed rate |
+|---|---:|---:|
+| Main-thread requestAnimationFrame callbacks | 195 | 46.204151 callbacks/s |
+| Different right-side video frames received | 16 | 3.791110 frames/s |
+| Telemetry chart refresh batches | 14 | 3.317221 Hz |
+| Console errors / external page requests | 0 / 0 | not applicable |
+
+The chart rate stayed below the **5 Hz ceiling**, but did not sustain 5 Hz. rAF was below 60 Hz on this host, and video receipt remained inference-bound. There is no matched Canvas-only control, so these measurements do not prove zero ECharts overhead or an improved main-video frame rate. rAF callbacks are not compositor presentation, display refresh or a hard real-time guarantee.
+
+Actual browser assertions passed for ECharts scene rendering and wheel zoom on the live linked trends; real HTML download; `file://` embedded charts with all HTTP/HTTPS/WebSocket requests blocked; wheel zoom of the offline report; zero offline script errors and network requests; and blocking the vendor resource followed by a fresh page load with working Canvas fallback and successful video drawing. Actual screenshots also showed the offline dual-axis trends, alert shading and quadrant radar. No source path, patient identifier or free-text event is added to the report data. Missing physical calibration remains null rather than invented mm values. Temporary recordings, browser profiles and child processes are owned and cleaned by the experiment.
+
+### 13.4 Final implementation acceptance
+
+After the final source/layout changes: MSVC Release targets built successfully; `node --check web/app.js` and Python `py_compile` passed; `test_cpp_core.exe` passed **45/45**; Python unittest discovery passed **115/115**, with no skips (**160/160 total**). The full run includes actual native/Python gateway media paths, old ABI canaries, all 94 legacy DOM IDs, archive-preservation entry points and the real browser/offline/fallback acceptance. Actual responsive checks at 1365, 1280 and 390 CSS pixels found no trend-selector/Samples overlap or page horizontal overflow. FFmpeg/ORT header warnings and existing alignment padding warnings are not runtime failures; deliberately truncated media emits expected decoder diagnostics.
 
 ## Engineering Limits
 

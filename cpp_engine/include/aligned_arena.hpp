@@ -79,6 +79,9 @@ struct FrameSlot {
     double blur_score = 0.0;
     double glare_ratio = 0.0;
     double video_decode_ms = 0.0;
+    std::int64_t pts_us = 0;
+    double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
+    bool hw_decode_active = false;
     double quality_ms = 0.0;
     std::size_t detections = 0;
 

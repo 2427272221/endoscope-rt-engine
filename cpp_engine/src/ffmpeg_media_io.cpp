@@ -1,0 +1,699 @@
+#include "ffmpeg_media_io.hpp"
+#include "bounded_queue.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+}
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace rt {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr AVRational kMicroseconds{1, 1000000};
+
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void check_av(int result, const char* operation) {
+    if (result >= 0) return;
+    char text[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(result, text, sizeof(text));
+    throw std::runtime_error(std::string(operation) + ": " + text);
+}
+
+struct FrameDeleter {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
+};
+struct PacketDeleter {
+    void operator()(AVPacket* packet) const { av_packet_free(&packet); }
+};
+using FramePtr = std::unique_ptr<AVFrame, FrameDeleter>;
+using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
+
+FramePtr make_frame() {
+    FramePtr frame(av_frame_alloc());
+    if (!frame) throw std::bad_alloc();
+    return frame;
+}
+PacketPtr make_packet() {
+    PacketPtr packet(av_packet_alloc());
+    if (!packet) throw std::bad_alloc();
+    return packet;
+}
+
+struct Input {
+    AVFormatContext* format = nullptr;
+    AVCodecContext* codec = nullptr;
+    AVBufferRef* device = nullptr;
+    SwsContext* sws = nullptr;
+    FramePtr frame = make_frame();
+    FramePtr software = make_frame();
+    PacketPtr packet = make_packet();
+    int stream = -1;
+    bool hardware_attempt = false;
+
+    ~Input() {
+        sws_freeContext(sws);
+        avcodec_free_context(&codec);
+        av_buffer_unref(&device);
+        avformat_close_input(&format);
+    }
+};
+
+AVPixelFormat choose_d3d11(AVCodecContext*, const AVPixelFormat* formats) {
+    for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_D3D11) return *p;
+    }
+    // Do not silently advertise a software decode as hardware success.
+    return AV_PIX_FMT_NONE;
+}
+
+std::unique_ptr<Input> open_input(const std::string& path, bool hardware,
+                                  std::atomic<bool>& stopped) {
+    auto input = std::make_unique<Input>();
+    input->format = avformat_alloc_context();
+    if (!input->format) throw std::bad_alloc();
+    input->format->interrupt_callback.callback = [](void* opaque) -> int {
+        return static_cast<std::atomic<bool>*>(opaque)->load() ? 1 : 0;
+    };
+    input->format->interrupt_callback.opaque = &stopped;
+    check_av(avformat_open_input(&input->format, path.c_str(), nullptr, nullptr),
+             "open input");
+    check_av(avformat_find_stream_info(input->format, nullptr), "read stream info");
+    const AVCodec* decoder = nullptr;
+    input->stream = av_find_best_stream(input->format, AVMEDIA_TYPE_VIDEO, -1, -1,
+                                       &decoder, 0);
+    check_av(input->stream, "find video stream");
+    input->codec = avcodec_alloc_context3(decoder);
+    if (!input->codec) throw std::bad_alloc();
+    check_av(avcodec_parameters_to_context(input->codec,
+             input->format->streams[input->stream]->codecpar), "copy video parameters");
+    input->codec->pkt_timebase = input->format->streams[input->stream]->time_base;
+    input->hardware_attempt = hardware;
+    if (hardware) {
+        bool compatible = false;
+        for (int index = 0; const auto* config = avcodec_get_hw_config(decoder, index); ++index) {
+            if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+                config->pix_fmt == AV_PIX_FMT_D3D11 &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                compatible = true;
+                break;
+            }
+        }
+        if (!compatible) throw std::runtime_error("decoder has no D3D11VA device path");
+        check_av(av_hwdevice_ctx_create(&input->device, AV_HWDEVICE_TYPE_D3D11VA,
+                                       nullptr, nullptr, 0), "create D3D11VA device");
+        input->codec->hw_device_ctx = av_buffer_ref(input->device);
+        if (!input->codec->hw_device_ctx) throw std::bad_alloc();
+        input->codec->get_format = choose_d3d11;
+        input->codec->thread_count = 1;
+    } else {
+        input->codec->thread_count = 0;
+        input->codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    }
+    check_av(avcodec_open2(input->codec, decoder, nullptr), "open video decoder");
+    return input;
+}
+
+struct Output {
+    AVFormatContext* format = nullptr;
+    AVCodecContext* codec = nullptr;
+    AVStream* stream = nullptr;
+    SwsContext* bgr_to_yuv = nullptr;
+    SwsContext* yuv_to_nv12 = nullptr;
+    FramePtr yuv = make_frame();
+    FramePtr nv12 = make_frame();
+    PacketPtr packet = make_packet();
+    bool header_written = false;
+
+    ~Output() {
+        sws_freeContext(bgr_to_yuv);
+        sws_freeContext(yuv_to_nv12);
+        avcodec_free_context(&codec);
+        if (format) {
+            if (!(format->oformat->flags & AVFMT_NOFILE)) avio_closep(&format->pb);
+            avformat_free_context(format);
+        }
+    }
+};
+
+void allocate_video_frame(AVFrame* frame, AVPixelFormat format, int width, int height) {
+    frame->format = format;
+    frame->width = width;
+    frame->height = height;
+    check_av(av_frame_get_buffer(frame, 32), "allocate video frame");
+}
+
+AVPixelFormat encoder_pixel_format(const AVCodec* codec) {
+    const void* configs = nullptr;
+    int count = 0;
+    check_av(avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT,
+                                         0, &configs, &count), "query encoder pixel formats");
+    const auto* formats = static_cast<const AVPixelFormat*>(configs);
+    if (!formats) return AV_PIX_FMT_YUV420P;
+    for (int i = 0; i < count; ++i) {
+        if (formats[i] == AV_PIX_FMT_YUV420P) return AV_PIX_FMT_YUV420P;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (formats[i] == AV_PIX_FMT_NV12) return AV_PIX_FMT_NV12;
+    }
+    throw std::runtime_error("H.264 encoder has no supported software 4:2:0 input");
+}
+
+std::unique_ptr<Output> open_output(const std::string& path, int width, int height,
+                                    double fps, std::string& backend) {
+    auto output = std::make_unique<Output>();
+    check_av(avformat_alloc_output_context2(&output->format, nullptr, "mp4", path.c_str()),
+             "allocate MP4 muxer");
+    if (!output->format) throw std::bad_alloc();
+    // Probe actual opens, not codec enumeration. Failed candidates own no output file.
+    for (const char* name : {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"}) {
+        const AVCodec* encoder = avcodec_find_encoder_by_name(name);
+        if (!encoder) continue;
+        AVCodecContext* candidate = avcodec_alloc_context3(encoder);
+        if (!candidate) throw std::bad_alloc();
+        try {
+            candidate->width = width;
+            candidate->height = height;
+            candidate->pix_fmt = encoder_pixel_format(encoder);
+            candidate->time_base = kMicroseconds;
+            candidate->framerate = av_d2q(fps, 1001000);
+            candidate->gop_size = std::max(1, static_cast<int>(std::ceil(fps)));
+            candidate->max_b_frames = 0;
+            candidate->bit_rate = 4000000;
+            candidate->thread_count = 0;
+            if (output->format->oformat->flags & AVFMT_GLOBALHEADER) {
+                candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            }
+            AVDictionary* options = nullptr;
+            if (std::string_view(name) == "libx264") {
+                av_dict_set(&options, "preset", "veryfast", 0);
+                av_dict_set(&options, "tune", "zerolatency", 0);
+                av_dict_set(&options, "crf", "23", 0);
+            }
+            const int result = avcodec_open2(candidate, encoder, &options);
+            av_dict_free(&options);
+            check_av(result, "open H.264 encoder");
+            backend = name;
+            output->codec = candidate;
+            break;
+        } catch (const std::bad_alloc&) {
+            avcodec_free_context(&candidate);
+            throw;
+        } catch (const std::exception&) {
+            avcodec_free_context(&candidate);
+        }
+    }
+    if (!output->codec) throw std::runtime_error("no H.264 encoder could be opened");
+    output->stream = avformat_new_stream(output->format, nullptr);
+    if (!output->stream) throw std::bad_alloc();
+    output->stream->time_base = kMicroseconds;
+    output->stream->avg_frame_rate = output->codec->framerate;
+    check_av(avcodec_parameters_from_context(output->stream->codecpar, output->codec),
+             "copy encoder parameters");
+    allocate_video_frame(output->yuv.get(), AV_PIX_FMT_YUV420P, width, height);
+    output->bgr_to_yuv = sws_getContext(width, height, AV_PIX_FMT_BGR24,
+        width, height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!output->bgr_to_yuv) throw std::runtime_error("create BGR to YUV420P converter");
+    if (output->codec->pix_fmt == AV_PIX_FMT_NV12) {
+        allocate_video_frame(output->nv12.get(), AV_PIX_FMT_NV12, width, height);
+        output->yuv_to_nv12 = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
+            width, height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr, nullptr);
+        if (!output->yuv_to_nv12) throw std::runtime_error("create YUV420P to NV12 converter");
+    }
+    if (!(output->format->oformat->flags & AVFMT_NOFILE)) {
+        check_av(avio_open(&output->format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
+    }
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
+    av_dict_set(&options, "frag_duration", "1000000", 0);
+    const int result = avformat_write_header(output->format, &options);
+    av_dict_free(&options);
+    check_av(result, "write fragmented MP4 header");
+    output->header_written = true;
+    avio_flush(output->format->pb);
+    return output;
+}
+
+}  // namespace
+
+struct FFmpegVideoReader::Impl {
+    BoundedBlockingQueue<MediaFrame> frames{8};
+    std::atomic<bool> stopped{false};
+    std::unique_ptr<Input> input;
+    std::thread worker;
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    std::string path;
+    int width = 0;
+    int height = 0;
+    double fps = 0;
+    std::int64_t last_pts = -1;
+    std::int64_t pts_step = 1;
+    std::uint64_t published = 0;
+    double demux_pending_ms = 0;
+    double decode_pending_ms = 0;
+
+    ~Impl() { close(); }
+
+    void close() noexcept {
+        stopped = true;
+        frames.close();
+        if (worker.joinable()) worker.join();
+        input.reset();
+    }
+
+    void publish_frame(std::uint64_t& decoded, std::uint64_t skip) {
+        ++decoded;
+        if (decoded <= skip || stopped) return;
+        auto* frame = input->frame.get();
+        const auto raw_pts = frame->best_effort_timestamp;
+        MediaFrame result;
+        if (raw_pts != AV_NOPTS_VALUE) {
+            result.pts_us = av_rescale_q(raw_pts,
+                input->format->streams[input->stream]->time_base, kMicroseconds);
+        } else {
+            if (last_pts > std::numeric_limits<std::int64_t>::max() - pts_step) {
+                throw std::runtime_error("video timestamps overflow microseconds");
+            }
+            result.pts_us = last_pts < 0 ? 0 : last_pts + pts_step;
+        }
+        if (result.pts_us < 0) result.pts_us = 0;
+        if (result.pts_us <= last_pts) {
+            if (last_pts > std::numeric_limits<std::int64_t>::max() - pts_step) {
+                throw std::runtime_error("video timestamps overflow microseconds");
+            }
+            result.pts_us = last_pts + pts_step;
+        }
+        const auto conversion_start = Clock::now();
+        result.hw_decode_active = frame->format == AV_PIX_FMT_D3D11 && frame->hw_frames_ctx;
+        if (result.hw_decode_active) {
+            av_frame_unref(input->software.get());
+            check_av(av_hwframe_transfer_data(input->software.get(), frame, 0),
+                     "download D3D11VA video frame");
+            frame = input->software.get();
+        } else {
+            const auto* descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+            if (!descriptor || (descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+                throw std::runtime_error("unsupported decoder surface");
+            }
+        }
+        if (frame->width <= 0 || frame->height <= 0) {
+            throw std::runtime_error("invalid decoded video dimensions");
+        }
+        input->sws = sws_getCachedContext(input->sws, frame->width, frame->height,
+            static_cast<AVPixelFormat>(frame->format), frame->width, frame->height,
+            AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!input->sws) throw std::runtime_error("create decoded BGR converter");
+        result.bgr.create(frame->height, frame->width, CV_8UC3);
+        std::uint8_t* destination[4]{result.bgr.data, nullptr, nullptr, nullptr};
+        int stride[4]{static_cast<int>(result.bgr.step), 0, 0, 0};
+        const int rows = sws_scale(input->sws, frame->data, frame->linesize, 0,
+                                  frame->height, destination, stride);
+        if (rows != frame->height) throw std::runtime_error("incomplete decoded BGR conversion");
+        result.sws_ms = elapsed_ms(conversion_start);
+        result.demux_ms = demux_pending_ms;
+        result.decode_ms = decode_pending_ms;
+        const auto pts = result.pts_us;
+        if (!frames.push(std::move(result))) return;
+        last_pts = pts;
+        ++published;
+        demux_pending_ms = 0;
+        decode_pending_ms = 0;
+    }
+
+    int receive(std::uint64_t& decoded, std::uint64_t skip) {
+        while (!stopped) {
+            const auto start = Clock::now();
+            const int status = avcodec_receive_frame(input->codec, input->frame.get());
+            decode_pending_ms += elapsed_ms(start);
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return status;
+            check_av(status, "decode video frame");
+            publish_frame(decoded, skip);
+            av_frame_unref(input->frame.get());
+        }
+        return AVERROR_EXIT;
+    }
+
+    void send(AVPacket* packet, std::uint64_t& decoded, std::uint64_t skip) {
+        while (!stopped) {
+            const auto start = Clock::now();
+            const int status = avcodec_send_packet(input->codec, packet);
+            decode_pending_ms += elapsed_ms(start);
+            if (status == AVERROR(EAGAIN)) {
+                receive(decoded, skip);
+                continue;
+            }
+            if (!packet && status == AVERROR_EOF) return;
+            check_av(status, "submit video packet");
+            receive(decoded, skip);
+            return;
+        }
+    }
+
+    void decode(std::uint64_t skip) {
+        std::uint64_t decoded = 0;
+        while (!stopped) {
+            const auto start = Clock::now();
+            const int status = av_read_frame(input->format, input->packet.get());
+            demux_pending_ms += elapsed_ms(start);
+            if (status == AVERROR_EOF) {
+                send(nullptr, decoded, skip);
+                if (!stopped && decoded < skip) {
+                    throw std::runtime_error("CPU replay ended before the hardware resume frame");
+                }
+                return;
+            }
+            if (stopped) return;
+            check_av(status, "demux video packet");
+            if (input->packet->stream_index == input->stream) {
+                send(input->packet.get(), decoded, skip);
+            }
+            av_packet_unref(input->packet.get());
+        }
+    }
+
+    void run() noexcept {
+        try {
+            try {
+                decode(0);
+            } catch (...) {
+                if (stopped) return;
+                if (!input->hardware_attempt) throw;
+                // Reopen from the beginning and discard exactly the already-published
+                // display-order frames, including those still in the bounded queue.
+                // Unlike a timestamp seek this also works for missing/duplicate PTS.
+                input.reset();
+                input = open_input(path, false, stopped);
+                decode(published);
+            }
+        } catch (...) {
+            if (!stopped) {
+                std::lock_guard lock(failure_mutex);
+                failure = std::current_exception();
+            }
+        }
+        frames.close();
+    }
+};
+
+FFmpegVideoReader::FFmpegVideoReader() = default;
+FFmpegVideoReader::~FFmpegVideoReader() { close(); }
+
+void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware) {
+    close();
+    if (path.empty()) throw std::invalid_argument("empty video input path");
+    auto next = std::make_unique<Impl>();
+    next->path = path;
+    if (prefer_hardware) {
+        try {
+            next->input = open_input(path, true, next->stopped);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            next->input = open_input(path, false, next->stopped);
+        }
+    } else {
+        next->input = open_input(path, false, next->stopped);
+    }
+    next->width = next->input->codec->width;
+    next->height = next->input->codec->height;
+    if (next->width <= 0 || next->height <= 0) throw std::runtime_error("invalid video dimensions");
+    const auto rate = av_guess_frame_rate(next->input->format,
+        next->input->format->streams[next->input->stream], nullptr);
+    next->fps = av_q2d(rate);
+    if (!std::isfinite(next->fps) || next->fps <= 0) next->fps = 30;
+    next->pts_step = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / next->fps)));
+    next->worker = std::thread(&Impl::run, next.get());
+    impl_ = std::move(next);
+}
+
+bool FFmpegVideoReader::read(MediaFrame& frame) {
+    if (!impl_) throw std::logic_error("video reader is not open");
+    if (impl_->frames.pop(frame)) return true;
+    std::lock_guard lock(impl_->failure_mutex);
+    if (impl_->failure) std::rethrow_exception(impl_->failure);
+    return false;
+}
+void FFmpegVideoReader::close() noexcept {
+    if (impl_) impl_->close();
+}
+int FFmpegVideoReader::width() const { return impl_ ? impl_->width : 0; }
+int FFmpegVideoReader::height() const { return impl_ ? impl_->height : 0; }
+double FFmpegVideoReader::fps() const { return impl_ ? impl_->fps : 0; }
+
+struct FMP4VideoRecorder::Impl {
+    struct Pending {
+        cv::Mat bgr;
+        std::int64_t pts_us = 0;
+    };
+    mutable std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<Pending> queue;
+    std::size_t head = 0;
+    std::size_t tail = 0;
+    std::size_t size = 0;
+    std::uint64_t admitted = 0;
+    bool closing = false;
+    bool open = false;
+    std::thread worker;
+    std::unique_ptr<Output> output;
+    std::string backend;
+    std::string error;
+    int width = 0;
+    int height = 0;
+    std::atomic<std::uint64_t> dropped{0};
+    std::atomic<std::uint64_t> encoded{0};
+    std::atomic<double> encode_ms{0};
+    std::int64_t origin_pts = AV_NOPTS_VALUE;
+    std::int64_t last_pts = -1;
+
+    ~Impl() { close(); }
+
+    void set_error(const char* message) noexcept {
+        try {
+            std::lock_guard lock(mutex);
+            if (error.empty()) error = message;
+        } catch (...) {
+            // The worker must still shut down if allocating an error string fails.
+        }
+    }
+
+    void close() noexcept {
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+        }
+        ready.notify_all();
+        if (worker.joinable()) worker.join();
+        // Initialization may have written a header before thread creation failed.
+        if (output && output->header_written) {
+            const int result = av_write_trailer(output->format);
+            if (result < 0) set_error("unable to finalize fragmented MP4");
+            output->header_written = false;
+        }
+        if (output && output->format && output->format->pb) {
+            const int result = avio_closep(&output->format->pb);
+            if (result < 0) set_error("unable to close fragmented MP4 output");
+        }
+        output.reset();
+        std::lock_guard lock(mutex);
+        open = false;
+        queue.clear();
+        size = 0;
+    }
+
+    int receive() {
+        while (true) {
+            const auto start = Clock::now();
+            const int status = avcodec_receive_packet(output->codec, output->packet.get());
+            encode_ms.fetch_add(elapsed_ms(start));
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return status;
+            check_av(status, "receive H.264 packet");
+            auto* packet = output->packet.get();
+            if (packet->duration <= 0) {
+                packet->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
+                                                output->codec->time_base);
+            }
+            av_packet_rescale_ts(packet, output->codec->time_base, output->stream->time_base);
+            packet->stream_index = output->stream->index;
+            check_av(av_interleaved_write_frame(output->format, packet), "write H.264 fragment");
+            av_packet_unref(packet);
+            // Flush userspace buffers of completed fragments, not the OS/device cache.
+            avio_flush(output->format->pb);
+            check_av(output->format->pb->error, "flush H.264 fragment");
+            ++encoded;
+        }
+    }
+
+    void send(AVFrame* frame) {
+        while (true) {
+            const auto start = Clock::now();
+            const int status = avcodec_send_frame(output->codec, frame);
+            encode_ms.fetch_add(elapsed_ms(start));
+            if (status == AVERROR(EAGAIN)) {
+                receive();
+                continue;
+            }
+            if (!frame && status == AVERROR_EOF) return;
+            check_av(status, "submit H.264 frame");
+            receive();
+            return;
+        }
+    }
+
+    void encode(Pending& pending) {
+        auto* frame = output->yuv.get();
+        check_av(av_frame_make_writable(frame), "make YUV420P frame writable");
+        const std::uint8_t* source[4]{pending.bgr.data, nullptr, nullptr, nullptr};
+        int stride[4]{static_cast<int>(pending.bgr.step), 0, 0, 0};
+        if (sws_scale(output->bgr_to_yuv, source, stride, 0, height,
+                      frame->data, frame->linesize) != height) {
+            throw std::runtime_error("incomplete YUV420P conversion");
+        }
+        if (output->codec->pix_fmt == AV_PIX_FMT_NV12) {
+            auto* nv12 = output->nv12.get();
+            check_av(av_frame_make_writable(nv12), "make NV12 frame writable");
+            if (sws_scale(output->yuv_to_nv12, frame->data, frame->linesize, 0,
+                          height, nv12->data, nv12->linesize) != height) {
+                throw std::runtime_error("incomplete NV12 packing");
+            }
+            frame = nv12;
+        }
+        if (origin_pts == AV_NOPTS_VALUE) origin_pts = pending.pts_us;
+        auto pts = av_rescale_q(pending.pts_us - origin_pts, kMicroseconds,
+                                output->codec->time_base);
+        if (pts <= last_pts) {
+            if (last_pts == std::numeric_limits<std::int64_t>::max()) {
+                throw std::runtime_error("recording timestamps overflow encoder time base");
+            }
+            pts = last_pts + 1;
+        }
+        frame->pts = pts;
+        frame->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
+                                       output->codec->time_base);
+        last_pts = pts;
+        send(frame);
+    }
+
+    void run() noexcept {
+        bool failed = false;
+        try {
+            while (true) {
+                Pending pending;
+                {
+                    std::unique_lock lock(mutex);
+                    ready.wait(lock, [this] { return closing || size > 0; });
+                    if (size == 0) break;
+                    pending = std::move(queue[head]);
+                    head = (head + 1) % queue.size();
+                    --size;
+                }
+                encode(pending);
+            }
+            send(nullptr);
+            const int result = av_write_trailer(output->format);
+            output->header_written = false;
+            check_av(result, "finalize fragmented MP4");
+            avio_flush(output->format->pb);
+            check_av(output->format->pb->error, "flush fragmented MP4 trailer");
+        } catch (const std::exception& exception) {
+            failed = true;
+            set_error(exception.what());
+        } catch (...) {
+            failed = true;
+            set_error("unknown fragmented MP4 encoder failure");
+        }
+        std::lock_guard lock(mutex);
+        open = false;
+        if (failed) dropped.fetch_add(admitted - encoded.load());
+        queue.clear();
+        size = 0;
+    }
+};
+
+FMP4VideoRecorder::FMP4VideoRecorder() = default;
+FMP4VideoRecorder::~FMP4VideoRecorder() { close(); }
+
+void FMP4VideoRecorder::open(const std::string& path, int width, int height,
+                             double fps, std::size_t capacity) {
+    close();
+    if (path.empty() || width <= 0 || height <= 0 || (width % 2) || (height % 2) ||
+        !std::isfinite(fps) || fps <= 0 || fps > 1000 || capacity == 0) {
+        throw std::invalid_argument("invalid fragmented MP4 configuration (even dimensions required)");
+    }
+    auto next = std::make_unique<Impl>();
+    next->width = width;
+    next->height = height;
+    next->queue.resize(capacity);
+    next->output = open_output(path, width, height, fps, next->backend);
+    next->open = true;
+    next->worker = std::thread(&Impl::run, next.get());
+    impl_ = std::move(next);
+}
+
+bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us) {
+    if (!impl_) return false;
+    auto& state = *impl_;
+    // Serialize only admission/copy, never wait for encoder work or queue space.
+    std::unique_lock lock(state.mutex);
+    if (!state.open || state.closing || !state.error.empty() || state.size == state.queue.size()) {
+        ++state.dropped;
+        return false;
+    }
+    if (bgr.type() != CV_8UC3 || bgr.cols != state.width || bgr.rows != state.height ||
+        bgr.step > static_cast<std::size_t>(std::numeric_limits<int>::max()) || pts_us < 0) {
+        state.error = "invalid fragmented MP4 BGR frame or timestamp";
+        ++state.dropped;
+        return false;
+    }
+    try {
+        auto& slot = state.queue[state.tail];
+        slot.bgr = bgr.clone();
+        slot.pts_us = pts_us;
+        state.tail = (state.tail + 1) % state.queue.size();
+        ++state.size;
+        ++state.admitted;
+    } catch (const std::exception&) {
+        state.error = "unable to own fragmented MP4 input frame";
+        ++state.dropped;
+        return false;
+    }
+    lock.unlock();
+    state.ready.notify_one();
+    return true;
+}
+
+void FMP4VideoRecorder::close() noexcept { if (impl_) impl_->close(); }
+std::string FMP4VideoRecorder::backend() const { return impl_ ? impl_->backend : ""; }
+std::string FMP4VideoRecorder::error() const {
+    if (!impl_) return {};
+    std::lock_guard lock(impl_->mutex);
+    return impl_->error;
+}
+std::uint64_t FMP4VideoRecorder::dropped() const { return impl_ ? impl_->dropped.load() : 0; }
+std::uint64_t FMP4VideoRecorder::encoded() const { return impl_ ? impl_->encoded.load() : 0; }
+double FMP4VideoRecorder::encode_ms() const { return impl_ ? impl_->encode_ms.load() : 0; }
+
+}  // namespace rt

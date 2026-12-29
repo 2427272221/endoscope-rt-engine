@@ -34,6 +34,8 @@ struct EmbeddedWsServerConfig {
     std::string model = "models/polyp_best.onnx";
     std::string seg_model;
     std::string depth_model;
+    std::string demuxer = "ffmpeg";
+    std::string record_mp4_path;
     std::string phi_mask = "auto";
     std::string mine_dir;
     std::string ep = "auto";

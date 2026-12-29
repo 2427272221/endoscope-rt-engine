@@ -10,6 +10,7 @@
 #include "load_governor.hpp"
 #include "detection_decoder.hpp"
 #include "frame_packet.hpp"
+#include "ffmpeg_media_io.hpp"
 #include "optical_flow_tracker.hpp"
 #include "ort_session.hpp"
 #include "preprocessor.hpp"
@@ -52,6 +53,9 @@ static_assert(sizeof(RtTelemetryEx) == 264 && sizeof(RtTelemetryP2) == 512 &&
 
 static_assert(sizeof(RtTelemetryP6) == 616 && sizeof(RtTelemetryP7) == 648 &&
               offsetof(RtTelemetryP7, phi_masked_regions) == 616);
+
+static_assert(sizeof(RtTelemetryP8) == 768 &&
+              offsetof(RtTelemetryP8, demuxer_backend) == sizeof(RtTelemetryP7));
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -285,25 +289,44 @@ public:
             return fail(RT_RC_ERR_STATE, "engine is already started");
         }
         capture_.release();
-        if (!capture_.open(video_path)) {
-            return fail(RT_RC_ERR_ARGUMENT,
-                        "unable to open video: " + video_path);
-        }
-        double fps = capture_.get(cv::CAP_PROP_FPS);
-        if (!std::isfinite(fps) || fps < 1.0) {
-            fps = 25.0;
-        }
-        const double video_width = capture_.get(cv::CAP_PROP_FRAME_WIDTH);
-        const double video_height = capture_.get(cv::CAP_PROP_FRAME_HEIGHT);
-        if (video_width > 0.5 && video_height > 0.5 &&
-            (static_cast<int>(std::lround(video_width)) != width_ ||
-             static_cast<int>(std::lround(video_height)) != height_)) {
+        media_reader_.close();
+        mp4_recorder_.reset();
+        media_finished_ = false;
+        set_error({});
+        try {
+            if (!record_mp4_path_.empty() && std::filesystem::exists(record_mp4_path_) &&
+                std::filesystem::equivalent(video_path, record_mp4_path_)) {
+                return fail(RT_RC_ERR_ARGUMENT, "recording must not overwrite its source");
+            }
+            int video_width = 0, video_height = 0;
+            if (demuxer_ == "ffmpeg") {
+                media_reader_.open(video_path);
+                fps_ = media_reader_.fps();
+                video_width = media_reader_.width();
+                video_height = media_reader_.height();
+            } else {
+                if (!capture_.open(video_path)) {
+                    return fail(RT_RC_ERR_ARGUMENT, "unable to open video: " + video_path);
+                }
+                fps_ = capture_.get(cv::CAP_PROP_FPS);
+                video_width = static_cast<int>(std::lround(capture_.get(cv::CAP_PROP_FRAME_WIDTH)));
+                video_height = static_cast<int>(std::lround(capture_.get(cv::CAP_PROP_FRAME_HEIGHT)));
+            }
+            if (!std::isfinite(fps_) || fps_ < 1.0) fps_ = 25.0;
+            if (video_width != width_ || video_height != height_) {
+                throw std::invalid_argument("video frame size does not match engine frame size");
+            }
+            if (!record_mp4_path_.empty()) {
+                mp4_recorder_ = std::make_unique<rt::FMP4VideoRecorder>();
+                mp4_recorder_->open(record_mp4_path_, width_, height_, fps_);
+            }
+        } catch (const std::exception& error) {
             capture_.release();
-            return fail(RT_RC_ERR_ARGUMENT,
-                        "video frame size does not match engine frame size");
+            media_reader_.close();
+            mp4_recorder_.reset();
+            return fail(RT_RC_ERR_RUNTIME, std::string("media: ") + error.what());
         }
-
-        fps_ = fps;
+        last_pts_us_ = -1;
         profiler_.reset();
         modality_detector_.reset();
         rt::TrackerOptions tracker_options;
@@ -312,6 +335,7 @@ public:
         try {
             tracker_ = std::make_unique<rt::OpticalFlowTracker>(width_, height_, tracker_options);
         } catch (const std::exception& e) {
+            finish_media();
             return fail(RT_RC_ERR_RUNTIME, std::string("tracker/depth: ") + e.what());
         }
         tracker_->set_profiler(&profiler_);
@@ -319,9 +343,15 @@ public:
         try {
             refiner_ = std::make_unique<rt::AsyncRoiRefiner>(seg_model_, true, &profiler_);
         } catch (const std::exception& e) {
+            finish_media();
             return fail(RT_RC_ERR_RUNTIME, std::string("Stage 2: ") + e.what());
         }
-        miner_ = std::make_unique<rt::HardExampleMiner>(mine_dir_);
+        try {
+            miner_ = std::make_unique<rt::HardExampleMiner>(mine_dir_);
+        } catch (const std::exception& error) {
+            finish_media();
+            return fail(RT_RC_ERR_RUNTIME, std::string("miner: ") + error.what());
+        }
         frame_index_ = 0;
         calibrator_ = rt::ScaleCalibrator(forceps_span_mm_);
         injected_span_px_ = 0;
@@ -352,7 +382,7 @@ public:
         } catch (const std::exception& error) {
             started_ = false;
             miner_.reset();
-            capture_.release();
+            finish_media();
             return fail(RT_RC_ERR_RUNTIME,
                         std::string("failed to launch worker: ") + error.what());
         }
@@ -414,7 +444,23 @@ public:
         return RT_RC_OK;
     }
 
-    int32_t stop() { stop_worker(); return RT_RC_OK; }
+    int32_t stop() {
+        stop_worker();
+        std::lock_guard lock(control_mutex_);
+        return errored_ ? RT_RC_ERR_RUNTIME : RT_RC_OK;
+    }
+
+    int32_t configure_media(const char* demuxer, const char* record_path) {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring media");
+        if (!demuxer || !record_path ||
+            (std::strcmp(demuxer, "ffmpeg") != 0 && std::strcmp(demuxer, "opencv") != 0)) {
+            return fail(RT_RC_ERR_ARGUMENT, "demuxer must be ffmpeg or opencv");
+        }
+        demuxer_ = demuxer;
+        record_mp4_path_ = record_path;
+        return RT_RC_OK;
+    }
 
     int32_t configure_p7(const char* mode, const char* directory) {
         std::lock_guard lock(lifecycle_mutex_);
@@ -562,7 +608,7 @@ public:
                         RtTelemetryEx* extended = nullptr,
                         RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
                         RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr,
-                        RtTelemetryP7* p7 = nullptr) {
+                        RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -573,9 +619,11 @@ public:
             (bgr_bytes && !bgr_frame)) {
             return fail(RT_RC_ERR_ARGUMENT, "non-zero capacity requires a buffer");
         }
+        std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            return RT_RC_OK;
+            if (p8 && (ended_ || errored_)) *p8 = latest_telemetry_;
+            return p8 ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -583,9 +631,10 @@ public:
             return fail(RT_RC_ERR_ARGUMENT,
                         "bgr frame buffer is smaller than frame size");
         }
-        const auto& p5 = latest_telemetry_.p6.p5;
-        if (p7) *p7 = latest_telemetry_;
-        else if (p6) *p6 = latest_telemetry_.p6;
+        const auto& p5 = latest_telemetry_.p7.p6.p5;
+        if (p8) *p8 = latest_telemetry_;
+        else if (p7) *p7 = latest_telemetry_.p7;
+        else if (p6) *p6 = latest_telemetry_.p7.p6;
         else if (extended) *extended = p5.p4.p2.qc;
         else *telemetry = p5.p4.p2.qc.base;
         if (refinement) *refinement = p5.p4.p2.refinement;
@@ -651,6 +700,28 @@ private:
         throw std::logic_error("no free frame buffer slot");
     }
 
+    bool finish_media() {
+        if (media_finished_) return !mp4_recorder_ || mp4_recorder_->error().empty();
+        media_finished_ = true;
+        media_reader_.close();
+        capture_.release();
+        if (!mp4_recorder_) return true;
+        mp4_recorder_->close();
+        {
+            std::lock_guard lock(publish_mutex_);
+            latest_telemetry_.video_record_dropped = mp4_recorder_->dropped();
+            latest_telemetry_.video_record_encoded = mp4_recorder_->encoded();
+            latest_telemetry_.video_encode_ms = mp4_recorder_->encode_ms();
+        }
+        const auto error = mp4_recorder_->error();
+        if (!error.empty()) {
+            const auto previous = error_copy();
+            set_error(previous.empty() ? "MP4 recorder: " + error : previous + "; MP4 recorder: " + error);
+            return false;
+        }
+        return true;
+    }
+
     void stop_worker() {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::thread to_join;
@@ -666,9 +737,11 @@ private:
         }
         if (miner_) miner_->finish();
         refiner_.reset();
-        capture_.release();
+        const bool media_ok = finish_media();
         std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!media_ok) errored_ = true;
         started_ = false;
+        ended_ = !errored_;
     }
 
     void worker_loop() {
@@ -718,7 +791,10 @@ private:
                 set_error("worker: unknown exception");
                 result = ProcessResult::Error;
             }
-            if (result != ProcessResult::Ok) miner_->finish();
+            if (result != ProcessResult::Ok) {
+                miner_->finish();
+                if (!finish_media()) result = ProcessResult::Error;
+            }
             lock.lock();
             processing_ = false;
             if (result == ProcessResult::End) {
@@ -748,7 +824,24 @@ private:
         ScopedTraceEvent decode_trace(&profiler_, "decode", "pipeline", frame_index_);
         const auto render_slot = reserve_frame_slot();
         cv::Mat& frame = frame_pool_[render_slot];
-        const bool read_ok = capture_.read(frame);
+        rt::MediaFrame media;
+        bool read_ok;
+        if (demuxer_ == "ffmpeg") {
+            read_ok = media_reader_.read(media);
+            if (read_ok) frame = std::move(media.bgr);
+        } else {
+            read_ok = capture_.read(frame);
+            media.decode_ms = ms_between(decode_start_ns, steady_now_ns());
+            const double timestamp = capture_.get(cv::CAP_PROP_POS_MSEC) * 1000.0;
+            const auto fallback = static_cast<std::int64_t>(std::llround(frame_index_ * 1e6 / fps_));
+            media.pts_us = std::isfinite(timestamp) && timestamp >= 0 && timestamp < static_cast<double>(INT64_MAX)
+                ? static_cast<std::int64_t>(std::llround(timestamp)) : fallback;
+            if (media.pts_us <= last_pts_us_) {
+                media.pts_us = std::max(fallback, last_pts_us_ +
+                    std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / fps_))));
+            }
+        }
+        if (read_ok) last_pts_us_ = media.pts_us;
         const std::uint64_t decode_done_ns = steady_now_ns();
         decode_trace.end();
         if (!read_ok || frame.empty()) {
@@ -767,6 +860,11 @@ private:
         const auto phi_start = steady_now_ns();
         const int masked = rt::mask_phi(frame, phi_mode_);
         const double phi_ms = ms_between(phi_start, steady_now_ns());
+        if (mp4_recorder_) {
+            mp4_recorder_->append(frame, media.pts_us);
+            const auto error = mp4_recorder_->error();
+            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+        }
         const std::uint64_t preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "avx2_prep", "pipeline", frame_index_);
         rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
@@ -954,12 +1052,30 @@ private:
         snapshot.depth_model_active = !config_.depth_model.empty();
         snapshot.ep_fallback = runtime.fallback;
         snapshot.io_binding_fallback = config_.io_binding && !model_->binding;
-        pending_packet_.pack(p7, track_snapshot, flow_snapshot, runtime.active_ep,
+        RtTelemetryP8 p8{};
+        p8.p7 = p7;
+        const char* decoder = demuxer_ == "opencv" ? "OpenCV" :
+            (media.hw_decode_active ? "D3D11VA" : "FFmpeg-CPU");
+        std::copy_n(decoder, std::strlen(decoder), p8.demuxer_backend);
+        p8.hw_decode_active = media.hw_decode_active;
+        p8.pts_us = media.pts_us;
+        p8.demux_ms = media.demux_ms;
+        p8.media_decode_ms = media.decode_ms;
+        p8.sws_ms = media.sws_ms;
+        if (mp4_recorder_) {
+            const auto backend = mp4_recorder_->backend();
+            std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
+                        p8.video_encoder_backend);
+            p8.video_record_dropped = mp4_recorder_->dropped();
+            p8.video_record_encoded = mp4_recorder_->encoded();
+            p8.video_encode_ms = mp4_recorder_->encode_ms();
+        }
+        pending_packet_.pack(p8, track_snapshot, flow_snapshot, runtime.active_ep,
                              model_->binding != nullptr, dropped_, jpeg_, jpeg_ms, total_start_ns);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = p7;
+            latest_telemetry_ = p8;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -992,6 +1108,12 @@ private:
     std::atomic<int> modality_mode_{static_cast<int>(rt::OpticalModalityMode::Auto)};
     std::unique_ptr<rt::OpticalFlowTracker> tracker_;
     cv::VideoCapture capture_;
+    rt::FFmpegVideoReader media_reader_;
+    std::unique_ptr<rt::FMP4VideoRecorder> mp4_recorder_;
+    std::string demuxer_ = "ffmpeg";
+    std::string record_mp4_path_;
+    std::int64_t last_pts_us_ = -1;
+    bool media_finished_ = true;
     double fps_ = 25.0;
     std::uint64_t frame_index_ = 0;
 
@@ -1018,7 +1140,7 @@ private:
     double latency_target_ms_ = 120.0;
     std::string seg_model_;
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
-    RtTelemetryP7 latest_telemetry_{};
+    RtTelemetryP8 latest_telemetry_{};
     rt::PhiMode phi_mode_ = rt::PhiMode::Auto;
     std::string mine_dir_;
     std::unique_ptr<rt::HardExampleMiner> miner_;
@@ -1383,6 +1505,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p7(
         return static_cast<Engine*>(engine)->poll_latest(
             &telemetry->p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_media(
+    void* engine, const char* demuxer, const char* record_path) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->configure_media(demuxer, record_path)
+                      : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p8(
+    void* engine, RtTelemetryP8* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

@@ -289,6 +289,8 @@ class CompareEngine:
         io_binding=True,
         phi_mask="auto",
         mine_dir=None,
+        demuxer="ffmpeg",
+        record_mp4_path=None,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -296,6 +298,10 @@ class CompareEngine:
         self.depth_model = depth_model
         self.phi_mask = phi_mask
         self.mine_dir = mine_dir
+        if demuxer not in {"ffmpeg", "opencv"}:
+            raise ValueError("demuxer must be ffmpeg or opencv")
+        self.demuxer = demuxer
+        self.record_mp4_path = record_mp4_path
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -525,8 +531,13 @@ class CompareEngine:
                 ctx.perfetto_trace = ctx.native_engine.export_perfetto_trace()
             except Exception:
                 pass
-            ctx.native_engine.destroy()
-            ctx.native_engine = None
+            try:
+                ctx.native_engine.stop()
+            except Exception as exc:
+                self._fail_context(ctx, exc)
+            finally:
+                ctx.native_engine.destroy()
+                ctx.native_engine = None
             ctx.right_done = True
             self._maybe_finish_locked(ctx)
 
@@ -612,6 +623,7 @@ class CompareEngine:
                         seg_model=self.seg_model,
                         depth_model=self.depth_model,
                         phi_mask=self.phi_mask, mine_dir=self.mine_dir,
+                        demuxer=self.demuxer, record_mp4_path=self.record_mp4_path,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -627,6 +639,8 @@ class CompareEngine:
                     raise RuntimeError("RTFR-only mode requires the C++ engine")
                 if self.mine_dir:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
+                if self.record_mp4_path:
+                    raise RuntimeError("MP4 recording requires the native P8 engine")
                 roi_box = detect_roi_box(ctx.video_path, width, height)
                 ctx.right_session = self._python_model(ctx.model_precision)
             with ctx.condition:
@@ -713,6 +727,7 @@ class CompareEngine:
         interval = 1.0 / self.fps
         next_deadline = time.perf_counter()
         frame_index = 0
+        last_pts_us = -1
         try:
             while True:
                 stepped = False
@@ -727,11 +742,20 @@ class CompareEngine:
                         ctx.condition.wait(timeout=0.05)
                     if ctx.stop_requested:
                         break
+                decode_start_ns = time.perf_counter_ns()
                 ok, frame = capture.read()
                 if not ok or frame is None:
                     break
                 capture_ns = time.perf_counter_ns()
+                timestamp = capture.get(cv2.CAP_PROP_POS_MSEC) * 1000.0
+                fallback = round(frame_index * 1e6 / ctx.source_fps)
+                pts_us = round(timestamp) if np.isfinite(timestamp) and timestamp >= 0 else fallback
+                if pts_us <= last_pts_us:
+                    pts_us = max(fallback, last_pts_us + max(1, round(1e6 / ctx.source_fps)))
+                last_pts_us = pts_us
                 item = {
+                    "pts_us": pts_us,
+                    "media_decode_ms": (capture_ns - decode_start_ns) / 1e6,
                     "phi_masked_regions": mask_phi(frame, self.phi_mask),
                     "frame_index": frame_index,
                     "capture_ns": capture_ns,
@@ -874,7 +898,14 @@ class CompareEngine:
                         (infer_done_ns - capture_ns) / 1_000_000.0, 3
                     ),
                     "infer_ms": (infer_done_ns - prepared_ns) / 1e6,
-                    "decode_ms": None,
+                    "decode_ms": item["media_decode_ms"],
+                    "demuxer_backend": "OpenCV",
+                    "hw_decode_active": False,
+                    "pts_us": item["pts_us"],
+                    "demux_ms": 0.0,
+                    "media_decode_ms": item["media_decode_ms"],
+                    "sws_ms": 0.0,
+                    "video_encoder_backend": "",
                     "quality_ms": None,
                     "preprocess_ms": (prepared_ns - infer_start_ns) / 1e6,
                     "tracker_ms": (tracker_done_ns - tracker_start_ns) / 1e6,
@@ -1032,6 +1063,8 @@ def create_app(
     io_binding=True,
     phi_mask="auto",
     mine_dir=None,
+    demuxer="ffmpeg",
+    record_mp4_path=None,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1048,6 +1081,7 @@ def create_app(
                 right_only=right_only,
                 forceps_span_mm=forceps_span_mm,
                 phi_mask=phi_mask, mine_dir=mine_dir,
+                demuxer=demuxer, record_mp4_path=record_mp4_path,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1201,6 +1235,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
     parser.add_argument("--mine-dir", type=Path, help="Enable local native hard-example capture")
+    parser.add_argument("--demuxer", choices=("ffmpeg", "opencv"), default="ffmpeg")
+    parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
     parser.add_argument("--ep", choices=("auto", "cpu", "dml", "openvino"), default="auto")
@@ -1213,7 +1249,8 @@ if __name__ == "__main__":
     app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
                      right_only=args.right_only, forceps_span_mm=args.forceps_span_mm,
                      depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
-                     phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding)
+                     phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding,
+                     demuxer=args.demuxer, record_mp4_path=args.record_mp4)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

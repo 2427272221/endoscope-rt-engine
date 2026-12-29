@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include "rt_c_api.h"
+#include "ffmpeg_media_io.hpp"
 
 #include <opencv2/videoio.hpp>
 
@@ -265,6 +266,8 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
     if (path.empty() || path == "/") path = "/index.html";
     if (path.front() == '/') path.erase(path.begin());
     std::filesystem::path relative(path);
+    // Only one nested asset is served, with an exact URL spelling.
+    if (path.find_first_of("/\\") != std::string::npos && path != "vendor/echarts.min.js") return {};
     if (relative.has_root_name() || relative.has_root_directory()) return {};
     for (const auto& component : relative) {
         if (component == "..") return {};
@@ -403,9 +406,13 @@ struct EmbeddedWsServer::Impl {
     bool fragmented = false;
     int packets_sent = 0;
 
-    void destroy_engine() noexcept {
+    bool destroy_engine(std::string* error = nullptr) {
+        bool success = true;
         if (engine != nullptr) {
-            rt_engine_stop(engine);
+            if (rt_engine_stop(engine) < 0) {
+                success = false;
+                if (error) *error = rt_engine_last_error(engine);
+            }
             rt_engine_destroy(engine);
             engine = nullptr;
         }
@@ -415,6 +422,7 @@ struct EmbeddedWsServer::Impl {
         width = 0;
         height = 0;
         state = "idle";
+        return success;
     }
 
     std::filesystem::path video_path(std::string name) const {
@@ -540,20 +548,33 @@ struct EmbeddedWsServer::Impl {
 
     bool start_engine(const std::string& video, const std::string& precision,
                       const std::string& mode, std::string& error) {
-        destroy_engine();
+        if (!destroy_engine(&error)) return false;
         const auto path = video_path(video);
         if (path.empty() || !std::filesystem::is_regular_file(path)) {
             error = "video is not an available MP4";
             return false;
         }
         cv::VideoCapture probe(path.string());
-        if (!probe.isOpened()) {
-            error = "unable to open video";
-            return false;
+        total_frames = probe.isOpened() ?
+            static_cast<int>(std::max(0.0, probe.get(cv::CAP_PROP_FRAME_COUNT))) : 0;
+        if (config.demuxer == "ffmpeg") {
+            try {
+                FFmpegVideoReader reader;
+                reader.open(path.string());
+                width = reader.width();
+                height = reader.height();
+            } catch (const std::exception& e) {
+                error = e.what();
+                return false;
+            }
+        } else {
+            if (!probe.isOpened()) {
+                error = "unable to open video";
+                return false;
+            }
+            width = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_WIDTH)));
+            height = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_HEIGHT)));
         }
-        width = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_WIDTH)));
-        height = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_HEIGHT)));
-        total_frames = static_cast<int>(std::max(0.0, probe.get(cv::CAP_PROP_FRAME_COUNT)));
         probe.release();
         if (width <= 0 || height <= 0) {
             error = "video dimensions are unavailable";
@@ -569,7 +590,8 @@ struct EmbeddedWsServer::Impl {
         }
         active_model = precision;
         modality = mode;
-        if (rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
+        if (rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
+            rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
             rt_engine_set_forceps_span_mm(engine, config.forceps_span_mm) < 0 ||
             rt_engine_set_optical_modality_mode(engine, mode.c_str()) < 0) {
@@ -614,7 +636,11 @@ struct EmbeddedWsServer::Impl {
                 return;
             }
         } else if (type == "reset") {
-            destroy_engine();
+            std::string error;
+            if (!destroy_engine(&error)) {
+                state = "error";
+                return fail(error);
+            }
             active_model = default_precision();
             modality = "auto";
         } else if (type == "modality") {

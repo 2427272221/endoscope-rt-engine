@@ -230,7 +230,9 @@ class VideoListTests(unittest.TestCase):
         self.assertNotIn("http://", response.text)
         ids = re.findall(r'\bid="([^"]+)"', response.text)
         self.assertEqual(len(ids), len(set(ids)), "duplicate DOM ID")
-        bindings = set(re.findall(r'getElementById\("([^"]+)"\)', script.text))
+        # Live shell bindings exclude the self-contained exported report script.
+        live_bindings = script.text.split("  const dom = {", 1)[1].split("\n  };", 1)[0]
+        bindings = set(re.findall(r'getElementById\("([^"]+)"\)', live_bindings))
         self.assertTrue({"eventCount", "legendMaskVal", "switchesVal"} <= bindings)
         self.assertEqual(bindings.difference(ids), set(), "missing workstation DOM ID")
 

@@ -243,6 +243,33 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p7(
     void* engine, RtTelemetryP7* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P8 is a separate extension. All BGR polls consume the same cursor.
+ * A terminal P8 poll copies finalized counters even without a new frame;
+ * older polls retain their no-update OK behavior. */
+typedef struct RtTelemetryP8 {
+    RtTelemetryP7 p7;
+    char demuxer_backend[24]; /* actual frame: D3D11VA, FFmpeg-CPU or OpenCV */
+    char video_encoder_backend[32]; /* actual opened encoder, empty if disabled */
+    int32_t hw_decode_active;
+    int32_t media_reserved;
+    int64_t pts_us;
+    double demux_ms;
+    double media_decode_ms;
+    double sws_ms;
+    uint64_t video_record_dropped;
+    uint64_t video_record_encoded;
+    double video_encode_ms; /* cumulative encoding time */
+} RtTelemetryP8;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p8(
+    void* engine, RtTelemetryP8* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. demuxer is ffmpeg (default) or opencv; empty recording disables it.
+ * Recorder drain failures are returned by stop and terminal polls via last_error. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_media(
+    void* engine, const char* demuxer, const char* record_mp4_path);
+
 /* Stopped only. Default auto; an empty UTF-8 directory disables mining. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p7(
     void* engine, const char* phi_mode, const char* mine_dir);

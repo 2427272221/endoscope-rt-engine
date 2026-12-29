@@ -25,6 +25,8 @@ std::vector<ExecutionProviderPreference> execution_provider_candidates(
 struct PipelineConfig {
     std::string model = "models/polyp_best.onnx";
     std::string video = "data/test_videos/102.mp4";
+    std::string demuxer = "ffmpeg";
+    std::string record_mp4_path;
     std::string mode = "ring";
     std::string metrics_path;
     std::string trace_path;
@@ -89,6 +91,13 @@ struct PipelineSummary {
     double avg_norm_area_pct = 0.0;
     double avg_eq_diameter_pct = 0.0;
     int last_is_degraded = 0;
+    std::string demuxer_backend;
+    bool hw_decode_active = false;
+    std::int64_t pts_us = 0;
+    std::string video_encoder_backend;
+    std::uint64_t video_record_dropped = 0;
+    std::uint64_t video_record_encoded = 0;
+    double video_encode_ms = 0;
     std::string active_ep = "unknown";
     std::string ep_device_label;
     bool ep_fallback = false;

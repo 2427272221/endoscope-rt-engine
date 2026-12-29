@@ -7,6 +7,7 @@
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
 #include "flight_recorder.hpp"
+#include "ffmpeg_media_io.hpp"
 #include "phi_masker.hpp"
 #include "hard_example_miner.hpp"
 #include "lockfree_ring.hpp"
@@ -119,6 +120,9 @@ struct SharedState {
 };
 
 struct FrameRow {
+    std::int64_t pts_us = 0;
+    double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
+    bool hw_decode_active = false;
     int phi_masked_regions = 0, gallery_recoveries = 0;
     double phi_mask_ms = 0;
     MiningStats mining;
@@ -251,7 +255,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "seg_backend,forceps_span_mm,scale_calibrated,scale_mm_per_px,physical_diameter_mm,physical_area_mm2,"
               "ep_device_label,ep_fallback,depth_backend,relative_depth,calibrated_sweep_speed,"
               "axial_motion_score,depth_ms,raw_withdrawal_status,phi_masked_regions,phi_mask_ms,"
-              "hard_cases_mined,hard_cases_dropped,hard_case_errors,gallery_recoveries\n";
+              "hard_cases_mined,hard_cases_dropped,hard_case_errors,gallery_recoveries,"
+              "demuxer_backend,hw_decode_active,pts_us,demux_ms,media_decode_ms,sws_ms,"
+              "video_encoder_backend,video_record_dropped,video_record_encoded,video_encode_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -305,7 +311,14 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.depth_ms << ',' << row.raw_withdrawal_status
                << ',' << row.phi_masked_regions << ',' << row.phi_mask_ms
                << ',' << row.mining.mined << ',' << row.mining.dropped << ',' << row.mining.errors
-               << ',' << row.gallery_recoveries << '\n';
+               << ',' << row.gallery_recoveries
+               << ',' << (summary.demuxer_backend == "RTRC" ? "RTRC" :
+                   (summary.demuxer_backend == "OpenCV" ? "OpenCV" :
+                    (row.hw_decode_active ? "D3D11VA" : "FFmpeg-CPU")))
+               << ',' << row.hw_decode_active << ',' << row.pts_us
+               << ',' << row.demux_ms << ',' << row.media_decode_ms << ',' << row.sws_ms
+               << ',' << summary.video_encoder_backend << ',' << summary.video_record_dropped
+               << ',' << summary.video_record_encoded << ',' << summary.video_encode_ms << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -326,11 +339,22 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         (!std::isfinite(config.replay_speed) || config.replay_speed <= 0.0)) {
         throw std::invalid_argument("replay speed must be positive");
     }
-    if (!config.record_path.empty() && std::filesystem::exists(config.record_path)) {
-        const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
-        if (std::filesystem::equivalent(source, config.record_path)) {
+    if (config.demuxer != "ffmpeg" && config.demuxer != "opencv") {
+        throw std::invalid_argument("demuxer must be ffmpeg or opencv");
+    }
+    const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
+    for (const auto& output : {config.record_path, config.record_mp4_path}) {
+        if (!output.empty() && std::filesystem::exists(output) &&
+            std::filesystem::equivalent(source, output)) {
             throw std::invalid_argument("recording must not overwrite its source");
         }
+    }
+    if (!config.record_path.empty() && !config.record_mp4_path.empty() &&
+        (std::filesystem::weakly_canonical(config.record_path) ==
+         std::filesystem::weakly_canonical(config.record_mp4_path) ||
+         (std::filesystem::exists(config.record_path) && std::filesystem::exists(config.record_mp4_path) &&
+          std::filesystem::equivalent(config.record_path, config.record_mp4_path)))) {
+        throw std::invalid_argument("recording outputs must be distinct");
     }
     const std::string metrics_path = config.metrics_path.empty()
         ? "experiments/cpp_" + config.mode + "_metrics.csv"
@@ -477,6 +501,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     double video_fps = 25.0;
     std::unique_ptr<FlightReplay> replay;
+    FFmpegVideoReader media_reader;
+    cv::VideoCapture capture;
     if (!config.replay_path.empty()) {
         replay = std::make_unique<FlightReplay>();
         replay->open(config.replay_path);
@@ -486,15 +512,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
         video_fps = replay->fps();
         if (!(video_fps > 0.0)) video_fps = 25.0;
+    } else if (config.demuxer == "ffmpeg") {
+        media_reader.open(config.video);
+        video_fps = media_reader.fps();
     } else {
-        cv::VideoCapture probe(config.video);
-        if (probe.isOpened()) {
-            const double fps = probe.get(cv::CAP_PROP_FPS);
-            if (std::isfinite(fps) && fps > 1.0) {
-                video_fps = fps;
-            }
+        if (!capture.open(config.video)) {
+            throw std::runtime_error("Unable to open video: " + config.video);
         }
+        video_fps = capture.get(cv::CAP_PROP_FPS);
     }
+    if (!std::isfinite(video_fps) || video_fps < 1.0) video_fps = 25.0;
     TrackerOptions tracker_options;
     tracker_options.fps = static_cast<float>(video_fps);
     tracker_options.depth_model = config.depth_model;
@@ -509,6 +536,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         recorder = std::make_unique<FlightRecorder>();
         recorder->open(config.record_path, kFrameWidth, kFrameHeight, video_fps,
                        FlightPayloadEncoding::Bgr);
+    }
+
+    std::unique_ptr<FMP4VideoRecorder> mp4_recorder;
+    if (!config.record_mp4_path.empty()) {
+        mp4_recorder = std::make_unique<FMP4VideoRecorder>();
+        mp4_recorder->open(config.record_mp4_path, kFrameWidth, kFrameHeight, video_fps);
     }
 
     int infer_count = 0;
@@ -588,23 +621,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             if (config.pin_cores) {
                 pin_current_thread(0);
             }
-            cv::VideoCapture capture;
-            double fps = video_fps;
-            if (!replay) {
-                capture.open(config.video);
-                if (!capture.isOpened()) {
-                    throw std::runtime_error("Unable to open video: " + config.video);
-                }
-                fps = capture.get(cv::CAP_PROP_FPS);
-                if (!(fps > 0.0)) fps = video_fps;
-            }
+            const double fps = video_fps;
             const std::uint64_t period_ns =
                 static_cast<std::uint64_t>(1'000'000'000.0 / fps);
             std::uint64_t next_deadline_ns = steady_now_ns();
             std::uint64_t frame_index = 0;
             cv::Mat frame;
             ReplaySample sample{};
+            std::int64_t last_pts_us = -1;
             while (!state.failed.load(std::memory_order_acquire)) {
+                MediaFrame media;
                 std::uint64_t source_ts_us, capture_ns, read_start_ns, read_end_ns;
                 if (replay) {
                     if (!playback.pop(sample)) break;
@@ -617,9 +643,24 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     if (next_deadline_ns > steady_now_ns()) sleep_until_ns(next_deadline_ns);
                     if (state.failed.load(std::memory_order_acquire)) break;
                     read_start_ns = steady_now_ns();
-                    if (!capture.read(frame)) break;
+                    if (config.demuxer == "ffmpeg") {
+                        if (!media_reader.read(media)) break;
+                        frame = std::move(media.bgr);
+                    } else {
+                        if (!capture.read(frame)) break;
+                        media.decode_ms = static_cast<double>(steady_now_ns() - read_start_ns) / 1e6;
+                        const double timestamp = capture.get(cv::CAP_PROP_POS_MSEC) * 1000.0;
+                        const auto fallback = static_cast<std::int64_t>(std::llround(frame_index * 1e6 / fps));
+                        media.pts_us = std::isfinite(timestamp) && timestamp >= 0 && timestamp < static_cast<double>(INT64_MAX)
+                            ? static_cast<std::int64_t>(std::llround(timestamp)) : fallback;
+                        if (media.pts_us <= last_pts_us) {
+                            media.pts_us = std::max(fallback, last_pts_us +
+                                std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / fps))));
+                        }
+                    }
+                    last_pts_us = media.pts_us;
                     capture_ns = read_end_ns = steady_now_ns();
-                    source_ts_us = capture_ns / 1000;
+                    source_ts_us = static_cast<std::uint64_t>(media.pts_us);
                 }
                 trace.record("Decode", 0, read_start_ns, read_end_ns);
                 profiler.record("decode", "pipeline", read_start_ns / 1000, read_end_ns / 1000, frame_index);
@@ -634,6 +675,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 phi_times.push_back(static_cast<double>(steady_now_ns() - phi_start) / 1e6);
                 if (recorder && !recorder->append(source_ts_us, frame.data, kRgbBytes)) {
                     throw std::runtime_error(".rtrec recorder: " + recorder->error());
+                }
+
+                if (mp4_recorder) {
+                    mp4_recorder->append(frame, static_cast<std::int64_t>(source_ts_us));
+                    const auto error = mp4_recorder->error();
+                    if (!error.empty()) {
+                        throw std::runtime_error("MP4 recorder: " + error);
+                    }
                 }
 
                 FrameSlot* slot = nullptr;
@@ -664,6 +713,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->capture_ns = capture_ns;
                 slot->video_decode_ms =
                     static_cast<double>(read_end_ns - read_start_ns) / 1e6;
+                slot->pts_us = static_cast<std::int64_t>(source_ts_us);
+                slot->demux_ms = media.demux_ms;
+                slot->media_decode_ms = media.decode_ms;
+                slot->sws_ms = media.sws_ms;
+                slot->hw_decode_active = media.hw_decode_active;
                 slot->quality_ms =
                     static_cast<double>(quality_done_ns - quality_start_ns) / 1e6;
                 slot->blur_score = quality.blur_score;
@@ -874,6 +928,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.phi_masked_regions = slot->phi_masked_regions;
                     row.gallery_recoveries = tracked.gallery_recoveries;
                     row.frame_index = slot->frame_index;
+                    row.pts_us = slot->pts_us;
+                    row.demux_ms = slot->demux_ms;
+                    row.media_decode_ms = slot->media_decode_ms;
+                    row.sws_ms = slot->sws_ms;
+                    row.hw_decode_active = slot->hw_decode_active;
                     row.capture_ns = slot->capture_ns;
                     row.infer_start_ns = slot->infer_start_ns;
                     row.preprocess_done_ns = slot->preprocess_done_ns;
@@ -972,6 +1031,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 std::runtime_error(".rtrec recorder: " + recorder->error())));
         }
     }
+    media_reader.close();
+    capture.release();
+    if (mp4_recorder) {
+        mp4_recorder->close();
+        if (!mp4_recorder->error().empty()) {
+            state.fail(std::make_exception_ptr(
+                std::runtime_error("MP4 recorder: " + mp4_recorder->error())));
+        }
+    }
     const std::uint64_t pipeline_end_ns = steady_now_ns();
 
     std::exception_ptr error = state.take_error();
@@ -991,6 +1059,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
 
     PipelineSummary summary;
+    summary.hw_decode_active = rows.back().hw_decode_active;
+    summary.pts_us = rows.back().pts_us;
+    summary.demuxer_backend = replay ? "RTRC" : (config.demuxer == "opencv" ? "OpenCV" :
+        (summary.hw_decode_active ? "D3D11VA" : "FFmpeg-CPU"));
+    if (mp4_recorder) {
+        summary.video_encoder_backend = mp4_recorder->backend();
+        summary.video_record_dropped = mp4_recorder->dropped();
+        summary.video_record_encoded = mp4_recorder->encoded();
+        summary.video_encode_ms = mp4_recorder->encode_ms();
+    }
     summary.hard_cases_mined = miner.stats().mined;
     summary.hard_cases_dropped = miner.stats().dropped;
     summary.hard_case_errors = miner.stats().errors;

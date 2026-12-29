@@ -274,7 +274,7 @@ class Element {
   replaceChildren(){this.children=[];}
   insertRow(){return {insertCell:()=>new Element()};}
   click(){if(this.download)downloads.push({name:this.download,attached:this.attached});
-    else if(!this.disabled)this.listeners.click?.();}
+    else if(!this.disabled)return this.listeners.click?.();}
 }
 const document={getElementById:id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},
   querySelectorAll:()=>[],createElement:()=>new Element(),addEventListener(){},body:new Element()};
@@ -285,6 +285,7 @@ URL.createObjectURL=blob=>{blobs.push(blob);return 'blob:'+blobs.length;};
 URL.revokeObjectURL=url=>revoked.push(url);
 '''
         body = r'''
+  echartsSourceReady=Promise.resolve('');
   rightView={update(){},reset(){}};
   clearTelemetry();
   bindEvents();
@@ -319,7 +320,7 @@ URL.revokeObjectURL=url=>revoked.push(url);
   latest.video='SYNTHETIC_PRIVATE_MARKER.mp4';
   actualEngine=modelPrecision='SYNTHETIC_PRIVATE_MARKER';
   addEvent('SYNTHETIC_PRIVATE_MARKER');
-  dom.exportBtn.click();
+  await dom.exportBtn.click();
   clearTelemetry();
   const resetDisabled=dom.dicomSrBtn.disabled;
   handleFrame({right:{...r,frame_index:0,mask_frame_index:0,primary_track_id:9,mask_track_id:9,
@@ -331,7 +332,7 @@ URL.revokeObjectURL=url=>revoked.push(url);
     reports:texts.filter((_,i)=>blobs[i].type==='application/json').map(text=>JSON.parse(text))})));
 '''
         self.assertIn('\n  init();\n})();', js)
-        script = setup + js.replace('\n  init();\n})();', '\n' + body + '\n})();')
+        script = setup + js.replace('\n  init();\n})();', '\n(async()=>{' + body + '\n})();\n})();')
         raw = subprocess.check_output(['node', '-'], input=script.encode(), timeout=10)
         self.assertNotIn(b'SYNTHETIC_PRIVATE_MARKER', raw)
         result = json.loads(raw)

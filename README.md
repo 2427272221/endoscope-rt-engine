@@ -84,6 +84,26 @@ CLI 与 Python 网关支持 `--phi-mask auto|corners|off`，默认 `auto`：仅�
 
 顶部 `Export DICOM-SR JSON` 在本地下载设备、退镜 QC、四象限运动覆盖、物理标定估计、隐私统计及病灶轮廓。按病灶配对观测，未知值为 `null`，不输出视频名、路径或自由文本事件。它是 **TID 1500-inspired 研究语义 JSON，不是经一致性验证的 DICOM 数据集或二进制 SR**，不用于临床判断或合规认证。
 
+### 2.6 AV-1 原生媒体、fMP4 与离线图表
+
+原生 CLI、DLL 和嵌入式服务默认使用 `--demuxer ffmpeg`。解复用、解码和 BGR 转换在独立有界线程队列执行；`--demuxer opencv` 保留原路径用于对照。Windows 优先尝试 D3D11VA，只有实际收到硬件帧才发布 `D3D11VA` / `hw_decode_active=true`；初始化或运行失败回退多线程 CPU，并发布 `FFmpeg-CPU`。顶部显示 `FFmpeg:D3D11VA`、`FFmpeg:CPU` 或 `OpenCV`，与检测器执行设备分开。视频时间戳 `pts_us` 为严格单调微秒序列；缺失、重复或倒退时间戳按帧率修正，不是墙钟时间。`demux_ms`、`media_decode_ms`、`sws_ms` 是媒体工作线程的阶段耗时，不应与主线程等待或旧的检测框解码耗时混同。
+
+`--record-mp4 output.mp4` 在 PHI 处理后向独立有界队列提交自有 BGR 副本，不等待编码器或磁盘队列腾空；满时丢弃录制帧，并通过 `video_record_dropped` 如实计数，不阻塞推理。启动时按 `h264_nvenc`、`h264_qsv`、`h264_amf`、`libx264` 实际打开探测，`video_encoder_backend` 是打开成功的编码器。H.264 4:2:0 要求偶数宽高。停止/EOF 排空已接收任务并 flush。输出使用 `+frag_keyframe+empty_moov+default_base_moof`；截断最后片段后可能保留前面完整片段，但不是任意截断恢复、`fsync` 或硬件抗断电保证。P4 `--record output.rtrec` 与回放功能保留。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --video data/test_videos/102.mp4 --demuxer ffmpeg --record-mp4 output.mp4 --metrics cpp_engine/build/av1_frames.csv --trace cpp_engine/build/av1_trace.json
+cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --demuxer ffmpeg
+.venv/Scripts/python.exe -m engine.web_server --right-only --demuxer ffmpeg
+```
+
+新接口 `rt_engine_configure_media()` 与 `rt_engine_poll_latest_view_p8()` 使用独立 768 B `RtTelemetryP8`；P7 及更旧结构仍为 648/616/560/536/512/264/216 B。BGR Poll 共用游标，RTFR 游标独立。Python `CppCoreEngine(..., demuxer="ffmpeg", record_mp4_path=...)` 与 `media_telemetry()` 对应同组字段；停止后轮询一次取得最终录制 drain 统计。
+
+构建除 OpenCV/ORT 外需要 FFmpeg 共享开发 SDK 的 `include/`、MSVC import `lib/` 和 `bin/`，默认根目录为被忽略的 `third_party/ffmpeg/`，可用 CMake `-DFFmpeg_ROOT=...` 改写。本次使用 FFmpeg-Builds 的 n8.1 win64 GPL shared 发行包；构建自动把运行 DLL 复制到 `cpp_engine/build/`。SDK 和二进制不提交。带 libx264 的 FFmpeg 发行包适用其 GPL 许可，重新分发时需自行履行对应义务。
+
+Web 使用已提交的 Apache ECharts 6.1.0 标准压缩发行文件 `web/vendor/echarts.min.js`，许可证和 NOTICE 同目录；来源为 Apache ECharts 官方 npm 发行包，不依赖 CDN。FastAPI 和嵌入式服务均托管该本地资源。趋势双 Y 轴支持面积 % / 标定等效直径 mm 与 E2E ms、联动缩放悬停、RAPID/DEGRADED 区间；雷达显示四象限图像运动覆盖。遥测图表最多 5 Hz，关闭动画，不改变主视频 Canvas 的绘制节拍。库不可用时回退原 Canvas/SVG。导出 HTML 内嵌库和数值白名单，可断网以 `file://` 缩放、悬停；不写入视频路径或自由文本事件，物理量未标定时保持未知。
+
+`window.av1Performance()` 只读统计 rAF 回调、不同右侧接收帧、成功视频 Canvas 绘制及图表刷新批次。rAF FPS 不是接收 FPS，也不是屏幕呈现或医疗实时性保证。运行 `.venv/Scripts/python.exe experiments/benchmark_av1.py` 可完成 102.mp4 全 242 帧媒体对照、录制/截尾和真实无头 Chromium 验收；默认在 `experiments/av1_*.json` 独占创建实验归档，临时视频、录制、浏览器 profile 与子进程由实验清理。找不到本机 Chromium/Edge 时指定 `--browser-executable`。`--media-only` 仅用于诊断，不满足浏览器验收。
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
@@ -297,9 +317,9 @@ Windows 11、i5-1135G7、Iris Xe。项目的原生和 Python ORT 1.32.0 仅列�
 
 **中位数达到 0.15 ms 级别，不代表逐帧预算或尾延迟达标。** 主机在对照组已接近 100% CPU；全部条件 Governor 的注入前/窗口峰值/最终档位均为 **2/2/2**，未恢复 FULL。耗时不单调，无法独立归因于新增 CPU 负载，不能包装为严格实时或自愈性能通过。完整定义见[报告第 11 节](experiments/ablation_report.md#11-p7-privacy-hard-example-mining-and-chaos-replay)。实现验收为 C++ 45/45、Python 106/106，共 **151/151，无跳过**；此后新增的归档保护测试单独统计。
 
-### 3.11 P0-P7 全链路架构演进
+### 3.11 P0-P8 全链路架构演进
 
-下列证据来自不同轮次、主机负载和帧集合，描述能力演进，不能相加为累计加速曲线。CSV 保留此前 128 条记录，新增 14 条 P7 数据与 8 条架构记录，共 150 条；架构记录是定性汇总，不是新增实测样本。
+下列证据来自不同轮次、主机负载和帧集合，描述能力演进，不能相加为累计加速曲线。CSV 原样保留截至 P7 的 150 条历史记录（其中 14 条 P7、8 条架构记录），AV-1 再新增 5 条实测与 1 条 P8 架构记录，共 156 条；架构记录是定性汇总，不是新增实测样本。
 
 | 阶段 | 能力 | 归档证据 | 限制 |
 | --- | --- | --- | --- |
@@ -311,6 +331,25 @@ Windows 11、i5-1135G7、Iris Xe。项目的原生和 Python ORT 1.32.0 仅列�
 | P5 | 本地 ONNX 分割与活检钳比例尺 | 弱参考 Dice 0.31838；单独合成标定 MAPE 1.0584% | 非人工像素真值；需全开、同焦平面；比例尺误差不是尺寸误差 |
 | P6 | EP 探测与相对深度测速 | 实际仅 CPU:AVX2；合成远腔 RAPID 76/96 | 无 GPU 实测；深度为合成光照先验，不是物理距离 |
 | P7 | 角落脱敏、异步挖掘、研究 SR JSON 与混沌回放 | 151/151 实现测试；13 组/3146 帧；保存候选 3；保留 94 ID | PHI 尾延迟超预算；HSV 恢复 0；Governor 2/2/2；非合规 DICOM SR |
+| P8 / AV-1 | 原生 FFmpeg、有界 fMP4 H.264 录制、本地 ECharts 与离线交互报告 | 解码/录制均 242 帧；实际 QSV 编码；断网报告缩放与缺库降级通过 | 本机 CPU 解码；截尾非抗断电；图表限频不代表零开销 |
+
+### 3.12 AV-1 原生媒体与离线驾驶舱实测
+
+原始归档：[av1_20261229T120809702631Z.json](experiments/av1_20261229T120809702631Z.json)，完整口径见[报告第 13 节](experiments/ablation_report.md#13-av-1--p8-native-media-and-offline-cockpit)。102.mp4 全 242 帧、560 × 480、25 FPS、默认 PHI；解码不做推理或播放限速，录制另跑一遍，不把编码开销混入解码对照。
+
+| 解码请求 / 实际后端 | 帧数 | 打开至 EOF (ms) | 平均 decode (ms) | 平均 demux / swscale (ms) |
+|---|---:|---:|---:|---:|
+| OpenCV / OpenCV | 242 | 1650.5937 | 6.425450（含转换） | 未暴露 |
+| FFmpeg CPU / FFmpeg-CPU | 242 | 768.3305 | 1.017475 | 0.409468 / 1.513945 |
+| FFmpeg 优先硬解 / FFmpeg-CPU | 242 | 802.5705 | 0.934288 | 0.285209 / 1.781473 |
+
+本机实际硬解帧数 **0**，不宣称 D3D11VA 加速；PTS 全部严格递增。上表是顺序单次工作站测量，打开至 EOF 包括 PHI 和队列消费，不能作为多轮受控结论或推理 E2E 加速比。
+
+录制实际打开并使用 `h264_qsv`，242 帧编码、0 丢帧。RTRC 为 **195152712 B**，H.264 fMP4 为 **5004608 B**，体积比 **38.994605×**；H.264 有损，不替代 RTRC 的像素/CRC 契约。编码器 send/receive 平均 **13.157596 ms/帧**，MP4 入队复制 **0.738274 ms/帧**；RTRC append **13.500984 ms/帧** 可能包含队列等待，二者不是同口径编码耗时。完整 MP4 经标准解码器返回 242 帧；在最后 mdat 内截到 4826459 B 后，保留 9 个前置完整片段，解码器返回 233 帧（包含残片可读部分），预期会报告尾部 NAL/partial-file 错误。不能由此推导任意截断、文件系统损坏或掉电恢复保证。
+
+真实无头 Chromium 的 4.2204 秒观测中，rAF 回调 **195 次 / 46.204151 Hz**、不同右侧接收帧 **16 帧 / 3.791110 FPS**、图表刷新 **14 批 / 3.317221 Hz**，console error 与外网请求均为 **0**。图表满足 5 Hz 上限但没有持续达到 5 Hz，rAF 也没有达到 60 Hz；没有 Canvas-only 配对对照，不能声称零额外开销。实测通过本地双轴趋势渲染/滚轮缩放、真实 HTML 下载、全网络阻断的 `file://` 报告缩放，以及阻断 vendor 后原 Canvas 降级与视频绘制。
+
+最终源码与布局修改后，Release 构建成功，`node --check` 与 Python `py_compile` 通过；C++ **45/45**、Python **115/115** 全量通过，共 **160/160，无跳过**。含真实浏览器与离线导出、旧 ABI canary、94 个既有 DOM ID、原生/Python 网关和三条归档保留入口。1365/1280/390 CSS 像素宽度的实际页面检查无趋势选择器与 Samples 重叠、无页面横向溢出。截尾用例的解码尾部错误为预期损坏诊断，不是完整文件失败。
 
 ## 4. 环境、构建与启动
 

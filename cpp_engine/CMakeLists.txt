@@ -12,6 +12,15 @@ endif()
 set(THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
 set(OpenCV_DIR "${THIRD_PARTY_DIR}/opencv/build" CACHE PATH "OpenCV config directory")
 set(ONNXRUNTIME_ROOT "${THIRD_PARTY_DIR}/onnxruntime" CACHE PATH "ONNX Runtime root")
+set(FFmpeg_ROOT "${THIRD_PARTY_DIR}/ffmpeg" CACHE PATH "FFmpeg shared SDK root")
+find_path(FFmpeg_INCLUDE_DIR NAMES libavformat/avformat.h
+    PATHS "${FFmpeg_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
+set(FFmpeg_LIBRARIES)
+foreach(component IN ITEMS avformat avcodec avutil swscale)
+    find_library(FFmpeg_${component}_LIBRARY NAMES ${component}
+        PATHS "${FFmpeg_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+    list(APPEND FFmpeg_LIBRARIES "${FFmpeg_${component}_LIBRARY}")
+endforeach()
 
 set(OpenCV_ARCH x64)
 set(OpenCV_RUNTIME vc16)
@@ -43,6 +52,14 @@ set(RUNTIME_DLLS
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime.dll"
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_shared.dll"
 )
+if(WIN32)
+    file(GLOB FFmpeg_RUNTIME_DLLS CONFIGURE_DEPENDS "${FFmpeg_ROOT}/bin/*.dll")
+    if(NOT FFmpeg_RUNTIME_DLLS)
+        message(FATAL_ERROR "FFmpeg shared runtime DLLs not found under ${FFmpeg_ROOT}/bin")
+    endif()
+    list(APPEND RUNTIME_DLLS ${FFmpeg_RUNTIME_DLLS})
+endif()
+
 # DML is normally built into ORT; OpenVINO also ships plugin dependencies.
 file(GLOB OPTIONAL_EP_RUNTIME CONFIGURE_DEPENDS
     "${ONNXRUNTIME_RUNTIME_DIR}/openvino*.dll" "${ONNXRUNTIME_RUNTIME_DIR}/tbb*.dll")
@@ -63,6 +80,15 @@ foreach(dll IN LISTS RUNTIME_DLLS)
         message(FATAL_ERROR "Required runtime DLL not found: ${dll}")
     endif()
 endforeach()
+
+add_library(rt_media STATIC src/ffmpeg_media_io.cpp)
+set_target_properties(rt_media PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS}
+    PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_link_libraries(rt_media PUBLIC ${OpenCV_LIBS} PRIVATE ${FFmpeg_LIBRARIES})
+
+add_executable(media_io_probe src/media_io_probe.cpp src/flight_recorder.cpp src/phi_masker.cpp)
+target_link_libraries(media_io_probe PRIVATE rt_media)
 
 add_executable(smoke_infer src/smoke_infer.cpp)
 target_include_directories(smoke_infer PRIVATE ${OpenCV_INCLUDE_DIRS} "${ONNXRUNTIME_INCLUDE_DIR}")
@@ -132,6 +158,9 @@ target_include_directories(rt_core PRIVATE
 target_link_libraries(rt_core PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 target_link_libraries(test_cpp_core PRIVATE rt_core ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
+    target_link_libraries(${target} PRIVATE rt_media)
+endforeach()
+foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
     target_sources(${target} PRIVATE src/phi_masker.cpp src/hard_example_miner.cpp)
 endforeach()
 if(WIN32)
@@ -160,6 +189,8 @@ foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core tracker_replay)
 endforeach()
 
 if(MSVC)
+    target_compile_options(rt_media PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
@@ -168,7 +199,7 @@ if(MSVC)
     target_compile_options(rt_core PRIVATE /W4 /permissive- /arch:AVX2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"
