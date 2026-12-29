@@ -22,7 +22,7 @@ public:
     BoundedBlockingQueue(const BoundedBlockingQueue&) = delete;
     BoundedBlockingQueue& operator=(const BoundedBlockingQueue&) = delete;
 
-    bool push(const T& value) {
+    bool push(T value) {
         std::unique_lock<std::mutex> lock(mutex_);
         not_full_.wait(lock, [this] {
             return closed_ || size_ < capacity_;
@@ -30,7 +30,7 @@ public:
         if (closed_) {
             return false;
         }
-        buffer_[tail_] = value;
+        buffer_[tail_] = std::move(value);
         tail_ = (tail_ + 1) % capacity_;
         ++size_;
         lock.unlock();
@@ -46,7 +46,7 @@ public:
         if (size_ == 0) {
             return false;
         }
-        value = buffer_[head_];
+        value = std::move(buffer_[head_]);
         head_ = (head_ + 1) % capacity_;
         --size_;
         lock.unlock();

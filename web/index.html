@@ -110,7 +110,7 @@
             </div>
             <div class="viewport-footer">
               <span class="mono" id="rightFooter">RIGHT ENGINE · WAITING</span>
-              <div class="hud-foot">Frame <b id="rightFrameVal">--</b> <span class="hud-foot-sep">/</span> Dwell <b id="rightDwellVal">--</b> <span class="hud-foot-sep">/</span> Box <b><span id="rightAreaVal">--</span>%</b></div>
+              <div class="hud-foot">Frame <b id="rightFrameVal">--</b> <span class="hud-foot-sep">/</span> Dwell <b id="rightDwellVal">--</b> <span class="hud-foot-sep">/</span> Box <b><span id="rightAreaVal">--</span>%</b> <span class="hud-foot-sep">/</span> Radar <b id="radarHudVal">--</b></div>
             </div>
           </article>
         </section>
@@ -222,6 +222,29 @@
             <div>NICE Classification <strong class="mono" id="niceTypeVal">N/A</strong><span class="mono" id="niceConfidenceVal">--</span></div>
             <div>JPEG encode <strong class="mono" id="jpegEncodeVal">-- ms</strong></div>
           </div>
+          <section class="mucosal-radar" aria-labelledby="mucosalRadarTitle">
+            <header class="chart-head"><h2 id="mucosalRadarTitle">Mucosal Coverage Radar</h2><span class="mono" id="blindSpotStatus">NO DATA</span></header>
+            <div class="radar-layout">
+              <svg id="mucosalRadar" viewBox="0 0 180 180" role="img" aria-labelledby="mucosalRadarTitle mucosalRadarDescription">
+                <title>Awaiting coverage data</title>
+                <desc id="mucosalRadarDescription">Four quadrant mucosal coverage from the background optical-flow field.</desc>
+                <g class="radar-grid" aria-hidden="true">
+                  <circle cx="90" cy="90" r="58"></circle><circle cx="90" cy="90" r="39"></circle><circle cx="90" cy="90" r="19"></circle>
+                  <path d="M90 22v136M22 90h136"></path>
+                </g>
+                <polygon id="mucosalRadarArea" points="90,90 90,90 90,90 90,90"></polygon>
+                <polygon id="mucosalRadarOutline" points="90,90 90,90 90,90 90,90"></polygon>
+                <g class="radar-labels" aria-hidden="true"><text x="90" y="14">SUPERIOR</text><text x="90" y="174">INFERIOR</text><text x="8" y="94">LEFT</text><text x="172" y="94">RIGHT</text></g>
+              </svg>
+              <div class="radar-values" role="table" aria-label="Mucosal coverage by quadrant">
+                <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Superior</span><strong role="cell" class="mono" id="coverageSuperior">-- %</strong></div>
+                <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Inferior</span><strong role="cell" class="mono" id="coverageInferior">-- %</strong></div>
+                <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Left</span><strong role="cell" class="mono" id="coverageLeft">-- %</strong></div>
+                <div role="row"><span role="cell" class="radar-key"><i class="radar-dot"></i>Right</span><strong role="cell" class="mono" id="coverageRight">-- %</strong></div>
+              </div>
+            </div>
+            <p class="radar-note" id="blindSpotReadout" role="status">Awaiting background flow coverage.</p>
+          </section>
         </section>
 
         <section class="events-card panel">

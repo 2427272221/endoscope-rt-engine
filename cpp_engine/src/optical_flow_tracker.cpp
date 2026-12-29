@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -662,6 +663,40 @@ struct OpticalFlowTracker::Impl {
         frame.withdrawal_status = rapid_streak_ >= 3 ? 2 : (sweep_ema_ >= 150 || blurred ? 1 : 0);
     }
 
+    void update_mucosal_radar(const FlowResult& flow, TrackerFrame& frame) {
+        const float cx = fov_rect_.x + fov_rect_.width * 0.5f;
+        const float cy = fov_rect_.y + fov_rect_.height * 0.5f;
+        const float clarity = std::clamp((frame.blur_score - 20.0f) / 140.0f, 0.2f, 1.0f) *
+                              (1.0f - 0.7f * std::clamp(frame.glare_ratio, 0.0f, 1.0f));
+        // Integrate at most one motion sample per 10-degree sector per frame.
+        std::array<float, 36> motion{};
+        constexpr float pi = std::numbers::pi_v<float>;
+        for (const auto& v : flow.vectors) {
+            const float dx = (flow.a - 1) * v.x - flow.b * v.y + flow.dx;
+            const float dy = flow.b * v.x + (flow.a - 1) * v.y + flow.dy;
+            const float x = v.x + dx * 0.5f - cx;
+            const float y = v.y + dy * 0.5f - cy;
+            if (std::hypot(x, y) < 0.05f * fov_diagonal_) continue;
+            const float angle = std::atan2(y, x) + 1.25f * pi;
+            const int bin = static_cast<int>(angle * 18 / pi) % 36;
+            motion[bin] = std::max(motion[bin], std::min(1.0f, std::hypot(dx, dy) / 4.0f));
+        }
+        // Clockwise from left, up, right, down; wire order is up, down, left, right.
+        constexpr int quadrant[] = {2, 0, 3, 1};
+        const int gap = std::max(1, frame.frame_gap);
+        const float decay = std::pow(0.97f, static_cast<float>(gap));
+        for (std::size_t i = 0; i < motion.size(); ++i) {
+            auto& evidence = angular_evidence_[i];
+            evidence = std::min(1.0f, decay * evidence + 0.09f * clarity * motion[i] / gap);
+            frame.quadrant_coverage[quadrant[i / 9]] += evidence;
+        }
+        for (int i = 0; i < 4; ++i) {
+            auto& value = frame.quadrant_coverage[i];
+            value *= 100.0f / 9.0f;
+            if (frame.withdrawal_status == 2 && value < 35.0f) frame.blind_spot_mask |= 1 << i;
+        }
+    }
+
     static cv::Point2f center(const BBox& box) {
         return {(box.x1 + box.x2) * 0.5f, (box.y1 + box.y2) * 0.5f};
     }
@@ -1183,6 +1218,7 @@ struct OpticalFlowTracker::Impl {
         frame.reid_recoveries = reid_recoveries_;
         frame.gallery_recoveries = gallery_recoveries_;
         monitor_sweep(flow.vectors, frame);
+        update_mucosal_radar(flow, frame);
         frame.flow_vectors = std::move(flow.vectors);
         for (const Track& track : tracks_) {
             if (!track.confirmed) {
@@ -1227,6 +1263,7 @@ struct OpticalFlowTracker::Impl {
     int last_frame_index_ = 0;
     float sweep_ema_ = 0.0f;
     float blur_ema_ = 0.0f;
+    std::array<float, 36> angular_evidence_{};
     int rapid_streak_ = 0;
     int reid_recoveries_ = 0;
     int gallery_recoveries_ = 0;

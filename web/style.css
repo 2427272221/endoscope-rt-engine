@@ -396,6 +396,35 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .clinical-routing { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .refinement > div { gap: 2px; }
 .refinement strong { font-size: 13px; color: var(--text); }
+.right-only #baselinePanel { display: none; }
+.right-only .comparison-grid { grid-template-columns: minmax(0, 1fr); }
+.mucosal-radar {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.mucosal-radar .chart-head { margin-bottom: 6px; flex-wrap: wrap; }
+.mucosal-radar .chart-head span { color: var(--teal-bright); font-size: 10px; }
+.radar-layout { display: grid; grid-template-columns: minmax(0, 180px) minmax(134px, 1fr); align-items: center; gap: 8px; }
+#mucosalRadar { width: 100%; height: auto; }
+.radar-grid circle, .radar-grid path { fill: none; stroke: rgba(148, 163, 184, .26); stroke-width: 1; }
+.radar-grid path { stroke-dasharray: 2 3; }
+#mucosalRadarArea { fill: rgba(45, 212, 191, .20); stroke: none; }
+#mucosalRadarOutline { fill: none; stroke: #14B3A2; stroke-width: 2; stroke-linejoin: round; }
+#mucosalRadar[data-alert="true"] #mucosalRadarArea { fill: rgba(251, 191, 36, .20); }
+#mucosalRadar[data-alert="true"] #mucosalRadarOutline { stroke: #D88412; stroke-dasharray: 4 2; }
+.radar-labels { stroke: none; fill: var(--muted); font: 600 8px var(--font-mono); letter-spacing: .04em; text-anchor: middle; }
+.radar-labels text:nth-child(3) { text-anchor: start; }
+.radar-labels text:nth-child(4) { text-anchor: end; }
+.radar-values { display: grid; gap: 5px; min-width: 0; }
+.radar-values > div { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 5px 7px; background: var(--bg-inset); border-radius: 5px; color: var(--soft); font-size: 11px; }
+.radar-values strong { white-space: nowrap; color: var(--text); font-size: 12px; }
+.radar-values [data-alert="true"] { color: #FBBF24; font-weight: 700; }
+.radar-key { display: flex; align-items: center; gap: 5px; }
+.radar-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--teal-bright); box-shadow: 0 0 6px rgba(45, 212, 191, .7); }
+.radar-values > div[data-alert="true"] .radar-dot { background: #FBBF24; box-shadow: 0 0 6px rgba(251, 191, 36, .7); }
+.radar-note { margin: 6px 0 0; color: var(--muted); font-size: 10px; }
+.radar-note[data-level="warn"] { color: #FBBF24; }
 .events-card { display: flex; flex-direction: column; flex: 1 0 164px; min-height: 0; }
 .events-card p { margin: 3px 0 8px; overflow-wrap: anywhere; }
 .event-stream { flex: 1; min-height: 90px; overflow: auto; border-radius: 6px; background: var(--bg-inset); }
@@ -489,6 +518,8 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
   .qc-readout > div { padding: 7px; }
 }
 @media (max-width: 365px) {
+  .radar-layout { grid-template-columns: minmax(0, 1fr); }
+  #mucosalRadar { max-width: 180px; justify-self: center; }
   .selectors { flex-wrap: wrap; }
   .selectors .control-group { flex: 1 1 130px; }
   .qc-readout, .bento-grid { grid-template-columns: minmax(0, 1fr); }

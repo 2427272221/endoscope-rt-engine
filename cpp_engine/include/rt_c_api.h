@@ -170,6 +170,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p2(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+typedef struct RtRadar {
+    float quadrant_coverage[4];  /* Superior, inferior, left, right, in percent. */
+    int32_t blind_spot_mask;
+} RtRadar;
+
+typedef struct RtTelemetryP4 {
+    RtTelemetryP2 p2;
+    RtRadar radar;
+} RtTelemetryP4;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p4(
+    void* engine, RtTelemetryP4* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
 /* Configure before start. Empty path selects the built-in segmenter. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_stage2(
     void* engine, const char* path, double latency_target_ms);

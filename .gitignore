@@ -17,3 +17,4 @@ third_party/
 cpp_engine/build/
 *.exe
 *.dll
+*.rtrec

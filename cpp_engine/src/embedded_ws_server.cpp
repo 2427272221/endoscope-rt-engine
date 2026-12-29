@@ -1,0 +1,940 @@
+#include "embedded_ws_server.hpp"
+
+#ifdef _WIN32
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "rt_c_api.h"
+
+#include <opencv2/videoio.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace rt {
+namespace {
+
+constexpr std::string_view kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+constexpr std::size_t kMaxHttpRequest = 32 * 1024;
+constexpr std::size_t kMaxWebSocketMessage = 16 * 1024 * 1024;
+
+std::string trim(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+std::string lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+std::string json_escape(std::string_view value) {
+    std::string result;
+    result.reserve(value.size() + 8);
+    for (const char c : value) {
+        switch (c) {
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            default: result += c; break;
+        }
+    }
+    return result;
+}
+
+std::string json_string(std::string_view json, std::string_view key,
+                        std::string fallback = {}) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const auto key_pos = json.find(needle);
+    if (key_pos == std::string_view::npos) return fallback;
+    const auto colon = json.find(':', key_pos + needle.size());
+    if (colon == std::string_view::npos) return fallback;
+    const auto quote = json.find_first_not_of(" \t\r\n", colon + 1);
+    if (quote == std::string_view::npos || json[quote] != '"') return fallback;
+    std::string result;
+    bool escaped = false;
+    for (std::size_t index = quote + 1; index < json.size(); ++index) {
+        const char c = json[index];
+        if (escaped) {
+            switch (c) {
+                case 'n': result += '\n'; break;
+                case 'r': result += '\r'; break;
+                case 't': result += '\t'; break;
+                default: result += c; break;
+            }
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == '"') {
+            return result;
+        } else {
+            result += c;
+        }
+    }
+    return fallback;
+}
+
+std::string content_type(const std::filesystem::path& path) {
+    const std::string extension = lower(path.extension().string());
+    if (extension == ".html") return "text/html; charset=utf-8";
+    if (extension == ".css") return "text/css; charset=utf-8";
+    if (extension == ".js") return "text/javascript; charset=utf-8";
+    if (extension == ".json") return "application/json; charset=utf-8";
+    if (extension == ".svg") return "image/svg+xml";
+    if (extension == ".ico") return "image/x-icon";
+    return "application/octet-stream";
+}
+
+bool send_all(SOCKET socket, const std::uint8_t* data, std::size_t size) {
+    while (size != 0) {
+        const int count = send(socket, reinterpret_cast<const char*>(data),
+                               static_cast<int>(std::min<std::size_t>(size, INT_MAX)), 0);
+        if (count == SOCKET_ERROR || count == 0) return false;
+        data += count;
+        size -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+bool send_text(SOCKET socket, std::string_view text) {
+    const auto frame = encode_server_websocket_frame(
+        0x1, reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+    return send_all(socket, frame.data(), frame.size());
+}
+
+std::uint32_t rotate_left(std::uint32_t value, int count) {
+    return (value << count) | (value >> (32 - count));
+}
+
+std::array<std::uint8_t, 20> sha1(std::string_view input) {
+    std::vector<std::uint8_t> message(input.begin(), input.end());
+    const std::uint64_t bit_length = static_cast<std::uint64_t>(message.size()) * 8;
+    message.push_back(0x80);
+    while ((message.size() % 64) != 56) message.push_back(0);
+    for (int index = 7; index >= 0; --index) {
+        message.push_back(static_cast<std::uint8_t>(bit_length >> (index * 8)));
+    }
+
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xefcdab89u;
+    std::uint32_t h2 = 0x98badcfeu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xc3d2e1f0u;
+    for (std::size_t offset = 0; offset < message.size(); offset += 64) {
+        std::array<std::uint32_t, 80> words{};
+        for (int index = 0; index < 16; ++index) {
+            const std::size_t base = offset + static_cast<std::size_t>(index) * 4;
+            words[static_cast<std::size_t>(index)] =
+                (static_cast<std::uint32_t>(message[base]) << 24) |
+                (static_cast<std::uint32_t>(message[base + 1]) << 16) |
+                (static_cast<std::uint32_t>(message[base + 2]) << 8) |
+                static_cast<std::uint32_t>(message[base + 3]);
+        }
+        for (int index = 16; index < 80; ++index) {
+            words[static_cast<std::size_t>(index)] = rotate_left(
+                words[static_cast<std::size_t>(index - 3)] ^
+                words[static_cast<std::size_t>(index - 8)] ^
+                words[static_cast<std::size_t>(index - 14)] ^
+                words[static_cast<std::size_t>(index - 16)], 1);
+        }
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int index = 0; index < 80; ++index) {
+            std::uint32_t function = 0;
+            std::uint32_t constant = 0;
+            if (index < 20) {
+                function = (b & c) | ((~b) & d);
+                constant = 0x5a827999u;
+            } else if (index < 40) {
+                function = b ^ c ^ d;
+                constant = 0x6ed9eba1u;
+            } else if (index < 60) {
+                function = (b & c) | (b & d) | (c & d);
+                constant = 0x8f1bbcdcu;
+            } else {
+                function = b ^ c ^ d;
+                constant = 0xca62c1d6u;
+            }
+            const std::uint32_t temporary = rotate_left(a, 5) + function + e + constant +
+                                            words[static_cast<std::size_t>(index)];
+            e = d;
+            d = c;
+            c = rotate_left(b, 30);
+            b = a;
+            a = temporary;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    const std::array<std::uint32_t, 5> words{h0, h1, h2, h3, h4};
+    std::array<std::uint8_t, 20> result{};
+    for (int word = 0; word < 5; ++word) {
+        for (int byte = 0; byte < 4; ++byte) {
+            result[static_cast<std::size_t>(word * 4 + byte)] = static_cast<std::uint8_t>(
+                words[static_cast<std::size_t>(word)] >> (24 - byte * 8));
+        }
+    }
+    return result;
+}
+
+std::string base64(const std::uint8_t* data, std::size_t size) {
+    constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve((size + 2) / 3 * 4);
+    for (std::size_t index = 0; index < size; index += 3) {
+        const std::uint32_t value = static_cast<std::uint32_t>(data[index]) << 16 |
+            (index + 1 < size ? static_cast<std::uint32_t>(data[index + 1]) << 8 : 0) |
+            (index + 2 < size ? data[index + 2] : 0);
+        result += alphabet[(value >> 18) & 63];
+        result += alphabet[(value >> 12) & 63];
+        result += index + 1 < size ? alphabet[(value >> 6) & 63] : '=';
+        result += index + 2 < size ? alphabet[value & 63] : '=';
+    }
+    return result;
+}
+
+std::string request_header(std::string_view request, std::string_view name) {
+    std::size_t line_start = request.find("\r\n");
+    line_start = line_start == std::string_view::npos ? 0 : line_start + 2;
+    while (line_start < request.size()) {
+        const auto line_end = request.find("\r\n", line_start);
+        if (line_end == std::string_view::npos) break;
+        const auto line = request.substr(line_start, line_end - line_start);
+        const auto colon = line.find(':');
+        if (colon != std::string_view::npos &&
+            lower(std::string(line.substr(0, colon))) == lower(std::string(name))) {
+            return trim(std::string(line.substr(colon + 1)));
+        }
+        line_start = line_end + 2;
+    }
+    return {};
+}
+
+bool has_upgrade_token(std::string_view request) {
+    std::istringstream values(lower(request_header(request, "Connection")));
+    std::string token;
+    while (std::getline(values, token, ',')) {
+        if (trim(token) == "upgrade") return true;
+    }
+    return false;
+}
+
+bool valid_utf8(const char* text, std::size_t size) {
+    return !size || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text,
+                                        static_cast<int>(size), nullptr, 0) != 0;
+}
+
+std::string request_path(std::string_view request) {
+    const auto line_end = request.find("\r\n");
+    if (line_end == std::string_view::npos) return {};
+    std::istringstream line(std::string(request.substr(0, line_end)));
+    std::string method, target, version;
+    line >> method >> target >> version;
+    if (method != "GET") return {};
+    const auto query = target.find('?');
+    if (query != std::string::npos) target.resize(query);
+    return target;
+}
+
+std::filesystem::path safe_web_path(const std::filesystem::path& root,
+                                    std::string path) {
+    if (path.empty() || path == "/") path = "/index.html";
+    if (path.front() == '/') path.erase(path.begin());
+    std::filesystem::path relative(path);
+    if (relative.has_root_name() || relative.has_root_directory()) return {};
+    for (const auto& component : relative) {
+        if (component == "..") return {};
+    }
+    const auto candidate = (root / relative).lexically_normal();
+    auto normalized_root = root.lexically_normal();
+    if (!normalized_root.has_filename()) normalized_root = normalized_root.parent_path();
+    const auto candidate_text = candidate.generic_string();
+    const auto root_text = normalized_root.generic_string();
+    if (candidate_text != root_text &&
+        (candidate_text.size() <= root_text.size() ||
+         candidate_text.compare(0, root_text.size(), root_text) != 0 ||
+         candidate_text[root_text.size()] != '/')) return {};
+    return candidate;
+}
+
+void close_socket(SOCKET& socket) noexcept {
+    if (socket != INVALID_SOCKET) {
+        closesocket(socket);
+        socket = INVALID_SOCKET;
+    }
+}
+
+}  // namespace
+
+std::string websocket_accept_key(const std::string& client_key) {
+    const auto digest = sha1(trim(client_key) + std::string(kWebSocketGuid));
+    return base64(digest.data(), digest.size());
+}
+
+WebSocketFrameDecodeResult decode_client_websocket_frame(
+    const std::uint8_t* data, std::size_t size, WebSocketFrame& frame,
+    std::size_t& consumed, std::string* error) {
+    consumed = 0;
+    frame = {};
+    auto invalid = [&](const char* message) {
+        if (error) *error = message;
+        return WebSocketFrameDecodeResult::Invalid;
+    };
+    if (data == nullptr && size != 0) return invalid("null frame data");
+    if (size < 2) return WebSocketFrameDecodeResult::Incomplete;
+    const std::uint8_t first = data[0];
+    const std::uint8_t second = data[1];
+    const bool fin = (first & 0x80u) != 0;
+    const std::uint8_t reserved = first & 0x70u;
+    const std::uint8_t opcode = first & 0x0fu;
+    if (reserved != 0) return invalid("reserved WebSocket bits are not supported");
+    if (opcode != 0x0 && opcode != 0x1 && opcode != 0x2 && opcode != 0x8 &&
+        opcode != 0x9 && opcode != 0xa) return invalid("unsupported WebSocket opcode");
+    const bool masked = (second & 0x80u) != 0;
+    if (!masked) return invalid("client WebSocket frames must be masked");
+    std::uint64_t payload_size = second & 0x7fu;
+    std::size_t header_size = 2;
+    if (payload_size == 126) {
+        if (size < 4) return WebSocketFrameDecodeResult::Incomplete;
+        payload_size = (static_cast<std::uint64_t>(data[2]) << 8) | data[3];
+        if (payload_size < 126) return invalid("non-minimal WebSocket length");
+        header_size = 4;
+    } else if (payload_size == 127) {
+        if (size < 10) return WebSocketFrameDecodeResult::Incomplete;
+        payload_size = 0;
+        for (int index = 0; index < 8; ++index) {
+            payload_size = (payload_size << 8) | data[2 + index];
+        }
+        if (payload_size <= 0xffff || (payload_size >> 63) != 0) return invalid("invalid WebSocket length");
+        header_size = 10;
+    }
+    if (payload_size > kMaxWebSocketMessage) return invalid("WebSocket message is too large");
+    if ((opcode & 0x8u) != 0 && (!fin || payload_size > 125)) {
+        return invalid("invalid WebSocket control frame");
+    }
+    if (size < header_size + 4) return WebSocketFrameDecodeResult::Incomplete;
+    const std::size_t total = header_size + 4 + static_cast<std::size_t>(payload_size);
+    if (size < total) return WebSocketFrameDecodeResult::Incomplete;
+    const auto* mask = data + header_size;
+    frame.payload.resize(static_cast<std::size_t>(payload_size));
+    for (std::size_t index = 0; index < frame.payload.size(); ++index) {
+        frame.payload[index] = data[header_size + 4 + index] ^ mask[index % 4];
+    }
+    frame.fin = fin;
+    frame.opcode = opcode;
+    consumed = total;
+    return WebSocketFrameDecodeResult::Complete;
+}
+
+std::vector<std::uint8_t> encode_server_websocket_frame(
+    std::uint8_t opcode, const std::uint8_t* payload, std::size_t size) {
+    if (size > kMaxWebSocketMessage || (payload == nullptr && size != 0)) {
+        throw std::invalid_argument("invalid WebSocket payload");
+    }
+    std::vector<std::uint8_t> result;
+    result.reserve(size + 10);
+    result.push_back(static_cast<std::uint8_t>(0x80u | (opcode & 0x0fu)));
+    if (size < 126) {
+        result.push_back(static_cast<std::uint8_t>(size));
+    } else if (size <= 0xffff) {
+        result.push_back(126);
+        result.push_back(static_cast<std::uint8_t>(size >> 8));
+        result.push_back(static_cast<std::uint8_t>(size));
+    } else {
+        result.push_back(127);
+        for (int index = 7; index >= 0; --index) {
+            result.push_back(static_cast<std::uint8_t>(size >> (index * 8)));
+        }
+    }
+    if (size) result.insert(result.end(), payload, payload + size);
+    return result;
+}
+
+struct EmbeddedWsServer::Impl {
+    explicit Impl(EmbeddedWsServerConfig value) : config(std::move(value)) {}
+    ~Impl() { stop(); }
+
+    EmbeddedWsServerConfig config;
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> running_flag{false};
+    SOCKET listener = INVALID_SOCKET;
+    SOCKET client = INVALID_SOCKET;
+    std::thread thread;
+    struct HttpPeer {
+        SOCKET socket = INVALID_SOCKET;
+        std::string request;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::array<HttpPeer, 8> http{};
+    void* engine = nullptr;
+    std::string engine_video;
+    std::string active_model;
+    std::string state = "idle";
+    int total_frames = 0;
+    int width = 0;
+    int height = 0;
+    std::string modality = "auto";
+    std::vector<std::uint8_t> receive_buffer;
+    std::string fragments;
+    bool fragmented = false;
+    int packets_sent = 0;
+
+    void destroy_engine() noexcept {
+        if (engine != nullptr) {
+            rt_engine_stop(engine);
+            rt_engine_destroy(engine);
+            engine = nullptr;
+        }
+        engine_video.clear();
+        total_frames = 0;
+        packets_sent = 0;
+        width = 0;
+        height = 0;
+        state = "idle";
+    }
+
+    std::filesystem::path video_path(std::string name) const {
+        if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name == "." || name == "..") {
+            return {};
+        }
+        const auto path = (std::filesystem::path(config.video_dir) / name).lexically_normal();
+        if (lower(path.extension().string()) != ".mp4") return {};
+        return path;
+    }
+
+    std::string videos_json() const {
+        std::vector<std::string> names;
+        const std::filesystem::path directory(config.video_dir);
+        if (std::filesystem::is_directory(directory)) {
+            for (const auto& item : std::filesystem::directory_iterator(directory)) {
+                if (item.is_regular_file() && lower(item.path().extension().string()) == ".mp4") {
+                    names.push_back(item.path().filename().string());
+                }
+            }
+        }
+        std::sort(names.begin(), names.end());
+        std::string result = "{\"videos\":[";
+        for (std::size_t index = 0; index < names.size(); ++index) {
+            if (index) result += ',';
+            result += "\"" + json_escape(names[index]) + "\"";
+        }
+        result += "]}";
+        return result;
+    }
+
+    std::string trace_json() const {
+        if (engine == nullptr) return "{\"traceEvents\":[],\"displayTimeUnit\":\"ms\"}";
+        const char* trace = rt_engine_get_perfetto_trace_json(engine);
+        return trace ? trace : "{\"traceEvents\":[],\"displayTimeUnit\":\"ms\"}";
+    }
+
+    bool send_http(SOCKET socket, int status, std::string_view type,
+                   const std::string& body, std::string_view extra = {}) {
+        const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" :
+                             status == 409 ? "Conflict" : "Bad Request";
+        std::ostringstream headers;
+        headers << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
+                << "Content-Type: " << type << "\r\n"
+                << "Content-Length: " << body.size() << "\r\n"
+                << "Cache-Control: no-store\r\n";
+        if (!extra.empty()) headers << extra;
+        headers << "Connection: close\r\n\r\n";
+        const std::string header = headers.str();
+        return send_all(socket, reinterpret_cast<const std::uint8_t*>(header.data()), header.size()) &&
+               send_all(socket, reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
+    }
+
+    bool handle_http(SOCKET socket, std::string_view request) {
+        const std::string path = request_path(request);
+        if (path.empty()) return send_http(socket, 400, "text/plain; charset=utf-8", "Bad request\n");
+        const std::string upgrade = lower(request_header(request, "Upgrade"));
+        if (path == "/ws/compare" && upgrade == "websocket") {
+            if (client != INVALID_SOCKET) return send_http(socket, 409, "text/plain", "Stream in use");
+            const std::string key = request_header(request, "Sec-WebSocket-Key");
+            if (key.size() != 24 || !key.ends_with("==") ||
+                !std::all_of(key.begin(), key.begin() + 22, [](unsigned char c) {
+                    return std::isalnum(c) || c == '+' || c == '/';
+                }) || request_header(request, "Sec-WebSocket-Version") != "13" ||
+                !has_upgrade_token(request) || request_header(request, "Host").empty()) {
+                return send_http(socket, 400, "text/plain", "Invalid WebSocket handshake");
+            }
+            const std::string response =
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+                websocket_accept_key(key) + "\r\n\r\n";
+            if (!send_all(socket, reinterpret_cast<const std::uint8_t*>(response.data()), response.size())) return false;
+            client = socket;
+            active_model = default_precision();
+            modality = "auto";
+            send_text(client, "{\"type\":\"hello\",\"state\":\"idle\",\"fps\":25,\"right_only\":true,\"ws_port\":" +
+                              std::to_string(config.port) + "}");
+            send_status();
+            return true;
+        }
+        if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
+        if (path == "/api/trace/perfetto") {
+            return send_http(socket, 200, "application/json; charset=utf-8", trace_json(),
+                             "Content-Disposition: attachment; filename=\"endoscope_perfetto_trace.json\"\r\n");
+        }
+        const auto file = safe_web_path(std::filesystem::absolute(config.web_dir), path);
+        if (file.empty() || !std::filesystem::is_regular_file(file)) {
+            return send_http(socket, 404, "text/plain; charset=utf-8", "Not found\n");
+        }
+        std::ifstream input(file, std::ios::binary);
+        const std::string body((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        return send_http(socket, 200, content_type(file), body);
+    }
+
+    std::filesystem::path int8_model() const {
+        return std::filesystem::path(config.model).parent_path() / "polyp_best_int8_qdq.onnx";
+    }
+
+    std::string default_precision() const {
+        return std::filesystem::is_regular_file(int8_model()) ? "int8_qdq" : "fp32";
+    }
+
+    void send_status() {
+        const char* ep = engine ? rt_engine_active_ep(engine) : nullptr;
+        std::string available;
+        if (std::filesystem::is_regular_file(int8_model())) available = "\"int8_qdq\"";
+        if (std::filesystem::is_regular_file(config.model)) {
+            if (!available.empty()) available += ',';
+            available += "\"fp32\"";
+        }
+        const std::string json = "{\"type\":\"status\",\"state\":\"" + state +
+            "\",\"active_ep\":\"" + json_escape(ep ? ep : "") + "\",\"active_engine\":\"cpp\""
+            ",\"requested_engine\":\"cpp\",\"video\":\"" + json_escape(engine_video) +
+            "\",\"total_frames\":" + std::to_string(total_frames) +
+            ",\"captured_frames\":" + std::to_string(state == "finished" ? total_frames : packets_sent) +
+            ",\"right_done\":" + (state == "finished" ? "true" : "false") +
+            ",\"available_models\":[" + available + "],\"optical_modality_mode\":\"" + modality +
+            "\",\"model_precision\":\"" + active_model + "\"}";
+        send_text(client, json);
+    }
+
+    bool start_engine(const std::string& video, const std::string& precision,
+                      const std::string& mode, std::string& error) {
+        destroy_engine();
+        const auto path = video_path(video);
+        if (path.empty() || !std::filesystem::is_regular_file(path)) {
+            error = "video is not an available MP4";
+            return false;
+        }
+        cv::VideoCapture probe(path.string());
+        if (!probe.isOpened()) {
+            error = "unable to open video";
+            return false;
+        }
+        width = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_WIDTH)));
+        height = static_cast<int>(std::lround(probe.get(cv::CAP_PROP_FRAME_HEIGHT)));
+        total_frames = static_cast<int>(std::max(0.0, probe.get(cv::CAP_PROP_FRAME_COUNT)));
+        probe.release();
+        if (width <= 0 || height <= 0) {
+            error = "video dimensions are unavailable";
+            return false;
+        }
+        const auto model = precision == "int8_qdq" ? int8_model() : std::filesystem::path(config.model);
+        engine = rt_engine_create(model.string().c_str(), width, height, 4, 0);
+        if (!engine) {
+            error = rt_engine_last_error(nullptr);
+            return false;
+        }
+        active_model = precision;
+        modality = mode;
+        if (rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
+            rt_engine_set_optical_modality_mode(engine, mode.c_str()) < 0) {
+            error = rt_engine_last_error(engine);
+            destroy_engine();
+            return false;
+        }
+        if (rt_engine_start(engine, path.string().c_str()) < 0) {
+            error = rt_engine_last_error(engine);
+            destroy_engine();
+            return false;
+        }
+        if (rt_engine_resume(engine) < 0) {
+            error = rt_engine_last_error(engine);
+            destroy_engine();
+            return false;
+        }
+        engine_video = video;
+        state = "running";
+        return true;
+    }
+
+    void handle_command(std::string_view json) {
+        if (client == INVALID_SOCKET) return;
+        const std::string type = json_string(json, "type");
+        auto fail = [&](std::string_view detail) {
+            send_text(client, "{\"type\":\"error\",\"action\":\"" + json_escape(type) +
+                              "\",\"message\":\"" + json_escape(detail) + "\"}");
+        };
+        std::string precision = json_string(json, "model_precision", active_model);
+        if (precision != "fp32" && precision != "int8_qdq") return fail("unknown precision");
+        if (precision == "int8_qdq") precision = default_precision();
+        const auto mode = json_string(json, "optical_modality", modality);
+        if (mode != "auto" && mode != "wli" && mode != "nbi") return fail("unknown modality");
+        int32_t code = RT_RC_OK;
+        if (type == "start") {
+            if (json_string(json, "right_engine", "cpp") != "cpp") return fail("native service requires cpp");
+            std::string error;
+            if (!start_engine(json_string(json, "video"), precision, mode, error)) {
+                state = "error";
+                fail(error);
+                return;
+            }
+        } else if (type == "reset") {
+            destroy_engine();
+            active_model = default_precision();
+            modality = "auto";
+        } else if (type == "modality") {
+            if (engine) code = rt_engine_set_optical_modality_mode(engine, mode.c_str());
+            if (code >= 0) modality = mode;
+        } else if (!engine || (state != "running" && state != "paused")) {
+            return fail("engine is not active");
+        } else if (type == "pause") {
+            code = rt_engine_pause(engine);
+            if (code >= 0) state = "paused";
+        } else if (type == "resume") {
+            code = rt_engine_resume(engine);
+            if (code >= 0) state = "running";
+        } else if (type == "step") {
+            if (state != "paused") return fail("pause before stepping");
+            code = rt_engine_step(engine);
+        } else if (type == "config") {
+            const auto model = precision == "int8_qdq" ? int8_model() : std::filesystem::path(config.model);
+            if (state == "running") code = rt_engine_pause(engine);
+            if (code >= 0) code = rt_engine_set_model(engine, model.string().c_str());
+            if (code >= 0) active_model = precision;
+            if (state == "running") {
+                const auto resumed = rt_engine_resume(engine);
+                if (code >= 0) code = resumed;
+            }
+        } else {
+            return fail("unknown command");
+        }
+        if (code < 0) return fail(rt_engine_last_error(engine));
+        if (code == RT_RC_ENDED) state = "finished";
+        send_text(client, "{\"type\":\"ack\",\"action\":\"" + type + "\",\"state\":\"" + state +
+                          "\",\"model_precision\":\"" + active_model + "\",\"optical_modality\":\"" + modality + "\"}");
+        send_status();
+    }
+
+    bool send_binary_packet(const RtPacketView& packet) {
+        std::array<std::uint8_t, 10> header{};
+        std::size_t header_size = 2;
+        header[0] = 0x82;
+        if (static_cast<std::uint64_t>(packet.size_bytes) < 126) {
+            header[1] = static_cast<std::uint8_t>(packet.size_bytes);
+        } else if (static_cast<std::uint64_t>(packet.size_bytes) <= 0xffff) {
+            header[1] = 126;
+            header[2] = static_cast<std::uint8_t>(packet.size_bytes >> 8);
+            header[3] = static_cast<std::uint8_t>(packet.size_bytes);
+            header_size = 4;
+        } else {
+            header[1] = 127;
+            const std::uint64_t size = static_cast<std::uint64_t>(packet.size_bytes);
+            for (int index = 0; index < 8; ++index) {
+                header[2 + index] = static_cast<std::uint8_t>(size >> (56 - index * 8));
+            }
+            header_size = 10;
+        }
+        WSABUF buffers[2]{};
+        buffers[0].buf = reinterpret_cast<char*>(header.data());
+        buffers[0].len = static_cast<ULONG>(header_size);
+        buffers[1].buf = reinterpret_cast<char*>(const_cast<std::uint8_t*>(packet.data));
+        buffers[1].len = static_cast<ULONG>(packet.size_bytes);
+        DWORD sent = 0;
+        const int result = WSASend(client, buffers, 2, &sent, 0, nullptr, nullptr);
+        if (result != 0 || !sent) return false;
+        if (sent < header_size && !send_all(client, header.data() + sent, header_size - sent)) return false;
+        const auto offset = sent > header_size ? sent - header_size : 0;
+        return send_all(client, packet.data + offset, packet.size_bytes - offset);
+    }
+
+    void disconnect() {
+        close_socket(client);
+        receive_buffer.clear();
+        fragments.clear();
+        fragmented = false;
+        destroy_engine();
+    }
+
+    void close_ws(std::uint16_t code) {
+        const std::uint8_t payload[]{static_cast<std::uint8_t>(code >> 8), static_cast<std::uint8_t>(code)};
+        const auto frame = encode_server_websocket_frame(8, payload, 2);
+        send_all(client, frame.data(), frame.size());
+        disconnect();
+    }
+
+    void process_frame(const WebSocketFrame& frame) {
+        if (frame.opcode == 8 || frame.opcode == 9) {
+            if (frame.opcode == 8 && !frame.payload.empty()) {
+                if (frame.payload.size() == 1) return close_ws(1002);
+                const int code = (frame.payload[0] << 8) | frame.payload[1];
+                if (code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
+                    (code >= 1015 && code < 3000) || code >= 5000) return close_ws(1002);
+                const auto* reason = reinterpret_cast<const char*>(frame.payload.data() + 2);
+                if (!valid_utf8(reason, frame.payload.size() - 2)) return close_ws(1007);
+            }
+            const auto reply = encode_server_websocket_frame(frame.opcode == 8 ? 8 : 10,
+                                                             frame.payload.data(), frame.payload.size());
+            if (!send_all(client, reply.data(), reply.size()) || frame.opcode == 8) disconnect();
+            return;
+        }
+        if (frame.opcode == 10) return;
+        if ((frame.opcode == 0) != fragmented) return close_ws(1002);
+        if (frame.opcode == 2) return close_ws(1003);
+        if (fragments.size() + frame.payload.size() > kMaxWebSocketMessage) return close_ws(1009);
+        fragments.append(frame.payload.begin(), frame.payload.end());
+        fragmented = !frame.fin;
+        if (fragmented) return;
+        if (!valid_utf8(fragments.data(), fragments.size())) return close_ws(1007);
+        handle_command(fragments);
+        fragments.clear();
+    }
+
+    void consume_client_frames() {
+        while (!receive_buffer.empty() && client != INVALID_SOCKET) {
+            WebSocketFrame frame;
+            std::size_t consumed = 0;
+            const auto result = decode_client_websocket_frame(
+                receive_buffer.data(), receive_buffer.size(), frame, consumed);
+            if (result == WebSocketFrameDecodeResult::Incomplete) return;
+            if (result == WebSocketFrameDecodeResult::Invalid) return close_ws(1002);
+            receive_buffer.erase(receive_buffer.begin(), receive_buffer.begin() +
+                                                   static_cast<std::ptrdiff_t>(consumed));
+            process_frame(frame);
+        }
+    }
+
+    void poll_engine() {
+        if (client == INVALID_SOCKET || !engine || state == "finished" || state == "error") return;
+        RtPacketView packet{};
+        const int32_t code = rt_engine_poll_latest_packet(engine, &packet);
+        if (code == RT_RC_NEW_FRAME) {
+            if (!send_binary_packet(packet)) return disconnect();
+            ++packets_sent;
+        } else if (code == RT_RC_ENDED) {
+            state = "finished";
+            send_status();
+        } else if (code < 0) {
+            state = "error";
+            const char* detail = rt_engine_last_error(engine);
+            send_text(client, "{\"type\":\"error\",\"message\":\"" +
+                json_escape(detail ? detail : "native poll error") + "\"}");
+            send_status();
+        }
+    }
+
+    void accept_http() {
+        SOCKET socket = accept(listener, nullptr, nullptr);
+        if (socket == INVALID_SOCKET) return;
+        // Read only after WSAPoll. Bound synchronous writes, including borrowed RTFR data.
+        u_long blocking = 0;
+        const DWORD timeout = 1000;
+        const BOOL enabled = TRUE;
+        ioctlsocket(socket, FIONBIO, &blocking);
+        setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+        for (auto& peer : http) {
+            if (peer.socket != INVALID_SOCKET) continue;
+            peer = {socket, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)};
+            return;
+        }
+        close_socket(socket);
+    }
+
+    void read_http(HttpPeer& peer) {
+        char data[8192];
+        const int n = recv(peer.socket, data, sizeof(data), 0);
+        if (n <= 0) return close_socket(peer.socket);
+        peer.request.append(data, n);
+        if (peer.request.size() > kMaxHttpRequest) return close_socket(peer.socket);
+        const auto end = peer.request.find("\r\n\r\n");
+        if (end == std::string::npos) return;
+        handle_http(peer.socket, std::string_view(peer.request).substr(0, end + 4));
+        if (client != peer.socket) return close_socket(peer.socket);
+        peer.socket = INVALID_SOCKET;
+        receive_buffer.assign(peer.request.begin() + end + 4, peer.request.end());
+        consume_client_frames();
+    }
+
+    void loop() {
+        while (!stop_requested.load()) {
+            WSAPOLLFD fds[2 + std::tuple_size_v<decltype(http)>]{};
+            ULONG count = 0;
+            fds[count++] = {listener, POLLRDNORM, 0};
+            if (client != INVALID_SOCKET) fds[count++] = {client, POLLRDNORM, 0};
+            for (auto& peer : http) {
+                if (peer.socket == INVALID_SOCKET) continue;
+                if (std::chrono::steady_clock::now() >= peer.expires) close_socket(peer.socket);
+                else fds[count++] = {peer.socket, POLLRDNORM, 0};
+            }
+            const int timeout_ms = state == "running" ? 2 : 50;
+            if (WSAPoll(fds, count, timeout_ms) == SOCKET_ERROR) break;
+            try {
+                for (ULONG i = 1; i < count; ++i) {
+                    if (!fds[i].revents) continue;
+                    if (fds[i].fd == client) {
+                        std::uint8_t data[8192];
+                        const int n = recv(client, reinterpret_cast<char*>(data), sizeof(data), 0);
+                        if (n <= 0) disconnect();
+                        else {
+                            receive_buffer.insert(receive_buffer.end(), data, data + n);
+                            consume_client_frames();
+                        }
+                    } else {
+                        for (auto& peer : http) {
+                            if (peer.socket == fds[i].fd) {
+                                read_http(peer);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (fds[0].revents & POLLRDNORM) accept_http();
+                poll_engine();
+            } catch (const std::exception&) {
+                if (client != INVALID_SOCKET) close_ws(1011);
+            }
+        }
+        for (auto& peer : http) close_socket(peer.socket);
+        disconnect();
+        close_socket(listener);
+        running_flag.store(false);
+        WSACleanup();
+    }
+
+    bool initialize(std::string& error) {
+        if (config.port < 1 || config.port > 65535) {
+            error = "port must be in [1, 65535]";
+            return false;
+        }
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+            error = "WSAStartup failed";
+            return false;
+        }
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            error = "socket creation failed";
+            WSACleanup();
+            return false;
+        }
+        BOOL exclusive = TRUE;
+        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(static_cast<u_short>(config.port));
+        if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+            listen(listener, 4) == SOCKET_ERROR) {
+            error = "unable to bind or listen on port " + std::to_string(config.port);
+            close_socket(listener);
+            WSACleanup();
+            return false;
+        }
+        u_long non_blocking = 1;
+        ioctlsocket(listener, FIONBIO, &non_blocking);
+        return true;
+    }
+
+    void stop() noexcept {
+        stop_requested.store(true, std::memory_order_release);
+        if (thread.joinable() && thread.get_id() != std::this_thread::get_id()) thread.join();
+        running_flag.store(false, std::memory_order_release);
+    }
+};
+
+EmbeddedWsServer::EmbeddedWsServer(EmbeddedWsServerConfig config)
+    : impl_(std::make_unique<Impl>(std::move(config))) {}
+
+EmbeddedWsServer::~EmbeddedWsServer() = default;
+
+bool EmbeddedWsServer::start(std::string* error) {
+    if (impl_->running_flag.load(std::memory_order_acquire)) return true;
+    std::string detail;
+    if (!impl_->initialize(detail)) {
+        if (error) *error = detail;
+        return false;
+    }
+    impl_->stop_requested.store(false, std::memory_order_release);
+    impl_->running_flag.store(true, std::memory_order_release);
+    try {
+        impl_->thread = std::thread([this] { impl_->loop(); });
+    } catch (const std::exception& exception) {
+        close_socket(impl_->listener);
+        WSACleanup();
+        impl_->stop();
+        if (error) *error = exception.what();
+        return false;
+    }
+    return true;
+}
+
+void EmbeddedWsServer::wait() {
+    if (impl_->thread.joinable()) impl_->thread.join();
+}
+
+void EmbeddedWsServer::stop() noexcept { impl_->stop(); }
+
+bool EmbeddedWsServer::running() const noexcept {
+    return impl_->running_flag.load(std::memory_order_acquire);
+}
+
+}  // namespace rt
+
+#else
+
+#include <stdexcept>
+
+namespace rt {
+
+std::string websocket_accept_key(const std::string&) { return {}; }
+WebSocketFrameDecodeResult decode_client_websocket_frame(
+    const std::uint8_t*, std::size_t, WebSocketFrame&, std::size_t&, std::string*) {
+    return WebSocketFrameDecodeResult::Invalid;
+}
+std::vector<std::uint8_t> encode_server_websocket_frame(
+    std::uint8_t, const std::uint8_t*, std::size_t) { return {}; }
+
+struct EmbeddedWsServer::Impl {};
+EmbeddedWsServer::EmbeddedWsServer(EmbeddedWsServerConfig) : impl_(std::make_unique<Impl>()) {}
+EmbeddedWsServer::~EmbeddedWsServer() = default;
+bool EmbeddedWsServer::start(std::string* error) {
+    if (error) *error = "embedded WebSocket server requires Windows Winsock2";
+    return false;
+}
+void EmbeddedWsServer::wait() {}
+void EmbeddedWsServer::stop() noexcept {}
+bool EmbeddedWsServer::running() const noexcept { return false; }
+
+}  // namespace rt
+
+#endif

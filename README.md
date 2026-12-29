@@ -9,7 +9,7 @@
 - 用有界的覆盖式缓冲区优先保证画面新鲜度：新帧到达满槽位时覆盖最旧帧，而不是无限积压。
 - Python 基线用 `PolypTrackerAnalyzer` 做两阶段关联。C++ `OpticalFlowTracker` 用光流和 RANSAC 估计平移、旋转和等比缩放，内点不足 6 个时回退到中位平移。新轨迹确认时，结合位置与 16 × 8 色相、饱和度直方图恢复旧 ID。
 - C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
-- 保留 Python/ONNX Runtime 基线。C++20 CLI 用于调度实验，`rt_core.dll` 用于 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
+- 保留 Python/ONNX Runtime 基线。C++20 CLI 支持调度实验、原生 Web 服务和 `.rtrec` 录放，`rt_core.dll` 用于 Python 网关的 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
 - C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
@@ -28,6 +28,8 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 `rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
 Python 侧关键实现位于 `engine/pipeline.py`、`engine/ring_buffer.py`、`engine/tracker_analyzer.py`、`engine/cpp_bridge.py` 和 `engine/web_server.py`；C++ 侧位于 `cpp_engine/include/` 与 `cpp_engine/src/`。
+
+P4 原生服务在 `127.0.0.1:2002` 用 Winsock2 `WSAPoll` 托管 `web/`、`/api/videos` 和 `/api/trace/perfetto`。它只运行 C++ 右路，支持一个活动的 `/ws/compare` 连接。RFC 6455 文本帧传控制和状态，`WSASend` 直接发送帧头和借用的 RTFR，不需要 Python 进程。页面默认同源连接，保留 1001 静态页转到 2001 的行为。要同时查看左路 FIFO，使用原来的 FastAPI 服务。
 
 ### 2.1 异步轮廓与负载控制
 
@@ -50,9 +52,15 @@ Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制�
 
 负载档位与图像质量 `is_degraded` 相互独立。不能靠关掉精修消除主干推理本身的延迟。
 
+### 2.2 飞行记录仪与四象限雷达
+
+`--record` 在进入推理队列前复制原始 BGR 帧。写线程顺序保存时间戳、长度、CRC32 和像素，队列最多 16 帧，满时等待而不丢帧。`--replay` 按记录的相对时间戳调度，使用有界 FIFO、固定光流预算，独立回放队列的像素预算为 160 MiB。长时间消费不足仍会阻塞；回放倍率控制源帧释放节拍，不保证推理能按时结束。
+
+雷达将 4-DoF 背景光流内点按视野中心分为 36 个 10 度扇区，按位移、清晰度、眩光和源帧间隔累积并衰减。每 9 个扇区合为一组。`telemetry.quadrant_coverage` 为上、下、左、右四个百分数；仅 `RAPID` 且覆盖低于 35% 时设置 `blind_spot_mask` 对应的第 0 至 3 位。HUD、事件流和 `Export Summary HTML` 显示同一组数据。`rt_engine_poll_latest_view_p4()` 提供同帧 C 视图，旧版布局不变。这是图像运动代理指标，不是解剖覆盖率或临床判断。
+
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.6 为 P2 消融，其余表格保留 P0 实测。3.5 为当前 Release DLL 的 P3 WIC JPEG + RTFR 复测，包含最新报文字段。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -160,6 +168,19 @@ FPM 按连续阴性帧上的误报合并计次，除以阴性时长（分钟）�
 
 压力测试在预热后第 4 至 8 次推理内注入等待。默认 120 ms 目标、每次加 200 ms 时，四段均进入 `DEGRADED`，259 个结果中 243 个处于该档，片尾前均未恢复。部分降级在注入前已经开始。另用 240 ms 目标、每次加 400 ms 测试恢复余量：`101.mp4` 在源帧 15、26 逐级降级，在 93、102 逐级恢复至 `FULL`，其余三段结束前未完全恢复。注入模拟服务时间变长，不等同于实际 CPU 抢占。逐段变化见[报告第 7 节](experiments/ablation_report.md#7-p2-asynchronous-roi-and-load-control)。
 
+### 3.7 P4 原生推流与确定性回放
+
+`102.mp4`，560 × 480，CPU、Static QDQ INT8、4 个 ORT 线程、JPEG 75。FastAPI 只转发 DLL 的 RTFR，关闭左路。按网关、原生、原生、网关串行运行，四轮各收到 242 帧，每轮去掉前 10 帧，每条路径统计 464 帧。单位为 ms/帧。
+
+| 路径 | 平均 E2E | P95 E2E | 原生主干 | JPEG + RTFR | 剩余耗时 | 服务进程 CPU 时间 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FastAPI 转发 | 122.727 | 173.859 | 97.910 | 7.875 | 16.942 | 312.365 |
+| C++20 直推 | 128.025 | 213.289 | 111.249 | 7.840 | 8.937 | 334.388 |
+
+E2E 从解码前到回环客户端收完整消息，不含浏览器绘制。剩余耗时为 E2E 减主干和打包，含快照、轮询、发送和接收调度，不是纯网络时间。原生路径这部分少 8.005 ms，但主干多 13.339 ms，平均 E2E 反而多 5.298 ms。CPU 是整个服务进程树的累计用户态和内核态时间，包含推理。两条路径共用 C++ 打包器，不能据此认定直推降低了总延迟或 CPU。
+
+录制 242 帧共 195,152,712 字节，CRC32 全部通过。1.0x / 0.25x 回放的首末帧跨度为 11.375 / 45.370 s，目标 11.341 / 45.363 s。两档重录文件均与原件逐字节一致。上、下、左、右平均覆盖率分别为 65.681%、24.038%、86.138%、19.855%，本片没有盲区告警；合成快速模糊扫查触发四位掩码 `0x0F`。详见[报告第 8 节](experiments/ablation_report.md#8-p4-native-streaming-and-replay)。
+
 ## 4. 环境、构建与启动
 
 ### 4.1 依赖
@@ -204,6 +225,25 @@ C++ 构建目标包括 `rt_engine_cli`、`rt_core`、`tracker_replay`、`test_cp
 
 后端默认监听 `localhost:2001`，同时挂载 `web/` 静态目录。浏览器可打开 `http://localhost:2001/` 直接使用完整服务；也可以打开 `http://localhost:1001/`，由静态服务器提供页面，页面自动把 `/api/videos` 和 `/ws/compare` 连接到 `localhost:2001`。两个进程分别在两个终端运行，结束演示后应停止两个进程并确认端口 `2001`、`1001` 已释放。
 
+单独启动 P4 原生服务，打开 `http://127.0.0.1:2002/`，结束时按 Ctrl+C：
+
+```powershell
+.\cpp_engine\build\rt_engine_cli.exe --serve --port 2002 --web-dir web
+```
+
+离线录放与复测。下面的录放命令把输出写入本地构建目录，避免改写历史实验。`benchmark_p4.py` 自行启停服务并清理临时目录，运行前释放端口 2001、2002，停止其他测试和推理。可加 `--only stream` 或 `--only replay`。
+
+```powershell
+$cli = ".\cpp_engine\build\rt_engine_cli.exe"
+$model = "models\polyp_best_int8_qdq.onnx"
+$rec = "cpp_engine\build\102.rtrec"
+& $cli --model $model --video data\test_videos\102.mp4 --record $rec --metrics cpp_engine\build\record.csv --trace cpp_engine\build\record.json
+foreach ($speed in "1.0", "0.25") {
+    & $cli --model $model --replay $rec --replay-speed $speed --no-stage2 --metrics "cpp_engine\build\replay-$speed.csv" --trace "cpp_engine\build\replay-$speed.json"
+}
+.venv\Scripts\python.exe experiments\benchmark_p4.py
+```
+
 C++ CLI 的调度复现实验示例：
 
 ```powershell
@@ -247,7 +287,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring 和 RTFR 对照。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照和 P4 实测章节。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

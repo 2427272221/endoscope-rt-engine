@@ -200,6 +200,19 @@ class VideoListTests(unittest.TestCase):
             self.assertIn(field, js)
         self.assertIn("Optical routing and JPEG", js)
 
+    def test_radar_and_summary_bindings(self):
+        with TestClient(create_app(engine_factory=FakeEngine)) as client:
+            page = client.get("/").text
+            js = client.get("/app.js").text
+        for name in ("mucosalRadar", "coverageSuperior", "coverageInferior", "coverageLeft",
+                     "coverageRight", "blindSpotStatus", "blindSpotReadout", "radarHudVal"):
+            self.assertIn(f'id="{name}"', page)
+            self.assertIn(f'getElementById("{name}")', js)
+        self.assertIn("updateScanEventsForRadar(right, latest.right)", js)
+        summary = js[js.index("function exportSummary"):]
+        for text in ("Mucosal Coverage Radar", "item.coverage", "item.blindSpotMask"):
+            self.assertIn(text, summary)
+
     def test_static_shell_is_served_from_root(self):
         app = create_app(engine_factory=FakeEngine)
         with TestClient(app) as client:

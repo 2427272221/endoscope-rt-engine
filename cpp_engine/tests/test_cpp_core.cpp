@@ -1,6 +1,8 @@
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
 #include "execution_profiler.hpp"
+#include "embedded_ws_server.hpp"
+#include "flight_recorder.hpp"
 #include "../src/frame_packet.hpp"
 #include "jpeg_encoder.hpp"
 #include "load_governor.hpp"
@@ -1069,6 +1071,128 @@ void test_load_governor() {
           "source gaps must trigger load shedding without enabling disabled flow");
 }
 
+void test_websocket_handshake_and_frames() {
+    check(rt::websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") ==
+              "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+          "RFC 6455 handshake must use SHA-1 and Base64");
+    const std::vector<std::uint8_t> payload{'o', 'k'};
+    const auto server_frame = rt::encode_server_websocket_frame(0x2, payload.data(), payload.size());
+    check(server_frame.size() == 4 && server_frame[0] == 0x82 && server_frame[1] == 2,
+          "server binary frame must be FIN and unmasked");
+
+    const std::array<std::uint8_t, 4> mask{1, 2, 3, 4};
+    const std::string message = "start";
+    std::vector<std::uint8_t> client_frame{0x81, static_cast<std::uint8_t>(0x80 | message.size()),
+                                           mask[0], mask[1], mask[2], mask[3]};
+    for (std::size_t index = 0; index < message.size(); ++index) {
+        client_frame.push_back(static_cast<std::uint8_t>(message[index]) ^ mask[index % 4]);
+    }
+    rt::WebSocketFrame decoded;
+    std::size_t consumed = 0;
+    std::string error;
+    check(rt::decode_client_websocket_frame(client_frame.data(), client_frame.size(), decoded,
+                                            consumed, &error) == rt::WebSocketFrameDecodeResult::Complete &&
+              consumed == client_frame.size() && decoded.opcode == 1 && decoded.fin &&
+              std::string(decoded.payload.begin(), decoded.payload.end()) == message,
+          "masked client text frame must decode exactly once");
+    const std::array<std::uint8_t, 2> unmasked{0x81, 0};
+    check(rt::decode_client_websocket_frame(unmasked.data(), unmasked.size(), decoded,
+                                            consumed, &error) == rt::WebSocketFrameDecodeResult::Invalid,
+          "unmasked client frame must be rejected");
+}
+
+void test_websocket_frame_lengths() {
+    for (const std::size_t length : {0, 125, 126, 65535, 65536}) {
+        const auto bytes = make_pattern(length, 3);
+        auto wire = rt::encode_server_websocket_frame(2, bytes.data(), bytes.size());
+        const std::size_t header = length < 126 ? 2 : length <= 65535 ? 4 : 10;
+        check(wire.size() == header + length, "use minimal RFC 6455 length encoding");
+        wire[1] |= 0x80;
+        wire.insert(wire.begin() + header, 4, 0);
+        rt::WebSocketFrame decoded;
+        std::size_t consumed = 0;
+        check(rt::decode_client_websocket_frame(wire.data(), wire.size() - 1, decoded, consumed) ==
+                  rt::WebSocketFrameDecodeResult::Incomplete && !consumed,
+              "partial WebSocket frame must wait for the remainder");
+        check(rt::decode_client_websocket_frame(wire.data(), wire.size(), decoded, consumed) ==
+                  rt::WebSocketFrameDecodeResult::Complete && consumed == wire.size() && decoded.payload == bytes,
+              "masked frame must preserve extended lengths");
+    }
+}
+
+void test_flight_recorder_round_trip() {
+    const auto path = std::filesystem::temp_directory_path() / "endoscope_rt_engine_test.rtrec";
+    const std::vector<std::uint8_t> first = make_pattern(8 * 8 * 3, 11);
+    const std::vector<std::uint8_t> second = make_pattern(8 * 8 * 3, 19);
+    {
+        rt::FlightRecorder recorder;
+        recorder.open(path.string(), 8, 8, 25.0);
+        check(recorder.append(1000, first.data(), first.size()), "recorder must enqueue first frame");
+        check(recorder.append(1040, second.data(), second.size()), "recorder must enqueue second frame");
+        recorder.close();
+        check(recorder.frame_count() == 2 && recorder.error().empty(),
+              "recorder must drain the asynchronous writer");
+    }
+    {
+        rt::FlightReplay replay;
+        replay.open(path.string());
+        check(replay.width() == 8 && replay.height() == 8 && std::abs(replay.fps() - 25.0) < 1e-6 &&
+                  replay.frame_count() == 2, "replay header must retain source metadata");
+        rt::FlightFrame frame;
+        check(replay.next(frame) && frame.capture_ts_us == 1000 && frame.payload == first,
+              "replay must reproduce the first payload bit-for-bit");
+        check(replay.next(frame) && frame.capture_ts_us == 1040 && frame.payload == second,
+              "replay must reproduce the second payload bit-for-bit");
+        check(!replay.next(frame), "replay must stop at the recorded frame count");
+        replay.reset();
+        check(replay.next(frame) && frame.payload == first,
+              "replay reset must rewind to frame zero");
+    }
+    {
+        std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
+        stream.seekp(-1, std::ios::end);
+        stream.put(static_cast<char>(second.back() ^ 1));
+    }
+    {
+        rt::FlightReplay replay;
+        replay.open(path.string());
+        rt::FlightFrame frame;
+        check(replay.next(frame), "first frame should still be intact");
+        bool rejected = false;
+        try {
+            replay.next(frame);
+        } catch (const std::runtime_error& e) {
+            rejected = std::string(e.what()).find("CRC") != std::string::npos;
+        }
+        check(rejected, "corrupted payload must fail CRC verification");
+    }
+    std::filesystem::remove(path);
+}
+
+void test_mucosal_coverage_radar() {
+    rt::OpticalFlowTracker tracker(320, 240);
+    rt::TrackerFrame result;
+    for (int index = 0; index < 5; ++index) {
+        const cv::Mat frame = make_tracker_texture(320, 240, index * 18, 0);
+        result = tracker.update({}, index, frame, 500.0, 0.01, index / 25.0);
+    }
+    float total = 0.0f;
+    for (const float value : result.quadrant_coverage) {
+        check(std::isfinite(value) && value >= 0.0f && value <= 100.0f,
+              "mucosal quadrant coverage must remain in [0, 100]");
+        total += value;
+    }
+    check(total > 0.0f, "background optical flow must accumulate radar coverage");
+    check(!result.blind_spot_mask, "sharp sweep alone must not raise a blind spot");
+    rt::OpticalFlowTracker rapid(320, 240);
+    for (int i = 0; i < 13; ++i) {
+        const auto frame = make_tracker_texture(320, 240, i * 18, 0);
+        result = rapid.update({}, i, frame, 10, 0, i / 25.0);
+    }
+    check(result.withdrawal_status == 2 && result.blind_spot_mask == 15,
+          "fast blurred sweep must flag each under-covered quadrant");
+}
+
 }  // namespace
 
 int main() {
@@ -1101,6 +1225,10 @@ int main() {
         {"coasting_scale_and_distractor", test_coasting_scale_and_distractor},
         {"clipped_zoom_recovery", test_clipped_zoom_recovery},
         {"morphology_ema_relative_speed", test_morphology_ema_and_relative_speed},
+        {"websocket_handshake_and_frames", test_websocket_handshake_and_frames},
+        {"websocket_frame_lengths", test_websocket_frame_lengths},
+        {"flight_recorder_round_trip", test_flight_recorder_round_trip},
+        {"mucosal_coverage_radar", test_mucosal_coverage_radar},
     };
 
     for (const auto& entry : tests) {

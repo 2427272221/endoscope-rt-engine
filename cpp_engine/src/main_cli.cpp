@@ -1,6 +1,8 @@
 #include "pipeline_engine.hpp"
+#include "embedded_ws_server.hpp"
 
 #include <cstdlib>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -21,6 +23,19 @@ int to_int(const std::string& value, const char* flag) {
     }
 }
 
+double to_double(const std::string& value, const char* flag) {
+    try {
+        std::size_t consumed = 0;
+        const double parsed = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(parsed)) {
+            throw std::invalid_argument("invalid number");
+        }
+        return parsed;
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string("Invalid value for ") + flag + ": " + value);
+    }
+}
+
 rt::PipelineConfig parse_args(int argc, char** argv) {
     rt::PipelineConfig config;
     for (int i = 1; i < argc; ++i) {
@@ -31,11 +46,17 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
-                << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n";
+                << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
+                << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
+                << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
         }
         if (flag == "--pin-cores") {
             config.pin_cores = true;
+            continue;
+        }
+        if (flag == "--serve") {
+            config.serve = true;
             continue;
         }
         if (flag == "--no-governor") {
@@ -81,6 +102,16 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.metrics_path = value;
         } else if (flag == "--trace") {
             config.trace_path = value;
+        } else if (flag == "--record") {
+            config.record_path = value;
+        } else if (flag == "--replay") {
+            config.replay_path = value;
+        } else if (flag == "--replay-speed") {
+            config.replay_speed = to_double(value, "--replay-speed");
+        } else if (flag == "--port") {
+            config.serve_port = to_int(value, "--port");
+        } else if (flag == "--web-dir") {
+            config.web_dir = value;
         } else if (flag == "--ep") {
             config.execution_provider = rt::parse_execution_provider_preference(value);
         } else {
@@ -102,6 +133,19 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
     if (config.threads < 0) {
         throw std::invalid_argument("--threads must be non-negative");
     }
+    if (config.serve && (!config.record_path.empty() || !config.replay_path.empty())) {
+        throw std::invalid_argument("--record and --replay are offline options");
+    }
+    if (config.replay_speed != 1.0 && config.replay_speed != 0.25) {
+        throw std::invalid_argument("--replay-speed must be 1.0 or 0.25");
+    }
+    if (!config.replay_path.empty()) {
+        config.mode = "fifo";
+        config.governor = false;
+    }
+    if (config.serve_port < 1 || config.serve_port > 65535) {
+        throw std::invalid_argument("--port must be in [1, 65535]");
+    }
     return config;
 }
 
@@ -110,6 +154,23 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         const rt::PipelineConfig config = parse_args(argc, argv);
+        if (config.serve) {
+            rt::EmbeddedWsServerConfig server_config;
+            server_config.port = config.serve_port;
+            server_config.web_dir = config.web_dir;
+            server_config.model = config.model;
+            server_config.seg_model = config.seg_model;
+            server_config.latency_target_ms = config.latency_target_ms;
+            rt::EmbeddedWsServer server(server_config);
+            std::string error;
+            if (!server.start(&error)) {
+                throw std::runtime_error("embedded server: " + error);
+            }
+            std::cout << "embedded_ws_server port=" << config.serve_port
+                      << " web_dir=" << config.web_dir << '\n';
+            server.wait();
+            return 0;
+        }
         const rt::PipelineSummary summary = rt::run_pipeline(config);
         const std::string metrics_path = config.metrics_path.empty()
             ? "experiments/cpp_" + config.mode + "_metrics.csv"
@@ -122,7 +183,7 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3);
         std::cout << "rt_engine_cli mode=" << config.mode
                   << " model=" << config.model
-                  << " video=" << config.video
+                  << " video=" << (config.replay_path.empty() ? config.video : config.replay_path)
                   << " capacity=" << config.capacity
                   << " warmup=" << config.warmup
                   << " ep_requested="
@@ -166,6 +227,13 @@ int main(int argc, char** argv) {
                   << " stage2_runs=" << summary.stage2_runs << '\n';
         std::cout << "metrics_csv=" << metrics_path << '\n';
         std::cout << "trace_json=" << trace_path << '\n';
+        if (!config.record_path.empty()) {
+            std::cout << "record_path=" << config.record_path << '\n';
+        }
+        if (!config.replay_path.empty()) {
+            std::cout << "replay_path=" << config.replay_path
+                      << " replay_speed=" << config.replay_speed << '\n';
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

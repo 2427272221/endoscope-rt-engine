@@ -106,6 +106,8 @@ struct TrackerFrame {
     int withdrawal_status = 0;  // 0 normal, 1 caution, 2 rapid.
     int reid_recoveries = 0;
     int gallery_recoveries = 0;  // Subset recovered after max_age.
+    std::array<float, 4> quadrant_coverage{};  // Superior, inferior, left, right.
+    int blind_spot_mask = 0;  // Bit 0..3 follows quadrant_coverage order.
     std::vector<TrackInfo> tracks;
     std::vector<FlowVector> flow_vectors;
 };

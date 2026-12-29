@@ -178,6 +178,13 @@ class RtTelemetryP2(RtTelemetryEx):
         return list(zip(self.contour_x[:self.contour_count], self.contour_y[:self.contour_count]))
 
 
+class RtTelemetryP4(RtTelemetryP2):
+    _fields_ = [
+        ("quadrant_coverage", c_float * 4),
+        ("blind_spot_mask", c_int32),
+    ]
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -276,6 +283,11 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p4"):
+            lib.rt_engine_poll_latest_view_p4.argtypes = [
+                c_void_p, POINTER(RtTelemetryP4), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p4.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p2"):
             lib.rt_engine_poll_latest_view_p2.argtypes = [
                 c_void_p, POINTER(RtTelemetryP2), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -356,7 +368,8 @@ class CppCoreEngine:
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p2", RtTelemetryP2), ("_ex", RtTelemetryEx), ("", RtTelemetry)):
+        for suffix, telemetry in (("_p4", RtTelemetryP4), ("_p2", RtTelemetryP2),
+                                  ("_ex", RtTelemetryEx), ("", RtTelemetry)):
             self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view" + suffix, None)
             if self._poll_view:
                 self._telemetry = telemetry()

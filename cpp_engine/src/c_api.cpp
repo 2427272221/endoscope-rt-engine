@@ -490,7 +490,7 @@ public:
                         int32_t* flow_count, uint8_t* bgr_frame,
                         int32_t bgr_bytes, RtFrameView* view = nullptr,
                         RtTelemetryEx* extended = nullptr,
-                        RtRefinement* refinement = nullptr) {
+                        RtRefinement* refinement = nullptr, RtRadar* radar = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -517,6 +517,7 @@ public:
             *telemetry = latest_telemetry_.qc.base;
         }
         if (refinement) *refinement = latest_telemetry_.refinement;
+        if (radar) *radar = latest_radar_;
         const auto written_tracks = std::min(track_capacity, telemetry->track_count);
         const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
         if (written_tracks) {
@@ -793,6 +794,9 @@ private:
             ms_between(postprocess_start_ns, postprocess_done_ns);
         telemetry.last_tracker_ms = ms_between(tracker_start_ns, tracker_done_ns);
         telemetry.last_total_ms = ms_between(total_start_ns, render_done_ns);
+        RtRadar radar{};
+        std::copy_n(tracked.quadrant_coverage.begin(), 4, radar.quadrant_coverage);
+        radar.blind_spot_mask = tracked.blind_spot_mask;
         current_.optical_modality = optical_modality;
         current_.nice_type = refinement.nice_type;
         current_.nice_confidence = refinement.nice_confidence;
@@ -855,11 +859,12 @@ private:
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
         pending_packet_.pack(current_, refinement, track_snapshot, flow_snapshot,
                              model_->runtime.active_ep, model_->binding != nullptr,
-                             dropped_, jpeg_, jpeg_ms);
+                             dropped_, jpeg_, jpeg_ms, radar, total_start_ns);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
             latest_telemetry_ = {current_, refinement};
+            latest_radar_ = radar;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -918,6 +923,7 @@ private:
     std::string seg_model_;
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
     RtTelemetryP2 latest_telemetry_{};
+    RtRadar latest_radar_{};
     std::vector<RtTrackInfo> latest_tracks_;
     std::vector<RtFlowVec> latest_flows_;
     std::uint64_t publish_version_ = 0;
@@ -1173,6 +1179,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p2(
         return static_cast<Engine*>(engine)->poll_latest(
             &telemetry->qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, &telemetry->qc, &telemetry->refinement);
+    } catch (...) {
+        return RT_RC_ERR_RUNTIME;
+    }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p4(
+    void* engine, RtTelemetryP4* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        auto& p2 = telemetry->p2;
+        return static_cast<Engine*>(engine)->poll_latest(
+            &p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, &p2.qc, &p2.refinement, &telemetry->radar);
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
     }

@@ -5,6 +5,7 @@
 #include "load_governor.hpp"
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
+#include "flight_recorder.hpp"
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
 #include "preprocessor.hpp"
@@ -156,6 +157,8 @@ struct FrameRow {
     float cam_dtheta = 0.0f;
     float cam_scale = 1.0f;
     float camera_sweep_px_s = 0.0f;
+    std::array<float, 4> quadrant_coverage{};
+    int blind_spot_mask = 0;
     int withdrawal_status = 0;
     int reid_recoveries = 0;
     RtRefinement refinement{};
@@ -235,7 +238,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "primary_low_conf,primary_missed,cam_dtheta,cam_scale,camera_sweep_px_s,"
               "withdrawal_status,reid_recoveries,governor_level,stage2_runs,stage2_dispatch_ms,window_ms,drop_rate,"
               "mask_track_id,mask_frame_index,mask_bbox_area_pct,mask_raw_area_pct,mask_area_pct,"
-              "mask_eq_diameter_pct,circularity,bbox_overestimation_pct\n";
+              "mask_eq_diameter_pct,circularity,bbox_overestimation_pct,"
+              "coverage_superior,coverage_inferior,coverage_left,coverage_right,blind_spot_mask\n";
     for (const FrameRow& row : rows) {
         output << active_ep << ',' << model_variant_name << ','
                << (io_binding_enabled ? 1 : 0) << ','
@@ -277,7 +281,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
         } else {
             output << ",,,,,,,,";
         }
-        output << '\n';
+        for (const auto value : row.quadrant_coverage) output << ',' << value;
+        output << ',' << row.blind_spot_mask << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -294,7 +299,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (config.capacity <= 0) {
         throw std::invalid_argument("pipeline capacity must be positive");
     }
-
+    if (!config.replay_path.empty() &&
+        (!std::isfinite(config.replay_speed) || config.replay_speed <= 0.0)) {
+        throw std::invalid_argument("replay speed must be positive");
+    }
+    if (!config.record_path.empty() && std::filesystem::exists(config.record_path)) {
+        const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
+        if (std::filesystem::equivalent(source, config.record_path)) {
+            throw std::invalid_argument("recording must not overwrite its source");
+        }
+    }
     const std::string metrics_path = config.metrics_path.empty()
         ? "experiments/cpp_" + config.mode + "_metrics.csv"
         : config.metrics_path;
@@ -419,7 +433,17 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const std::uint64_t pipeline_start_ns = steady_now_ns();
 
     double video_fps = 25.0;
-    {
+    std::unique_ptr<FlightReplay> replay;
+    if (!config.replay_path.empty()) {
+        replay = std::make_unique<FlightReplay>();
+        replay->open(config.replay_path);
+        if (replay->encoding() != FlightPayloadEncoding::Bgr ||
+            replay->width() != kFrameWidth || replay->height() != kFrameHeight) {
+            throw std::runtime_error(".rtrec replay must contain 560x480 BGR frames");
+        }
+        video_fps = replay->fps();
+        if (!(video_fps > 0.0)) video_fps = 25.0;
+    } else {
         cv::VideoCapture probe(config.video);
         if (probe.isOpened()) {
             const double fps = probe.get(cv::CAP_PROP_FPS);
@@ -435,6 +459,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     OpticalFlowTracker tracker(kFrameWidth, kFrameHeight, tracker_options);
     tracker.set_profiler(&profiler);
+
+    std::unique_ptr<FlightRecorder> recorder;
+    if (!config.record_path.empty()) {
+        recorder = std::make_unique<FlightRecorder>();
+        recorder->open(config.record_path, kFrameWidth, kFrameHeight, video_fps,
+                       FlightPayloadEncoding::Bgr);
+    }
 
     int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
@@ -469,47 +500,93 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         slot->infer_done_ns = run_end_ns;
     };
 
+    // Keep the recorded clock independent of the much smaller inference arena.
+    struct ReplaySample {
+        FlightFrame frame;
+        std::uint64_t read_start_ns, read_end_ns, capture_ns;
+    };
+    BoundedBlockingQueue<ReplaySample> playback(replay ? (160u << 20) / kRgbBytes : 1);
+    std::thread replay_thread;
+    if (replay) {
+        replay_thread = std::thread([&] {
+            try {
+                std::uint64_t first_us = 0, start_ns = 0;
+                while (!state.failed.load()) {
+                    ReplaySample sample{};
+                    sample.read_start_ns = steady_now_ns();
+                    if (!replay->next(sample.frame)) break;
+                    sample.read_end_ns = steady_now_ns();
+                    if (!start_ns) {
+                        first_us = sample.frame.capture_ts_us;
+                        start_ns = sample.read_end_ns;
+                    }
+                    const double offset_ns = (sample.frame.capture_ts_us - first_us) * 1000.0 / config.replay_speed;
+                    if (offset_ns >= static_cast<double>(INT64_MAX - start_ns)) {
+                        throw std::runtime_error(".rtrec replay timestamp out of range");
+                    }
+                    const auto deadline = start_ns + static_cast<std::uint64_t>(offset_ns);
+                    while (!state.failed.load() && steady_now_ns() < deadline) {
+                        sleep_until_ns(std::min(deadline, steady_now_ns() + 100'000'000));
+                    }
+                    sample.capture_ns = steady_now_ns();
+                    if (!playback.push(std::move(sample))) break;
+                }
+            } catch (...) {
+                state.fail(std::current_exception());
+            }
+            playback.close();
+        });
+    }
+
     std::thread decode_thread([&] {
         trace.register_thread(0, "T0_Decode_Quality");
         try {
             if (config.pin_cores) {
                 pin_current_thread(0);
             }
-            cv::VideoCapture capture(config.video);
-            if (!capture.isOpened()) {
-                throw std::runtime_error("Unable to open video: " + config.video);
-            }
-            double fps = capture.get(cv::CAP_PROP_FPS);
-            if (!(fps > 0.0)) {
-                fps = 25.0;
+            cv::VideoCapture capture;
+            double fps = video_fps;
+            if (!replay) {
+                capture.open(config.video);
+                if (!capture.isOpened()) {
+                    throw std::runtime_error("Unable to open video: " + config.video);
+                }
+                fps = capture.get(cv::CAP_PROP_FPS);
+                if (!(fps > 0.0)) fps = video_fps;
             }
             const std::uint64_t period_ns =
                 static_cast<std::uint64_t>(1'000'000'000.0 / fps);
             std::uint64_t next_deadline_ns = steady_now_ns();
             std::uint64_t frame_index = 0;
             cv::Mat frame;
+            ReplaySample sample{};
             while (!state.failed.load(std::memory_order_acquire)) {
-                const std::uint64_t now_ns = steady_now_ns();
-                if (next_deadline_ns > now_ns) {
-                    sleep_until_ns(next_deadline_ns);
+                std::uint64_t source_ts_us, capture_ns, read_start_ns, read_end_ns;
+                if (replay) {
+                    if (!playback.pop(sample)) break;
+                    source_ts_us = sample.frame.capture_ts_us;
+                    frame = cv::Mat(kFrameHeight, kFrameWidth, CV_8UC3, sample.frame.payload.data());
+                    read_start_ns = sample.read_start_ns;
+                    read_end_ns = sample.read_end_ns;
+                    capture_ns = sample.capture_ns;
+                } else {
+                    if (next_deadline_ns > steady_now_ns()) sleep_until_ns(next_deadline_ns);
+                    if (state.failed.load(std::memory_order_acquire)) break;
+                    read_start_ns = steady_now_ns();
+                    if (!capture.read(frame)) break;
+                    capture_ns = read_end_ns = steady_now_ns();
+                    source_ts_us = capture_ns / 1000;
                 }
-                if (state.failed.load(std::memory_order_acquire)) {
-                    break;
-                }
-
-                const std::uint64_t read_start_ns = steady_now_ns();
-                if (!capture.read(frame)) {
-                    break;
-                }
-                const std::uint64_t capture_ns = steady_now_ns();
-                trace.record("Decode", 0, read_start_ns, capture_ns);
-                profiler.record("decode", "pipeline", read_start_ns / 1000,
-                                capture_ns / 1000, frame_index);
+                trace.record("Decode", 0, read_start_ns, read_end_ns);
+                profiler.record("decode", "pipeline", read_start_ns / 1000, read_end_ns / 1000, frame_index);
                 if (frame.empty() || frame.cols != kFrameWidth ||
                     frame.rows != kFrameHeight || frame.type() != CV_8UC3 ||
                     !frame.isContinuous()) {
                     throw std::runtime_error(
                         "decoded frame does not match the preallocated 560x480 BGR slot");
+                }
+                if (recorder && !recorder->append(source_ts_us, frame.data, kRgbBytes)) {
+                    throw std::runtime_error(".rtrec recorder: " + recorder->error());
                 }
 
                 FrameSlot* slot = nullptr;
@@ -537,7 +614,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->frame_index = frame_index;
                 slot->capture_ns = capture_ns;
                 slot->video_decode_ms =
-                    static_cast<double>(capture_ns - read_start_ns) / 1e6;
+                    static_cast<double>(read_end_ns - read_start_ns) / 1e6;
                 slot->quality_ms =
                     static_cast<double>(quality_done_ns - quality_start_ns) / 1e6;
                 slot->blur_score = quality.blur_score;
@@ -564,10 +641,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 ++captured_frames;
                 ++frame_index;
 
-                next_deadline_ns += period_ns;
-                const std::uint64_t after_publish_ns = steady_now_ns();
-                if (next_deadline_ns < after_publish_ns) {
-                    next_deadline_ns = after_publish_ns;
+                if (!replay) {
+                    next_deadline_ns += period_ns;
+                    const std::uint64_t after_publish_ns = steady_now_ns();
+                    if (next_deadline_ns < after_publish_ns) {
+                        next_deadline_ns = after_publish_ns;
+                    }
                 }
             }
         } catch (...) {
@@ -792,6 +871,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.cam_dtheta = tracked.cam_dtheta;
                     row.cam_scale = tracked.cam_scale;
                     row.camera_sweep_px_s = tracked.camera_sweep_px_s;
+                    row.quadrant_coverage = tracked.quadrant_coverage;
+                    row.blind_spot_mask = tracked.blind_spot_mask;
                     row.withdrawal_status = tracked.withdrawal_status;
                     row.reid_recoveries = tracked.reid_recoveries;
                     rows.push_back(row);
@@ -815,8 +896,17 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     });
 
     decode_thread.join();
+    playback.close();
+    if (replay_thread.joinable()) replay_thread.join();
     infer_thread.join();
     postprocess_thread.join();
+    if (recorder) {
+        recorder->close();
+        if (!recorder->error().empty()) {
+            state.fail(std::make_exception_ptr(
+                std::runtime_error(".rtrec recorder: " + recorder->error())));
+        }
+    }
     const std::uint64_t pipeline_end_ns = steady_now_ns();
 
     std::exception_ptr error = state.take_error();

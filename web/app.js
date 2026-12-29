@@ -2,17 +2,10 @@
   "use strict";
 
   const WINDOW_LIMIT = 120;
-  const API_ORIGIN =
-    window.location.port === "2001"
-      ? ""
-      : `${window.location.protocol}//${window.location.hostname || "127.0.0.1"}:2001`;
-  const WS_URL = (() => {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    if (window.location.port === "2001") {
-      return `${protocol}//${window.location.host}/ws/compare`;
-    }
-    return `${protocol}//${window.location.hostname || "127.0.0.1"}:2001/ws/compare`;
-  })();
+  const backend = new URL(window.location.origin);
+  if (backend.port === "1001") backend.port = "2001";
+  const API_ORIGIN = backend.origin;
+  const WS_URL = `${backend.protocol === "https:" ? "wss" : "ws"}://${backend.host}/ws/compare`;
 
   const STATE_LABELS = {
     idle: "IDLE",
@@ -63,6 +56,16 @@
     niceConfidenceVal: document.getElementById("niceConfidenceVal"),
     jpegEncodeVal: document.getElementById("jpegEncodeVal"),
     reidCount: document.getElementById("reidCount"),
+    radarHudVal: document.getElementById("radarHudVal"),
+    mucosalRadar: document.getElementById("mucosalRadar"),
+    mucosalRadarArea: document.getElementById("mucosalRadarArea"),
+    mucosalRadarOutline: document.getElementById("mucosalRadarOutline"),
+    blindSpotStatus: document.getElementById("blindSpotStatus"),
+    blindSpotReadout: document.getElementById("blindSpotReadout"),
+    coverageSuperior: document.getElementById("coverageSuperior"),
+    coverageInferior: document.getElementById("coverageInferior"),
+    coverageLeft: document.getElementById("coverageLeft"),
+    coverageRight: document.getElementById("coverageRight"),
     startBtn: document.getElementById("startBtn"),
     startBtnText: document.getElementById("startBtnText"),
     pauseBtn: document.getElementById("pauseBtn"),
@@ -127,6 +130,7 @@
   let latencyUpdate = 0;
   let lastObservedId = null;
   let lastDegraded = null;
+  let rightOnly = false;
   let eventLog = [];
   let latestLeftFrame = null;
   let latestRightFrame = null;
@@ -566,7 +570,9 @@
     if (appState === "starting") {
       dom.pipelineStatus.textContent = "Loading model and opening video";
     } else if (appState === "running") {
-      if (latest.totalFrames > 0 && latest.capturedFrames >= latest.totalFrames) {
+      if (rightOnly) {
+        dom.pipelineStatus.textContent = `${label}streaming RTFR`;
+      } else if (latest.totalFrames > 0 && latest.capturedFrames >= latest.totalFrames) {
         dom.pipelineStatus.textContent = `${label}capture complete · baseline queue draining`;
       } else {
         dom.pipelineStatus.textContent = `${label}capture active · queue draining`;
@@ -593,7 +599,7 @@
     dom.startBtn.disabled = !startEnabled;
     dom.startBtnText.textContent = appState === "starting" ? "Starting..." : "Start";
     dom.videoSelect.disabled = !(connected && videos.length > 0 && settled);
-    dom.engineSelect.disabled = !(connected && settled);
+    dom.engineSelect.disabled = rightOnly || !(connected && settled);
     dom.precisionSelect.disabled = !connected || commandPending || appState === "starting" ||
       (!settled && rightDone) || !modelPrecision;
     dom.modalitySelect.disabled = !connected || commandPending || appState === "starting";
@@ -704,8 +710,64 @@
     dom.staleDropVal.textContent = formatPct(dropRate);
   }
 
+  function radarCoverage(right) {
+    const values = right?.quadrant_coverage;
+    return Array.isArray(values) && values.length === 4 && values.every(isFiniteNumber)
+      ? values.map((value) => clamp(value, 0, 100)) : null;
+  }
+
+  function blindSpotNames(mask) {
+    const names = ["Superior", "Inferior", "Left", "Right"];
+    return names.filter((_, index) => (mask & (1 << index)) !== 0);
+  }
+
+  function updateMucosalRadar(right) {
+    const coverage = radarCoverage(right);
+    const mask = coverage ? Number(right.blind_spot_mask) & 15 : 0;
+    const [top, bottom, left, rightPct] = coverage || [0, 0, 0, 0];
+    const points = `90,${90 - top * 0.58} ${90 + rightPct * 0.58},90 90,${90 + bottom * 0.58} ${90 - left * 0.58},90`;
+    dom.mucosalRadarArea.setAttribute("points", points);
+    dom.mucosalRadarOutline.setAttribute("points", points);
+    dom.mucosalRadar.dataset.alert = mask !== 0;
+    const valueNodes = [dom.coverageSuperior, dom.coverageInferior, dom.coverageLeft, dom.coverageRight];
+    valueNodes.forEach((node, index) => {
+      node.textContent = coverage ? formatPct(coverage[index]) : "-- %";
+      node.parentElement.dataset.alert = (mask & (1 << index)) !== 0;
+    });
+    const names = blindSpotNames(mask);
+    dom.mucosalRadar.querySelector("title").textContent = valueNodes.map((node) =>
+      node.previousElementSibling.textContent + ": " + node.textContent).join(" / ");
+    if (!coverage) {
+      dom.blindSpotStatus.textContent = "NO DATA";
+      dom.blindSpotReadout.textContent = "Awaiting background flow coverage.";
+      dom.blindSpotReadout.dataset.level = "";
+      dom.radarHudVal.textContent = "--";
+    } else if (names.length) {
+      dom.blindSpotStatus.textContent = "BLIND SPOT";
+      dom.blindSpotReadout.textContent = `Rapid withdrawal; low coverage: ${names.join(" / ")}.`;
+      dom.blindSpotReadout.dataset.level = "warn";
+      dom.radarHudVal.textContent = `${names.length} ALERT`;
+    } else {
+      dom.blindSpotStatus.textContent = "COVERAGE TRACKING";
+      dom.blindSpotReadout.textContent = "Alert: RAPID with quadrant coverage below 35%.";
+      dom.blindSpotReadout.dataset.level = "good";
+      dom.radarHudVal.textContent = "TRACKING";
+    }
+  }
+
+  function updateScanEventsForRadar(right, previous) {
+    const mask = Number(right?.blind_spot_mask) || 0;
+    const previousMask = Number(previous?.blind_spot_mask) || 0;
+    if (mask && mask !== previousMask) {
+      addEvent(`Mucosal radar blind spot: ${blindSpotNames(mask).join(" / ")} during rapid withdrawal.`, "warn");
+    } else if (!mask && previousMask) {
+      addEvent("Mucosal radar alert cleared.", "good");
+    }
+  }
+
   function updateHud(left, right) {
     updateScanQc(right);
+    updateMucosalRadar(right);
     updateOpticalRouting(right);
     dom.leftLatencyVal.textContent = formatFixed(left && left.e2e_latency_ms, 1);
     dom.leftBacklogVal.textContent = formatInteger(left && left.backlog_frames);
@@ -750,6 +812,7 @@
 
   function clearHud() {
     updateScanQc(null);
+    updateMucosalRadar(null);
     updateOpticalRouting(null);
     dom.leftLatencyVal.textContent = "--";
     dom.leftBacklogVal.textContent = "--";
@@ -1158,6 +1221,9 @@
   }
 
   function handleHello(message) {
+    rightOnly = message.right_only === true;
+    document.body.classList.toggle("right-only", rightOnly);
+    if (rightOnly) dom.engineSelect.value = "cpp";
     clearTelemetry();
     setModalityMode("auto");
     commandPending = false;
@@ -1213,7 +1279,7 @@
       setNotice("Capture clock resumed at 25 FPS.", "info");
     } else if (action === "step") {
       applyState(state || "paused");
-      setNotice("Stepped. Baseline takes the next queued frame.", "info");
+      setNotice("Advanced one frame.", "info");
     } else {
       updateButtons();
     }
@@ -1242,7 +1308,7 @@
     if (isFiniteNumber(message.total_frames) && message.total_frames > 0) {
       latest.totalFrames = message.total_frames;
     }
-    if (isFiniteNumber(message.captured_frames)) {
+    if (!rightOnly && isFiniteNumber(message.captured_frames)) {
       latest.capturedFrames = message.captured_frames;
     }
     updateSessionReadout();
@@ -1267,11 +1333,11 @@
     }
     if (message.state === "running" && previous === "starting") {
       const active = actualEngine === "cpp" ? "C++20 RTFR" : "Python Ring";
-      setNotice(`Baseline capture at 25 FPS. Right side uses ${active}.`, "info");
+      setNotice(`Streaming ${active}.`, "info");
       addEvent(`Session running with ${active}.`);
     } else if (message.state === "finished" && previous !== "finished") {
-      setNotice("Capture complete and both pipelines drained. Reset or Start to run again.", "good");
-      addEvent("Session finished; both pipelines drained.", "good");
+      setNotice("Playback complete. Reset or Start to run again.", "good");
+      addEvent("Session finished.", "good");
     }
   }
 
@@ -1294,6 +1360,7 @@
     const { telemetry, ...frame } = header;
     const right = { ...telemetry, ...frame, packet_bytes: buffer.byteLength };
     const blob = new Blob([jpegSlice], { type: "image/jpeg" });
+    if (rightOnly) latest.capturedFrames = right.frame_index + 1;
     handleFrame({ right }, blob);
   }
 
@@ -1307,7 +1374,10 @@
       latest.left = left;
     }
     if (right) {
-      if (right.frame_index !== latestRightFrame) recordScanEvents(right, latest.right);
+      if (right.frame_index !== latestRightFrame) {
+        recordScanEvents(right, latest.right);
+        updateScanEventsForRadar(right, latest.right);
+      }
       latest.right = right;
     }
     if (message.video) {
@@ -1319,7 +1389,7 @@
     if (isFiniteNumber(message.total_frames)) {
       latest.totalFrames = message.total_frames;
     }
-    if (isFiniteNumber(message.captured_frames)) {
+    if (!rightOnly && isFiniteNumber(message.captured_frames)) {
       latest.capturedFrames = message.captured_frames;
     }
     if (message.state && STATE_LABELS[message.state] && message.state !== appState) {
@@ -1399,6 +1469,8 @@
         niceType: right.nice_type,
         niceConfidence: right.nice_confidence,
         jpegEncode: right.jpeg_encode_ms,
+        coverage: radarCoverage(right),
+        blindSpotMask: Number(right.blind_spot_mask) || 0,
         level: right.governor_level,
         runs: right.stage2_runs,
         stages: {
@@ -1578,10 +1650,17 @@
     const niceConfidence = latestRouting?.nice_type > 0
       ? formatPct((latestRouting.nice_confidence ?? 0) * 100)
       : "--";
+    const latestCoverage = latestRouting ? radarCoverage(latestRouting) : null;
+    const latestBlindSpots = blindSpotNames(Number(latestRouting?.blind_spot_mask) || 0);
+    const coverageText = latestCoverage
+      ? latestCoverage.map((value, index) => `${["Superior", "Inferior", "Left", "Right"][index]} ${formatPct(value)}`).join(" · ")
+      : "--";
     const rows = valid.slice(-200).map((item) => {
       const values = [item.frame, formatMs(item.latency), formatPct(item.area), padFrame(item.maskFrame),
         `${formatPct(item.maskArea)} / ${formatFixed(item.circularity, 3)}`, formatPct(item.diameter),
         formatPct(item.excess), GOVERNOR[item.level] || "--", formatInteger(item.runs),
+        item.coverage ? item.coverage.map(formatPct).join(" / ") : "--",
+        item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / ")];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
@@ -1597,6 +1676,9 @@
       <p>Mask estimates may repeat across frames. Area uses FOV area; diameter uses the FOV diagonal.</p>
       <h2>Load Governor</h2>
       <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>
+      <h2>Mucosal Coverage Radar</h2>
+      <p>${escapeHtml(coverageText)}</p>
+      <p>Blind-spot quadrants: ${escapeHtml(latestCoverage ? latestBlindSpots.join(" / ") || "none" : "--")}. RAPID and coverage below 35%. Image motion proxy, not anatomical coverage.</p>
       <h2>Optical routing and JPEG</h2>
       <p>Latest modality: ${escapeHtml(modality)} · NICE: ${escapeHtml(niceType)} · Confidence: ${escapeHtml(niceConfidence)}</p>
       <p>JPEG encode: latest ${escapeHtml(formatMs(latestRouting?.jpeg_encode_ms))} · Average ${escapeHtml(formatMs(averageJpeg))}</p>`;
@@ -1613,7 +1695,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
       <section class="report-card">${summary}</section>
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -1644,7 +1726,7 @@
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    setConnection("connecting", "Connecting :2001");
+    setConnection("connecting", `Connecting ${backend.host}`);
     let current;
     try {
       current = new WebSocket(WS_URL);
@@ -1663,7 +1745,7 @@
       socketConnected = true;
       reconnectDelay = 800;
       commandPending = false;
-      setConnection("connected", "Connected :2001");
+      setConnection("connected", `Connected ${backend.host}`);
       updateButtons();
     };
 
@@ -1694,7 +1776,7 @@
       }
       setConnection("disconnected", "Disconnected · retrying");
       applyState("error");
-      setNotice("Backend connection closed. Reconnecting to port 2001.", "error");
+      setNotice(`Backend connection closed. Reconnecting to ${backend.host}.`, "error");
       scheduleReconnect();
     };
   }

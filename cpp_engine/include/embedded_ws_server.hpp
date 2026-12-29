@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace rt {
+
+enum class WebSocketFrameDecodeResult {
+    Incomplete,
+    Complete,
+    Invalid,
+};
+
+struct WebSocketFrame {
+    bool fin = false;
+    std::uint8_t opcode = 0;
+    std::vector<std::uint8_t> payload;
+};
+
+std::string websocket_accept_key(const std::string& client_key);
+WebSocketFrameDecodeResult decode_client_websocket_frame(
+    const std::uint8_t* data, std::size_t size, WebSocketFrame& frame,
+    std::size_t& consumed, std::string* error = nullptr);
+std::vector<std::uint8_t> encode_server_websocket_frame(
+    std::uint8_t opcode, const std::uint8_t* payload, std::size_t size);
+
+struct EmbeddedWsServerConfig {
+    int port = 2002;
+    std::string web_dir = "web";
+    std::string video_dir = "data/test_videos";
+    std::string model = "models/polyp_best.onnx";
+    std::string seg_model;
+    double latency_target_ms = 120.0;
+};
+
+class EmbeddedWsServer {
+public:
+    explicit EmbeddedWsServer(EmbeddedWsServerConfig config = {});
+    ~EmbeddedWsServer();
+
+    EmbeddedWsServer(const EmbeddedWsServer&) = delete;
+    EmbeddedWsServer& operator=(const EmbeddedWsServer&) = delete;
+
+    bool start(std::string* error = nullptr);
+    void wait();
+    void stop() noexcept;
+    bool running() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rt

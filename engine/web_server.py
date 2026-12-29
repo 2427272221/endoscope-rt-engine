@@ -279,7 +279,9 @@ class CompareEngine:
         right_threads=None,
         seg_model=None,
         latency_target_ms=120.0,
+        right_only=False,
     ):
+        self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
         self.video_dir = Path(video_dir)
@@ -570,15 +572,15 @@ class CompareEngine:
         try:
             fps, width, height, total_frames = probe_video(ctx.video_path)
             right_model = self.models[ctx.model_precision]
-            baseline = self.model_path if self.model_path.is_file() else right_model
-            left_session = _create_inference_session(baseline, self.left_threads)
-            left_input = left_session.get_inputs()[0].name
-            left_input_meta = left_session.get_inputs()[0]
-            shape = left_input_meta.shape
-            image_size = int(shape[2]) if len(shape) > 2 else 416
-            dummy = np.zeros((1, 3, image_size, image_size), dtype=np.float32)
-            for _ in range(2):
-                left_session.run(None, {left_input: dummy})
+            if not self.right_only:
+                baseline = self.model_path if self.model_path.is_file() else right_model
+                left_session = _create_inference_session(baseline, self.left_threads)
+                meta = left_session.get_inputs()[0]
+                left_input = meta.name
+                image_size = int(meta.shape[2]) if len(meta.shape) > 2 else 416
+                dummy = np.zeros((1, 3, image_size, image_size), dtype=np.float32)
+                for _ in range(2):
+                    left_session.run(None, {left_input: dummy})
             active_engine = "python"
             fallback_reason = None
             if ctx.requested_engine == "cpp":
@@ -599,6 +601,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.right_only:
+                    raise RuntimeError("RTFR-only mode requires the C++ engine")
                 roi_box = detect_roi_box(ctx.video_path, width, height)
                 ctx.right_session = self._python_model(ctx.model_precision)
             with ctx.condition:
@@ -613,8 +617,12 @@ class CompareEngine:
                 ctx.fallback_reason = fallback_reason
                 ctx.native_engine = native_engine
                 native_engine = None  # Only the socket polls and closes the handle.
+                if self.right_only:
+                    ctx.left_done = ctx.capture_done = True
                 ctx.state = "running"
                 ctx.condition.notify_all()
+            if self.right_only:
+                return
             workers = [threading.Thread(
                 target=self._left_worker,
                 args=(ctx, left_session, left_input, image_size),
@@ -864,6 +872,8 @@ class CompareEngine:
                     "cam_scale": None,
                     "camera_sweep_px_s": None,
                     "withdrawal_status": None,
+                    "quadrant_coverage": None,
+                    "blind_spot_mask": None,
                     "reid_recoveries": None,
                     "governor_level": None,
                     "stage2_runs": None,
@@ -975,6 +985,7 @@ def create_app(
     web_dir=None,
     seg_model=None,
     latency_target_ms=120.0,
+    right_only=False,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -988,6 +999,7 @@ def create_app(
                 model_path=resolved_model_path,
                 seg_model=seg_model,
                 latency_target_ms=latency_target_ms,
+                right_only=right_only,
             )
 
         engine_factory = build_engine
@@ -1034,6 +1046,7 @@ def create_app(
                     "state": "idle",
                     "fps": TARGET_FPS,
                     "ws_port": PORT,
+                    "right_only": right_only,
                 }
             )
             while True:
@@ -1138,8 +1151,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--latency-target-ms", type=float, default=120.0)
+    parser.add_argument("--right-only", action="store_true", help="Forward C++ RTFR without the FIFO baseline")
     args = parser.parse_args()
-    app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms)
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
+    app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
+                     right_only=args.right_only)
+    uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

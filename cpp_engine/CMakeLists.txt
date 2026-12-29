@@ -65,6 +65,9 @@ target_link_libraries(smoke_infer PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}
 
 add_executable(rt_engine_cli
     src/main_cli.cpp
+    src/embedded_ws_server.cpp
+    src/c_api.cpp
+    src/flight_recorder.cpp
     src/execution_profiler.cpp
     src/jpeg_encoder.cpp
     src/optical_modality.cpp
@@ -80,10 +83,13 @@ target_include_directories(rt_engine_cli PRIVATE
     ${OpenCV_INCLUDE_DIRS}
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
+target_compile_definitions(rt_engine_cli PRIVATE RT_CORE_BUILD)
 target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
+    src/embedded_ws_server.cpp
+    src/flight_recorder.cpp
     src/execution_profiler.cpp
     src/jpeg_encoder.cpp
     src/optical_modality.cpp
@@ -120,6 +126,8 @@ if(WIN32)
     foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
         target_link_libraries(${target} PRIVATE windowscodecs ole32)
     endforeach()
+    target_link_libraries(rt_engine_cli PRIVATE ws2_32)
+    target_link_libraries(test_cpp_core PRIVATE ws2_32)
 endif()
 set_target_properties(rt_core PROPERTIES
     PREFIX ""

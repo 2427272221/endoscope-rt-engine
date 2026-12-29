@@ -13,6 +13,9 @@ from engine import cpp_bridge as bridge
 class TrackingTelemetryTests(unittest.TestCase):
     def test_telemetry_preserves_v1_offsets(self):
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetry), 216)
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetryEx), 264)
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP2), 512)
+        self.assertEqual(bridge.RtTelemetryP4.quadrant_coverage.offset, 512)
         self.assertEqual(bridge.RtTelemetryEx.cam_scale.offset, 216)
         self.assertEqual(bridge.RtTelemetryEx.last_total_ms.offset, 208)
         self.assertEqual(bridge.RtTelemetryEx.norm_area_pct.offset, 88)
@@ -129,9 +132,17 @@ class TrackingTelemetryTests(unittest.TestCase):
                     data = core.telemetry()
                     for name, _ in bridge.RtTelemetryEx._fields_:
                         self.assertAlmostEqual(header["telemetry"][name], getattr(data, name), places=4)
+                    radar = header["telemetry"]
+                    self.assertEqual(len(radar["quadrant_coverage"]), 4)
+                    for value, expected in zip(data.quadrant_coverage, radar["quadrant_coverage"]):
+                        self.assertAlmostEqual(value, expected, places=4)
+                    self.assertEqual(data.blind_spot_mask, radar["blind_spot_mask"])
                     self.assertTrue(0.849 <= data.cam_scale <= 1.181)
                     self.assertEqual(data.reid_recoveries, 0)
                 self.assertEqual(data.withdrawal_status, 2)
+                self.assertGreater(data.blind_spot_mask, 0)
+                self.assertEqual(data.blind_spot_mask, sum(
+                    1 << i for i, value in enumerate(data.quadrant_coverage) if value < 35))
                 self.assertEqual(data.rapid_events, 1)
                 self.assertGreater(data.rapid_frames, 1)
                 self.assertAlmostEqual(data.camera_sweep_px_s, 450, delta=45)
@@ -141,6 +152,8 @@ class TrackingTelemetryTests(unittest.TestCase):
                 core.start(path)
                 core.step()
                 core.poll_latest_view()
+                self.assertEqual(list(core.telemetry().quadrant_coverage), [0] * 4)
+                self.assertEqual(core.telemetry().blind_spot_mask, 0)
                 self.assertEqual(core.telemetry().rapid_events, 0)
                 self.assertEqual(core.telemetry().camera_sweep_px_s, 0)
 
@@ -148,6 +161,7 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p4 = None
         self.lib.rt_engine_poll_latest_view_p2 = None
         self.lib.rt_engine_poll_latest_view_ex = None  # Previous v1 library.
         self.lib.rt_engine_create.return_value = 17

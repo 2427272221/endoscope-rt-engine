@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 is the latest sequential P3 RTFR benchmark after the native WIC JPEG encoder and telemetry header update.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -172,6 +172,43 @@ Use `--mode fifo --no-governor` with the same detector and thread count. All 614
 | 103.mp4 | 0 | N/A | N/A | N/A | N/A | N/A | N/A |
 | 117.mp4 | 3 | 1.846 | 0.933 | 0.969 | 7.657 | 49.396 | 0.564 |
 | all_4 | 100 | 4.014 | 0.998 | 0.993 | 7.363 | 73.790 | 0.345 |
+
+## 8. P4 native streaming and replay
+
+Run `.venv\Scripts\python.exe experiments\benchmark_p4.py` with the Release CLI and DLL. The script waits for host CPU below 12% over two seconds before each process. OpenCV, FFmpeg and OpenBLAS thread limits are set to 1. Tests, builds and services run separately. The client uses the installed `websockets` and `psutil` packages.
+
+### 8.1 WebSocket receipt
+
+`102.mp4`, 560 × 480, 25 FPS, Static QDQ INT8, CPUExecutionProvider, four ORT threads, IoBinding, WIC JPEG quality 75. A is `engine/web_server.py --right-only` and B is `rt_engine_cli.exe --serve --port 2002 --web-dir web`. Both use the same native processing and RTFR code, with no left FIFO, WebSocket compression or browser. The gateway polls with a 20 ms asyncio timeout; the native service requests a 2 ms WSAPoll timeout while running. Actual waits depend on the Windows scheduler.
+
+Each pass received frames 0–241 in order over IPv4 loopback. Discard frames 0–9. All times below are ms/frame. P95 uses nearest rank across samples, not the mean of per-run percentiles.
+
+| Pass | Pre-run CPU | Frames | E2E mean | P95 | Core | Pack | JPEG in pack | Residual | Service CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 FastAPI | 6.9% | 232 | 134.660 | 198.827 | 108.129 | 8.661 | 7.874 | 17.871 | 351.428 |
+| B1 native | 8.9% | 232 | 110.197 | 162.937 | 93.770 | 7.337 | 6.503 | 9.090 | 299.906 |
+| B2 native | 10.0% | 232 | 145.854 | 258.000 | 128.728 | 8.343 | 7.683 | 8.784 | 368.871 |
+| A2 FastAPI | 6.4% | 232 | 110.793 | 141.297 | 87.691 | 7.090 | 6.219 | 16.013 | 273.303 |
+| FastAPI pooled | | 464 | 122.727 | 173.859 | 97.910 | 7.875 | 7.047 | 16.942 | 312.365 |
+| Native pooled | | 464 | 128.025 | 213.289 | 111.249 | 7.840 | 7.093 | 8.937 | 334.388 |
+
+E2E starts at `capture_ns` before decode and ends immediately after the client receives the complete RTFR message, before JSON parsing, JPEG decode or display. MSVC `steady_clock` and Python `perf_counter_ns()` share the Windows performance counter on this host. Core is `telemetry.e2e_latency_ms`; pack is `pack_ms` including JPEG. Residual = E2E − core − pack, including snapshot work, polling, framing, socket transfer and client wakeup. Service CPU sums user and kernel time across the server process tree between receipt of frames 9 and 241, divided by 232. It includes inference across threads and can exceed wall time.
+
+Native residual was 8.005 ms lower, but the core took 13.339 ms longer. Mean E2E rose 5.298 ms and service CPU rose 22.023 ms/frame. The difference in packing was only 0.035 ms. The runs vary substantially; neither the residual difference nor the CPU difference isolates language overhead.
+
+### 8.2 Flight recorder and radar
+
+The recorder copied all 242 BGR frames before ring admission. The little-endian `RTRC` v1 file was 195,152,712 bytes: 40-byte header, then a microsecond timestamp (u64), byte count (u32), CRC32 (u32) and 806,400 pixel bytes per frame. Every payload passed an independent CRC32 check. Both replays used FIFO, fixed flow budget, no Stage 2 and the same CPU model. The replay thread releases frames at absolute offsets from the first timestamp, divided by speed. The 160 MiB replay queue is bounded and can backpressure longer clips.
+
+| Mode | Frames | Target span (s) | Source span (s) | CLI wall (s) | Re-recorded file |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Record | 242 | — | 11.341 | 12.443 | Original |
+| 1.0x | 242 | 11.341 | 11.375 | 19.446 | Byte-identical |
+| 0.25x | 242 | 45.363 | 45.370 | 47.215 | Byte-identical |
+
+Source span measures first to last release. CLI wall time includes startup, model warmup and draining inference. Frame indices, detection counts, primary IDs, similarity motion, withdrawal status, coverage and mask matched across speeds at CSV precision. This does not imply identical wall timings or asynchronous refinement results.
+
+The radar projects background inlier motion through the fitted similarity transform and bins motion midpoints about the FOV center. Each 10-degree bin takes the maximum displacement capped at 4 px and normalized to [0, 1]. For source gap `g`, evidence is `min(1, 0.97^g × previous + 0.09 × clarity × motion / g)`. Clarity downweights blur and glare. Each quadrant averages nine bins. Mean superior / inferior / left / right scores were 65.681 / 24.038 / 86.138 / 19.855 percent. Bits 0–3 require RAPID and a score below 35%. There were no alerts on this clip; the synthetic rapid blurred sweep raised `0x0F`. These scores describe image motion, not anatomical coverage.
 
 ## Engineering Limits
 

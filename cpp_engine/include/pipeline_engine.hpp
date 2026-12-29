@@ -41,6 +41,12 @@ struct PipelineConfig {
     std::string seg_model;
     double latency_target_ms = 120.0;
     int inject_infer_ms = 0;
+    std::string record_path;
+    std::string replay_path;
+    double replay_speed = 1.0;
+    bool serve = false;
+    int serve_port = 2002;
+    std::string web_dir = "web";
 };
 
 struct PipelineSummary {

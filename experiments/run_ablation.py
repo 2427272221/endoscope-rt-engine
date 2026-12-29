@@ -618,7 +618,7 @@ Sleep inside inference calls 4 through 8 (one-based): 200 ms at the default 120 
 
 def refresh_p2(rows):
     report = REPORT_PATH.read_text(encoding="utf-8")
-    end = report.index("## Engineering Limits")
+    end = report.index("## 8. P4") if "## 8. P4" in report else report.index("## Engineering Limits")
     start = report.find("## 7. P2")
     section = p2_report(rows)
     report = report[:end if start < 0 else start] + section + "\n\n" + report[end:]
@@ -1194,8 +1194,8 @@ def main():
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
                             if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy"})
-    if REPORT_PATH.exists():
-        prior = REPORT_PATH.read_text(encoding="utf-8")
+    prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
+    if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),
                            ("## 5. Execution Provider", "## Engineering Limits")]:
             if start in prior:
@@ -1204,6 +1204,9 @@ def main():
                 report = report.replace(end, section + end, 1)
     p2 = run_p2(videos)
     report = report.replace("## Engineering Limits", p2_report(p2) + "\n\n## Engineering Limits")
+    if "## 8. P4" in prior:
+        section = prior[prior.index("## 8. P4"):prior.index("## Engineering Limits")]
+        report = report.replace("## Engineering Limits", section + "## Engineering Limits")
     write_summary_rows(summary_rows + p2)
     REPORT_PATH.write_text(report, encoding="utf-8")
     print(f"ablation summary csv: {SUMMARY_PATH}")
