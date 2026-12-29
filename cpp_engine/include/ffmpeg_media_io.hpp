@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace rt {
 
@@ -39,7 +41,37 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// append never waits for queue space and owns a copy only after admission.
+struct EncodedAccessUnit {
+    std::vector<std::uint8_t> annexb;
+    std::int64_t pts_us = 0;
+    bool keyframe = false;
+};
+
+// Synchronous, reusable, zero-B-frame H.264 encoder. Tries actual QSV opens
+// before libx264; encode throws if an encoder delays or misidentifies output.
+// Every keyframe carries SPS/PPS and each result is an Annex-B access unit.
+class H264StreamEncoder {
+public:
+    H264StreamEncoder();
+    ~H264StreamEncoder();
+    H264StreamEncoder(const H264StreamEncoder&) = delete;
+    H264StreamEncoder& operator=(const H264StreamEncoder&) = delete;
+
+    void open(int width, int height, double fps);
+    EncodedAccessUnit encode(const cv::Mat& bgr, std::int64_t pts_us);
+    // Request an IDR without reopening. keyframe reports the actual NAL type;
+    // callers can reopen if a backend does not honor the request.
+    void request_keyframe() noexcept;
+    std::string backend() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// append never waits for queue space and owns frame/metadata after admission.
+// Metadata is matched to encoder PTS, including delayed/flush output, then
+// inserted as our UUID SEI before the first VCL NAL. Empty metadata adds no SEI.
 // close drains admitted frames and flushes codec/muxer; it is not an fsync.
 class FMP4VideoRecorder {
 public:
@@ -50,7 +82,8 @@ public:
 
     void open(const std::string& path, int width, int height, double fps,
               std::size_t capacity = 8);
-    bool append(const cv::Mat& bgr, std::int64_t pts_us);
+    bool append(const cv::Mat& bgr, std::int64_t pts_us,
+                std::string_view metadata_json = {});
     void close() noexcept;
     std::string backend() const;
     std::string error() const;

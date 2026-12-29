@@ -86,7 +86,7 @@ class P5IntegrationTests(unittest.TestCase):
         # Exercise measurement, not governor load shedding on a busy test host.
         pixels = fixture_video(self.video, frames=48)
         with bridge.CppCoreEngine(self.detector, 416, 416, forceps_span_mm=8.4,
-                                  latency_target_ms=1000) as core:
+                                  latency_target_ms=1000, stream_codec="mjpeg") as core:
             core.start(self.video)
             for _ in range(48):
                 view, data = self.step(core)
@@ -107,7 +107,7 @@ class P5IntegrationTests(unittest.TestCase):
     @unittest.skipUnless(MODEL.exists(), 'Export LitePolypUNet first')
     def test_hot_swap_replay_expiry_and_restart(self):
         fixture_video(self.video, span=0, frames=110)
-        with bridge.CppCoreEngine(self.detector, 416, 416) as core:
+        with bridge.CppCoreEngine(self.detector, 416, 416, stream_codec="mjpeg") as core:
             core.start(self.video)
             for _ in range(6):
                 view, data = self.step(core)

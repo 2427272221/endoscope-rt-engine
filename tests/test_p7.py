@@ -278,7 +278,7 @@ class Element {
 }
 const document={getElementById:id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},
   querySelectorAll:()=>[],createElement:()=>new Element(),addEventListener(){},body:new Element()};
-const window={location:{origin:'http://localhost:1001'},requestAnimationFrame(){},
+const window={location:{origin:'http://localhost:1001'},requestAnimationFrame(){},addEventListener(){},
   setTimeout:callback=>{timers.push(callback);return timers.length;},clearTimeout(){}};
 const blobs=[],revoked=[];
 URL.createObjectURL=blob=>{blobs.push(blob);return 'blob:'+blobs.length;};
@@ -382,7 +382,7 @@ class NativeP7(unittest.TestCase):
     def test_packet_and_view_privacy(self):
         expected = self.source.copy()
         mask_phi(expected)
-        with bridge.CppCoreEngine(self.model,560,480,render_annotations=False) as core:
+        with bridge.CppCoreEngine(self.model,560,480,render_annotations=False,stream_codec='mjpeg') as core:
             core.start(self.video)
             core.step()
             view = core.poll_latest_view()

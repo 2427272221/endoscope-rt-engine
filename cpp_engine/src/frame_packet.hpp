@@ -2,6 +2,7 @@
 
 #include "rt_c_api.h"
 #include "scale_calibrator.hpp"
+#include "optical_flow_tracker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,13 +10,64 @@
 #include <format>
 #include <iterator>
 #include <stdexcept>
+#include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace rt {
 
+inline std::vector<RtTrackInfo> snapshot_tracks(const TrackerFrame& frame) {
+    std::vector<RtTrackInfo> result;
+    const auto count = std::min<std::size_t>(frame.tracks.size(), RT_MAX_TRACKS);
+    result.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& source = frame.tracks[index];
+        RtTrackInfo info{};
+        info.id = source.id;
+        info.state = static_cast<int32_t>(source.state);
+        info.x1 = source.box.x1;
+        info.y1 = source.box.y1;
+        info.x2 = source.box.x2;
+        info.y2 = source.box.y2;
+        info.predicted_x1 = source.predicted_box.x1;
+        info.predicted_y1 = source.predicted_box.y1;
+        info.predicted_x2 = source.predicted_box.x2;
+        info.predicted_y2 = source.predicted_box.y2;
+        info.confidence = source.confidence;
+        info.observed = source.observed;
+        info.low_conf = source.low_conf;
+        info.hits = source.hits;
+        info.missed = source.missed;
+        info.age = source.age;
+        info.duration_sec = source.duration_sec;
+        info.norm_area_pct = source.norm_area_pct;
+        info.eq_diameter_pct = source.eq_diameter_pct;
+        info.aspect_ratio = source.aspect_ratio;
+        info.velocity_px_s = source.velocity_px_s;
+        info.trail_count = std::clamp(source.trail_count, 0, RT_MAX_TRAIL_POINTS);
+        std::copy_n(source.trail_x.begin(), info.trail_count, info.trail_x);
+        std::copy_n(source.trail_y.begin(), info.trail_count, info.trail_y);
+        result.push_back(info);
+    }
+    return result;
+}
+
+inline std::vector<RtFlowVec> snapshot_flows(const TrackerFrame& frame) {
+    std::vector<RtFlowVec> result;
+    const auto count = std::min<std::size_t>(frame.flow_vectors.size(), RT_MAX_FLOW_VECTORS);
+    result.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& v = frame.flow_vectors[index];
+        result.push_back({v.x, v.y, v.dx, v.dy});
+    }
+    return result;
+}
+
 struct FramePacket {
     std::vector<uint8_t> data;
     int32_t header_bytes = 0;
+    std::size_t bitrate_offset = 0;
 
     FramePacket() { data.reserve(128 * 1024); }
 
@@ -24,11 +76,36 @@ struct FramePacket {
         return {data.data(), size, header_bytes, size - 8 - header_bytes};
     }
 
+    // Legacy RTFR baseline remains available without an H264 encoder.
     void pack(const RtTelemetryP8& p8,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms,
               std::uint64_t capture_ns = 0) {
+        RtTelemetryP9 p9{};
+        p9.p8 = p8;
+        std::copy_n("mjpeg", 5, p9.stream_codec_label);
+        p9.stream_keyframe = 1;
+        pack(p9, tracks, flows, ep, binding, dropped, jpeg, jpeg_ms, capture_ns);
+    }
+
+    void set_stream_bitrate(double kbps) {
+        std::format_to(data.begin() + bitrate_offset, "{:.6e}", kbps);
+    }
+
+    std::string_view metadata_json() const {
+        return {reinterpret_cast<const char*>(data.data() + 8),
+                static_cast<std::size_t>(header_bytes)};
+    }
+
+    void pack(const RtTelemetryP9& p9,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> jpeg, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false) {
+        const auto& p8 = p9.p8;
+        const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
         const auto& snapshot = p7.p6;
         const auto& qc = snapshot.p5.p4.p2.qc;
@@ -41,7 +118,10 @@ struct FramePacket {
         data.resize(8);
         auto out = std::back_inserter(data);
         std::format_to(out,
-            R"({{"frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
+            R"({{"pts_us":{},"keyframe":{},"codec":"{}","stream_encode_ms":{:.6f},)",
+            p8.pts_us, p9.stream_keyframe != 0, codec, encode_ms);
+        std::format_to(out,
+            R"("frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
             R"("ep_device_label":"{}","ep_fallback":{},"io_binding_fallback":{},)"
             R"("telemetry":{{"frame_gap":{},"dropped_frames":{},"e2e_latency_ms":{:.3f},)"
             R"("decode_ms":{:.3f},"quality_ms":{:.3f},"preprocess_ms":{:.3f},)"
@@ -83,6 +163,13 @@ struct FramePacket {
             p8.demuxer_backend, p8.hw_decode_active != 0, p8.pts_us,
             p8.video_encoder_backend, p8.demux_ms, p8.media_decode_ms, p8.sws_ms,
             p8.video_record_dropped, p8.video_record_encoded, p8.video_encode_ms);
+        std::format_to(out, R"("stream_codec_label":"{}","stream_bitrate_kbps":)",
+                       p9.stream_codec_label);
+        bitrate_offset = data.size();
+        std::format_to(out, "{:.6e}", p9.stream_bitrate_kbps);
+        std::format_to(out,
+            R"(,"sei_packets_injected":{},"rtp_packets_sent":{},"stream_keyframe":{},)",
+            p9.sei_packets_injected, p9.rtp_packets_sent, p9.stream_keyframe != 0);
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);
         std::format_to(out,
@@ -158,17 +245,17 @@ struct FramePacket {
         const auto timing_offset = data.size();
         std::format_to(out, "{:.6e}}}", 0.0);
         if (data.size() + jpeg.size() > INT32_MAX) {
-            throw std::length_error("RTFR packet exceeds the ABI size limit");
+            throw std::length_error("frame packet exceeds the ABI size limit");
         }
         header_bytes = static_cast<int32_t>(data.size() - 8);
-        std::copy_n("RTFR", 4, data.begin());
+        std::copy_n(h264 ? "RTAV" : "RTFR", 4, data.begin());
         for (int i = 0; i < 4; ++i) {
             data[4 + i] = static_cast<uint8_t>(header_bytes >> (8 * i));
         }
         data.insert(data.end(), jpeg.begin(), jpeg.end());
-        // Backfill a fixed-width duration so it includes the final JPEG copy.
+        // Include encoding/SEI work and the final encoded payload copy.
         const auto elapsed = std::chrono::steady_clock::now() - start;
-        const double pack_ms = jpeg_ms + std::chrono::duration<double, std::milli>(elapsed).count();
+        const double pack_ms = encode_ms + std::chrono::duration<double, std::milli>(elapsed).count();
         std::format_to(data.begin() + timing_offset, "{:.6e}", pack_ms);
     }
 };

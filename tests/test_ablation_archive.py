@@ -24,12 +24,15 @@ class ArchivePreservationTests(unittest.TestCase):
         rows.append({"experiment": "av1", "variant": "archive sentinel",
                      "avg_media_decode_ms": "0.0123456789012345", "hw_decode_active": "0",
                      "truncated_decoded_frames": "", "limitations": "unknown is not zero"})
+        rows.append({"experiment": "av2", "variant": "stream sentinel",
+                     "stream_bitrate_kbps": "640.1234567890123", "sei_aligned_frames": "242",
+                     "rtp_packets_packetized": "731", "limitations": "packetized is not transmitted"})
         with patch.object(ab, "SUMMARY_PATH", self.summary):
             ab.write_summary_rows(rows)
         self.original_report = ab.REPORT_PATH.read_text(encoding="utf8")
         self.report.write_text(self.original_report, encoding="utf8")
         self.archived = [row for row in ab.read_csv_rows(self.summary)
-                         if row["experiment"] in {"p7", "av1", "architecture"}]
+                         if row["experiment"] in {"p7", "av1", "av2", "architecture"}]
         self.assertTrue(self.archived, "The fixture must contain the P7 archive")
         self.tail = self.original_report.split("## 11. P7", 1)[1].split("## Engineering Limits", 1)[0]
         self.stack = contextlib.ExitStack()
@@ -40,7 +43,7 @@ class ArchivePreservationTests(unittest.TestCase):
 
     def assert_archive_preserved(self):
         rows = [row for row in ab.read_csv_rows(self.summary)
-                if row["experiment"] in {"p7", "av1", "architecture"}]
+                if row["experiment"] in {"p7", "av1", "av2", "architecture"}]
         self.assertEqual(rows, self.archived)
         report = self.report.read_text(encoding="utf8")
         self.assertEqual(report.count("## 11. P7"), 1)

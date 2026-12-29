@@ -267,6 +267,7 @@ class _RunContext:
         self.available_models = []
         self.model_precision = None
         self.optical_modality_mode = "auto"
+        self.stream_codec = "h264"
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
 
 
@@ -291,6 +292,7 @@ class CompareEngine:
         mine_dir=None,
         demuxer="ffmpeg",
         record_mp4_path=None,
+        stream_codec="h264",
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -302,6 +304,9 @@ class CompareEngine:
             raise ValueError("demuxer must be ffmpeg or opencv")
         self.demuxer = demuxer
         self.record_mp4_path = record_mp4_path
+        if stream_codec not in {"h264", "mjpeg"}:
+            raise ValueError("stream_codec must be h264 or mjpeg")
+        self.stream_codec = stream_codec
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -331,6 +336,7 @@ class CompareEngine:
         ctx.video_name = video_name
         ctx.video_path = video_path
         ctx.state = state
+        ctx.stream_codec = self.stream_codec
         ctx.available_models = [name for name, path in self.models.items() if path.is_file()]
         ctx.model_precision = ctx.available_models[0] if ctx.available_models else None
         return ctx
@@ -348,7 +354,7 @@ class CompareEngine:
         return requested
 
     def start(self, video_name, right_engine="cpp", model_precision=None,
-              optical_modality="auto"):
+              optical_modality="auto", stream_codec=None):
         video_name = str(video_name or "").strip()
         right_engine = str(right_engine or "cpp").strip().lower()
         optical_modality = str(optical_modality or "auto").strip().lower()
@@ -357,6 +363,9 @@ class CompareEngine:
             raise ValueError("right_engine must be cpp or python")
         if optical_modality not in {"auto", "wli", "nbi"}:
             raise ValueError("optical_modality must be auto, wli or nbi")
+        codec = self.stream_codec if stream_codec is None else stream_codec
+        if codec not in {"h264", "mjpeg"}:
+            raise ValueError("stream_codec must be h264 or mjpeg")
         videos = self.list_videos()
         if video_name not in videos:
             raise ValueError(f"video not available: {video_name}")
@@ -372,6 +381,7 @@ class CompareEngine:
         ctx.requested_engine = right_engine
         ctx.model_precision = precision
         ctx.optical_modality_mode = optical_modality
+        ctx.stream_codec = codec
         with self._lock:
             self._ctx = ctx
             self._threads = []
@@ -437,6 +447,28 @@ class CompareEngine:
             ctx.optical_modality_mode = mode
             ctx.condition.notify_all()
         return mode
+
+    def configure_stream_codec(self, stream_codec):
+        if stream_codec not in {"h264", "mjpeg"}:
+            raise ValueError("stream_codec must be h264 or mjpeg")
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.state not in ("idle", "starting", "running", "paused"):
+                raise RuntimeError("stream codec is not configurable in this state")
+            if ctx.native_engine is not None:
+                ctx.native_engine.set_stream_codec(stream_codec)
+            ctx.stream_codec = stream_codec
+            self.stream_codec = stream_codec
+            ctx.condition.notify_all()
+        return stream_codec
+
+    def request_keyframe(self):
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.native_engine is not None:
+                ctx.native_engine.request_keyframe()
 
     def pause(self):
         with self._lock:
@@ -569,6 +601,7 @@ class CompareEngine:
                 "model_precision": ctx.model_precision,
                 "available_models": ctx.available_models,
                 "optical_modality_mode": ctx.optical_modality_mode,
+                "stream_codec": ctx.stream_codec,
                 "packet": packet,
                 "right_done": ctx.right_done,
                 "state": ctx.state,
@@ -624,19 +657,22 @@ class CompareEngine:
                         depth_model=self.depth_model,
                         phi_mask=self.phi_mask, mine_dir=self.mine_dir,
                         demuxer=self.demuxer, record_mp4_path=self.record_mp4_path,
+                        stream_codec=ctx.stream_codec,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
                     )
-                    native_engine.set_optical_modality(ctx.optical_modality_mode)
-                    native_engine.start(ctx.video_path)
-                    native_engine.resume()
+                    with ctx.condition:
+                        native_engine.set_optical_modality(ctx.optical_modality_mode)
+                        native_engine.set_stream_codec(ctx.stream_codec)
+                        native_engine.start(ctx.video_path)
+                        native_engine.resume()
                     active_engine = "cpp"
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
                 if self.right_only:
-                    raise RuntimeError("RTFR-only mode requires the C++ engine")
+                    raise RuntimeError("Binary streaming mode requires the C++ engine")
                 if self.mine_dir:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
@@ -654,6 +690,8 @@ class CompareEngine:
                 ctx.active_ep = native_engine.active_ep if native_engine else "CPUExecutionProvider"
                 ctx.ep_device_label = native_engine.ep_device_label if native_engine else "CPU"
                 ctx.fallback_reason = fallback_reason
+                if native_engine is not None:
+                    native_engine.set_stream_codec(ctx.stream_codec)
                 ctx.native_engine = native_engine
                 native_engine = None  # Only the socket polls and closes the handle.
                 if self.right_only:
@@ -979,7 +1017,7 @@ async def _handle_command(websocket, engine, message):
     if not isinstance(message, dict):
         await websocket.send_json({"type": "error", "message": "invalid message"})
         return
-    message_type = message.get("type")
+    message_type = message.get("type", message.get("action"))
     try:
         if message_type == "start":
             video = str(message.get("video", ""))
@@ -991,6 +1029,8 @@ async def _handle_command(websocket, engine, message):
                 options["model_precision"] = message["model_precision"]
             if "optical_modality" in message:
                 options["optical_modality"] = message["optical_modality"]
+            if "stream_codec" in message:
+                options["stream_codec"] = message["stream_codec"]
             await asyncio.to_thread(engine.start, video, **options)
             await websocket.send_json(
                 {
@@ -1002,10 +1042,20 @@ async def _handle_command(websocket, engine, message):
                 }
             )
         elif message_type == "config":
-            precision = await asyncio.to_thread(engine.configure, message.get("model_precision"))
-            await websocket.send_json(
-                {"type": "ack", "action": "config", "model_precision": precision}
-            )
+            ack = {"type": "ack", "action": "config"}
+            if "model_precision" in message:
+                ack["model_precision"] = await asyncio.to_thread(engine.configure, message["model_precision"])
+            if "stream_codec" in message:
+                ack["stream_codec"] = await asyncio.to_thread(engine.configure_stream_codec, message["stream_codec"])
+            if len(ack) == 2:
+                raise ValueError("config requires model_precision or stream_codec")
+            await websocket.send_json(ack)
+        elif message_type == "stream_codec":
+            codec = await asyncio.to_thread(engine.configure_stream_codec, message.get("stream_codec"))
+            await websocket.send_json({"type": "ack", "action": "stream_codec", "stream_codec": codec})
+        elif message_type == "keyframe":
+            await asyncio.to_thread(engine.request_keyframe)
+            await websocket.send_json({"type": "ack", "action": "keyframe"})
         elif message_type == "modality":
             mode = await asyncio.to_thread(
                 engine.configure_modality, message.get("optical_modality", "auto")
@@ -1065,6 +1115,7 @@ def create_app(
     mine_dir=None,
     demuxer="ffmpeg",
     record_mp4_path=None,
+    stream_codec="h264",
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1082,6 +1133,7 @@ def create_app(
                 forceps_span_mm=forceps_span_mm,
                 phi_mask=phi_mask, mine_dir=mine_dir,
                 demuxer=demuxer, record_mp4_path=record_mp4_path,
+                stream_codec=stream_codec,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1152,7 +1204,7 @@ def create_app(
                 error = snapshot.get("error")
                 status = (state, error, snapshot.get("model_precision"),
                           snapshot.get("active_ep"), snapshot.get("ep_device_label"), snapshot.get("right_done"),
-                          snapshot.get("optical_modality_mode"))
+                          snapshot.get("optical_modality_mode"), snapshot.get("stream_codec"))
                 if status != last_status:
                     await websocket.send_json(
                         {
@@ -1160,6 +1212,7 @@ def create_app(
                             "model_precision": snapshot.get("model_precision"),
                             "available_models": snapshot.get("available_models", []),
                             "optical_modality_mode": snapshot.get("optical_modality_mode", "auto"),
+                            "stream_codec": snapshot.get("stream_codec", "h264"),
                             "active_ep": snapshot.get("active_ep"),
                             "ep_device_label": snapshot.get("ep_device_label"),
                             "right_done": snapshot.get("right_done", False),
@@ -1236,6 +1289,7 @@ if __name__ == "__main__":
     parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
     parser.add_argument("--mine-dir", type=Path, help="Enable local native hard-example capture")
     parser.add_argument("--demuxer", choices=("ffmpeg", "opencv"), default="ffmpeg")
+    parser.add_argument("--stream-codec", choices=("h264", "mjpeg"), default="h264")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1244,13 +1298,14 @@ if __name__ == "__main__":
     parser.add_argument("--no-io-binding", action="store_true")
     parser.add_argument("--forceps-span-mm", type=float, default=7.0)
     parser.add_argument("--latency-target-ms", type=float, default=120.0)
-    parser.add_argument("--right-only", action="store_true", help="Forward C++ RTFR without the FIFO baseline")
+    parser.add_argument("--right-only", action="store_true", help="Forward C++ RTAV/RTFR without the FIFO baseline")
     args = parser.parse_args()
     app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
                      right_only=args.right_only, forceps_span_mm=args.forceps_span_mm,
                      depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
                      phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding,
-                     demuxer=args.demuxer, record_mp4_path=args.record_mp4)
+                     demuxer=args.demuxer, record_mp4_path=args.record_mp4,
+                     stream_codec=args.stream_codec)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

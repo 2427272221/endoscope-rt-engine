@@ -52,7 +52,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
-                << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4]\n"
+                << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4] [--stream-codec h264|mjpeg]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -137,6 +137,11 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 throw std::invalid_argument("--demuxer must be ffmpeg or opencv");
             }
             config.demuxer = value;
+        } else if (flag == "--stream-codec") {
+            if (value != "h264" && value != "mjpeg") {
+                throw std::invalid_argument("--stream-codec must be h264 or mjpeg");
+            }
+            config.stream_codec = value;
         } else if (flag == "--record-mp4") {
             if (value.empty()) throw std::invalid_argument("empty MP4 output path");
             config.record_mp4_path = value;
@@ -205,6 +210,7 @@ int main(int argc, char** argv) {
             server_config.seg_model = config.seg_model;
             server_config.depth_model = config.depth_model;
             server_config.demuxer = config.demuxer;
+            server_config.stream_codec = config.stream_codec;
             server_config.record_mp4_path = config.record_mp4_path;
             server_config.ep = rt::execution_provider_preference_name(config.execution_provider);
             server_config.gpu_id = config.gpu_id;

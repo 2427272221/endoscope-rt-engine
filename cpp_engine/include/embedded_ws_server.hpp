@@ -35,6 +35,7 @@ struct EmbeddedWsServerConfig {
     std::string seg_model;
     std::string depth_model;
     std::string demuxer = "ffmpeg";
+    std::string stream_codec = "h264";
     std::string record_mp4_path;
     std::string phi_mask = "auto";
     std::string mine_dir;

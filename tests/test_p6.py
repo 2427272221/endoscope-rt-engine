@@ -50,7 +50,8 @@ class P6NativeTests(unittest.TestCase):
 
     def test_cpu_device_and_packet_agree_after_model_swap(self):
         fixture_video(self.video, frames=4)
-        with bridge.CppCoreEngine(self.detector, 416, 416, ep='cpu', io_binding=False) as core:
+        with bridge.CppCoreEngine(self.detector, 416, 416, ep='cpu', io_binding=False,
+                                  stream_codec='mjpeg') as core:
             self.assertEqual(core.active_ep, 'CPUExecutionProvider')
             self.assertTrue(core.ep_device_label.startswith('CPU:'))
             core.start(self.video)

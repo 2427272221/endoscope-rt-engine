@@ -255,7 +255,8 @@ std::string request_path(std::string_view request) {
     std::istringstream line(std::string(request.substr(0, line_end)));
     std::string method, target, version;
     line >> method >> target >> version;
-    if (method != "GET") return {};
+    if (method != "GET" && !(method == "POST" &&
+        (target == "/api/webrtc/offer" || target.starts_with("/api/webrtc/offer?")))) return {};
     const auto query = target.find('?');
     if (query != std::string::npos) target.resize(query);
     return target;
@@ -463,7 +464,7 @@ struct EmbeddedWsServer::Impl {
     bool send_http(SOCKET socket, int status, std::string_view type,
                    const std::string& body, std::string_view extra = {}) {
         const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" :
-                             status == 409 ? "Conflict" : "Bad Request";
+                             status == 409 ? "Conflict" : status == 501 ? "Not Implemented" : "Bad Request";
         std::ostringstream headers;
         headers << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
                 << "Content-Type: " << type << "\r\n"
@@ -502,6 +503,10 @@ struct EmbeddedWsServer::Impl {
                               std::to_string(config.port) + "}");
             send_status();
             return true;
+        }
+        if (path == "/api/webrtc/offer") {
+            return send_http(socket, 501, "application/json; charset=utf-8",
+                R"({"available":false,"webrtc":false,"transport":"websocket","protocols":["RTAV","RTFR"],"rtp_transport":false,"reason":"No local libdatachannel WebRTC transport is installed; use RTAV H264 over WebSocket or MJPEG fallback."})");
         }
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
         if (path == "/api/trace/perfetto") {
@@ -542,7 +547,7 @@ struct EmbeddedWsServer::Impl {
             ",\"captured_frames\":" + std::to_string(state == "finished" ? total_frames : packets_sent) +
             ",\"right_done\":" + (state == "finished" ? "true" : "false") +
             ",\"available_models\":[" + available + "],\"optical_modality_mode\":\"" + modality +
-            "\",\"model_precision\":\"" + active_model + "\"}";
+            "\",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\"}";
         send_text(client, json);
     }
 
@@ -590,7 +595,8 @@ struct EmbeddedWsServer::Impl {
         }
         active_model = precision;
         modality = mode;
-        if (rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
+        if (rt_engine_set_stream_codec(engine, config.stream_codec.c_str()) < 0 ||
+            rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
             rt_engine_set_forceps_span_mm(engine, config.forceps_span_mm) < 0 ||
@@ -616,7 +622,7 @@ struct EmbeddedWsServer::Impl {
 
     void handle_command(std::string_view json) {
         if (client == INVALID_SOCKET) return;
-        const std::string type = json_string(json, "type");
+        const std::string type = json_string(json, "action", json_string(json, "type"));
         auto fail = [&](std::string_view detail) {
             send_text(client, "{\"type\":\"error\",\"action\":\"" + json_escape(type) +
                               "\",\"message\":\"" + json_escape(detail) + "\"}");
@@ -626,8 +632,11 @@ struct EmbeddedWsServer::Impl {
         if (precision == "int8_qdq") precision = default_precision();
         const auto mode = json_string(json, "optical_modality", modality);
         if (mode != "auto" && mode != "wli" && mode != "nbi") return fail("unknown modality");
+        const auto stream_codec = json_string(json, "stream_codec", config.stream_codec);
+        if (stream_codec != "h264" && stream_codec != "mjpeg") return fail("unknown stream codec");
         int32_t code = RT_RC_OK;
         if (type == "start") {
+            config.stream_codec = stream_codec;
             if (json_string(json, "right_engine", "cpp") != "cpp") return fail("native service requires cpp");
             std::string error;
             if (!start_engine(json_string(json, "video"), precision, mode, error)) {
@@ -646,8 +655,13 @@ struct EmbeddedWsServer::Impl {
         } else if (type == "modality") {
             if (engine) code = rt_engine_set_optical_modality_mode(engine, mode.c_str());
             if (code >= 0) modality = mode;
+        } else if (type == "stream_codec") {
+            if (engine) code = rt_engine_set_stream_codec(engine, stream_codec.c_str());
+            if (code >= 0) config.stream_codec = stream_codec;
         } else if (!engine || (state != "running" && state != "paused")) {
             return fail("engine is not active");
+        } else if (type == "keyframe") {
+            code = rt_engine_request_keyframe(engine);
         } else if (type == "pause") {
             code = rt_engine_pause(engine);
             if (code >= 0) state = "paused";
@@ -658,6 +672,8 @@ struct EmbeddedWsServer::Impl {
             if (state != "paused") return fail("pause before stepping");
             code = rt_engine_step(engine);
         } else if (type == "config") {
+            code = rt_engine_set_stream_codec(engine, stream_codec.c_str());
+            if (code >= 0) config.stream_codec = stream_codec;
             const auto model = precision == "int8_qdq" ? int8_model() : std::filesystem::path(config.model);
             if (state == "running") code = rt_engine_pause(engine);
             if (code >= 0) code = rt_engine_set_model(engine, model.string().c_str());
@@ -672,7 +688,7 @@ struct EmbeddedWsServer::Impl {
         if (code < 0) return fail(rt_engine_last_error(engine));
         if (code == RT_RC_ENDED) state = "finished";
         send_text(client, "{\"type\":\"ack\",\"action\":\"" + type + "\",\"state\":\"" + state +
-                          "\",\"model_precision\":\"" + active_model + "\",\"optical_modality\":\"" + modality + "\"}");
+                          "\",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\",\"optical_modality\":\"" + modality + "\"}");
         send_status();
     }
 

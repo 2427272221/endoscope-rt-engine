@@ -1,6 +1,263 @@
 (() => {
   "use strict";
 
+  // These transport helpers are also exercised directly by the local Node tests.
+  const AV2_UUID = new TextEncoder().encode("ENSC-RT-AV2-SEI0");
+  const AV2_TEXT = new TextDecoder("utf-8", { fatal: true });
+  const AV2_FRAME_LIMIT = 64;
+
+  function parseStreamEnvelope(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 12) throw new Error("Truncated stream packet");
+    const view = new DataView(buffer);
+    const magic = view.getUint32(0);
+    const protocol = magic === 0x52544156 ? "RTAV" : magic === 0x52544652 ? "RTFR" : null;
+    if (!protocol) throw new Error("Invalid stream magic");
+    const length = view.getUint32(4, true);
+    const offset = 8 + length;
+    if (length < 2 || offset > buffer.byteLength - 4) throw new Error("Invalid stream header length");
+    const header = JSON.parse(AV2_TEXT.decode(new Uint8Array(buffer, 8, length)));
+    const payload = new Uint8Array(buffer, offset);
+    if (!Number.isSafeInteger(header.frame_index) || !header.telemetry ||
+        !Array.isArray(header.tracks) || !Array.isArray(header.flow_vectors) ||
+        header.payload_bytes !== payload.byteLength) throw new Error("Invalid stream frame schema");
+    if (protocol === "RTFR" && (view.getUint16(offset) !== 0xffd8 ||
+        view.getUint16(buffer.byteLength - 2) !== 0xffd9)) throw new Error("Invalid RTFR JPEG");
+    return { protocol, header, payload, packetBytes: buffer.byteLength };
+  }
+
+  function splitAnnexB(bytes) {
+    const starts = [];
+    for (let i = 0; i + 2 < bytes.length; i += 1) {
+      if (bytes[i] === 0 && bytes[i + 1] === 0) {
+        if (bytes[i + 2] === 1) { starts.push([i, i + 3]); i += 2; }
+        else if (bytes[i + 2] === 0 && bytes[i + 3] === 1) { starts.push([i, i + 4]); i += 3; }
+      }
+    }
+    if (!starts.length || bytes.subarray(0, starts[0][0]).some(value => value !== 0)) {
+      throw new Error("Invalid Annex-B access unit");
+    }
+    return starts.map(([start, offset], index) => {
+      let end = index + 1 < starts.length ? starts[index + 1][0] : bytes.length;
+      while (end > offset && bytes[end - 1] === 0) end -= 1;
+      if (end <= offset || (bytes[offset] & 0x80)) throw new Error("Invalid H.264 NAL");
+      return bytes.subarray(offset, end);
+    });
+  }
+
+  function removeEmulationPrevention(bytes) {
+    let result = null;
+    let size = 0;
+    let zeros = 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      const value = bytes[i];
+      if (zeros >= 2) {
+        if (value === 3) {
+          if (i + 1 === bytes.length || bytes[i + 1] > 3) throw new Error("Invalid H.264 EPB");
+          if (!result) {
+            result = new Uint8Array(bytes.length - 1);
+            result.set(bytes.subarray(0, i));
+            size = i;
+          }
+          zeros = 0;
+          continue;
+        }
+        if (value < 3) throw new Error("Missing H.264 EPB");
+      }
+      if (result) result[size++] = value;
+      zeros = value === 0 ? zeros + 1 : 0;
+    }
+    return result ? result.subarray(0, size) : bytes;
+  }
+
+  function extractAv2Sei(nals) {
+    const metadata = [];
+    for (const nal of nals) {
+      if ((nal[0] & 31) !== 6) continue;
+      const rbsp = removeEmulationPrevention(nal.subarray(1));
+      let offset = 0;
+      let terminated = false;
+      while (offset < rbsp.length) {
+        if (rbsp[offset] === 0x80 && offset === rbsp.length - 1) { terminated = true; break; }
+        let type = 0;
+        let size = 0;
+        let value;
+        do {
+          if (offset >= rbsp.length) throw new Error("Truncated SEI type");
+          value = rbsp[offset++]; type += value;
+        } while (value === 255);
+        do {
+          if (offset >= rbsp.length) throw new Error("Truncated SEI length");
+          value = rbsp[offset++]; size += value;
+        } while (value === 255);
+        if (size > rbsp.length - offset) throw new Error("Truncated SEI payload");
+        const payload = rbsp.subarray(offset, offset + size);
+        if (type === 5 && size >= AV2_UUID.length && AV2_UUID.every((byte, index) => byte === payload[index])) {
+          metadata.push(JSON.parse(AV2_TEXT.decode(payload.subarray(AV2_UUID.length))));
+        }
+        offset += size;
+      }
+      if (!terminated) throw new Error("Missing SEI trailing bits");
+    }
+    return metadata;
+  }
+
+  function parseAv2AccessUnit(header, payload) {
+    const nals = splitAnnexB(payload);
+    const sps = nals.find(nal => (nal[0] & 31) === 7);
+    if (sps && sps.length < 4) throw new Error("Truncated SPS");
+    const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    const codec = sps ? `avc1.${hex(sps.subarray(1, 4))}` : null;
+    const keyframe = nals.some(nal => (nal[0] & 31) === 5);
+    if (!nals.some(nal => [1, 5].includes(nal[0] & 31))) throw new Error("Missing H.264 picture");
+    const records = extractAv2Sei(nals);
+    if (records.length !== 1) throw new Error("Expected one AV2 SEI record");
+    const metadata = records[0];
+    if (!metadata || !Number.isSafeInteger(header.pts_us) || !Number.isSafeInteger(metadata.pts_us) ||
+        metadata.pts_us !== header.pts_us || metadata.frame_index !== header.frame_index ||
+        !metadata.telemetry || !Array.isArray(metadata.tracks) || !Array.isArray(metadata.flow_vectors) ||
+        (metadata.telemetry.pts_us !== undefined && metadata.telemetry.pts_us !== metadata.pts_us) ||
+        Boolean(header.keyframe) !== keyframe) throw new Error("SEI/frame timestamp alignment failed");
+    const parameters = nals.filter(nal => [7, 8].includes(nal[0] & 31));
+    return { metadata, codec, keyframe, parameters: parameters.length ?
+      Object.fromEntries(parameters.map(nal => [nal[0] & 31, hex(nal)])) : null };
+  }
+
+  class Av2StreamDecoder {
+    constructor({ onFrame, onFallback, onKeyframe = () => {}, onUpdate = () => {},
+      Decoder = globalThis.VideoDecoder, Chunk = globalThis.EncodedVideoChunk }) {
+      Object.assign(this, { onFrame, onFallback, onKeyframe, onUpdate, Decoder, Chunk });
+      this.frames = new Map();
+      this.generation = 0;
+      this.fallback = false;
+      this.reset(true);
+    }
+
+    reset(newConnection = false) {
+      this.close();
+      this.codec = null;
+      this.parameters = null;
+      this.lastFrame = null;
+      this.waitingForKeyframe = true;
+      this.recoveryErrors = 0;
+      this.stats = { protocol: "--", codec: "--", bitrateKbps: null, keyframe: false,
+        seiMatched: 0, seiErrors: 0, decoded: 0, dropped: 0, decoderErrors: 0, recoveries: 0,
+        keyframes: 0, fallbackCount: newConnection ? 0 : this.stats?.fallbackCount || 0 };
+      if (newConnection) this.fallback = false;
+      this.publish();
+    }
+
+    close() {
+      this.generation += 1;
+      if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
+      this.decoder = null;
+      this.frames.clear();
+      this.waitingForKeyframe = true;
+    }
+
+    publish() { this.onUpdate(this.snapshot()); }
+    snapshot() { return { ...this.stats, pendingFrames: this.frames.size,
+      waitingForKeyframe: this.waitingForKeyframe, fallback: this.fallback }; }
+
+    useMjpeg(reason) {
+      if (this.fallback) return;
+      this.fallback = true;
+      this.stats.fallbackCount += 1;
+      this.close();
+      this.onFallback(reason);
+      this.publish();
+    }
+
+    recover() {
+      this.stats.dropped += this.frames.size;
+      this.close();
+      this.stats.recoveries += 1;
+      this.onKeyframe();
+      this.publish();
+    }
+
+    accept(packet) {
+      if (this.fallback) return;
+      if (!this.Decoder || !this.Chunk) { this.useMjpeg("WebCodecs VideoDecoder is unavailable"); return; }
+      let unit;
+      try {
+        unit = parseAv2AccessUnit(packet.header, packet.payload);
+      } catch (error) {
+        this.stats.seiErrors += 1;
+        this.recover();
+        if (++this.recoveryErrors >= 3) this.useMjpeg(error.message);
+        return;
+      }
+      this.stats.protocol = "RTAV";
+      // This is current envelope/source-rate bitrate; overlays always use embedded SEI telemetry.
+      this.stats.bitrateKbps = packet.header.telemetry.stream_bitrate_kbps ?? null;
+      this.stats.keyframe = unit.keyframe;
+      if (unit.keyframe) this.stats.keyframes += 1;
+      if (this.lastFrame !== null && packet.header.frame_index !== this.lastFrame + 1 && !unit.keyframe) this.recover();
+      this.lastFrame = packet.header.frame_index;
+      if (this.frames.has(packet.header.pts_us)) {
+        this.stats.seiErrors += 1;
+        this.recover();
+      }
+      // QSV may repeat PPS without SPS on P frames. Compare only parameter
+      // sets actually present; an omitted SPS is not a configuration change.
+      if (unit.parameters && this.parameters && Object.entries(unit.parameters).some(
+        ([type, value]) => this.parameters[type] && this.parameters[type] !== value)) this.recover();
+      if (unit.parameters && this.decoder) Object.assign(this.parameters, unit.parameters);
+      if (this.decoder && (this.decoder.decodeQueueSize >= 8 || this.frames.size >= AV2_FRAME_LIMIT)) this.recover();
+      if (this.waitingForKeyframe && (!unit.keyframe || !unit.codec)) {
+        this.stats.dropped += 1;
+        this.onKeyframe();
+        this.publish();
+        return;
+      }
+      try {
+        if (!this.decoder) {
+          this.codec = unit.codec;
+          this.parameters = unit.parameters;
+          const generation = this.generation;
+          this.decoder = new this.Decoder({
+            output: frame => {
+              try {
+                if (generation !== this.generation) return;
+                this.stats.decoded += 1;
+                const pending = this.frames.get(frame.timestamp);
+                if (!pending) { this.stats.seiErrors += 1; this.recover(); return; }
+                this.frames.delete(frame.timestamp);
+                this.stats.seiMatched += 1;
+                this.recoveryErrors = 0;
+                this.onFrame(frame, pending.unit.metadata, pending.packet);
+                this.publish();
+              } finally { frame.close(); }
+            },
+            error: error => {
+              if (generation !== this.generation) return;
+              this.stats.decoderErrors += 1;
+              this.recover();
+              if (++this.recoveryErrors >= 3) this.useMjpeg(error.message || "H.264 decoder failed");
+            },
+          });
+          this.decoder.configure({ codec: this.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+          this.waitingForKeyframe = false;
+          this.stats.codec = this.codec;
+          this.lastFrame = packet.header.frame_index;
+        }
+        this.frames.set(packet.header.pts_us, { unit, packet });
+        this.decoder.decode(new this.Chunk({ type: unit.keyframe ? "key" : "delta",
+          timestamp: packet.header.pts_us, data: packet.payload }));
+        this.publish();
+      } catch (error) {
+        this.stats.decoderErrors += 1;
+        this.recover();
+        if (error.name === "NotSupportedError" || ++this.recoveryErrors >= 3) {
+          this.useMjpeg(error.message || "H.264 decoder configuration failed");
+        }
+      }
+    }
+  }
+
+  Object.defineProperty(window, "av2", { value: Object.freeze({ parseStreamEnvelope, splitAnnexB,
+    removeEmulationPrevention, extractAv2Sei, parseAv2AccessUnit, Av2StreamDecoder }) });
+
   const WINDOW_LIMIT = 120;
   const CHART_INTERVAL_MS = 200;
   const performanceStartedAt = performance.now();
@@ -60,6 +317,14 @@
     modalitySelect: document.getElementById("modalitySelect"),
     backendBadge: document.getElementById("backendBadge"),
     mediaBackendBadge: document.getElementById("mediaBackendBadge"),
+    streamCodecSelect: document.getElementById("streamCodecSelect"),
+    streamProtocol: document.getElementById("streamProtocol"),
+    streamBitrate: document.getElementById("streamBitrate"),
+    streamKeyframe: document.getElementById("streamKeyframe"),
+    seiMatched: document.getElementById("seiMatched"),
+    seiErrors: document.getElementById("seiErrors"),
+    streamDecoder: document.getElementById("streamDecoder"),
+    streamRecovery: document.getElementById("streamRecovery"),
     chartRendererState: document.getElementById("chartRendererState"),
     trendMetric: document.getElementById("trendMetric"),
     latencyChartEcharts: document.getElementById("latencyChartEcharts"),
@@ -184,12 +449,49 @@
   const fpsWindow = { left: [], right: [] };
   let elapsedMs = 0;
   let runningSince = null;
-  const headerDecoder = new TextDecoder("utf-8", { fatal: true });
+  const av2Stream = new Av2StreamDecoder({
+    onFrame: (videoFrame, metadata, packet) => {
+      const { telemetry, ...frame } = metadata;
+      const right = { ...telemetry, ...frame, packet_bytes: packet.packetBytes,
+        payload_bytes: packet.payload.byteLength, protocol: "RTAV" };
+      if (rightOnly) latest.capturedFrames = right.frame_index + 1;
+      handleFrame({ right }, videoFrame);
+    },
+    onFallback: reason => {
+      if (dom.streamCodecSelect) dom.streamCodecSelect.value = "mjpeg";
+      sendControl({ type: "stream_codec", stream_codec: "mjpeg" });
+      setNotice(`H.264 unavailable; requested MJPEG fallback: ${reason}.`, "warn");
+      addEvent(`Requested RTFR/MJPEG fallback: ${reason}.`, "warn");
+    },
+    onKeyframe: () => {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "keyframe" }));
+    },
+    onUpdate: updateStreamReadout,
+  });
+  Object.defineProperty(window, "av2StreamState", { value: () => Object.freeze(av2Stream.snapshot()) });
+  Object.defineProperty(window, "av2Performance", { value: () => {
+    const state = av2Stream.snapshot();
+    return Object.freeze({ ...state, decodedFrames: state.decoded, seiVerified: state.seiMatched });
+  } });
 
-  function showBackend(ep, binding, protocol, device) {
+  function updateStreamReadout(stats) {
+    if (!dom.streamProtocol) return;
+    dom.streamProtocol.textContent = stats.protocol;
+    dom.streamBitrate.textContent = Number.isFinite(stats.bitrateKbps) ? `${stats.bitrateKbps.toFixed(1)} kbps` : "-- kbps";
+    dom.streamKeyframe.textContent = stats.protocol === "RTAV" ? (stats.keyframe ? "IDR" : "P") : "--";
+    dom.seiMatched.textContent = String(stats.seiMatched);
+    dom.seiErrors.textContent = String(stats.seiErrors);
+    dom.streamDecoder.textContent = stats.protocol === "RTAV" ? `WebCodecs ${stats.codec}` : stats.protocol === "RTFR" ? "Browser JPEG" : "--";
+    dom.streamRecovery.textContent = `${stats.recoveries} / ${stats.dropped}`;
+    dom.streamProtocol.title = stats.protocol === "RTAV" ? "H.264 Annex-B over WebSocket, not RTP/WebRTC" : "MJPEG over WebSocket";
+  }
+
+  function showBackend(ep, binding, protocol, device, stream = {}) {
     const name = device || (ep || "--").replace(/ExecutionProvider$/, "");
     const io = typeof binding === "boolean" ? (binding ? "IoBinding | " : "Run | ") : "";
-    dom.backendBadge.textContent = `EP: ${name} | ${io}${protocol}`;
+    const rate = Number.isFinite(stream.bitrateKbps) ? ` · ${stream.bitrateKbps.toFixed(0)} kbps` : "";
+    const transport = protocol === "RTAV" ? `H264+SEI${rate}` : `${protocol}${rate}`;
+    dom.backendBadge.textContent = `EP: ${name} | ${io}${transport}`;
     dom.backendBadge.title = `${ep || "--"} · ${name}`;
   }
 
@@ -298,6 +600,18 @@
       this.image = null;
       this.overlay = null;
       this.draw();
+    }
+
+    updateVideoFrame(frame, overlay) {
+      this.loadToken += 1;
+      this.pending = null;
+      const surface = this.backing;
+      if (surface.width !== frame.displayWidth) surface.width = frame.displayWidth;
+      if (surface.height !== frame.displayHeight) surface.height = frame.displayHeight;
+      surface.getContext("2d").drawImage(frame, 0, 0);
+      this.image = surface;
+      this.overlay = overlay;
+      if (this.draw()) observedPerformance.renderedVideoFrames += 1;
     }
 
     async updatePacket(blob, overlay) {
@@ -626,7 +940,7 @@
       dom.pipelineStatus.textContent = "Loading model and opening video";
     } else if (appState === "running") {
       if (rightOnly) {
-        dom.pipelineStatus.textContent = `${label}streaming RTFR`;
+        dom.pipelineStatus.textContent = `${label}streaming ${av2Stream.stats.protocol}`;
       } else if (latest.totalFrames > 0 && latest.capturedFrames >= latest.totalFrames) {
         dom.pipelineStatus.textContent = `${label}capture complete · baseline queue draining`;
       } else {
@@ -890,7 +1204,7 @@
       const base64Bytes = 4 * Math.ceil(right.payload_bytes / 3);
       dom.packetSize.textContent = `${(right.packet_bytes / 1000).toFixed(2)} KB`;
       dom.base64Saving.textContent = `${((1 - right.payload_bytes / base64Bytes) * 100).toFixed(1)} %`;
-      showBackend(right.active_ep, right.io_binding, "BIN", right.ep_device_label);
+      showBackend(right.active_ep, right.io_binding, right.protocol || "BIN", right.ep_device_label, av2Stream.snapshot());
     }
     if (right) {
       let tracking = "NO ACTIVE TRACK";
@@ -903,7 +1217,7 @@
           tracking = "MEASURED";
         }
       }
-      const engineLabel = actualEngine === "cpp" ? "C++20 RTFR" : "PYTHON RING";
+      const engineLabel = actualEngine === "cpp" ? `C++20 ${right.protocol || av2Stream.stats.protocol}` : "PYTHON RING";
       dom.rightFooter.textContent = `${engineLabel} · ${tracking}`;
     }
     updateWaterfall(right);
@@ -952,6 +1266,7 @@
   }
 
   function clearTelemetry() {
+    av2Stream.reset();
     latencySamples = [];
     areaSamples = [];
     sessionTelemetry = [];
@@ -1512,6 +1827,7 @@
     }
     updateSessionReadout();
     addEvent("WebSocket connected; waiting for a comparison session.");
+    if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk) av2Stream.useMjpeg("WebCodecs VideoDecoder is unavailable");
   }
 
   function handleAck(message) {
@@ -1530,14 +1846,17 @@
     } else if (action === "start") {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · opening ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
-      addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 RTFR" : "Python Ring"}.`);
+      addEvent(`Start requested: ${dom.engineSelect.value === "cpp" ? "C++20 WebSocket" : "Python Ring"}.`);
     } else if (action === "modality") {
       const mode = typeof message.optical_modality === "string"
         ? message.optical_modality.toLowerCase() : opticalModalityMode;
       setModalityMode(mode);
       setNotice(`Optical modality set to ${mode.toUpperCase()}.`, "info");
       addEvent(`Optical modality routing changed to ${mode.toUpperCase()}.`);
-    } else if (action === "config") {
+    } else if (action === "stream_codec") {
+      dom.streamCodecSelect.value = message.stream_codec;
+      setNotice(`Requested ${message.stream_codec === "h264" ? "H.264 RTAV" : "MJPEG RTFR"}; waiting for actual packets.`, "info");
+    } else if (action === "config" && message.model_precision) {
       dom.precisionSelect.value = message.model_precision;
       const label = dom.precisionSelect.selectedOptions[0].text;
       setNotice(`Right model: ${label}. Takes effect on the next frame.`);
@@ -1592,7 +1911,7 @@
     if (message.active_engine) {
       actualEngine = message.active_engine;
       const requested = message.requested_engine === "cpp" ? "C++20" : "Python Ring";
-      const active = actualEngine === "cpp" ? "C++20 RTFR" : "Python Ring";
+      const active = actualEngine === "cpp" ? "C++20 WebSocket" : "Python Ring";
       dom.engineReadout.textContent = `Requested ${requested} · active ${active}`;
       if (message.fallback_reason) {
         dom.engineReadout.textContent += ` · fallback: ${message.fallback_reason}`;
@@ -1604,7 +1923,7 @@
       applyState(message.state);
     }
     if (message.state === "running" && previous === "starting") {
-      const active = actualEngine === "cpp" ? "C++20 RTFR" : "Python Ring";
+      const active = actualEngine === "cpp" ? "C++20 WebSocket" : "Python Ring";
       setNotice(`Streaming ${active}.`, "info");
       addEvent(`Session running with ${active}.`);
     } else if (message.state === "finished" && previous !== "finished") {
@@ -1614,24 +1933,18 @@
   }
 
   function handlePacket(buffer) {
-    const view = new DataView(buffer);
-    if (buffer.byteLength < 12 || view.getUint32(0) !== 0x52544652) {
-      throw new Error("Invalid RTFR magic");
+    const packet = parseStreamEnvelope(buffer);
+    if (packet.protocol === "RTAV") {
+      av2Stream.accept(packet);
+      return;
     }
-    const length = view.getUint32(4, true);
-    const offset = 8 + length;
-    if (length < 2 || offset > buffer.byteLength - 4) throw new Error("Invalid RTFR length");
-    const header = JSON.parse(headerDecoder.decode(new Uint8Array(buffer, 8, length)));
-    const jpegSlice = new Uint8Array(buffer, offset);
-    if (!Number.isInteger(header.frame_index) || !header.telemetry ||
-        !Array.isArray(header.tracks) || !Array.isArray(header.flow_vectors) ||
-        header.payload_bytes !== jpegSlice.byteLength || view.getUint16(offset) !== 0xffd8 ||
-        view.getUint16(buffer.byteLength - 2) !== 0xffd9) {
-      throw new Error("Invalid RTFR payload");
-    }
-    const { telemetry, ...frame } = header;
-    const right = { ...telemetry, ...frame, packet_bytes: buffer.byteLength };
-    const blob = new Blob([jpegSlice], { type: "image/jpeg" });
+    av2Stream.close();
+    Object.assign(av2Stream.stats, { protocol: "RTFR", codec: "mjpeg", keyframe: false,
+      bitrateKbps: packet.header.telemetry.stream_bitrate_kbps ?? null });
+    av2Stream.publish();
+    const { telemetry, ...frame } = packet.header;
+    const right = { ...telemetry, ...frame, packet_bytes: buffer.byteLength, protocol: "RTFR" };
+    const blob = new Blob([packet.payload], { type: "image/jpeg" });
     if (rightOnly) latest.capturedFrames = right.frame_index + 1;
     handleFrame({ right }, blob);
   }
@@ -1684,7 +1997,9 @@
       observedPerformance.videoFrames += 1;
       latestRightFrame = right.frame_index;
       if (appState === "running") fpsWindow.right.push(activeTime());
-      if (blob) {
+      if (blob && right.protocol === "RTAV") {
+        rightView.updateVideoFrame(blob, right);
+      } else if (blob) {
         rightView.updatePacket(blob, right);
       } else {
         rightView.update(right.jpeg_base64, right);
@@ -1876,6 +2191,7 @@
       type: "start", video: dom.videoSelect.value, right_engine: dom.engineSelect.value,
       model_precision: dom.precisionSelect.value,
       optical_modality: dom.modalitySelect.value,
+      stream_codec: av2Stream.fallback ? "mjpeg" : dom.streamCodecSelect.value,
     })) {
       applyState("starting");
       setNotice(`Starting ${dom.videoSelect.value} · loading ${dom.engineSelect.options[dom.engineSelect.selectedIndex].text}.`, "info");
@@ -2139,7 +2455,14 @@
     const qc = latest.right;
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
     const sweep = sweepReadout(qc);
-    const summary = `<h2>Scan Speed QC</h2>
+    const transport = av2Stream.snapshot();
+    const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
+    const summary = `<h2>Streaming and SEI verification</h2>
+      <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
+      <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
+      <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
+      <p>H.264 overlays and clinical telemetry come from in-band same-frame SEI, not the outer envelope. RTP packets sent: ${formatInteger(qc?.rtp_packets_sent)} (zero on WebSocket).</p>
+      <h2>Scan Speed QC</h2>
       <p>Detector: ${escapeHtml(qc?.ep_device_label && safeDeviceLabel(qc) || "--")} · Latest sweep: ${escapeHtml(sweep.speed)} · ${escapeHtml(sweep.depth)} (${escapeHtml(sweep.source)}) · Axial ${escapeHtml(sweep.axial)}</p>
       <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
       <p>Rapid alerts: ${formatInteger(qc?.rapid_events)} · Re-ID Recoveries: ${formatInteger(qc?.reid_recoveries)}</p>
@@ -2174,7 +2497,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR / Demux / Media decode / Color convert</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -2223,6 +2546,9 @@
       if (socket !== current) {
         return;
       }
+      const wasFallback = av2Stream.fallback;
+      av2Stream.reset(true);
+      if (wasFallback) dom.streamCodecSelect.value = "h264";
       socketConnected = true;
       reconnectDelay = 800;
       commandPending = false;
@@ -2248,6 +2574,7 @@
       if (socket !== current) {
         return;
       }
+      av2Stream.close();
       socket = null;
       socketConnected = false;
       commandPending = false;
@@ -2312,6 +2639,16 @@
   }
 
   function bindEvents() {
+    dom.streamCodecSelect.addEventListener("change", () => {
+      const codec = dom.streamCodecSelect.value;
+      av2Stream.reset(codec === "h264");
+      if (codec === "h264" && (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk)) {
+        av2Stream.useMjpeg("WebCodecs VideoDecoder is unavailable");
+      } else {
+        sendControl({ type: "stream_codec", stream_codec: codec });
+      }
+    });
+    window.addEventListener("pagehide", () => av2Stream.close());
     dom.trendMetric.addEventListener("change", () => {
       updateLegends();
       scheduleChartRender();

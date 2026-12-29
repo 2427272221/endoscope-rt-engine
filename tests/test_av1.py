@@ -100,6 +100,7 @@ class AV1MediaTests(unittest.TestCase):
                         self.assertEqual(core.step(), bridge.RT_RC_OK)
                         self.assertIsNotNone(core.poll_latest_view())
                         packet = core.poll_latest_packet()
+                        self.assertEqual(bytes(packet[:4]), b"RTAV")
                         length = struct.unpack_from("<I", packet, 4)[0]
                         telemetry = json.loads(bytes(packet[8:8 + length]))["telemetry"]
                         self.assertGreater(telemetry["pts_us"], previous)

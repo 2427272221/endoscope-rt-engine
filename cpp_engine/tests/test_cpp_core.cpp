@@ -1,4 +1,6 @@
 #include "aligned_arena.hpp"
+#include "h264_sei_codec.hpp"
+#include "rtp_h264_packetizer.hpp"
 #include "phi_masker.hpp"
 #include "hard_example_miner.hpp"
 #include "async_roi_refiner.hpp"
@@ -757,6 +759,123 @@ void test_execution_provider_fallback_order() {
           "unavailable explicit EP must fall back to CPU");
 }
 
+void test_h264_sei_zero_sequences() {
+    std::string metadata = "{\"frame_index\":7,\"text\":\"\xe6\x81\xaf\xe8\x82\x89\"}";
+    for (int count = 2; count <= 12; ++count) {
+        for (int suffix = 0; suffix <= 3; ++suffix) {
+            metadata.append(count, '\0');
+            metadata.push_back(static_cast<char>(suffix));
+        }
+    }
+    metadata.append(800, 'x');
+    const auto encoded = rt::H264SeiCodec::encode(metadata);
+    check(encoded.size() > metadata.size() && encoded[4] == 6,
+          "SEI must use an Annex-B type 6 NAL");
+    check(rt::H264SeiCodec::extract_sei_from_annexb(encoded) == std::vector<std::string>{metadata},
+          "SEI must preserve UTF-8 and every zero/EPB byte across extended payload sizes");
+    for (std::size_t i = 5; i + 2 < encoded.size(); ++i) {
+        check(!(encoded[i] == 0 && encoded[i + 1] == 0 && encoded[i + 2] <= 2),
+              "SEI EBSP must escape start-code emulation");
+    }
+    check(rt::H264SeiCodec::uuid.size() == 16, "user-data UUID must be exactly 16 bytes");
+}
+
+void test_h264_sei_mixed_and_avcc() {
+    const std::string first = R"({"frame_index":1,"tracks":[{"box":[0.1,0.2,0.3,0.4]}]})";
+    const std::string second = R"({"frame_index":2,"physical_diameter_mm":null})";
+    std::vector<std::uint8_t> mixed{0, 0, 1, 0x67, 0x64, 0x20, 0x1f, 0x80,
+                                    0, 0, 0, 1, 0x68, 0x80};
+    const auto a = rt::H264SeiCodec::encode(first), b = rt::H264SeiCodec::encode(second);
+    mixed.insert(mixed.end(), a.begin(), a.end());
+    mixed.insert(mixed.end(), {0, 0, 1, 0x65, 0x88, 0x80});
+    mixed.insert(mixed.end(), b.begin(), b.end());
+    mixed.insert(mixed.end(), {0, 0, 0, 1, 0x41, 0x88, 0x80});
+    const std::vector<std::string> expected{first, second};
+    check(rt::H264SeiCodec::extract_sei_from_annexb(mixed) == expected,
+          "mixed SPS/PPS/IDR/P stream must preserve project SEI order");
+    for (unsigned width : {1u, 2u, 4u}) {
+        std::vector<std::uint8_t> avcc;
+        for (const auto nal : rt::split_h264_annexb(mixed)) {
+            for (unsigned n = width; n > 0; --n)
+                avcc.push_back(static_cast<std::uint8_t>(nal.size() >> ((n - 1) * 8)));
+            avcc.insert(avcc.end(), nal.begin(), nal.end());
+        }
+        check(rt::H264SeiCodec::extract_sei_from_avcc(avcc, width) == expected,
+              "fMP4 length-prefixed NALs must restore the same metadata");
+        avcc.pop_back();
+        expect_throws("truncated AVCC NAL", [&] {
+            (void)rt::H264SeiCodec::extract_sei_from_avcc(avcc, width);
+        });
+    }
+    auto unrelated = a;
+    unrelated[7] ^= 1;
+    check(rt::H264SeiCodec::extract_sei_from_annexb(unrelated).empty(),
+          "unregistered data from another UUID must not become project metadata");
+    auto truncated = a;
+    truncated.resize(9);
+    expect_throws("truncated project SEI", [&] {
+        (void)rt::H264SeiCodec::extract_sei_from_annexb(truncated);
+    });
+}
+
+void test_rtp_h264_single_and_fu_a() {
+    for (const std::size_t nal_size : {2u, 1188u, 1189u, 6001u}) {
+        std::vector<std::uint8_t> au{0, 0, 0, 1, 0x65};
+        au.resize(4 + nal_size, 0x55);
+        rt::RtpH264Packetizer packetizer({1200, 96, 0x12345678, 65535});
+        const auto packets = packetizer.packetize(au, 90000);
+        rt::RtpH264Reassembler reassembler;
+        std::vector<std::uint8_t> decoded;
+        for (std::size_t i = 0; i < packets.size(); ++i) {
+            const auto& packet = packets[i];
+            check(packet.size() <= 1200 && packet[0] == 0x80 && (packet[1] & 0x7f) == 96,
+                  "RTP header and full-datagram MTU");
+            check(bool(packet[1] & 0x80) == (i + 1 == packets.size()),
+                  "RTP marker must identify the final AU fragment only");
+            const auto sequence = static_cast<std::uint16_t>(packet[2] * 256u + packet[3]);
+            check(sequence == static_cast<std::uint16_t>(65535u + i), "sequence wrap at uint16 boundary");
+            check(reassembler.push(packet, decoded) == (i + 1 == packets.size()),
+                  "reassembler must publish only completed access units");
+        }
+        check(decoded == au, "Single-NAL and multi-MTU FU-A loopback must preserve exact NAL bytes");
+        if (nal_size <= 1188) check(packets.size() == 1 && (packets.front()[12] & 31) == 5,
+                                    "fitting NAL must not be fragmented");
+        else check((packets.front()[12] & 31) == 28 && (packets.front()[13] & 0x80) &&
+                   (packets.back()[13] & 0x40), "FU-A start/end and IDR type");
+    }
+    const auto sei = rt::H264SeiCodec::encode(R"({"frame_index":8})");
+    auto au = sei;
+    au.insert(au.end(), {0, 0, 0, 1, 0x65, 0x88, 0x80});
+    rt::RtpH264Packetizer packetizer;
+    rt::RtpH264Reassembler reassembler;
+    const auto packets = packetizer.packetize(au, 3600);
+    std::vector<std::uint8_t> decoded;
+    for (const auto& packet : packets) reassembler.push(packet, decoded);
+    check(decoded == au, "SEI and VCL NALs must remain in one marked access unit");
+}
+
+void test_rtp_h264_rejects_loss() {
+    std::vector<std::uint8_t> au{0, 0, 0, 1, 0x61};
+    au.resize(7000, 0x55);
+    rt::RtpH264Packetizer packetizer;
+    const auto packets = packetizer.packetize(au, 9000);
+    rt::RtpH264Reassembler reassembler;
+    std::vector<std::uint8_t> decoded;
+    reassembler.push(packets[0], decoded);
+    expect_throws("missing FU-A sequence", [&] { reassembler.push(packets[2], decoded); });
+    check(decoded.empty(), "lost access unit must not leak partial pixels");
+    for (const auto& packet : packets) reassembler.push(packet, decoded);
+    check(decoded == au, "a valid complete AU must recover after rejected fragment loss");
+    auto wrong_version = packets.front();
+    wrong_version[0] = 0x40;
+    expect_throws("RTP wrong version", [&] { reassembler.push(wrong_version, decoded); });
+    auto wrong_timestamp = packets[1];
+    wrong_timestamp[7] ^= 1;
+    reassembler.push(packets.front(), decoded);
+    expect_throws("RTP timestamp changes within FU-A", [&] { reassembler.push(wrong_timestamp, decoded); });
+    expect_throws("RTP MTU too small", [] { rt::RtpH264Packetizer invalid({14}); });
+}
+
 void test_packet_view() {
     static_assert(std::is_same_v<decltype(RtPacketView::data), const uint8_t*>);
     constexpr auto model = "models/polyp_best.onnx";
@@ -768,7 +887,8 @@ void test_packet_view() {
     std::unique_ptr<void, decltype(&rt_engine_destroy)> owner(
         rt_engine_create(model, 560, 480, 4, 0), rt_engine_destroy);
     void* engine = owner.get();
-    if (!engine || rt_engine_start(engine, video) != RT_RC_OK) {
+    if (!engine || rt_engine_set_stream_codec(engine, "mjpeg") != RT_RC_OK ||
+        rt_engine_start(engine, video) != RT_RC_OK) {
         throw std::runtime_error(rt_engine_last_error(engine));
     }
     RtPacketView packet{};
@@ -1590,6 +1710,10 @@ void test_mucosal_coverage_radar() {
 
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
+        {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
+        {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},
+        {"rtp_h264_single_and_fu_a", test_rtp_h264_single_and_fu_a},
+        {"rtp_h264_rejects_loss", test_rtp_h264_rejects_loss},
         {"phi_corners", test_phi_corners},
         {"phi_center_and_stride", test_phi_center_and_stride},
         {"mining_gate", test_mining_gate},

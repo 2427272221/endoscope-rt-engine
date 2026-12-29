@@ -123,9 +123,10 @@
           <label class="check-control flow-layer"><input id="flowToggle" type="checkbox"><span>Optical Flow</span></label>
           <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox" checked><span>Kalman</span></label>
           <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
-          <div class="wire" title="RTFR packet size and JPEG bytes saved vs Base64, excluding packet headers from the savings comparison">
-            <span>RTFR <b class="mono wire-value" id="packetSize">-- KB</b></span>
-            <span>JPEG saved vs Base64 <b class="mono wire-value" id="base64Saving">-- %</b></span>
+          <label class="stream-codec-control">Stream <select id="streamCodecSelect" aria-label="Requested stream codec"><option value="h264">H.264</option><option value="mjpeg">MJPEG fallback</option></select></label>
+          <div class="wire" title="Binary WebSocket packet size; Base64 comparison uses payload bytes only">
+            <span><b class="mono wire-value" id="streamProtocol">--</b> <b class="mono wire-value" id="packetSize">-- KB</b></span>
+            <span>Binary saved vs Base64 <b class="mono wire-value" id="base64Saving">-- %</b></span>
           </div>
         </section>
 
@@ -199,6 +200,17 @@
           </article>
         </section>
 
+        <section class="stream-card panel" aria-label="Streaming and SEI verification">
+          <header class="chart-head"><h2>Streaming / SEI Verification</h2><b class="mono" id="streamKeyframe">--</b></header>
+          <div class="qc-readout stream-readout">
+            <div>Browser decoder <strong id="streamDecoder">--</strong></div>
+            <div title="Complete access unit plus RTAV envelope at source FPS; not measured network throughput">Source-rate bitrate <strong id="streamBitrate">-- kbps</strong></div>
+            <div title="Decoded VideoFrame timestamps matched to same-frame in-band metadata">SEI matched / errors <strong><span id="seiMatched">0</span> / <span id="seiErrors">0</span></strong></div>
+            <div title="Keyframe recovery resets / discarded access units or pending frames">Recoveries / drops <strong id="streamRecovery">0 / 0</strong></div>
+          </div>
+          <p class="research-note">H.264 Annex-B over WebSocket, not RTP/WebRTC. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
+        </section>
+
         <section class="pipeline-card panel">
           <header class="chart-head"><h2>Pipeline Timing</h2><span class="mono" id="e2eDetailVal">-- ms E2E</span></header>
           <div class="pipeline-bar" aria-label="Time split across five core stages" role="img">
@@ -211,7 +223,7 @@
             <div class="waterfall-row" data-stage="infer"><span>ORT Infer</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
-            <div class="waterfall-row" data-stage="pack"><span>JPEG + RTFR</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="pack"><span>Stream pack</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="demux"><span>Demux</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="media_decode"><span>Media decode</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="sws"><span>Color convert</span><div class="waterfall-track"><i></i></div><b>--</b></div>

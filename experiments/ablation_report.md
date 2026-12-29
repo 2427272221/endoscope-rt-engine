@@ -433,6 +433,52 @@ Actual browser assertions passed for ECharts scene rendering and wheel zoom on t
 
 After the final source/layout changes: MSVC Release targets built successfully; `node --check web/app.js` and Python `py_compile` passed; `test_cpp_core.exe` passed **45/45**; Python unittest discovery passed **115/115**, with no skips (**160/160 total**). The full run includes actual native/Python gateway media paths, old ABI canaries, all 94 legacy DOM IDs, archive-preservation entry points and the real browser/offline/fallback acceptance. Actual responsive checks at 1365, 1280 and 390 CSS pixels found no trend-selector/Samples overlap or page horizontal overflow. FFmpeg/ORT header warnings and existing alignment padding warnings are not runtime failures; deliberately truncated media emits expected decoder diagnostics.
 
+## 14. AV-2 / P9 in-band annotations and H.264 streaming
+
+Source: [`av2_20261229T133102620374Z.json`](av2_20261229T133102620374Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av2.py` after the Release build. The probe runs the real Static QDQ INT8 detector, CPU with two ORT threads, sequentially through all 242 frames of `102.mp4` (560 × 480, 25 source FPS). Both encoders receive the exact same PHI-processed native BGR frame. No warmup frames are removed. These are one paired workstation pass, not controlled repeated trials.
+
+### 14.1 Paired transport and encoding
+
+| Path | Actual encoder | Message B/frame | WebSocket B/frame | Equivalent kbps at 25 FPS | Encode + pack ms/frame |
+|---|---|---:|---:|---:|---:|
+| RTFR MJPEG | WIC JPEG, quality 75 | 33914.1281 | 33918.1281 | 6783.6256 | 7.005931 |
+| RTAV H.264 + SEI | h264_qsv | 29151.1860 | 29155.1860 | 5831.0372 | 28.512824 |
+
+The measured WebSocket-byte reduction is **14.042468%**, not an assumed H.264 compression ratio. Headers contain the full tracking snapshot; RTAV additionally embeds that snapshot in SEI. Equivalent bitrate uses the source FPS and unmasked WebSocket framing; it is not actual inference-limited network throughput. Bytes exclude handshake, control, TCP/IP and retransmissions. These are the exact generated message sizes with WebSocket header accounting, not a second network capture.
+
+Encode/pack timings include BGR conversion, H.264/JPEG encoding, SEI insertion where applicable and binary envelope creation; they exclude inference, network waiting and browser rendering. The first H.264 frame includes initialization. H.264 encoding/packing is **slower** on this host in this pass; lower bandwidth is not proof of lower E2E latency or a sustained 25 FPS encode rate. Stream QSV uses zero B frames, async depth 1 and IDR parameter sets; recorder QSV is a separate encoder. No comparison to historical AV-1 timings establishes an additive speedup.
+
+### 14.2 Annotation persistence and RFC 6184
+
+The annotated fMP4 contains **242/242** demuxed H.264 packets with one matching project UUID SEI each. Every JSON snapshot matches the admitted stream annotation, frame index and original microsecond PTS; demuxed MP4 PTS matches source PTS minus recording origin. The standard decoder also returns 242 frames. There are 230 frames with tracks; empty detections are preserved rather than fabricated. Boxes, flow vectors, contour provenance, QC and physical-size/null values are retained; this verifies association and serialization, not detector or metric-size accuracy.
+
+| Check | Observed result |
+|---|---:|
+| SEI / PTS / frame identity matches | 242/242 (100%) |
+| Recorded fMP4 bytes; actual encoder | 5887744; h264_qsv |
+| Stream IDR frames | 10 |
+| RFC6184 round-trip access units | 242/242 |
+| RTP packets packetized; full-packet MTU | 5734; 1200 B |
+| Annex-B bytes → RTP bytes | 5884626 → 5959518 |
+| Packetization overhead relative to Annex-B | 1.272672% |
+| RTP packets sent on network | 0 |
+
+RTP is a validating packetizer/reassembler loopback in this experiment. Live media is **RTAV over WebSocket**, not RTP/WebRTC. RTP bytes replace Annex-B start codes with RTP/FU-A framing; the overhead percentage is not simply 12 bytes per NAL. Optional libdatachannel development files were absent in the project/local configured SDK locations. `/api/webrtc/offer` reports HTTP 501; no WebRTC media connection is claimed. No new TLS/WebRTC dependencies were installed.
+
+SEI is inserted before VCL with UUID `ENSC-RT-AV2-SEI0`, payloadType 5, extended lengths, strict EPB and RBSP trailing bits. The recorder matches pending metadata by encoder PTS through drain, not by assuming synchronous output. Production queues remain bounded and can reject recording work; this complete benchmark is not a no-drop guarantee. A transcoder can strip unknown SEI, so persistence through arbitrary re-encoding is not guaranteed.
+
+### 14.3 Real browser and compatibility acceptance
+
+Local Chromium actually decoded SPS-derived `avc1.64001e`: first five observed decoded VideoFrames matched five SEI timestamps, with **0 SEI errors, 0 decoder errors, 0 recoveries and 0 drops** at that observation boundary. This is a short browser acceptance window, not a 242-frame browser playback or compositor measurement. The native probe independently verifies all 242 persisted frames. `prefer-hardware` is a browser preference; the experiment does not prove the decoder used a GPU hardware engine.
+
+A second real browser session removed `VideoDecoder` before page scripts ran. The page sent the fallback control, received RTFR from the native service and rendered JPEG pixels; fallback count was one and H.264 decoded/SEI counts remained zero. Both sessions had zero page console errors and external requests, rendered actual canvas pixels, and downloaded an HTML summary containing bitrate/protocol/SEI observations. All JS, charts and report assets remain local. Browser shutdown and temporary recordings/profiles are owned and cleaned by the harness.
+
+Actual playback exposed QSV PPS-only repetition on P frames. Parameter sets are now compared independently by NAL type; omission of SPS does not trigger a false configuration change. A deterministic regression test covers this behavior. Native publish-latest skips and explicit decoder recovery request real IDRs; RTFR stays available for unsupported contexts.
+
+### 14.4 Verification
+
+MSVC Release built successfully. Final regression after the PPS-continuity and stream-badge changes: **49/49 C++ and 128/128 Python, 177/177 total with no skips**. `node --check web/app.js` passed. The complete 242-frame AV-2 experiment and both real browser sessions passed; the Python suite also includes actual browser/offline acceptance. The three archive-preservation tests cover full, tracking-only and P2-only rewrites, including AV-2 precision and unknown values. All prior 156 CSV records retain their original field values; four AV-2 measurement rows and one P9 architecture row bring the total to 161 records.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

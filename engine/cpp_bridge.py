@@ -249,6 +249,26 @@ class RtTelemetryP8(RtTelemetryP7):
         }
 
 
+class RtTelemetryP9(RtTelemetryP8):
+    _fields_ = [
+        ("stream_codec_label", ctypes.c_char * 32),
+        ("stream_bitrate_kbps", c_double),
+        ("sei_packets_injected", c_uint64),
+        ("rtp_packets_sent", c_uint64),
+        ("stream_keyframe", c_int32), ("stream_reserved", c_int32),
+    ]
+
+    def stream_dict(self):
+        """WebSocket counters; rtp_packets_sent is zero without an RTP transport."""
+        return {
+            "stream_codec_label": self.stream_codec_label.decode("ascii"),
+            "stream_bitrate_kbps": float(self.stream_bitrate_kbps),
+            "sei_packets_injected": int(self.sei_packets_injected),
+            "rtp_packets_sent": int(self.rtp_packets_sent),
+            "stream_keyframe": bool(self.stream_keyframe),
+        }
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -347,6 +367,15 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p9"):
+            lib.rt_engine_poll_latest_view_p9.argtypes = [
+                c_void_p, POINTER(RtTelemetryP9), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p9.restype = c_int32
+            lib.rt_engine_set_stream_codec.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_set_stream_codec.restype = c_int32
+            lib.rt_engine_request_keyframe.argtypes = [c_void_p]
+            lib.rt_engine_request_keyframe.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p8"):
             lib.rt_engine_poll_latest_view_p8.argtypes = [
                 c_void_p, POINTER(RtTelemetryP8), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -472,12 +501,13 @@ class CppCoreEngine:
         mine_dir=None,
         demuxer=None,
         record_mp4_path=None,
+        stream_codec=None,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
+        for suffix, telemetry in (("_p9", RtTelemetryP9), ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
                                   ("_p2", RtTelemetryP2),
@@ -514,6 +544,8 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if stream_codec is not None:
+                self.set_stream_codec(stream_codec)
             if demuxer is not None or record_mp4_path is not None:
                 self.configure_media("ffmpeg" if demuxer is None else demuxer, record_mp4_path)
             # Explicit configuration (including the web gateway's default auto)
@@ -559,11 +591,12 @@ class CppCoreEngine:
         mine_dir=None,
         demuxer=None,
         record_mp4_path=None,
+        stream_codec=None,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
-                   demuxer, record_mp4_path)
+                   demuxer, record_mp4_path, stream_codec)
 
     def configure_media(self, demuxer="ffmpeg", record_mp4_path=None):
         """Configure while stopped; new native engines default to FFmpeg without a call."""
@@ -575,6 +608,30 @@ class CppCoreEngine:
             return self._check(self._lib.rt_engine_configure_media(
                 self._require_handle(), demuxer.encode("ascii"), os.fsencode(record_mp4_path or "")),
                 "rt_engine_configure_media")
+
+    def set_stream_codec(self, stream_codec):
+        """Select H.264 RTAV or MJPEG RTFR, including during playback."""
+        if stream_codec not in {"h264", "mjpeg"}:
+            raise ValueError("stream_codec must be h264 or mjpeg")
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP9):
+                raise CppCoreError("Stream configuration requires the P9 DLL")
+            return self._check(self._lib.rt_engine_set_stream_codec(
+                self._require_handle(), stream_codec.encode("ascii")), "rt_engine_set_stream_codec")
+
+    def request_keyframe(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP9):
+                raise CppCoreError("Keyframe control requires the P9 DLL")
+            return self._check(self._lib.rt_engine_request_keyframe(
+                self._require_handle()), "rt_engine_request_keyframe")
+
+    def stream_telemetry(self):
+        """Return the last polled P9 stream snapshot without changing the view cursor."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP9):
+                raise CppCoreError("Stream telemetry requires the P9 DLL")
+            return self._telemetry.stream_dict()
 
     def media_telemetry(self):
         """Return the last P8 snapshot; poll the view after EOF/stop for drained totals."""
@@ -755,7 +812,7 @@ class CppCoreEngine:
         self.destroy()
 
     def poll_latest_packet(self) -> memoryview | None:
-        """Borrow RTFR until the next successful packet poll, start or destroy."""
+        """Borrow RTAV/RTFR until the next successful packet poll, start or destroy."""
         with self._lock:
             packet = self._packet
             rc = self._check(
@@ -772,7 +829,7 @@ class CppCoreEngine:
                 or packet.jpeg_bytes < 4
                 or packet.size_bytes != 8 + packet.header_bytes + packet.jpeg_bytes
             ):
-                raise CppCoreError("invalid RTFR packet layout")
+                raise CppCoreError("invalid RTAV/RTFR packet layout")
             buffer = (c_uint8 * packet.size_bytes).from_address(ctypes.addressof(packet.data.contents))
             return memoryview(buffer).cast("B").toreadonly()
 

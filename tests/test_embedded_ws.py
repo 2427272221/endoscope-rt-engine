@@ -21,7 +21,8 @@ class NativeStreamTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        server = subprocess.Popen([CLI, "--serve", "--port", str(port), "--web-dir", "web"], cwd=ROOT)
+        server = subprocess.Popen([CLI, "--serve", "--port", str(port), "--web-dir", "web",
+                                   "--stream-codec", "mjpeg"], cwd=ROOT)
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
 

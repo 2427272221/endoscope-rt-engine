@@ -26,6 +26,7 @@ struct PipelineConfig {
     std::string model = "models/polyp_best.onnx";
     std::string video = "data/test_videos/102.mp4";
     std::string demuxer = "ffmpeg";
+    std::string stream_codec = "h264";
     std::string record_mp4_path;
     std::string mode = "ring";
     std::string metrics_path;

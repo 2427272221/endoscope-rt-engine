@@ -23,7 +23,7 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 
 右路模型优先使用 `models/polyp_best_int8_qdq.onnx`，缺失时使用 `models/polyp_best.onnx`。`start` 和 `config` 接受 `model_precision`，取值为 `int8_qdq` 或 `fp32`。运行中切换时先暂停原生工作线程，替换推理会话后恢复；已暂停时保持暂停。视频位置和追踪器不重置。
 
-每个原生二进制消息为 `RTFR` 四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和 JPEG。头部包含帧号、执行提供方、各阶段耗时、`jpeg_encode_ms`、`optical_modality`、`nice_type`、`nice_confidence`、跟踪框、轨迹、光流和 JPEG 字节数 `payload_bytes`。浏览器以 `ArrayBuffer` 接收，用 `DataView` 校验长度，异步 `createImageBitmap` 解码并在 Canvas 绘制图层。`RTFR packet` 显示整条消息大小，`JPEG saved vs Base64` 仅比较图像部分。
+原生实时流默认优先 `RTAV`：四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和一个 Annex-B H.264 Access Unit。编码器按实际打开与低延迟输出情况选择 QSV 或 libx264，失败自动回退 `RTFR` MJPEG。`--stream-codec mjpeg` 可显式使用旧协议；其布局仍为 `RTFR | uint32_le json_len | UTF-8 JSON | JPEG`。两种协议共享帧号、执行提供方、阶段耗时、跟踪框、轨迹、光流和 `payload_bytes`，浏览器校验长度后分别走 WebCodecs 或 `createImageBitmap`，不是 Base64 图传。
 
 `rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
@@ -103,6 +103,16 @@ cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --demuxer ffmpeg
 Web 使用已提交的 Apache ECharts 6.1.0 标准压缩发行文件 `web/vendor/echarts.min.js`，许可证和 NOTICE 同目录；来源为 Apache ECharts 官方 npm 发行包，不依赖 CDN。FastAPI 和嵌入式服务均托管该本地资源。趋势双 Y 轴支持面积 % / 标定等效直径 mm 与 E2E ms、联动缩放悬停、RAPID/DEGRADED 区间；雷达显示四象限图像运动覆盖。遥测图表最多 5 Hz，关闭动画，不改变主视频 Canvas 的绘制节拍。库不可用时回退原 Canvas/SVG。导出 HTML 内嵌库和数值白名单，可断网以 `file://` 缩放、悬停；不写入视频路径或自由文本事件，物理量未标定时保持未知。
 
 `window.av1Performance()` 只读统计 rAF 回调、不同右侧接收帧、成功视频 Canvas 绘制及图表刷新批次。rAF FPS 不是接收 FPS，也不是屏幕呈现或医疗实时性保证。运行 `.venv/Scripts/python.exe experiments/benchmark_av1.py` 可完成 102.mp4 全 242 帧媒体对照、录制/截尾和真实无头 Chromium 验收；默认在 `experiments/av1_*.json` 独占创建实验归档，临时视频、录制、浏览器 profile 与子进程由实验清理。找不到本机 Chromium/Edge 时指定 `--browser-executable`。`--media-only` 仅用于诊断，不满足浏览器验收。
+
+### 2.7 AV-2 帧级 SEI 与 WebCodecs
+
+`H264SeiCodec` 在 type-6 SEI 中使用 payloadType 5 和固定 16 字节 UUID `ENSC-RT-AV2-SEI0`。JSON 字节经 RBSP 防竞争转义后注入 VCL 前，解析器支持三/四字节 Annex-B 起始码和 fMP4 解复用后的长度前缀 NAL。追踪完成后才提交录制任务，元数据与编码包按 PTS 关联；异步队列仍有界，生产默认队列满可丢弃录制帧，不能把实验的完整 242 帧推广为所有负载下零丢帧。
+
+SEI 保留当帧框、轮廓来源、物理尺寸未知值和 QC。浏览器从 SPS 推导实际 AVC codec，使用 `VideoDecoder` 的低延迟与 `prefer-hardware` 配置，以输出 `VideoFrame.timestamp` 匹配 SEI 快照后绘制。硬件偏好不是硬件解码证明；API 缺失、配置或解码失败时发送控制指令切到 RTFR。安全上下文、浏览器和驱动支持决定能否使用 WebCodecs。最新包覆盖、重新订阅和解码器恢复需要 IDR 与 SPS/PPS，不能把独立 JPEG 的任意跳帧语义直接套给 P 帧。
+
+独立 `RtTelemetryP9` 扩展提供实际 `stream_codec_label`、`stream_bitrate_kbps`、`sei_packets_injected` 和 `rtp_packets_sent`，旧 P8 及更早 ABI 不变。码率按源 FPS 折算，不等于推理受限时的实收吞吐。RFC 6184 打包器支持 Single NAL 与 FU-A，默认 1200 B 包括 12 B RTP 头；当前 RTAV 媒体走 WebSocket，重组环回不算网络发送，`rtp_packets_sent=0`。未安装可选 libdatachannel SDK 时，`/api/webrtc/offer` 明确返回不可用，不伪装成已建立的 WebRTC 媒体连接。
+
+SEI 绑定的是保留下来的 H.264 Access Unit。转封装通常可保留，但转码器可能删除未知 SEI；本项目不保证跨任意转码链路无损保留。尺寸仍受比例尺与同焦平面假设限制，帧级关联正确不等于病灶识别或物理测量准确。
 
 ## 3. 消融实验与传输实测
 
@@ -350,6 +360,27 @@ Windows 11、i5-1135G7、Iris Xe。项目的原生和 Python ORT 1.32.0 仅列�
 真实无头 Chromium 的 4.2204 秒观测中，rAF 回调 **195 次 / 46.204151 Hz**、不同右侧接收帧 **16 帧 / 3.791110 FPS**、图表刷新 **14 批 / 3.317221 Hz**，console error 与外网请求均为 **0**。图表满足 5 Hz 上限但没有持续达到 5 Hz，rAF 也没有达到 60 Hz；没有 Canvas-only 配对对照，不能声称零额外开销。实测通过本地双轴趋势渲染/滚轮缩放、真实 HTML 下载、全网络阻断的 `file://` 报告缩放，以及阻断 vendor 后原 Canvas 降级与视频绘制。
 
 最终源码与布局修改后，Release 构建成功，`node --check` 与 Python `py_compile` 通过；C++ **45/45**、Python **115/115** 全量通过，共 **160/160，无跳过**。含真实浏览器与离线导出、旧 ABI canary、94 个既有 DOM ID、原生/Python 网关和三条归档保留入口。1365/1280/390 CSS 像素宽度的实际页面检查无趋势选择器与 Samples 重叠、无页面横向溢出。截尾用例的解码尾部错误为预期损坏诊断，不是完整文件失败。
+
+### 3.13 AV-2 / P9 实测
+
+归档：[av2_20261229T133102620374Z.json](experiments/av2_20261229T133102620374Z.json)。`102.mp4` 全 242 帧、25 源 FPS，实际检测后同一 BGR 帧配对编码；不是两次推理，也不剔除预热。
+
+| 路径 | 实际编码器 | 消息 B/帧 | WebSocket B/帧 | 25 FPS 等效 kbps | 编码封包 ms/帧 |
+|---|---|---:|---:|---:|---:|
+| RTFR MJPEG | WIC JPEG Q75 | 33914.128 | 33918.128 | 6783.626 | 7.005931 |
+| RTAV H.264 + SEI | h264_qsv | 29151.186 | 29155.186 | 5831.037 | 28.512824 |
+
+含 WebSocket 帧头的字节数减少 **14.0425%**；不含 TCP/IP、控制及重传。码率按源 FPS 折算，非推理受限时的实收速率。QSV 在本轮编码封包更慢，不能声称降低 E2E 延迟。计时含转换、编码、SEI 与封包，首帧含初始化，不含推理、网络和浏览器。
+
+fMP4 实际同为 QSV，5887744 B，标准解码 242 帧；直接解复用得到 **242/242 帧 SEI、PTS 和帧号一致**，其中 230 帧带轨迹。RFC 6184 环回恢复 242/242 AU，5734 个 1200 B MTU 内的包，开销 **1.272672%**；没有 RTP 网络发送。浏览器实际 `avc1.64001e` 的前五个输出帧 SEI 全匹配、零错误/恢复/丢弃；缺失 `VideoDecoder` 的独立真实会话自动切换 RTFR 并绘图。两次会话均无外部请求/控制台错误，离线报告包含 AV-2 指标；不能据 `prefer-hardware` 断言浏览器已使用 GPU 硬解。
+
+```powershell
+.venv\Scripts\python.exe experiments\benchmark_av2.py
+.\cpp_engine\build\rt_engine_cli.exe --serve --stream-codec h264
+.venv\Scripts\python.exe -m engine.web_server --stream-codec mjpeg
+```
+
+最终 Release 构建、JS 语法检查与全量回归通过：C++ **49/49**、Python **128/128**，共 **177/177，无跳过**。包含 PPS-only 连续性、旧 ABI、SEI/fMP4、RTP 重组、双协议降级、真实浏览器/离线报告与归档重跑保留。详见实验报告第 14 节的计时、转码和 WebRTC 边界。
 
 ## 4. 环境、构建与启动
 

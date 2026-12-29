@@ -17,6 +17,12 @@ class TrackingTelemetryTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP2), 512)
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP7), 648)
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP8), 768)
+        self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP9), 832)
+        self.assertEqual(bridge.RtTelemetryP9.stream_codec_label.offset, 768)
+        self.assertEqual(bridge.RtTelemetryP9.stream_bitrate_kbps.offset, 800)
+        self.assertEqual(bridge.RtTelemetryP9.sei_packets_injected.offset, 808)
+        self.assertEqual(bridge.RtTelemetryP9.rtp_packets_sent.offset, 816)
+        self.assertEqual(bridge.RtTelemetryP9.stream_keyframe.offset, 824)
         self.assertEqual(bridge.RtTelemetryP8.demuxer_backend.offset, 648)
         self.assertEqual(bridge.RtTelemetryP8.pts_us.offset, 712)
         self.assertEqual(bridge.RtTelemetryP8.demux_ms.offset, 720)
@@ -60,7 +66,8 @@ class TrackingTelemetryTests(unittest.TestCase):
                     writer.write(np.full((120, 160, 3), 110, np.uint8))
             finally:
                 writer.release()
-            with bridge.CppCoreEngine(detector, 160, 120, seg_model=seg, latency_target_ms=1000) as core:
+            with bridge.CppCoreEngine(detector, 160, 120, seg_model=seg, latency_target_ms=1000,
+                                      stream_codec="mjpeg") as core:
                 core.start(clip)
                 for _ in range(48):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
@@ -124,7 +131,7 @@ class TrackingTelemetryTests(unittest.TestCase):
                     writer.write(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
             finally:
                 writer.release()
-            with bridge.CppCoreEngine(model, 320, 240, render_annotations=False) as core:
+            with bridge.CppCoreEngine(model, 320, 240, render_annotations=False, stream_codec="mjpeg") as core:
                 core.start(path)
                 last_pts_us = -1
                 for i in range(16):
@@ -175,6 +182,7 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p9 = None
         self.lib.rt_engine_poll_latest_view_p8 = None
         self.lib.rt_engine_poll_latest_view_p7 = None
         self.lib.rt_engine_poll_latest_view_p6 = None
@@ -289,7 +297,7 @@ class CppBridgeTests(unittest.TestCase):
             return bridge.RT_RC_NEW_FRAME
 
         self.lib.rt_engine_poll_latest_packet.side_effect = publish
-        with self.assertRaisesRegex(bridge.CppCoreError, "invalid RTFR"):
+        with self.assertRaisesRegex(bridge.CppCoreError, "invalid RTAV/RTFR"):
             self.core.poll_latest_packet()
 
     def test_missing_library_is_unavailable(self):

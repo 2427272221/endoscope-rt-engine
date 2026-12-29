@@ -11,6 +11,7 @@
 #include "detection_decoder.hpp"
 #include "frame_packet.hpp"
 #include "ffmpeg_media_io.hpp"
+#include "h264_sei_codec.hpp"
 #include "optical_flow_tracker.hpp"
 #include "ort_session.hpp"
 #include "preprocessor.hpp"
@@ -56,6 +57,9 @@ static_assert(sizeof(RtTelemetryP6) == 616 && sizeof(RtTelemetryP7) == 648 &&
 
 static_assert(sizeof(RtTelemetryP8) == 768 &&
               offsetof(RtTelemetryP8, demuxer_backend) == sizeof(RtTelemetryP7));
+
+static_assert(sizeof(RtTelemetryP9) == 832 &&
+              offsetof(RtTelemetryP9, stream_codec_label) == sizeof(RtTelemetryP8));
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -273,7 +277,6 @@ public:
             throw std::invalid_argument("ring capacity must be in [1, 256]");
         }
         model_ = std::make_unique<Model>(env_, config_.model, config_);
-        jpeg_.reserve(128 * 1024);
         gray_.resize(static_cast<std::size_t>(width_) * height_);
     }
 
@@ -327,6 +330,13 @@ public:
             return fail(RT_RC_ERR_RUNTIME, std::string("media: ") + error.what());
         }
         last_pts_us_ = -1;
+        stream_encoder_.reset();
+        stream_generation_ = UINT64_MAX;
+        stream_failed_ = false;
+        stream_bitrate_kbps_ = 0;
+        sei_packets_injected_ = 0;
+        stream_rfc6381_.clear();
+        keyframe_requested_.store(true, std::memory_order_release);
         profiler_.reset();
         modality_detector_.reset();
         rt::TrackerOptions tracker_options;
@@ -362,6 +372,7 @@ public:
             last_poll_version_ = 0;
             last_packet_version_ = 0;
             latest_telemetry_ = {};
+            latest_p9_ = {};
             current_ = {};
             latest_tracks_.clear();
             latest_flows_.clear();
@@ -533,6 +544,7 @@ public:
         }
         std::lock_guard<std::mutex> publish_lock(publish_mutex_);
         last_packet_version_ = publish_version_;
+        keyframe_requested_.store(true, std::memory_order_release);
         return RT_RC_OK;
     }
 
@@ -546,6 +558,22 @@ public:
         thread_local std::string label;
         label = model_->runtime.device_label;
         return label.c_str();
+    }
+
+    int32_t set_stream_codec(const char* codec) {
+        if (!codec || (std::strcmp(codec, "h264") != 0 && std::strcmp(codec, "mjpeg") != 0)) {
+            return fail(RT_RC_ERR_ARGUMENT, "stream codec must be h264 or mjpeg");
+        }
+        const std::uint64_t mode = std::strcmp(codec, "mjpeg") == 0 ? 1 : 0;
+        auto old = stream_control_.load(std::memory_order_relaxed);
+        while (!stream_control_.compare_exchange_weak(old, ((old + 2) & ~std::uint64_t{1}) | mode,
+                std::memory_order_release, std::memory_order_relaxed)) {}
+        return RT_RC_OK;
+    }
+
+    int32_t request_keyframe() {
+        keyframe_requested_.store(true, std::memory_order_release);
+        return RT_RC_OK;
     }
 
     int32_t set_jpeg_quality(int quality) {
@@ -608,7 +636,8 @@ public:
                         RtTelemetryEx* extended = nullptr,
                         RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
                         RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr,
-                        RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr) {
+                        RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr,
+                        RtTelemetryP9* p9 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -622,8 +651,9 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p8 && (ended_ || errored_)) *p8 = latest_telemetry_;
-            return p8 ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            if ((ended_ || errored_) && p9) *p9 = latest_p9_;
+            else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
+            return (p8 || p9) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -632,7 +662,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p8) *p8 = latest_telemetry_;
+        if (p9) *p9 = latest_p9_;
+        else if (p8) *p8 = latest_telemetry_;
         else if (p7) *p7 = latest_telemetry_.p7;
         else if (p6) *p6 = latest_telemetry_.p7.p6;
         else if (extended) *extended = p5.p4.p2.qc;
@@ -712,6 +743,7 @@ private:
             latest_telemetry_.video_record_dropped = mp4_recorder_->dropped();
             latest_telemetry_.video_record_encoded = mp4_recorder_->encoded();
             latest_telemetry_.video_encode_ms = mp4_recorder_->encode_ms();
+            latest_p9_.p8 = latest_telemetry_;
         }
         const auto error = mp4_recorder_->error();
         if (!error.empty()) {
@@ -860,11 +892,6 @@ private:
         const auto phi_start = steady_now_ns();
         const int masked = rt::mask_phi(frame, phi_mode_);
         const double phi_ms = ms_between(phi_start, steady_now_ns());
-        if (mp4_recorder_) {
-            mp4_recorder_->append(frame, media.pts_us);
-            const auto error = mp4_recorder_->error();
-            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
-        }
         const std::uint64_t preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "avx2_prep", "pipeline", frame_index_);
         rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
@@ -920,6 +947,8 @@ private:
             refiner_->backend(), refinement.pixels, injected_span_px_);
         injected_span_px_ = 0;
         miner_->observe(frame, tracked, masked);
+        cv::Mat record_frame;
+        if (mp4_recorder_) record_frame = render_annotations_ ? frame.clone() : frame;
         if (render_annotations_) {
             draw_annotations(frame, tracked, width_, height_);
         }
@@ -981,60 +1010,12 @@ private:
         current_.nice_type = refinement.nice_type;
         current_.nice_confidence = refinement.nice_confidence;
 
-        std::vector<RtTrackInfo> track_snapshot;
-        const std::size_t track_limit =
-            std::min<std::size_t>(tracked.tracks.size(), RT_MAX_TRACKS);
-        track_snapshot.reserve(track_limit);
-        for (std::size_t index = 0; index < track_limit; ++index) {
-            const rt::TrackInfo& source = tracked.tracks[index];
-            RtTrackInfo info{};
-            info.id = source.id;
-            info.state = static_cast<int32_t>(source.state);
-            info.x1 = source.box.x1;
-            info.y1 = source.box.y1;
-            info.x2 = source.box.x2;
-            info.y2 = source.box.y2;
-            info.predicted_x1 = source.predicted_box.x1;
-            info.predicted_y1 = source.predicted_box.y1;
-            info.predicted_x2 = source.predicted_box.x2;
-            info.predicted_y2 = source.predicted_box.y2;
-            info.confidence = source.confidence;
-            info.observed = source.observed ? 1 : 0;
-            info.low_conf = source.low_conf ? 1 : 0;
-            info.hits = source.hits;
-            info.missed = source.missed;
-            info.age = source.age;
-            info.duration_sec = source.duration_sec;
-            info.norm_area_pct = source.norm_area_pct;
-            info.eq_diameter_pct = source.eq_diameter_pct;
-            info.aspect_ratio = source.aspect_ratio;
-            info.velocity_px_s = source.velocity_px_s;
-            info.trail_count = source.trail_count;
-            for (int point = 0; point < RT_MAX_TRAIL_POINTS; ++point) {
-                info.trail_x[point] = source.trail_x[static_cast<std::size_t>(point)];
-                info.trail_y[point] = source.trail_y[static_cast<std::size_t>(point)];
-            }
-            track_snapshot.push_back(info);
-        }
-        std::vector<RtFlowVec> flow_snapshot;
-        const std::size_t flow_limit =
-            std::min<std::size_t>(tracked.flow_vectors.size(), RT_MAX_FLOW_VECTORS);
-        flow_snapshot.reserve(flow_limit);
-        for (std::size_t index = 0; index < flow_limit; ++index) {
-            const rt::FlowVector& source = tracked.flow_vectors[index];
-            flow_snapshot.push_back({source.x, source.y, source.dx, source.dy});
-        }
+        auto track_snapshot = rt::snapshot_tracks(tracked);
+        auto flow_snapshot = rt::snapshot_flows(tracked);
         telemetry.track_count = static_cast<int32_t>(track_snapshot.size());
         telemetry.flow_count = static_cast<int32_t>(flow_snapshot.size());
 
-        const auto jpeg_start = steady_now_ns();
-        ScopedTraceEvent jpeg_trace(&profiler_, "jpeg_encode", "pipeline", frame_index_);
-        if (!jpeg_encoder_.encode(frame, jpeg_, jpeg_quality_.load(std::memory_order_relaxed))) {
-            throw std::runtime_error("JPEG encoding failed");
-        }
-        jpeg_trace.end();
-        const double jpeg_ms = ms_between(jpeg_start, steady_now_ns());
-        current_.jpeg_encode_ms = jpeg_ms;
+        current_.jpeg_encode_ms = 0;
         dropped_ += std::max(0, telemetry.frame_gap - 1);
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
         const auto stats = miner_->stats();
@@ -1070,12 +1051,120 @@ private:
             p8.video_record_encoded = mp4_recorder_->encoded();
             p8.video_encode_ms = mp4_recorder_->encode_ms();
         }
-        pending_packet_.pack(p8, track_snapshot, flow_snapshot, runtime.active_ep,
-                             model_->binding != nullptr, dropped_, jpeg_, jpeg_ms, total_start_ns);
+        const auto stream_start = steady_now_ns();
+        const auto generation = stream_control_.load(std::memory_order_acquire);
+        if (stream_generation_ != generation) {
+            stream_encoder_.reset();
+            stream_failed_ = false;
+            stream_generation_ = generation;
+            stream_rfc6381_.clear();
+        }
+        bool force_idr = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
+        {
+            std::lock_guard lock(publish_mutex_);
+            // Publish-latest may discard an unconsumed AU. Its successor must
+            // not reference that discarded picture, including for BGR-only callers.
+            force_idr = force_idr || last_packet_version_ != publish_version_;
+        }
+        bool h264 = !(generation & 1) && !stream_failed_;
+        rt::EncodedAccessUnit unit;
+        if (h264) {
+            try {
+                if (!stream_encoder_) {
+                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                    stream_encoder_->open(width_, height_, fps_);
+                }
+                if (force_idr) stream_encoder_->request_keyframe();
+                unit = stream_encoder_->encode(frame, media.pts_us);
+                if (force_idr && !unit.keyframe) {
+                    // Some hardware ignores an intra request. Reopening makes
+                    // the first picture independent rather than sending corrupt P frames.
+                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                    stream_encoder_->open(width_, height_, fps_);
+                    unit = stream_encoder_->encode(frame, media.pts_us);
+                    if (!unit.keyframe) throw std::runtime_error("encoder did not emit an IDR");
+                }
+                if (unit.pts_us != media.pts_us || unit.annexb.empty()) {
+                    throw std::runtime_error("stream encoder returned a delayed access unit");
+                }
+                for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
+                    if ((nal[0] & 31) == 7 && nal.size() >= 4) {
+                        stream_rfc6381_ = std::format("avc1.{:02X}{:02X}{:02X}", nal[1], nal[2], nal[3]);
+                    }
+                }
+                if (stream_rfc6381_.empty()) throw std::runtime_error("stream is missing SPS");
+            } catch (const std::exception&) {
+                // Real encoder unavailability is a controlled RTFR fallback,
+                // never an H264 label on JPEG bytes or a synthetic media stream.
+                stream_encoder_.reset();
+                stream_failed_ = true;
+                h264 = false;
+            }
+        }
+        RtTelemetryP9 p9{};
+        p9.p8 = p8;
+        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
+        p9.stream_keyframe = h264 ? unit.keyframe : 1;
+        const std::string stream_label = h264 ? stream_encoder_->backend() : "mjpeg";
+        std::copy_n(stream_label.c_str(), std::min(stream_label.size(), sizeof(p9.stream_codec_label) - 1),
+                    p9.stream_codec_label);
+        p9.sei_packets_injected = sei_packets_injected_ + (h264 ? 1 : 0);
+        double encode_ms = ms_between(stream_start, steady_now_ns());
+        if (!h264) {
+            const auto jpeg_start = steady_now_ns();
+            ScopedTraceEvent jpeg_trace(&profiler_, "jpeg_encode", "pipeline", frame_index_);
+            if (!jpeg_encoder_.encode(frame, jpeg_, jpeg_quality_.load(std::memory_order_relaxed))) {
+                throw std::runtime_error("JPEG encoding failed");
+            }
+            const auto jpeg_ms = ms_between(jpeg_start, steady_now_ns());
+            current_.jpeg_encode_ms = jpeg_ms;
+            p9.p8.p7.p6.p5.p4.p2.qc.jpeg_encode_ms = jpeg_ms;
+            encode_ms = ms_between(stream_start, steady_now_ns());
+        }
+        // One immutable same-frame schema for the live SEI and recorder. The
+        // embedded rate is the preceding completed envelope, avoiding a recursive
+        // byte-size dependency; the outer rate and P9 are updated below.
+        const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
+        std::string_view metadata;
+        if (h264 || mp4_recorder_) {
+            metadata_packet_.pack(p9, track_snapshot, flow_snapshot, runtime.active_ep,
+                model_->binding != nullptr, dropped_, {}, encode_ms, total_start_ns, codec, h264);
+            metadata = metadata_packet_.metadata_json();
+        }
+        if (h264) {
+            const auto sei = rt::H264SeiCodec::encode(metadata);
+            bool inserted = false;
+            for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
+                const auto type = nal[0] & 31;
+                if (type >= 1 && type <= 5) {
+                    auto offset = static_cast<std::size_t>(nal.data() - unit.annexb.data());
+                    offset -= offset >= 4 && unit.annexb[offset - 4] == 0 ? 4 : 3;
+                    unit.annexb.insert(unit.annexb.begin() + offset, sei.begin(), sei.end());
+                    inserted = true;
+                    break;
+                }
+            }
+            if (!inserted) throw std::runtime_error("H264 stream is missing a picture");
+            ++sei_packets_injected_;
+        }
+        encode_ms = ms_between(stream_start, steady_now_ns());
+        pending_packet_.pack(p9, track_snapshot, flow_snapshot, runtime.active_ep,
+            model_->binding != nullptr, dropped_, h264 ? std::span<const uint8_t>(unit.annexb) :
+            std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
+            codec, h264);
+        stream_bitrate_kbps_ = pending_packet_.data.size() * fps_ * 8.0 / 1000.0;
+        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
+        pending_packet_.set_stream_bitrate(stream_bitrate_kbps_);
+        if (mp4_recorder_) {
+            mp4_recorder_->append(record_frame, media.pts_us, metadata);
+            const auto error = mp4_recorder_->error();
+            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+        }
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = p8;
+            latest_telemetry_ = p9.p8;
+            latest_p9_ = p9;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -1099,6 +1188,15 @@ private:
     std::vector<uint8_t> jpeg_;
     int dropped_ = 0;
     rt::FramePacket pending_packet_;
+    rt::FramePacket metadata_packet_;
+    std::unique_ptr<rt::H264StreamEncoder> stream_encoder_;
+    std::atomic<std::uint64_t> stream_control_{0};  // bit zero: MJPEG; upper bits: generation.
+    std::atomic<bool> keyframe_requested_{true};
+    std::uint64_t stream_generation_ = UINT64_MAX;
+    std::uint64_t sei_packets_injected_ = 0;
+    double stream_bitrate_kbps_ = 0;
+    bool stream_failed_ = false;
+    std::string stream_rfc6381_;
     rt::FramePacket latest_packet_;
     rt::FramePacket borrowed_packet_;
     std::uint64_t last_packet_version_ = 0;
@@ -1141,6 +1239,7 @@ private:
     std::string seg_model_;
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
     RtTelemetryP8 latest_telemetry_{};
+    RtTelemetryP9 latest_p9_{};
     rt::PhiMode phi_mode_ = rt::PhiMode::Auto;
     std::string mine_dir_;
     std::unique_ptr<rt::HardExampleMiner> miner_;
@@ -1526,6 +1625,29 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p8(
             &telemetry->p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_stream_codec(void* engine, const char* codec) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_stream_codec(codec) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_request_keyframe(void* engine) {
+    return engine ? static_cast<Engine*>(engine)->request_keyframe() : RT_RC_ERR_ARGUMENT;
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p9(
+    void* engine, RtTelemetryP9* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p8.p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

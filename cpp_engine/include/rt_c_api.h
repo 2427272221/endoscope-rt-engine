@@ -265,6 +265,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p8(
     void* engine, RtTelemetryP8* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P9 is append-only. Older caller-owned telemetry buffers retain their sizes.
+ * Bitrate is the completed RTAV envelope bytes * source fps * 8 / 1000.
+ * WebSocket packets are not RTP: rtp_packets_sent stays zero on this path. */
+typedef struct RtTelemetryP9 {
+    RtTelemetryP8 p8;
+    char stream_codec_label[32];
+    double stream_bitrate_kbps;
+    uint64_t sei_packets_injected;
+    uint64_t rtp_packets_sent;
+    int32_t stream_keyframe;
+    int32_t stream_reserved;
+} RtTelemetryP9;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p9(
+    void* engine, RtTelemetryP9* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Thread-safe while running; applied at the next frame boundary. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_stream_codec(void* engine, const char* codec);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_request_keyframe(void* engine);
+
 /* Stopped only. demuxer is ffmpeg (default) or opencv; empty recording disables it.
  * Recorder drain failures are returned by stop and terminal polls via last_error. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_media(

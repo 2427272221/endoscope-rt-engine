@@ -1,5 +1,6 @@
 #include "ffmpeg_media_io.hpp"
 #include "bounded_queue.hpp"
+#include "h264_sei_codec.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -18,7 +19,9 @@ extern "C" {
 #include <condition_variable>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -181,14 +184,15 @@ AVPixelFormat encoder_pixel_format(const AVCodec* codec) {
     throw std::runtime_error("H.264 encoder has no supported software 4:2:0 input");
 }
 
-std::unique_ptr<Output> open_output(const std::string& path, int width, int height,
-                                    double fps, std::string& backend) {
-    auto output = std::make_unique<Output>();
-    check_av(avformat_alloc_output_context2(&output->format, nullptr, "mp4", path.c_str()),
-             "allocate MP4 muxer");
-    if (!output->format) throw std::bad_alloc();
-    // Probe actual opens, not codec enumeration. Failed candidates own no output file.
-    for (const char* name : {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"}) {
+void open_h264_encoder(Output& output, int width, int height, double fps,
+                       bool global_header, bool streaming, std::string& backend) {
+    // Probe actual opens, not codec enumeration. Stream encoding deliberately
+    // limits candidates to the two backends whose low-delay setup we control.
+    const char* stream_names[]{"h264_qsv", "libx264"};
+    const char* recorder_names[]{"h264_nvenc", "h264_qsv", "h264_amf", "libx264"};
+    const auto names = streaming ? std::span<const char* const>(stream_names)
+                                 : std::span<const char* const>(recorder_names);
+    for (const char* name : names) {
         const AVCodec* encoder = avcodec_find_encoder_by_name(name);
         if (!encoder) continue;
         AVCodecContext* candidate = avcodec_alloc_context3(encoder);
@@ -202,21 +206,33 @@ std::unique_ptr<Output> open_output(const std::string& path, int width, int heig
             candidate->gop_size = std::max(1, static_cast<int>(std::ceil(fps)));
             candidate->max_b_frames = 0;
             candidate->bit_rate = 4000000;
-            candidate->thread_count = 0;
-            if (output->format->oformat->flags & AVFMT_GLOBALHEADER) {
-                candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-            }
+            candidate->thread_count = streaming ? 1 : 0;
+            if (global_header) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            if (streaming) candidate->flags |= AV_CODEC_FLAG_LOW_DELAY;
             AVDictionary* options = nullptr;
             if (std::string_view(name) == "libx264") {
-                av_dict_set(&options, "preset", "veryfast", 0);
+                av_dict_set(&options, "preset", streaming ? "ultrafast" : "veryfast", 0);
                 av_dict_set(&options, "tune", "zerolatency", 0);
                 av_dict_set(&options, "crf", "23", 0);
+                av_dict_set(&options, "forced-idr", "1", 0);
+                av_dict_set(&options, "x264-params", streaming
+                    ? "bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:annexb=1"
+                    : "bframes=0", 0);
+            } else if (std::string_view(name) == "h264_qsv") {
+                av_dict_set(&options, "async_depth", "1", 0);
+                av_dict_set(&options, "look_ahead", "0", 0);
+                av_dict_set(&options, "low_delay_brc", "1", 0);
+                av_dict_set(&options, "forced_idr", "1", 0);
+                av_dict_set(&options, "repeat_pps", "1", 0);
             }
             const int result = avcodec_open2(candidate, encoder, &options);
             av_dict_free(&options);
             check_av(result, "open H.264 encoder");
+            if (candidate->max_b_frames != 0 || candidate->has_b_frames != 0) {
+                throw std::runtime_error("H.264 encoder did not disable B frames");
+            }
             backend = name;
-            output->codec = candidate;
+            output.codec = candidate;
             break;
         } catch (const std::bad_alloc&) {
             avcodec_free_context(&candidate);
@@ -225,23 +241,55 @@ std::unique_ptr<Output> open_output(const std::string& path, int width, int heig
             avcodec_free_context(&candidate);
         }
     }
-    if (!output->codec) throw std::runtime_error("no H.264 encoder could be opened");
+    if (!output.codec) throw std::runtime_error("no H.264 encoder could be opened");
+    allocate_video_frame(output.yuv.get(), AV_PIX_FMT_YUV420P, width, height);
+    output.bgr_to_yuv = sws_getContext(width, height, AV_PIX_FMT_BGR24,
+        width, height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!output.bgr_to_yuv) throw std::runtime_error("create BGR to YUV420P converter");
+    if (output.codec->pix_fmt == AV_PIX_FMT_NV12) {
+        allocate_video_frame(output.nv12.get(), AV_PIX_FMT_NV12, width, height);
+        output.yuv_to_nv12 = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
+            width, height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr, nullptr);
+        if (!output.yuv_to_nv12) throw std::runtime_error("create YUV420P to NV12 converter");
+    }
+}
+
+AVFrame* convert_bgr(Output& output, const cv::Mat& bgr) {
+    auto* frame = output.yuv.get();
+    check_av(av_frame_make_writable(frame), "make YUV420P frame writable");
+    const std::uint8_t* source[4]{bgr.data, nullptr, nullptr, nullptr};
+    const int stride[4]{static_cast<int>(bgr.step), 0, 0, 0};
+    if (sws_scale(output.bgr_to_yuv, source, stride, 0, bgr.rows,
+                  frame->data, frame->linesize) != bgr.rows) {
+        throw std::runtime_error("incomplete YUV420P conversion");
+    }
+    if (output.codec->pix_fmt == AV_PIX_FMT_NV12) {
+        auto* nv12 = output.nv12.get();
+        check_av(av_frame_make_writable(nv12), "make NV12 frame writable");
+        if (sws_scale(output.yuv_to_nv12, frame->data, frame->linesize, 0,
+                      bgr.rows, nv12->data, nv12->linesize) != bgr.rows) {
+            throw std::runtime_error("incomplete NV12 packing");
+        }
+        frame = nv12;
+    }
+    return frame;
+}
+
+std::unique_ptr<Output> open_output(const std::string& path, int width, int height,
+                                    double fps, std::string& backend) {
+    auto output = std::make_unique<Output>();
+    check_av(avformat_alloc_output_context2(&output->format, nullptr, "mp4", path.c_str()),
+             "allocate MP4 muxer");
+    if (!output->format) throw std::bad_alloc();
+    open_h264_encoder(*output, width, height, fps,
+                      (output->format->oformat->flags & AVFMT_GLOBALHEADER) != 0,
+                      false, backend);
     output->stream = avformat_new_stream(output->format, nullptr);
     if (!output->stream) throw std::bad_alloc();
     output->stream->time_base = kMicroseconds;
     output->stream->avg_frame_rate = output->codec->framerate;
     check_av(avcodec_parameters_from_context(output->stream->codecpar, output->codec),
              "copy encoder parameters");
-    allocate_video_frame(output->yuv.get(), AV_PIX_FMT_YUV420P, width, height);
-    output->bgr_to_yuv = sws_getContext(width, height, AV_PIX_FMT_BGR24,
-        width, height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!output->bgr_to_yuv) throw std::runtime_error("create BGR to YUV420P converter");
-    if (output->codec->pix_fmt == AV_PIX_FMT_NV12) {
-        allocate_video_frame(output->nv12.get(), AV_PIX_FMT_NV12, width, height);
-        output->yuv_to_nv12 = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
-            width, height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr, nullptr);
-        if (!output->yuv_to_nv12) throw std::runtime_error("create YUV420P to NV12 converter");
-    }
     if (!(output->format->oformat->flags & AVFMT_NOFILE)) {
         check_av(avio_open(&output->format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
     }
@@ -254,6 +302,112 @@ std::unique_ptr<Output> open_output(const std::string& path, int width, int heig
     output->header_written = true;
     avio_flush(output->format->pb);
     return output;
+}
+
+struct H264PacketLayout {
+    std::vector<std::span<const std::uint8_t>> nals;
+    bool annexb = true;
+    unsigned length_size = 4;
+};
+
+H264PacketLayout packet_layout(const AVPacket& packet, const AVCodecContext& codec) {
+    if (packet.size <= 0) throw std::runtime_error("empty H.264 packet");
+    const std::span<const std::uint8_t> bytes(packet.data, packet.size);
+    const bool avcc_config = codec.extradata_size >= 5 && codec.extradata[0] == 1;
+    const unsigned length_size = avcc_config ? (codec.extradata[4] & 3) + 1 : 4;
+    // avcC is authoritative when present. Otherwise Annex B is the normal
+    // encoder output; validate complete framing before accepting either form.
+    try {
+        return {avcc_config ? split_h264_avcc(bytes, length_size) : split_h264_annexb(bytes),
+                !avcc_config, length_size};
+    } catch (const std::invalid_argument&) {
+        return {avcc_config ? split_h264_annexb(bytes) : split_h264_avcc(bytes, length_size),
+                avcc_config, length_size};
+    }
+}
+
+bool is_vcl(std::span<const std::uint8_t> nal) {
+    const auto type = nal[0] & 0x1f;
+    return (type >= 1 && type <= 5) || type == 19 || type == 20 || type == 21;
+}
+
+void inject_sei(AVPacket& packet, const H264PacketLayout& layout,
+                std::string_view metadata) {
+    const auto vcl = std::find_if(layout.nals.begin(), layout.nals.end(), is_vcl);
+    if (vcl == layout.nals.end()) throw std::runtime_error("SEI target packet has no VCL NAL");
+    const auto sei = H264SeiCodec::encode(metadata);
+    std::size_t insert = static_cast<std::size_t>(vcl->data() - packet.data);
+    std::size_t prefix_size = layout.length_size;
+    if (layout.annexb) {
+        prefix_size = insert >= 4 && packet.data[insert - 4] == 0 ? 4 : 3;
+    }
+    insert -= prefix_size;
+    const auto nal_size = sei.size() - 4;
+    const auto added = layout.annexb ? sei.size() : layout.length_size + nal_size;
+    if ((!layout.annexb && nal_size > ((std::uint64_t{1} << (8 * layout.length_size)) - 1)) ||
+        added > static_cast<std::size_t>(std::numeric_limits<int>::max() - packet.size)) {
+        throw std::length_error("H.264 SEI exceeds packet length capacity");
+    }
+    auto replacement = make_packet();
+    check_av(av_new_packet(replacement.get(), packet.size + static_cast<int>(added)),
+             "allocate SEI packet");
+    check_av(av_packet_copy_props(replacement.get(), &packet), "preserve SEI packet properties");
+    auto* target = replacement->data;
+    std::copy_n(packet.data, insert, target);
+    target += insert;
+    if (layout.annexb) {
+        target = std::copy(sei.begin(), sei.end(), target);
+    } else {
+        for (unsigned i = layout.length_size; i > 0; --i) {
+            *target++ = static_cast<std::uint8_t>(nal_size >> (8 * (i - 1)));
+        }
+        target = std::copy(sei.begin() + 4, sei.end(), target);
+    }
+    std::copy(packet.data + insert, packet.data + packet.size, target);
+    av_packet_unref(&packet);
+    av_packet_move_ref(&packet, replacement.get());
+}
+
+void append_annexb(std::vector<std::uint8_t>& output, std::span<const std::uint8_t> nal) {
+    output.insert(output.end(), {0, 0, 0, 1});
+    output.insert(output.end(), nal.begin(), nal.end());
+}
+
+void cache_parameter_set(std::span<const std::uint8_t> nal,
+                         std::vector<std::uint8_t>& sps, std::vector<std::uint8_t>& pps) {
+    const auto type = nal[0] & 0x1f;
+    if (type != 7 && type != 8) return;
+    auto& cache = type == 7 ? sps : pps;
+    if (!std::equal(cache.begin(), cache.end(), nal.begin(), nal.end())) {
+        cache.assign(nal.begin(), nal.end());
+    }
+}
+
+void cache_extradata(const AVCodecContext& codec, std::vector<std::uint8_t>& sps,
+                     std::vector<std::uint8_t>& pps) {
+    if (codec.extradata_size <= 0) return;
+    const std::span<const std::uint8_t> bytes(codec.extradata, codec.extradata_size);
+    if (bytes[0] != 1) {
+        for (const auto nal : split_h264_annexb(bytes)) cache_parameter_set(nal, sps, pps);
+        return;
+    }
+    if (bytes.size() < 7) throw std::runtime_error("truncated AVC configuration");
+    std::size_t offset = 6;
+    const auto read_sets = [&](unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (bytes.size() - offset < 2) throw std::runtime_error("truncated AVC parameter length");
+            const std::size_t length = (static_cast<unsigned>(bytes[offset]) << 8) | bytes[offset + 1];
+            offset += 2;
+            if (!length || length > bytes.size() - offset) {
+                throw std::runtime_error("truncated AVC parameter set");
+            }
+            cache_parameter_set(bytes.subspan(offset, length), sps, pps);
+            offset += length;
+        }
+    };
+    read_sets(bytes[5] & 31);
+    if (offset == bytes.size()) throw std::runtime_error("missing AVC PPS count");
+    read_sets(bytes[offset++]);
 }
 
 }  // namespace
@@ -463,10 +617,113 @@ int FFmpegVideoReader::width() const { return impl_ ? impl_->width : 0; }
 int FFmpegVideoReader::height() const { return impl_ ? impl_->height : 0; }
 double FFmpegVideoReader::fps() const { return impl_ ? impl_->fps : 0; }
 
+struct H264StreamEncoder::Impl {
+    std::unique_ptr<Output> output = std::make_unique<Output>();
+    std::string backend;
+    std::vector<std::uint8_t> sps;
+    std::vector<std::uint8_t> pps;
+    std::int64_t last_pts_us = -1;
+    bool force_idr = true;
+    bool failed = false;
+
+    EncodedAccessUnit encode(const cv::Mat& bgr, std::int64_t pts_us) {
+        auto& state = *output;
+        auto* frame = convert_bgr(state, bgr);
+        frame->pts = av_rescale_q(pts_us, kMicroseconds, state.codec->time_base);
+        frame->duration = av_rescale_q(1, av_inv_q(state.codec->framerate), state.codec->time_base);
+        const bool requested_idr = force_idr;
+        frame->pict_type = requested_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        force_idr = false;
+        // A synchronous encoder must consume exactly this frame before returning
+        // EAGAIN. Never attribute an older delayed packet to the current input.
+        check_av(avcodec_send_frame(state.codec, frame), "submit synchronous H.264 frame");
+        EncodedAccessUnit result;
+        result.pts_us = pts_us;
+        bool has_vcl = false;
+        bool has_sps = false;
+        bool has_pps = false;
+        while (true) {
+            const auto status = avcodec_receive_packet(state.codec, state.packet.get());
+            if (status == AVERROR(EAGAIN)) break;
+            check_av(status, "receive synchronous H.264 packet");
+            const auto& packet = *state.packet;
+            if (packet.pts == AV_NOPTS_VALUE ||
+                av_rescale_q(packet.pts, state.codec->time_base, kMicroseconds) != pts_us) {
+                throw std::runtime_error("synchronous H.264 encoder returned delayed/mismatched PTS");
+            }
+            const auto layout = packet_layout(packet, *state.codec);
+            for (const auto nal : layout.nals) {
+                const auto type = nal[0] & 0x1f;
+                has_vcl = has_vcl || is_vcl(nal);
+                has_sps = has_sps || type == 7;
+                has_pps = has_pps || type == 8;
+                result.keyframe = result.keyframe || type == 5;
+                cache_parameter_set(nal, sps, pps);
+                append_annexb(result.annexb, nal);
+            }
+            av_packet_unref(state.packet.get());
+        }
+        if (!has_vcl) throw std::runtime_error("synchronous H.264 encoder delayed its output");
+        if (last_pts_us < 0 && !result.keyframe) {
+            throw std::runtime_error("synchronous H.264 encoder did not start with an IDR");
+        }
+        if (result.keyframe && (!has_sps || !has_pps)) {
+            if (sps.empty() || pps.empty()) {
+                throw std::runtime_error("H.264 keyframe has no SPS/PPS");
+            }
+            std::vector<std::uint8_t> headers;
+            if (!has_sps) append_annexb(headers, sps);
+            if (!has_pps) append_annexb(headers, pps);
+            // Keep an access-unit delimiter first if the encoder emitted one.
+            std::size_t insert = 0;
+            const auto nals = split_h264_annexb(result.annexb);
+            if (!nals.empty() && (nals.front()[0] & 0x1f) == 9) insert = 4 + nals.front().size();
+            result.annexb.insert(result.annexb.begin() + insert, headers.begin(), headers.end());
+        }
+        last_pts_us = pts_us;
+        return result;
+    }
+};
+
+H264StreamEncoder::H264StreamEncoder() = default;
+H264StreamEncoder::~H264StreamEncoder() = default;
+
+void H264StreamEncoder::open(int width, int height, double fps) {
+    impl_.reset();
+    if (width <= 0 || height <= 0 || width % 2 || height % 2 ||
+        !std::isfinite(fps) || fps <= 0 || fps > 1000) {
+        throw std::invalid_argument("invalid H.264 stream configuration (even dimensions required)");
+    }
+    auto next = std::make_unique<Impl>();
+    open_h264_encoder(*next->output, width, height, fps, false, true, next->backend);
+    cache_extradata(*next->output->codec, next->sps, next->pps);
+    impl_ = std::move(next);
+}
+
+EncodedAccessUnit H264StreamEncoder::encode(const cv::Mat& bgr, std::int64_t pts_us) {
+    if (!impl_ || impl_->failed) throw std::logic_error("H.264 stream encoder is not usable");
+    const auto& codec = *impl_->output->codec;
+    if (bgr.type() != CV_8UC3 || bgr.cols != codec.width || bgr.rows != codec.height ||
+        bgr.step > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        pts_us < 0 || pts_us <= impl_->last_pts_us) {
+        throw std::invalid_argument("invalid H.264 BGR frame or non-increasing timestamp");
+    }
+    try {
+        return impl_->encode(bgr, pts_us);
+    } catch (...) {
+        impl_->failed = true;
+        throw;
+    }
+}
+
+void H264StreamEncoder::request_keyframe() noexcept { if (impl_) impl_->force_idr = true; }
+std::string H264StreamEncoder::backend() const { return impl_ ? impl_->backend : ""; }
+
 struct FMP4VideoRecorder::Impl {
     struct Pending {
         cv::Mat bgr;
         std::int64_t pts_us = 0;
+        std::string metadata_json;
     };
     mutable std::mutex mutex;
     std::condition_variable ready;
@@ -488,6 +745,9 @@ struct FMP4VideoRecorder::Impl {
     std::atomic<double> encode_ms{0};
     std::int64_t origin_pts = AV_NOPTS_VALUE;
     std::int64_t last_pts = -1;
+    // Encoder timestamps, not queue order: hardware codecs can retain packets
+    // until later submits or flush, even with all B frames disabled.
+    std::map<std::int64_t, std::string> metadata_by_pts;
 
     ~Impl() { close(); }
 
@@ -518,6 +778,7 @@ struct FMP4VideoRecorder::Impl {
             if (result < 0) set_error("unable to close fragmented MP4 output");
         }
         output.reset();
+        metadata_by_pts.clear();
         std::lock_guard lock(mutex);
         open = false;
         queue.clear();
@@ -532,6 +793,16 @@ struct FMP4VideoRecorder::Impl {
             if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return status;
             check_av(status, "receive H.264 packet");
             auto* packet = output->packet.get();
+            const auto layout = packet_layout(*packet, *output->codec);
+            const bool has_vcl = std::any_of(layout.nals.begin(), layout.nals.end(), is_vcl);
+            if (has_vcl) {
+                const auto metadata = metadata_by_pts.find(packet->pts);
+                if (packet->pts == AV_NOPTS_VALUE || metadata == metadata_by_pts.end()) {
+                    throw std::runtime_error("recording packet has no matching input PTS");
+                }
+                if (!metadata->second.empty()) inject_sei(*packet, layout, metadata->second);
+                metadata_by_pts.erase(metadata);
+            }
             if (packet->duration <= 0) {
                 packet->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
                                                 output->codec->time_base);
@@ -543,7 +814,7 @@ struct FMP4VideoRecorder::Impl {
             // Flush userspace buffers of completed fragments, not the OS/device cache.
             avio_flush(output->format->pb);
             check_av(output->format->pb->error, "flush H.264 fragment");
-            ++encoded;
+            if (has_vcl) ++encoded;
         }
     }
 
@@ -564,23 +835,7 @@ struct FMP4VideoRecorder::Impl {
     }
 
     void encode(Pending& pending) {
-        auto* frame = output->yuv.get();
-        check_av(av_frame_make_writable(frame), "make YUV420P frame writable");
-        const std::uint8_t* source[4]{pending.bgr.data, nullptr, nullptr, nullptr};
-        int stride[4]{static_cast<int>(pending.bgr.step), 0, 0, 0};
-        if (sws_scale(output->bgr_to_yuv, source, stride, 0, height,
-                      frame->data, frame->linesize) != height) {
-            throw std::runtime_error("incomplete YUV420P conversion");
-        }
-        if (output->codec->pix_fmt == AV_PIX_FMT_NV12) {
-            auto* nv12 = output->nv12.get();
-            check_av(av_frame_make_writable(nv12), "make NV12 frame writable");
-            if (sws_scale(output->yuv_to_nv12, frame->data, frame->linesize, 0,
-                          height, nv12->data, nv12->linesize) != height) {
-                throw std::runtime_error("incomplete NV12 packing");
-            }
-            frame = nv12;
-        }
+        auto* frame = convert_bgr(*output, pending.bgr);
         if (origin_pts == AV_NOPTS_VALUE) origin_pts = pending.pts_us;
         auto pts = av_rescale_q(pending.pts_us - origin_pts, kMicroseconds,
                                 output->codec->time_base);
@@ -594,6 +849,7 @@ struct FMP4VideoRecorder::Impl {
         frame->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
                                        output->codec->time_base);
         last_pts = pts;
+        metadata_by_pts.emplace(pts, std::move(pending.metadata_json));
         send(frame);
     }
 
@@ -613,6 +869,9 @@ struct FMP4VideoRecorder::Impl {
                 encode(pending);
             }
             send(nullptr);
+            if (!metadata_by_pts.empty()) {
+                throw std::runtime_error("H.264 flush left input frames without output packets");
+            }
             const int result = av_write_trailer(output->format);
             output->header_written = false;
             check_av(result, "finalize fragmented MP4");
@@ -653,7 +912,8 @@ void FMP4VideoRecorder::open(const std::string& path, int width, int height,
     impl_ = std::move(next);
 }
 
-bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us) {
+bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
+                              std::string_view metadata_json) {
     if (!impl_) return false;
     auto& state = *impl_;
     // Serialize only admission/copy, never wait for encoder work or queue space.
@@ -672,6 +932,7 @@ bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us) {
         auto& slot = state.queue[state.tail];
         slot.bgr = bgr.clone();
         slot.pts_us = pts_us;
+        slot.metadata_json.assign(metadata_json);
         state.tail = (state.tail + 1) % state.queue.size();
         ++state.size;
         ++state.admitted;

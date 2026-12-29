@@ -8,6 +8,7 @@
 #include "detection_decoder.hpp"
 #include "flight_recorder.hpp"
 #include "ffmpeg_media_io.hpp"
+#include "frame_packet.hpp"
 #include "phi_masker.hpp"
 #include "hard_example_miner.hpp"
 #include "lockfree_ring.hpp"
@@ -342,6 +343,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (config.demuxer != "ffmpeg" && config.demuxer != "opencv") {
         throw std::invalid_argument("demuxer must be ffmpeg or opencv");
     }
+    if (config.stream_codec != "h264" && config.stream_codec != "mjpeg") {
+        throw std::invalid_argument("stream codec must be h264 or mjpeg");
+    }
     const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
     for (const auto& output : {config.record_path, config.record_mp4_path}) {
         if (!output.empty() && std::filesystem::exists(output) &&
@@ -399,8 +403,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     AlignedArena arena(kDefaultArenaSlots, detector.elements());
     std::vector<std::unique_ptr<SlotIoBinding>> slot_bindings;
-    bool io_binding_enabled = config.io_binding && session_bundle.host_binding;
-    bool io_binding_fallback = false;
+    std::atomic<bool> io_binding_enabled{config.io_binding && session_bundle.host_binding};
+    std::atomic<bool> io_binding_fallback{false};
     if (io_binding_enabled) {
         try {
             slot_bindings.reserve(arena.slot_count());
@@ -677,14 +681,6 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     throw std::runtime_error(".rtrec recorder: " + recorder->error());
                 }
 
-                if (mp4_recorder) {
-                    mp4_recorder->append(frame, static_cast<std::int64_t>(source_ts_us));
-                    const auto error = mp4_recorder->error();
-                    if (!error.empty()) {
-                        throw std::runtime_error("MP4 recorder: " + error);
-                    }
-                }
-
                 FrameSlot* slot = nullptr;
                 while (!state.failed.load(std::memory_order_acquire)) {
                     slot = arena.try_acquire();
@@ -843,6 +839,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::thread postprocess_thread([&] {
         trace.register_thread(2, "T2_Postprocess");
         DetectionScratch scratch;
+        FramePacket recording_metadata;
+        int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
         FrameSlot* slot = nullptr;
         try {
             if (config.pin_cores) {
@@ -998,6 +996,107 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.blind_spot_mask = tracked.blind_spot_mask;
                     row.withdrawal_status = tracked.withdrawal_status;
                     row.reid_recoveries = tracked.reid_recoveries;
+                    if (mp4_recorder) {
+                        RtTelemetryP9 p9{};
+                        auto& p8 = p9.p8;
+                        auto& p7 = p8.p7;
+                        auto& p6 = p7.p6;
+                        auto& qc = p6.p5.p4.p2.qc;
+                        auto& t = qc.base;
+                        t.api_version = RT_CORE_API_VERSION;
+                        t.frame_index = tracked.frame_index;
+                        t.frame_gap = tracked.frame_gap;
+                        t.frame_width = kFrameWidth;
+                        t.frame_height = kFrameHeight;
+                        t.frame_channels = 3;
+                        t.has_frame = 1;
+                        t.is_degraded = tracked.is_degraded;
+                        t.tentative_tracks = tracked.tentative_tracks;
+                        t.active_tracks = tracked.active_tracks;
+                        t.confirmed_tracks = tracked.confirmed_tracks;
+                        t.coasting_tracks = tracked.coasting_tracks;
+                        t.id_switches = tracked.id_switches;
+                        t.filtered_noise = tracked.filtered_noise;
+                        t.primary_track_id = tracked.primary_track_id;
+                        t.primary_track_measured = tracked.primary_track_measured;
+                        t.primary_low_conf = tracked.primary_low_conf;
+                        t.capacity = config.capacity;
+                        t.norm_area_pct = tracked.norm_area_pct;
+                        t.eq_diameter_pct = tracked.eq_diameter_pct;
+                        t.aspect_ratio = tracked.aspect_ratio;
+                        t.velocity_px_s = tracked.velocity_px_s;
+                        t.blur_score = static_cast<float>(row.blur_score);
+                        t.glare_ratio = static_cast<float>(row.glare_ratio);
+                        t.fov_x = tracked.fov_rect.x;
+                        t.fov_y = tracked.fov_rect.y;
+                        t.fov_width = tracked.fov_rect.width;
+                        t.fov_height = tracked.fov_rect.height;
+                        t.fov_area = tracked.fov_area;
+                        t.cam_dx = tracked.cam_dx;
+                        t.cam_dy = tracked.cam_dy;
+                        t.last_decode_ms = row.decode_ms;
+                        t.last_preprocess_ms = row.preprocess_ms;
+                        t.last_quality_ms = row.quality_ms;
+                        t.last_infer_ms = row.infer_ms;
+                        t.last_postprocess_ms = row.postprocess_ms;
+                        t.last_tracker_ms = row.tracker_ms;
+                        t.last_total_ms = row.e2e_result_ms;
+                        qc.cam_scale = tracked.cam_scale;
+                        qc.camera_sweep_px_s = tracked.camera_sweep_px_s;
+                        qc.withdrawal_status = tracked.withdrawal_status;
+                        qc.reid_recoveries = tracked.reid_recoveries;
+                        qc.caution_frames = caution_frames += tracked.withdrawal_status == 1;
+                        qc.rapid_frames = rapid_frames += tracked.withdrawal_status == 2;
+                        qc.rapid_events = rapid_events += tracked.withdrawal_status == 2 && previous_withdrawal != 2;
+                        previous_withdrawal = tracked.withdrawal_status;
+                        qc.nice_type = mask.nice_type;
+                        qc.nice_confidence = mask.nice_confidence;
+                        p6.p5.p4.p2.refinement = mask;
+                        p6.p5.physical = row.physical;
+                        std::copy_n(tracked.quadrant_coverage.begin(), 4,
+                                    p6.p5.p4.radar.quadrant_coverage);
+                        p6.p5.p4.radar.blind_spot_mask = tracked.blind_spot_mask;
+                        std::copy_n(session_bundle.device_label.c_str(),
+                            std::min(session_bundle.device_label.size(), sizeof(p6.ep_device_label) - 1),
+                            p6.ep_device_label);
+                        p6.relative_depth = tracked.relative_depth;
+                        p6.calibrated_sweep_speed = tracked.calibrated_sweep_speed;
+                        p6.axial_motion_score = tracked.axial_motion_score;
+                        p6.depth_model_active = !config.depth_model.empty();
+                        p6.ep_fallback = session_bundle.fallback;
+                        p6.io_binding_fallback = io_binding_fallback.load();
+                        p7.phi_masked_regions = slot->phi_masked_regions;
+                        p7.hard_cases_mined = row.mining.mined;
+                        p7.hard_cases_dropped = row.mining.dropped;
+                        p7.hard_case_errors = row.mining.errors;
+                        p7.gallery_recoveries = tracked.gallery_recoveries;
+                        p7.phi_mode = static_cast<int>(phi_mode);
+                        p7.phi_mask_ms = slot->phi_mask_ms;
+                        const char* decoder = replay ? "RTRC" : config.demuxer == "opencv" ? "OpenCV" :
+                            slot->hw_decode_active ? "D3D11VA" : "FFmpeg-CPU";
+                        std::copy_n(decoder, std::strlen(decoder), p8.demuxer_backend);
+                        p8.pts_us = slot->pts_us;
+                        p8.hw_decode_active = slot->hw_decode_active;
+                        p8.demux_ms = slot->demux_ms;
+                        p8.media_decode_ms = slot->media_decode_ms;
+                        p8.sws_ms = slot->sws_ms;
+                        const auto backend = mp4_recorder->backend();
+                        std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
+                                    p8.video_encoder_backend);
+                        p8.video_record_dropped = mp4_recorder->dropped();
+                        p8.video_record_encoded = mp4_recorder->encoded();
+                        p8.video_encode_ms = mp4_recorder->encode_ms();
+                        const auto tracks = snapshot_tracks(tracked);
+                        const auto flows = snapshot_flows(tracked);
+                        t.track_count = static_cast<int32_t>(tracks.size());
+                        t.flow_count = static_cast<int32_t>(flows.size());
+                        recording_metadata.pack(p9, tracks, flows, session_bundle.active_ep,
+                            io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
+                            {}, 0, slot->capture_ns);
+                        mp4_recorder->append(bgr, slot->pts_us, recording_metadata.metadata_json());
+                        const auto error = mp4_recorder->error();
+                        if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+                    }
                     rows.push_back(row);
                 } catch (...) {
                     state.fail(std::current_exception());
