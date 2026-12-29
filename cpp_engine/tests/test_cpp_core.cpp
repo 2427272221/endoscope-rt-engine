@@ -1,5 +1,6 @@
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
+#include "scale_calibrator.hpp"
 #include "execution_profiler.hpp"
 #include "embedded_ws_server.hpp"
 #include "flight_recorder.hpp"
@@ -976,6 +977,72 @@ void test_morphology_ema_and_relative_speed() {
           "speed must use the 10 px displacement over all five source frames and alpha 0.3");
 }
 
+void test_detector_classes() {
+    const auto shape = rt::detection_shape({1, 7, 3});
+    check(shape.elements() == 21, "detector buffer follows C and N");
+    rt::DetectionScratch scratch;
+    const float out[] = {100,100,200, 100,100,200, 40,40,30, 30,30,20,
+                         .95f,.5f,.4f, .25f,.9f,.3f, .1f,.2f,.99f};
+    rt::decode_detections(out, 7, 3, 416, 416, 416, scratch);
+    check(scratch.kept.size() == 1 && scratch.forceps.size() == 1 &&
+          scratch.forceps.front().score == .9f, "independent NMS, ignore unknown winning classes");
+    rt::decode_detections(out, 5, 3, 416, 416, 416, scratch);
+    check(scratch.kept.size() == 2 && scratch.forceps.empty(), "single-class compatibility");
+    bool rejected = false;
+    try { rt::detection_shape({1, 4, -1}); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "reject invalid static detector shape");
+}
+
+void test_scale_calibration() {
+    rt::TrackerFrame frame;
+    frame.primary_track_id = 4;
+    frame.primary_track_measured = true;
+    rt::ScaleCalibrator cal;
+    auto sample = [&](int index, float px, int area = 1000) {
+        frame.frame_index = index;
+        return cal.update({}, frame, {}, RT_SEG_ONNX, area, px);
+    };
+    check(!sample(0, 5).scale_calibrated && !sample(1, 500).scale_calibrated, "reject implausible scales");
+    const auto first = sample(2, 70);
+    check(first.scale_calibrated && std::abs(first.physical_area_mm2 - 10) < 1e-5 &&
+          std::abs(first.physical_diameter_mm - 3.568248) < 1e-5, "calibrated area and equivalent diameter");
+    check(std::abs(sample(3, 35).scale_mm_per_px - .125) < 1e-6, "smooth reference fluctuations");
+    check(sample(78, 0, 0).scale_calibrated && !sample(78, 0, 0).physical_area_mm2, "hold but no invented mask");
+    check(!sample(79, 0).scale_calibrated, "expire after 75 source frames, including skipped frames");
+    sample(80, 70);
+    frame.primary_track_id = 5;
+    check(!sample(81, 0).scale_calibrated, "never transfer scale across lesion IDs");
+}
+
+void test_open_forceps() {
+    cv::Mat bgr(160, 180, CV_8UC3, cv::Scalar(45,70,130));
+    const cv::Scalar metal(205,207,210);
+    cv::line(bgr, {40,80}, {110,45}, metal, 4);
+    check(!rt::open_jaw_span_px(bgr), "closed jaws are not a reference");
+    cv::line(bgr, {40,80}, {110,115}, metal, 4);
+    check(std::abs(rt::open_jaw_span_px(bgr) - 70) < 4, "measure tips rather than detector box width");
+    bgr.setTo(cv::Scalar(10,10,10));
+    cv::circle(bgr, {100,80}, 12, cv::Scalar(255,255,255), -1);
+    check(!rt::open_jaw_span_px(bgr), "specular spot is not a reference");
+}
+
+void test_segmentation_backend() {
+    static_assert(offsetof(RtTelemetryP5, physical) == sizeof(RtTelemetryP4));
+    check(rt::AsyncRoiRefiner().backend() == RT_SEG_HEURISTIC_ROI, "default heuristic backend");
+    check(rt::AsyncRoiRefiner("", false).backend() == RT_SEG_DISABLED, "explicitly disabled stage");
+    const cv::Rect box(20,20,100,100);
+    check(rt::padded_roi(box, {0,0,140,140}, RT_SEG_ONNX) == cv::Rect(8,8,124,124), "12 percent padding");
+    const std::string path = "models/polyp_seg_lite.onnx";
+    if (std::filesystem::exists(path)) {
+        rt::RoiSegmenter model(path);
+        cv::Mat bgr(140,140,CV_8UC3,cv::Scalar(65,80,150)), component;
+        cv::circle(bgr, {70,70}, 49, cv::Scalar(40,50,210), -1);
+        const auto mask = model.segment(bgr, box, static_cast<double>(bgr.total()), 198, &component);
+        check(model.backend() == RT_SEG_ONNX && mask.pixels == cv::countNonZero(component) &&
+              mask.pixels > 0 && mask.contour_count <= 24, "ONNX pixel component and contour");
+    }
+}
+
 void test_async_roi_mailbox() {
     rt::OverwriteMailbox<int> slot;
     slot.post(std::make_unique<int>(1));
@@ -1201,6 +1268,10 @@ int main() {
         {"execution_profiler_perfetto_export", test_execution_profiler_perfetto_export},
         {"frame_packet_p3_metadata", test_frame_packet_p3_metadata},
         {"optical_modality_and_nice", test_optical_modality_and_nice},
+        {"detector_classes", test_detector_classes},
+        {"scale_calibration", test_scale_calibration},
+        {"open_forceps", test_open_forceps},
+        {"segmentation_backend", test_segmentation_backend},
         {"async_roi_mailbox", test_async_roi_mailbox},
         {"pixel_morphology", test_pixel_morphology},
         {"load_governor", test_load_governor},

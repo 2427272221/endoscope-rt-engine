@@ -33,9 +33,9 @@ P4 原生服务在 `127.0.0.1:2002` 用 Winsock2 `WSAPoll` 托管 `web/`、`/api
 
 ### 2.1 异步轮廓与负载控制
 
-Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制检测框四边各扩展 10% 的 BGR 裁剪，不借用原始帧槽。单槽位邮箱通过原子交换覆盖尚未消费的请求。Stage 2 在独立的低优先级线程上分割，按 ID 保存结果，原子发布结果表快照。主干不等待旁路；已开始的任务可以完成，未消费的任务可被丢弃。`stage2_runs` 是截至本帧发布时的完成次数，包含未找到有效前景的任务。
+Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制检测框向四边扩展后的 BGR 裁剪（启发式 10%，ONNX 12%，均限于有效视野），不借用原始帧槽。单槽位邮箱通过原子交换覆盖尚未消费的请求。Stage 2 在独立的低优先级线程上分割，按 ID 保存结果，原子发布结果表快照。主干不等待旁路；已开始的任务可以完成，未消费的任务可被丢弃。`stage2_runs` 是截至本帧发布时的完成次数，包含未找到有效前景的任务。
 
-默认分割器用框外边缘估计局部黏膜背景，计算 LAB 色度、亮度和 HSV 饱和度对比，抑制高光和暗区，经高斯平滑、Otsu 阈值及形态学开闭处理后，在有效 FOV 内取框中最大的前景连通域。CLI 和 `engine/web_server.py` 可通过 `--seg-model path.onnx` 换用本地二值分割模型。要求单输入、单输出、静态 float32：RGB `[1,3,H,W]` 缩放至 `[0,1]`，输出 `[1,1,h,w]` 前景概率，缩放回 ROI 后按 0.5 二值化。模型由服务启动参数指定，不接收浏览器传入的路径。
+默认分割器用框外边缘估计局部黏膜背景，计算 LAB 色度、亮度和 HSV 饱和度对比，抑制高光和暗区，经高斯平滑、Otsu 阈值及形态学开闭处理后，在有效 FOV 内取框中最大的前景连通域。CLI 和 `engine/web_server.py` 可通过 `--seg-model path.onnx` 换用本地二值分割模型。要求单输入、单输出、静态 float32：RGB `[1,3,H,W]` 缩放至 `[0,1]`，输出 `[1,1,h,w]` 前景概率或 logits。P5 模型输出名为 `logits`，先做 sigmoid，再将概率图缩放回 ROI，在检测框内按 0.5 二值化并取最大连通域。模型由服务启动参数指定，不接收浏览器传入的路径。
 
 - `mask_area_pct` 是像素数占有效 FOV 面积的百分比，按同一 ID 的新测量做 EMA（α=0.3）。`mask_raw_area_pct` 和 `mask_bbox_area_pct` 是来源帧的未平滑掩码和矩形面积占比。
 - `mask_eq_diameter_pct` 为 `100 × sqrt(4A/π) / FOV 对角线`；`circularity` 为 `min(1, 4πA/P²)`，P 用完整外轮廓周长。`bbox_overestimation_pct` 为 `100 × (B-A)/B`，A、B 分别是掩码和裁剪后矩形的像素数。
@@ -58,9 +58,17 @@ Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制�
 
 雷达将 4-DoF 背景光流内点按视野中心分为 36 个 10 度扇区，按位移、清晰度、眩光和源帧间隔累积并衰减。每 9 个扇区合为一组。`telemetry.quadrant_coverage` 为上、下、左、右四个百分数；仅 `RAPID` 且覆盖低于 35% 时设置 `blind_spot_mask` 对应的第 0 至 3 位。HUD、事件流和 `Export Summary HTML` 显示同一组数据。`rt_engine_poll_latest_view_p4()` 提供同帧 C 视图，旧版布局不变。这是图像运动代理指标，不是解剖覆盖率或临床判断。
 
+### 2.3 P5 活检钳比例尺与尺寸估算
+
+检测器按类别分别做 NMS：类别 0 进入息肉追踪，类别 1 仅提供活检钳候选框。没有器械框时，算法在已确认主目标附近搜索符合张开钳口几何特征的高亮低饱和度区域。`--forceps-span-mm` 指定完全张开时的钳尖间距（默认 7.0 mm）；离线 CLI 也可用 `--forceps-replay` 读取 `frame_index,span_px` 两列 CSV，按从 0 开始的源帧号提供参考距离。
+
+比例尺样本为已知开口宽度除以钳尖像素间距，保留 0.015 至 0.45 mm/px 的样本并做 EMA（α=0.25）。更换主 ID 或距上次有效参考超过 75 个源帧时清除旧比例尺。令当前比例尺为 `k`，同 ID 的原始掩码像素数为 `N`，估算面积 `A = N × k²`，等效圆直径 `D = sqrt(4A/π)`，不是病灶最长径。
+
+`rt_engine_poll_latest_view_p5()`、RTFR、右侧面板与离线 HTML 摘要同步提供分割后端、标定状态、比例尺和估算尺寸。当前目标未实测、缺少有效掩码或比例尺时，RTFR 的直径和面积为 `null`，界面显示 `--`。`CALIBRATED` 仅表示比例尺可用，不能证明器械与目标同焦平面。
+
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -181,6 +189,44 @@ E2E 从解码前到回环客户端收完整消息，不含浏览器绘制。剩�
 
 录制 242 帧共 195,152,712 字节，CRC32 全部通过。1.0x / 0.25x 回放的首末帧跨度为 11.375 / 45.370 s，目标 11.341 / 45.363 s。两档重录文件均与原件逐字节一致。上、下、左、右平均覆盖率分别为 65.681%、24.038%、86.138%、19.855%，本片没有盲区告警；合成快速模糊扫查触发四位掩码 `0x0F`。详见[报告第 8 节](experiments/ablation_report.md#8-p4-native-streaming-and-replay)。
 
+### 3.8 P5 异步分割与活检钳标定
+
+本地 LitePolypUNet 用 640 个框内椭圆弱标签和 256 个合成样本训练 320 步，导出的 ONNX 为 99,805 字节。三种方法共用给定框，直接比较原生分割像素，不用显示用的 24 点轮廓反推掩码。每组 128 个 ROI，下表为逐 ROI 均值，边界带宽取裁剪图对角线的 2%。
+
+| 参考掩码 | 方法 | Dice | 前景 mIoU | Boundary IoU |
+| --- | --- | ---: | ---: | ---: |
+| 验证集 Weak-GrabCut | BOX | 0.27215 | 0.18331 | 0.01845 |
+| 验证集 Weak-GrabCut | HEURISTIC_ROI | 0.27879 | 0.19466 | 0.09281 |
+| 验证集 Weak-GrabCut | ONNX_SEG | 0.31838 | 0.22442 | 0.03164 |
+| 合成像素真值 | BOX | 0.76915 | 0.62715 | 0.03510 |
+| 合成像素真值 | HEURISTIC_ROI | 0.98756 | 0.97599 | 0.83871 |
+| 合成像素真值 | ONNX_SEG | 0.91690 | 0.84786 | 0.29114 |
+
+**Weak-GrabCut 是框约束、中心播种的弱参考，不是人工像素真值。** 光照和纹理会影响其边界。ONNX 与该参考的 Dice 和前景 mIoU 更高，但 Boundary IoU 低于启发式方法（0.03164 对 0.09281）。在有像素真值的合成样本上，启发式方法三项指标均更高。不能据此认定 ONNX 改善了真实病灶的边界精度。
+
+**标定前提**：合成视频用固定框定位器、7.0 mm 全开钳口和圆形目标，假设钳尖与目标位于同一焦平面、局部放大率相同。首轮比例尺平均绝对百分比误差（MAPE）为 **1.0584%**，不是直径或面积误差，也未验证真实器械检出。钳口倾斜、未完全张开、深度差、镜头畸变或比例尺保留期间的工作距离变化均可使换算失效。
+
+| 合成标定复测 | 后端 | 有效组 | 比例尺 MAPE | 等效直径 MAE (mm) | 面积 MAE (mm²) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 整套评测 | HEURISTIC_ROI | 4/6 | 1.0553% | 0.0948 | 1.4228 |
+| 整套评测 | ONNX_SEG | 4/6 | 1.0330% | 0.4919 | 8.2823 |
+| 单独复测标定 | HEURISTIC_ROI | 6/6 | 1.0584% | 0.1184 | 2.3719 |
+| 单独复测标定 | ONNX_SEG | 6/6 | 1.0584% | 0.5804 | 11.9038 |
+
+六档钳尖间距为 36、48、60、70、84、96 px，每档只取 48 帧内首个有效尺寸。整套复测中两种后端各有两档未取得有效尺寸，不按零误差计入；单独复测得到完整六档，复现了首轮比例尺误差。相同比例尺下，掩码差异仍会影响尺寸估计。
+
+**异步开销**：首轮 ONNX 主干派发增量为 **0.0189 ms/帧**，旁路任务平均耗时 **78.9047 ms/次**。前者包含未触发帧上的查表，不含比例尺计算；后者包含分割和后处理。两者分母不同，不能据此推断端到端加速比。
+
+另用 `102.mp4` 复测：FP32 检测器、FIFO、CPU 4 个 ORT 线程、关闭调速器，各后端按正序和逆序各跑一次，每次 242 帧。表中为两次运行的均值，P95 也先分轮计算再取平均。
+
+| 后端 | 任务数/轮 | 平均派发 (ms/帧) | 派发 P95 (ms/帧) | 旁路 (ms/次) | Stage 1 推理 (ms/帧) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DISABLED | 0 | 0.0010 | 0.0014 | 不适用 | 312.0883 |
+| HEURISTIC_ROI | 59.5 | 0.0233 | 0.0783 | 207.1992 | 289.6276 |
+| ONNX_SEG | 62 | 0.4242 | 0.0716 | 158.7314 | 216.6055 |
+
+本次 ONNX 平均派发比关闭旁路多 0.4232 ms/帧，均值高于两轮 P95 的平均值。首轮开销不是稳定上限，主干推理耗时变化也不能归因于分割后端。三组在这段真实视频上的有效标定帧均为 0。详见[报告第 9 节](experiments/ablation_report.md#9-p5-segmentation-and-forceps-calibration)。
+
 ## 4. 环境、构建与启动
 
 ### 4.1 依赖
@@ -211,7 +257,7 @@ cmake -S cpp_engine -B cpp_engine/build-vs -G "Visual Studio 17 2022" -A x64
 cmake --build cpp_engine/build-vs --config Release --parallel
 ```
 
-C++ 构建目标包括 `rt_engine_cli`、`rt_core`、`tracker_replay`、`test_cpp_core` 和 `smoke_infer`。Web bridge 默认查找 `cpp_engine/build/rt_core.dll`，消融脚本查找 `cpp_engine/build/tracker_replay.exe`。使用 Visual Studio 多配置目录时，将 Release 目录中的相应文件和运行时 DLL 放到 `cpp_engine/build/`。
+C++ 构建目标包括 `rt_engine_cli`、`rt_core`、`tracker_replay`、`segmentation_replay`、`test_cpp_core` 和 `smoke_infer`。Web bridge 默认查找 `cpp_engine/build/rt_core.dll`，追踪与分割消融分别使用同目录的 `tracker_replay.exe` 和 `segmentation_replay.exe`。使用 Visual Studio 多配置目录时，将 Release 目录中的相应文件和运行时 DLL 放到 `cpp_engine/build/`。
 
 ### 4.3 全量测试与演示台
 
@@ -281,13 +327,24 @@ $env:OPENBLAS_NUM_THREADS = "1"
 .venv\Scripts\python.exe experiments\run_ablation.py --p2-only
 ```
 
+单独复测 P5：准备本地 PyTorch、ONNX、`data/ldpolyp_yolo/` 的 train/val 图像与框标注、`models/polyp_best.onnx` 和 `102.mp4`。已有 `models/polyp_seg_lite.onnx` 时跳过第一条训练导出命令。评测使用临时目录，结果输出到终端；有人工像素标注时，可加 `--mask-dir` 指向与验证图像同名的整帧二值 PNG 目录。
+
+```powershell
+.venv\Scripts\python.exe tools\export_lite_seg_onnx.py
+$env:OPENCV_FFMPEG_THREADS = "1"
+$env:OPENCV_FOR_THREADS_NUM = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.venv\Scripts\python.exe experiments\eval_segmentation.py --count 128 --repeats 2
+.\cpp_engine\build\rt_engine_cli.exe --serve --port 2002 --web-dir web --seg-model models\polyp_seg_lite.onnx --forceps-span-mm 7.0
+```
+
 CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engine/web_server.py` 均可用 `--latency-target-ms N` 调整目标。CLI 的 `--inject-infer-ms N` 仅用于实验，在预热后的第 4 至 8 次推理各额外等待 N 毫秒。完整消融命令：
 
 ```powershell
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照和 P4 实测章节。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照、P4 实测章节和 P5 数据，不会重新执行 P5 评测。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

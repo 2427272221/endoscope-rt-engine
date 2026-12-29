@@ -566,6 +566,7 @@ struct EmbeddedWsServer::Impl {
         active_model = precision;
         modality = mode;
         if (rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
+            rt_engine_set_forceps_span_mm(engine, config.forceps_span_mm) < 0 ||
             rt_engine_set_optical_modality_mode(engine, mode.c_str()) < 0) {
             error = rt_engine_last_error(engine);
             destroy_engine();

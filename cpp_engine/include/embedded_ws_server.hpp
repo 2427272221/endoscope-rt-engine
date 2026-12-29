@@ -33,6 +33,7 @@ struct EmbeddedWsServerConfig {
     std::string video_dir = "data/test_videos";
     std::string model = "models/polyp_best.onnx";
     std::string seg_model;
+    float forceps_span_mm = 7.0f;
     double latency_target_ms = 120.0;
 };
 

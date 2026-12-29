@@ -39,6 +39,8 @@ struct PipelineConfig {
     bool stage2 = true;
     bool governor = true;
     std::string seg_model;
+    float forceps_span_mm = 7.0f;
+    std::string forceps_replay;
     double latency_target_ms = 120.0;
     int inject_infer_ms = 0;
     std::string record_path;

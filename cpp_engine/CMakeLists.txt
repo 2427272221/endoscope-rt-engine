@@ -73,6 +73,7 @@ add_executable(rt_engine_cli
     src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
+    src/scale_calibrator.cpp
     src/pipeline_engine.cpp
     src/preprocessor.cpp
     src/detection_decoder.cpp
@@ -88,6 +89,7 @@ target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRAR
 
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
+    src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
     src/execution_profiler.cpp
@@ -95,6 +97,7 @@ add_executable(test_cpp_core
     src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
+    src/scale_calibrator.cpp
     src/preprocessor.cpp
     src/optical_flow_tracker.cpp
 )
@@ -110,6 +113,7 @@ add_library(rt_core SHARED
     src/optical_modality.cpp
     src/execution_provider.cpp
     src/async_roi_refiner.cpp
+    src/scale_calibrator.cpp
     src/preprocessor.cpp
     src/detection_decoder.cpp
     src/optical_flow_tracker.cpp
@@ -134,11 +138,18 @@ set_target_properties(rt_core PROPERTIES
     OUTPUT_NAME "rt_core"
 )
 
+add_executable(segmentation_replay src/segmentation_replay.cpp src/async_roi_refiner.cpp
+    src/execution_profiler.cpp src/optical_modality.cpp)
+target_include_directories(segmentation_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    ${OpenCV_INCLUDE_DIRS} "${ONNXRUNTIME_INCLUDE_DIR}")
+target_link_libraries(segmentation_replay PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+
 add_executable(tracker_replay src/tracker_replay.cpp src/execution_profiler.cpp src/optical_modality.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
 target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS})
 
 if(MSVC)
+    target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(rt_engine_cli PRIVATE /W4 /permissive- /arch:AVX2)
@@ -146,7 +157,7 @@ if(MSVC)
     target_compile_options(rt_core PRIVATE /W4 /permissive- /arch:AVX2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay test_cpp_core rt_core)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

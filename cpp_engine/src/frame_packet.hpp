@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rt_c_api.h"
+#include "scale_calibrator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,7 +28,8 @@ struct FramePacket {
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms,
-              const RtRadar& radar = {}, std::uint64_t capture_ns = 0) {
+              const RtRadar& radar = {}, std::uint64_t capture_ns = 0,
+              const RtPhysicalSize& physical = {}) {
         const auto& t = qc.base;
         const auto& coverage = radar.quadrant_coverage;
         const auto start = std::chrono::steady_clock::now();
@@ -59,6 +61,16 @@ struct FramePacket {
             coverage[0], coverage[1], coverage[2], coverage[3], radar.blind_spot_mask);
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);
+        std::format_to(out,
+            R"("seg_backend":"{}","forceps_span_mm":{},"scale_calibrated":{},"scale_mm_per_px":{},)",
+            seg_backend_name(physical.seg_backend), physical.forceps_span_mm,
+            physical.scale_calibrated != 0, physical.scale_mm_per_px);
+        if (physical.physical_area_mm2 > 0) {
+            std::format_to(out, R"("physical_diameter_mm":{},"physical_area_mm2":{},)",
+                           physical.physical_diameter_mm, physical.physical_area_mm2);
+        } else {
+            std::format_to(out, R"("physical_diameter_mm":null,"physical_area_mm2":null,)");
+        }
         if (mask.contour_count) {
             std::format_to(out,
                 R"("mask_track_id":{},"mask_frame_index":{},"mask_area_pct":{},)"

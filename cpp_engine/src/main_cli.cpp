@@ -46,6 +46,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
+                << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
@@ -83,6 +84,13 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.model = value;
         } else if (flag == "--seg-model") {
             config.seg_model = value;
+        } else if (flag == "--forceps-span-mm") {
+            config.forceps_span_mm = static_cast<float>(to_double(value, "--forceps-span-mm"));
+            if (!std::isfinite(config.forceps_span_mm) || config.forceps_span_mm <= 0) {
+                throw std::invalid_argument("--forceps-span-mm must be positive");
+            }
+        } else if (flag == "--forceps-replay") {
+            config.forceps_replay = value;
         } else if (flag == "--latency-target-ms") {
             config.latency_target_ms = to_int(value, "--latency-target-ms");
         } else if (flag == "--inject-infer-ms") {
@@ -133,6 +141,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
     if (config.threads < 0) {
         throw std::invalid_argument("--threads must be non-negative");
     }
+    if (config.serve && !config.forceps_replay.empty()) {
+        throw std::invalid_argument("--forceps-replay is an offline option");
+    }
     if (config.serve && (!config.record_path.empty() || !config.replay_path.empty())) {
         throw std::invalid_argument("--record and --replay are offline options");
     }
@@ -160,6 +171,7 @@ int main(int argc, char** argv) {
             server_config.web_dir = config.web_dir;
             server_config.model = config.model;
             server_config.seg_model = config.seg_model;
+            server_config.forceps_span_mm = config.forceps_span_mm;
             server_config.latency_target_ms = config.latency_target_ms;
             rt::EmbeddedWsServer server(server_config);
             std::string error;

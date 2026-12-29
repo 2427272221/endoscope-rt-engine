@@ -280,10 +280,12 @@ class CompareEngine:
         seg_model=None,
         latency_target_ms=120.0,
         right_only=False,
+        forceps_span_mm=7.0,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
+        self.forceps_span_mm = forceps_span_mm
         self.video_dir = Path(video_dir)
         self.model_path = Path(model_path)
         self.models = {
@@ -592,6 +594,7 @@ class CompareEngine:
                         capacity=self.capacity,
                         render_annotations=False,
                         seg_model=self.seg_model,
+                        forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
                     )
                     native_engine.set_optical_modality(ctx.optical_modality_mode)
@@ -877,6 +880,12 @@ class CompareEngine:
                     "reid_recoveries": None,
                     "governor_level": None,
                     "stage2_runs": None,
+                    "seg_backend": None,
+                    "forceps_span_mm": self.forceps_span_mm,
+                    "scale_calibrated": False,
+                    "scale_mm_per_px": None,
+                    "physical_diameter_mm": None,
+                    "physical_area_mm2": None,
                     "mask_track_id": None,
                     "mask_frame_index": None,
                     "mask_area_pct": None,
@@ -986,6 +995,7 @@ def create_app(
     seg_model=None,
     latency_target_ms=120.0,
     right_only=False,
+    forceps_span_mm=7.0,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1000,6 +1010,7 @@ def create_app(
                 seg_model=seg_model,
                 latency_target_ms=latency_target_ms,
                 right_only=right_only,
+                forceps_span_mm=forceps_span_mm,
             )
 
         engine_factory = build_engine
@@ -1150,11 +1161,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
+    parser.add_argument("--forceps-span-mm", type=float, default=7.0)
     parser.add_argument("--latency-target-ms", type=float, default=120.0)
     parser.add_argument("--right-only", action="store_true", help="Forward C++ RTFR without the FIFO baseline")
     args = parser.parse_args()
     app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
-                     right_only=args.right_only)
+                     right_only=args.right_only, forceps_span_mm=args.forceps_span_mm)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

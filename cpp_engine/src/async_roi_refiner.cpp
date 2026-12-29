@@ -36,7 +36,7 @@ struct Request {
 
 struct Results {
     int runs = 0;
-    std::unordered_map<int, RtRefinement> by_id;
+    std::unordered_map<int, RefinedMask> by_id;
 };
 
 cv::Mat adaptive_mask(const cv::Mat& bgr, cv::Rect box) {
@@ -76,11 +76,18 @@ cv::Mat adaptive_mask(const cv::Mat& bgr, cv::Rect box) {
     return mask;
 }
 
-class SegModel {
+}  // namespace
+
+class RoiSegmenter::SegModel {
 public:
     explicit SegModel(const std::string& path) {
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(1);
+        options.SetInterOpNumThreads(1);
+        options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        // No growing ORT CPU arena. Reuse bounded, caller-owned I/O instead.
+        options.DisableCpuMemArena();
+        options.DisableMemPattern();
         session_ = Ort::Session(env_, std::filesystem::path(path).c_str(), options);
         const auto input = session_.GetInputTypeInfo(0);
         const auto output = session_.GetOutputTypeInfo(0);
@@ -91,37 +98,41 @@ public:
             output.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
             shape_.size() != 4 || shape_[0] != 1 || shape_[1] != 3 ||
             shape_[2] <= 0 || shape_[3] <= 0 || out.size() != 4 || out[0] != 1 ||
-            out[1] != 1 || out[2] <= 0 || out[3] <= 0) {
-            throw std::invalid_argument("seg-model requires static float RGB [1,3,H,W] and probabilities [1,1,h,w]");
+            out[1] != 1 || out[2] <= 0 || out[3] <= 0 ||
+            std::max({shape_[2], shape_[3], out[2], out[3]}) > 2048) {
+            throw std::invalid_argument("seg-model requires static float RGB [1,3,H,W] and logits or probabilities [1,1,h,w]");
         }
         Ort::AllocatorWithDefaultOptions allocator;
         input_ = session_.GetInputNameAllocated(0, allocator).get();
         output_ = session_.GetOutputNameAllocated(0, allocator).get();
         output_size_ = {static_cast<int>(out[3]), static_cast<int>(out[2])};
+        rgb_.resize(3 * shape_[2] * shape_[3]);
+        values_.resize(out[2] * out[3]);
+        const auto memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+        input_tensor_ = Ort::Value::CreateTensor<float>(memory, rgb_.data(), rgb_.size(), shape_.data(), shape_.size());
+        output_tensor_ = Ort::Value::CreateTensor<float>(memory, values_.data(), values_.size(), out.data(), out.size());
     }
 
     cv::Mat run(const cv::Mat& bgr) {
         cv::Mat resized;
         cv::resize(bgr, resized, {static_cast<int>(shape_[3]), static_cast<int>(shape_[2])});
-        std::vector<float> rgb(3 * resized.total());
         for (std::size_t i = 0; i < resized.total(); ++i) {
             for (int c = 0; c < 3; ++c) {
-                rgb[c * resized.total() + i] = resized.data[3 * i + 2 - c] / 255.0f;
+                rgb_[c * resized.total() + i] = resized.data[3 * i + 2 - c] / 255.0f;
             }
         }
-        const auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto tensor = Ort::Value::CreateTensor<float>(mem, rgb.data(), rgb.size(), shape_.data(), shape_.size());
         const char* in = input_.c_str();
         const char* out = output_.c_str();
-        auto result = session_.Run(Ort::RunOptions{nullptr}, &in, &tensor, 1, &out, 1);
-        const auto actual = result[0].GetTensorTypeAndShapeInfo().GetShape();
-        if (actual != std::vector<int64_t>{1, 1, output_size_.height, output_size_.width}) {
-            throw std::runtime_error("unexpected segmentation output shape");
+        session_.Run(Ort::RunOptions{nullptr}, &in, &input_tensor_, 1, &out, &output_tensor_, 1);
+        cv::Mat probability(output_size_, CV_32F, values_.data());
+        if (!cv::checkRange(probability)) throw std::runtime_error("non-finite segmentation output");
+        // The exporter names its output logits. Keep P2 probability models intact.
+        if (output_.find("logits") != std::string::npos || !cv::checkRange(probability, true, nullptr, 0, 1.000001)) {
+            for (auto& v : values_) v = 1.0f / (1.0f + std::exp(-std::clamp(v, -80.f, 80.f)));
         }
-        cv::Mat probability(output_size_, CV_32F, result[0].GetTensorMutableData<float>());
         cv::Mat resized_output;
         cv::resize(probability, resized_output, bgr.size());
-        return resized_output >= 0.5f;
+        return resized_output;
     }
 
 private:
@@ -130,12 +141,34 @@ private:
     std::vector<int64_t> shape_;
     cv::Size output_size_;
     std::string input_, output_;
+    std::vector<float> rgb_, values_;
+    Ort::Value input_tensor_{nullptr}, output_tensor_{nullptr};
 };
 
-}  // namespace
+cv::Rect padded_roi(cv::Rect box, cv::Rect bounds, int backend) {
+    const double margin = backend == RT_SEG_ONNX ? .12 : .10;
+    const cv::Size pad(cvCeil(margin * box.width), cvCeil(margin * box.height));
+    return cv::Rect(box.tl() - cv::Point(pad), box.size() + pad * 2) & bounds;
+}
 
-RtRefinement measure_mask(const cv::Mat& mask, double fov_area, double fov_diag) {
-    RtRefinement result{};
+RoiSegmenter::RoiSegmenter(const std::string& path)
+    : model_(path.empty() ? nullptr : std::make_unique<SegModel>(path)) {}
+RoiSegmenter::~RoiSegmenter() = default;
+
+RefinedMask RoiSegmenter::segment(const cv::Mat& roi, cv::Rect box, double area, double diag,
+                                  cv::Mat* component) {
+    if (component) *component = cv::Mat::zeros(box.size(), CV_8U);
+    if (model_) {
+        const auto probability = model_->run(roi)(box);
+        return measure_mask(probability >= .5f, area, diag, probability, component);
+    }
+    const auto binary = adaptive_mask(roi, box);
+    return binary.empty() ? RefinedMask{} : measure_mask(binary(box), area, diag, {}, component);
+}
+
+RefinedMask measure_mask(const cv::Mat& mask, double fov_area, double fov_diag,
+                         const cv::Mat& probability, cv::Mat* component) {
+    RefinedMask result{};
     if (mask.empty() || fov_area <= 0 || fov_diag <= 0) return result;
     cv::Mat labels, stats, centers;
     const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
@@ -149,6 +182,8 @@ RtRefinement measure_mask(const cv::Mat& mask, double fov_area, double fov_diag)
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(labels == best, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
     if (contours.empty() || cv::contourArea(contours.front()) <= 0) return result;
+    if (component) *component = labels == best;
+    result.pixels = static_cast<int>(area);
     const auto& points = contours.front();
     const double perimeter = cv::arcLength(points, true);
     constexpr double pi = std::numbers::pi;
@@ -160,8 +195,22 @@ RtRefinement measure_mask(const cv::Mat& mask, double fov_area, double fov_diag)
     result.contour_count = std::min(static_cast<int>(points.size()), RT_MAX_CONTOUR_POINTS);
     for (int i = 0; i < result.contour_count; ++i) {
         const auto& p = points[i * points.size() / result.contour_count];
-        result.contour_x[i] = (p.x + 0.5f) / mask.cols;
-        result.contour_y[i] = (p.y + 0.5f) / mask.rows;
+        cv::Point2f center(p.x + .5f, p.y + .5f);
+        if (!probability.empty()) {
+            // Interpolate the 0.5 level set across the strongest adjacent edge.
+            const float v = probability.at<float>(p);
+            float low = .5f;
+            cv::Point2f direction{};
+            for (const auto d : {cv::Point(1,0), cv::Point(-1,0), cv::Point(0,1), cv::Point(0,-1)}) {
+                if (cv::Rect({}, mask.size()).contains(p+d) && probability.at<float>(p+d) < low) {
+                    low = probability.at<float>(p+d);
+                    direction = d;
+                }
+            }
+            if (low < .5f) center += direction * ((v - .5f) / (v - low));
+        }
+        result.contour_x[i] = center.x / mask.cols;
+        result.contour_y[i] = center.y / mask.rows;
     }
     return result;
 }
@@ -172,12 +221,12 @@ struct AsyncRoiRefiner::Impl {
     std::unique_ptr<Request> stop = std::make_unique<Request>();
     std::unique_ptr<Results> latest = std::make_unique<Results>();
     int last_index = -8;
-    std::unique_ptr<SegModel> model;
+    RoiSegmenter segmenter;
     ExecutionProfiler* profiler = nullptr;
     std::thread worker;
 
     explicit Impl(const std::string& path, ExecutionProfiler* trace_profiler)
-        : model(path.empty() ? nullptr : std::make_unique<SegModel>(path)),
+        : segmenter(path),
           profiler(trace_profiler), worker([this] { run(); }) {}
 
     ~Impl() {
@@ -198,12 +247,9 @@ struct AsyncRoiRefiner::Impl {
             std::erase_if(results.by_id, [&](const auto& entry) {
                 return job->index - entry.second.mask_frame_index > kMaxAge;
             });
-            RtRefinement mask{};
+            RefinedMask mask{};
             try {
-                const auto binary = model ? model->run(job->bgr) : adaptive_mask(job->bgr, job->box);
-                if (!binary.empty()) {
-                    mask = measure_mask(binary(job->box), job->fov_area, job->fov_diag);
-                }
+                mask = segmenter.segment(job->bgr, job->box, job->fov_area, job->fov_diag);
                 if (job->optical_modality == 1) {
                     const NiceClassification nice = classify_nbi_nice(job->bgr, job->box);
                     mask.nice_type = nice.type;
@@ -239,9 +285,13 @@ AsyncRoiRefiner::AsyncRoiRefiner(const std::string& path, bool enabled,
 }
 AsyncRoiRefiner::~AsyncRoiRefiner() = default;
 
-RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& frame,
+int AsyncRoiRefiner::backend() const {
+    return impl_ ? impl_->segmenter.backend() : RT_SEG_DISABLED;
+}
+
+RefinedMask AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& frame,
                                      int level, int optical_modality) {
-    RtRefinement result{};
+    RefinedMask result{};
     result.governor_level = level;
     if (!impl_) return result;
     auto& state = *impl_;
@@ -263,8 +313,7 @@ RtRefinement AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& fra
                               cv::Point(cvCeil(b.x2), cvCeil(b.y2))) & bounds;
     if (box.width < 4 || box.height < 4) return result;
     if (frame.frame_index - state.last_index >= (level ? 8 : 3)) {
-        const cv::Size pad(cvCeil(0.1 * box.width), cvCeil(0.1 * box.height));
-        const cv::Rect roi = cv::Rect(box.tl() - cv::Point(pad), box.size() + pad * 2) & bounds;
+        const auto roi = padded_roi(box, bounds, backend());
         state.requests.post(std::make_unique<Request>(Request{
             bgr(roi).clone(), box - roi.tl(), id, frame.frame_index,
             optical_modality, frame.fov_area, frame.fov_diag}));

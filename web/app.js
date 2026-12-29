@@ -51,6 +51,10 @@
     bboxExcess: document.getElementById("bboxExcess"),
     governorLevel: document.getElementById("governorLevel"),
     stage2Runs: document.getElementById("stage2Runs"),
+    physicalSize: document.getElementById("physicalSize"),
+    scaleValue: document.getElementById("scaleValue"),
+    scaleStatus: document.getElementById("scaleStatus"),
+    segBackend: document.getElementById("segBackend"),
     opticalModalityVal: document.getElementById("opticalModalityVal"),
     niceTypeVal: document.getElementById("niceTypeVal"),
     niceConfidenceVal: document.getElementById("niceConfidenceVal"),
@@ -651,7 +655,30 @@
     dom.jpegEncodeVal.textContent = formatMs(right?.jpeg_encode_ms);
   }
 
+  function physicalReadout(right) {
+    const mm = right?.forceps_span_mm;
+    const scale = right?.scale_mm_per_px;
+    const calibrated = Boolean(right?.scale_calibrated) && isFiniteNumber(scale) && scale > 0
+      && isFiniteNumber(mm) && mm > 0;
+    const d = right?.physical_diameter_mm;
+    const area = right?.physical_area_mm2;
+    const measured = calibrated && isFiniteNumber(d) && d > 0 && isFiniteNumber(area) && area > 0;
+    return {
+      backend: right?.seg_backend === "HEURISTIC_ROI" ? "HEURISTIC" : right?.seg_backend || "--",
+      calibrated,
+      status: calibrated ? `CALIBRATED ${mm.toFixed(1)}mm Forceps` : "UNCALIBRATED",
+      scale: calibrated ? `${scale.toFixed(4)} mm/px` : "-- mm/px",
+      size: measured ? `Est. Ø ${d.toFixed(1)} mm · ${area.toFixed(1)} mm²` : "--",
+    };
+  }
+
   function updateScanQc(right) {
+    const physical = physicalReadout(right);
+    dom.physicalSize.textContent = physical.size;
+    dom.segBackend.textContent = physical.backend;
+    dom.scaleValue.textContent = physical.scale;
+    dom.scaleStatus.textContent = physical.status;
+    dom.scaleStatus.dataset.calibrated = String(physical.calibrated);
     const status = ["NORMAL", "CAUTION", "RAPID"][right?.withdrawal_status];
     dom.scanStatus.textContent = status || "--";
     if (status) dom.scanStatus.dataset.level = status;
@@ -1473,6 +1500,7 @@
         blindSpotMask: Number(right.blind_spot_mask) || 0,
         level: right.governor_level,
         runs: right.stage2_runs,
+        physical: physicalReadout(right),
         stages: {
           decode: right.decode_ms,
           quality: right.quality_ms,
@@ -1659,11 +1687,13 @@
       const values = [item.frame, formatMs(item.latency), formatPct(item.area), padFrame(item.maskFrame),
         `${formatPct(item.maskArea)} / ${formatFixed(item.circularity, 3)}`, formatPct(item.diameter),
         formatPct(item.excess), GOVERNOR[item.level] || "--", formatInteger(item.runs),
+        item.physical.backend, item.physical.status, item.physical.scale, item.physical.size,
         item.coverage ? item.coverage.map(formatPct).join(" / ") : "--",
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / ")];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
+    const physical = sessionTelemetry.at(-1).physical;
     const lastMask = valid.filter((item) => isFiniteNumber(item.maskArea)).at(-1);
     const qc = latest.right;
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
@@ -1674,6 +1704,9 @@
       <h2>Mask Area / Circularity</h2>
       <p>Last mask source: ${padFrame(lastMask?.maskFrame)} · Area EMA: ${formatPct(lastMask?.maskArea)} · Circularity: ${formatFixed(lastMask?.circularity, 3)} · Diameter: ${formatPct(lastMask?.diameter)} · BBox overestimate: ${formatPct(lastMask?.excess)}</p>
       <p>Mask estimates may repeat across frames. Area uses FOV area; diameter uses the FOV diagonal.</p>
+      <h2>Physical Size (mm)</h2>
+      <p>Latest: ${escapeHtml(physical.size)} · ${escapeHtml(physical.status)} · ${escapeHtml(physical.scale)}</p>
+      <p>Stage 2 Backend: ${escapeHtml(physical.backend)}. Equivalent diameter and area assume fully open jaws in the lesion plane. Scale may be held for 75 frames. Research estimates only.</p>
       <h2>Load Governor</h2>
       <p>Last level: ${escapeHtml(GOVERNOR[qc?.governor_level] || "--")} · Stage 2 runs: ${formatInteger(qc?.stage2_runs)}</p>
       <h2>Mucosal Coverage Radar</h2>
@@ -1695,7 +1728,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
       <section class="report-card">${summary}</section>
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });

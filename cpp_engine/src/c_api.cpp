@@ -1,6 +1,7 @@
 #include "rt_c_api.h"
 
 #include "async_roi_refiner.hpp"
+#include "scale_calibrator.hpp"
 #include "execution_profiler.hpp"
 #include "jpeg_encoder.hpp"
 #include "optical_modality.hpp"
@@ -44,12 +45,8 @@ static_assert(sizeof(RtTelemetry) == 216 && offsetof(RtTelemetry, norm_area_pct)
               offsetof(RtTelemetryEx, cam_scale) == sizeof(RtTelemetry));
 
 constexpr int kModelSize = 416;
-constexpr int kOutputChannels = 5;
-constexpr int kOutputBoxes = 3549;
 constexpr std::size_t kTensorElements =
     static_cast<std::size_t>(3) * kModelSize * kModelSize;
-constexpr std::size_t kOutputElements =
-    static_cast<std::size_t>(kOutputChannels) * kOutputBoxes;
 constexpr std::size_t kFramePoolCount = 3;
 
 thread_local std::string tls_creation_error;
@@ -189,6 +186,7 @@ struct Model {
     rt::SessionBundle runtime;
     std::vector<float> tensor;
     std::vector<float> output;
+    rt::DetectionShape shape;
     std::string input_name;
     std::string output_name;
     Ort::Value input_value{nullptr};
@@ -196,7 +194,7 @@ struct Model {
     std::unique_ptr<Ort::IoBinding> binding;
 
     Model(Ort::Env& env, const std::string& path)
-        : tensor(kTensorElements), output(kOutputElements) {
+        : tensor(kTensorElements) {
         if (!std::filesystem::is_regular_file(path)) {
             throw std::invalid_argument("model file not found: " + path);
         }
@@ -208,10 +206,11 @@ struct Model {
         output_name = session.GetOutputNameAllocated(0, allocator).get();
         const auto in = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
         const auto out = session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-        if (in != std::vector<int64_t>{1, 3, kModelSize, kModelSize} ||
-            out != std::vector<int64_t>{1, kOutputChannels, kOutputBoxes}) {
+        if (in != std::vector<int64_t>{1, 3, kModelSize, kModelSize}) {
             throw std::invalid_argument("unexpected model tensor shapes");
         }
+        shape = rt::detection_shape(out);
+        output.resize(shape.elements());
         const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         input_value = Ort::Value::CreateTensor<float>(
             memory, tensor.data(), tensor.size(), in.data(), in.size());
@@ -308,6 +307,8 @@ public:
             return fail(RT_RC_ERR_RUNTIME, std::string("Stage 2: ") + e.what());
         }
         frame_index_ = 0;
+        calibrator_ = rt::ScaleCalibrator(forceps_span_mm_);
+        injected_span_px_ = 0;
         dropped_ = 0;
         {
             std::lock_guard<std::mutex> publish_lock(publish_mutex_);
@@ -399,13 +400,42 @@ public:
     int32_t stop() { stop_worker(); return RT_RC_OK; }
 
     int32_t configure_stage2(const char* path, double target_ms) {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::lock_guard<std::mutex> lock(control_mutex_);
-        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring Stage 2");
+        if (started_ && (running_ || processing_ || step_requests_ != step_completed_)) {
+            return fail(RT_RC_ERR_STATE, "pause before configuring Stage 2");
+        }
         if (!path || !std::isfinite(target_ms) || target_ms <= 0) {
             return fail(RT_RC_ERR_ARGUMENT, "invalid Stage 2 path or latency target");
         }
+        if (started_) {
+            try {
+                refiner_ = std::make_unique<rt::AsyncRoiRefiner>(path, true, &profiler_);
+            } catch (const std::exception& error) {
+                return fail(RT_RC_ERR_RUNTIME, error.what());
+            }
+            governor_ = rt::LoadGovernor{target_ms};
+        }
         seg_model_ = path;
         latency_target_ms_ = target_ms;
+        return RT_RC_OK;
+    }
+
+    int32_t set_forceps_span(float mm) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before changing forceps span");
+        if (!std::isfinite(mm) || mm <= 0) return fail(RT_RC_ERR_ARGUMENT, "invalid forceps span");
+        forceps_span_mm_ = mm;
+        return RT_RC_OK;
+    }
+
+    int32_t inject_span(float px) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!started_ || running_ || processing_ || step_requests_ != step_completed_ || ended_) {
+            return fail(RT_RC_ERR_STATE, "inject before a paused step");
+        }
+        if (!std::isfinite(px) || px <= 0) return fail(RT_RC_ERR_ARGUMENT, "invalid span in pixels");
+        injected_span_px_ = px;
         return RT_RC_OK;
     }
 
@@ -490,7 +520,8 @@ public:
                         int32_t* flow_count, uint8_t* bgr_frame,
                         int32_t bgr_bytes, RtFrameView* view = nullptr,
                         RtTelemetryEx* extended = nullptr,
-                        RtRefinement* refinement = nullptr, RtRadar* radar = nullptr) {
+                        RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
+                        RtPhysicalSize* physical = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -518,6 +549,7 @@ public:
         }
         if (refinement) *refinement = latest_telemetry_.refinement;
         if (radar) *radar = latest_radar_;
+        if (physical) *physical = latest_physical_;
         const auto written_tracks = std::min(track_capacity, telemetry->track_count);
         const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
         if (written_tracks) {
@@ -710,7 +742,7 @@ private:
         const std::uint64_t postprocess_start_ns = steady_now_ns();
         ScopedTraceEvent postprocess_trace(&profiler_, "postprocess", "pipeline", frame_index_);
         rt::DetectionScratch detection_scratch;
-        rt::decode_detections(model_->output.data(), kOutputChannels, kOutputBoxes,
+        rt::decode_detections(model_->output.data(), model_->shape.channels, model_->shape.boxes,
                               width_, height_, kModelSize, detection_scratch);
         std::vector<rt::TrackDetection> track_detections;
         track_detections.reserve(detection_scratch.kept.size());
@@ -740,6 +772,9 @@ private:
         const int optical_modality = modality_detector_.update(frame, tracked.fov_rect);
         const auto refinement = refiner_->update(
             frame, tracked, governor_.level(), optical_modality);
+        const auto physical = calibrator_.update(frame, tracked, detection_scratch.forceps,
+            refiner_->backend(), refinement.pixels, injected_span_px_);
+        injected_span_px_ = 0;
         if (render_annotations_) {
             draw_annotations(frame, tracked, width_, height_);
         }
@@ -859,12 +894,13 @@ private:
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
         pending_packet_.pack(current_, refinement, track_snapshot, flow_snapshot,
                              model_->runtime.active_ep, model_->binding != nullptr,
-                             dropped_, jpeg_, jpeg_ms, radar, total_start_ns);
+                             dropped_, jpeg_, jpeg_ms, radar, total_start_ns, physical);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
             latest_telemetry_ = {current_, refinement};
             latest_radar_ = radar;
+            latest_physical_ = physical;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -924,6 +960,10 @@ private:
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
     RtTelemetryP2 latest_telemetry_{};
     RtRadar latest_radar_{};
+    float forceps_span_mm_ = 7.0f;
+    float injected_span_px_ = 0;
+    rt::ScaleCalibrator calibrator_;
+    RtPhysicalSize latest_physical_{};
     std::vector<RtTrackInfo> latest_tracks_;
     std::vector<RtFlowVec> latest_flows_;
     std::uint64_t publish_version_ = 0;
@@ -1197,6 +1237,32 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p4(
     } catch (...) {
         return RT_RC_ERR_RUNTIME;
     }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_forceps_span_mm(void* engine, float mm) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_forceps_span(mm) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_inject_forceps_span_px(void* engine, float px) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->inject_span(px) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p5(
+    void* engine, RtTelemetryP5* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        auto& p2 = telemetry->p4.p2;
+        return static_cast<Engine*>(engine)->poll_latest(
+            &p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, &p2.qc, &p2.refinement,
+            &telemetry->p4.radar, &telemetry->physical);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 
 }  // extern "C"

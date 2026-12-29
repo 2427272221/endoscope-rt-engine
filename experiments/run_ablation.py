@@ -87,6 +87,8 @@ SUMMARY_FIELDS = (
     "avg_dispatch_ms", "p95_dispatch_ms",
     "stage2_runs", "mask_samples", *(f"avg_{key}" for key in MASK_FIELDS),
     "full_frames", "balanced_frames", "degraded_frames", "peak_window_ms", "governor_trace",
+    "dice", "foreground_miou", "boundary_iou", "calibration_trials", "forceps_span_mm", "scale_mape_pct",
+    "diameter_mae_mm", "area_mae_mm2", "dispatch_delta_ms", "avg_worker_ms", "calibrated_frames",
 )
 
 
@@ -1190,10 +1192,10 @@ def main():
         engine_rows,
         tracking_rows,
     )
-    # The paired RTFR and QDQ tables are measured separately from the scheduling runs.
+    # Keep the measurements collected separately from the scheduling runs.
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy"})
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5"})
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

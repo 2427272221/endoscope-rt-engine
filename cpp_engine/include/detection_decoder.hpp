@@ -1,9 +1,18 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace rt {
+
+struct DetectionShape {
+    int channels = 0;
+    int boxes = 0;
+    std::size_t elements() const { return static_cast<std::size_t>(channels) * boxes; }
+};
+
+DetectionShape detection_shape(const std::vector<int64_t>& shape);
 
 struct Detection {
     float x1 = 0.0f;
@@ -11,12 +20,14 @@ struct Detection {
     float x2 = 0.0f;
     float y2 = 0.0f;
     float score = 0.0f;
+    int class_id = 0;
 };
 
 struct DetectionScratch {
     std::vector<Detection> candidates;
     std::vector<std::size_t> order;
-    std::vector<Detection> kept;
+    std::vector<Detection> kept;  // Only class 0 reaches the tracker.
+    std::vector<Detection> forceps;
 
     DetectionScratch();
 };

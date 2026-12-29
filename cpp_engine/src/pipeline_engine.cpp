@@ -2,6 +2,7 @@
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
+#include "scale_calibrator.hpp"
 #include "load_governor.hpp"
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
@@ -30,7 +31,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -53,10 +56,6 @@ namespace rt {
 namespace {
 
 constexpr int kRingCapacity = 4;
-constexpr int kOutputChannels = 5;
-constexpr int kOutputBoxes = 3549;
-constexpr float kConfidenceThreshold = 0.15f;
-constexpr float kIouThreshold = 0.45f;
 constexpr int kCores = 8;
 
 std::string model_variant(const std::string& model_path) {
@@ -162,6 +161,7 @@ struct FrameRow {
     int withdrawal_status = 0;
     int reid_recoveries = 0;
     RtRefinement refinement{};
+    RtPhysicalSize physical{};
     double stage2_dispatch_ms = 0;
     double window_ms = 0;
     double drop_rate = 0;
@@ -239,7 +239,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "withdrawal_status,reid_recoveries,governor_level,stage2_runs,stage2_dispatch_ms,window_ms,drop_rate,"
               "mask_track_id,mask_frame_index,mask_bbox_area_pct,mask_raw_area_pct,mask_area_pct,"
               "mask_eq_diameter_pct,circularity,bbox_overestimation_pct,"
-              "coverage_superior,coverage_inferior,coverage_left,coverage_right,blind_spot_mask\n";
+              "coverage_superior,coverage_inferior,coverage_left,coverage_right,blind_spot_mask,"
+              "seg_backend,forceps_span_mm,scale_calibrated,scale_mm_per_px,physical_diameter_mm,physical_area_mm2\n";
     for (const FrameRow& row : rows) {
         output << active_ep << ',' << model_variant_name << ','
                << (io_binding_enabled ? 1 : 0) << ','
@@ -282,7 +283,12 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
             output << ",,,,,,,,";
         }
         for (const auto value : row.quadrant_coverage) output << ',' << value;
-        output << ',' << row.blind_spot_mask << '\n';
+        const auto& p = row.physical;
+        output << ',' << row.blind_spot_mask << ',' << seg_backend_name(p.seg_backend)
+               << ',' << p.forceps_span_mm << ',' << p.scale_calibrated << ',' << p.scale_mm_per_px;
+        if (p.physical_area_mm2 > 0) output << ',' << p.physical_diameter_mm << ',' << p.physical_area_mm2;
+        else output << ",,";
+        output << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -343,16 +349,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     const std::vector<int64_t> output_shape =
         session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-    if (output_shape != std::vector<int64_t>{1, kOutputChannels, kOutputBoxes}) {
-        throw std::runtime_error("model output shape is not 1x5x3549");
-    }
+    const DetectionShape detector = detection_shape(output_shape);
 
     const auto memory_info =
         Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     const std::array<const char*, 1> input_names{input_name};
     const std::array<const char*, 1> output_names{output_name};
 
-    AlignedArena arena(kDefaultArenaSlots, kOutputElements);
+    AlignedArena arena(kDefaultArenaSlots, detector.elements());
     std::vector<std::unique_ptr<SlotIoBinding>> slot_bindings;
     bool io_binding_enabled = config.io_binding;
     bool io_binding_fallback = false;
@@ -430,6 +434,25 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::size_t captured_frames = 0;
     LoadGovernor governor(config.latency_target_ms);
     AsyncRoiRefiner refiner(config.seg_model, config.stage2, &profiler);
+    ScaleCalibrator calibrator(config.forceps_span_mm);
+    // Optional frame-indexed sidecar keeps the P4 .rtrec bytes unchanged.
+    std::map<int, float> references;
+    if (!config.forceps_replay.empty()) {
+        std::ifstream input(config.forceps_replay);
+        if (!input) throw std::invalid_argument("cannot open forceps replay CSV");
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line.empty() || line == "frame_index,span_px") continue;
+            std::istringstream row(line);
+            int index;
+            char comma;
+            float px;
+            if (!(row >> index >> comma >> px) || comma != ',' || index < 0 || !std::isfinite(px) ||
+                px <= 0 || !(row >> std::ws).eof() || !references.emplace(index, px).second) {
+                throw std::invalid_argument("expected unique frame_index,span_px rows");
+            }
+        }
+    }
     const std::uint64_t pipeline_start_ns = steady_now_ns();
 
     double video_fps = 25.0;
@@ -781,8 +804,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const std::uint64_t postprocess_start_ns = steady_now_ns();
                     const std::size_t detections = decode_detections(
                         slot->output,
-                        kOutputChannels,
-                        kOutputBoxes,
+                        detector.channels,
+                        detector.boxes,
                         kFrameWidth,
                         kFrameHeight,
                         kImageSize,
@@ -835,9 +858,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.e2e_freshness_ms =
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
                     const auto dispatch_start = steady_now_ns();
-                    row.refinement = refiner.update(bgr, tracked, config.governor ? governor.level() : 0);
+                    const auto mask = refiner.update(bgr, tracked, config.governor ? governor.level() : 0);
+                    row.refinement = mask;
+                    const auto dispatch_end = steady_now_ns();
+                    const auto ref = references.find(tracked.frame_index);
+                    row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
+                        mask.pixels, ref == references.end() ? 0 : ref->second);
                     const auto result_ns = steady_now_ns();
-                    row.stage2_dispatch_ms = static_cast<double>(result_ns - dispatch_start) / 1e6;
+                    row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
                     governor.observe(row.e2e_result_ms, rows.empty() ? tracked.frame_index : tracked.frame_gap - 1);
                     row.window_ms = governor.mean_ms();

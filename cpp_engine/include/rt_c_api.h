@@ -185,7 +185,35 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p4(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
-/* Configure before start. Empty path selects the built-in segmenter. */
+/* P5 is append-only: never enlarge the caller-owned v1, Ex, P2 or P4 buffers. */
+#define RT_SEG_HEURISTIC_ROI 0
+#define RT_SEG_ONNX 1
+#define RT_SEG_DISABLED 2
+
+typedef struct RtPhysicalSize {
+    int32_t seg_backend;
+    int32_t scale_calibrated;
+    float forceps_span_mm;
+    float scale_mm_per_px;
+    float physical_diameter_mm;  /* zero when no valid paired mask */
+    float physical_area_mm2;
+} RtPhysicalSize;
+
+typedef struct RtTelemetryP5 {
+    RtTelemetryP4 p4;
+    RtPhysicalSize physical;
+} RtTelemetryP5;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p5(
+    void* engine, RtTelemetryP5* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
+/* Configure before start. Inject one measured tip distance before a paused step. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_forceps_span_mm(void* engine, float span_mm);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_inject_forceps_span_px(void* engine, float span_px);
+
+/* Configure before start or replace while paused. Empty path selects the built-in segmenter. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_stage2(
     void* engine, const char* path, double latency_target_ms);
 

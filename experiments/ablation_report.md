@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay. Section 9 separates P5 mask agreement, synthetic scale calibration and asynchronous timing.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -209,6 +209,56 @@ The recorder copied all 242 BGR frames before ring admission. The little-endian 
 Source span measures first to last release. CLI wall time includes startup, model warmup and draining inference. Frame indices, detection counts, primary IDs, similarity motion, withdrawal status, coverage and mask matched across speeds at CSV precision. This does not imply identical wall timings or asynchronous refinement results.
 
 The radar projects background inlier motion through the fitted similarity transform and bins motion midpoints about the FOV center. Each 10-degree bin takes the maximum displacement capped at 4 px and normalized to [0, 1]. For source gap `g`, evidence is `min(1, 0.97^g × previous + 0.09 × clarity × motion / g)`. Clarity downweights blur and glare. Each quadrant averages nine bins. Mean superior / inferior / left / right scores were 65.681 / 24.038 / 86.138 / 19.855 percent. Bits 0–3 require RAPID and a score below 35%. There were no alerts on this clip; the synthetic rapid blurred sweep raised `0x0F`. These scores describe image motion, not anatomical coverage.
+
+## 9. P5 segmentation and forceps calibration
+
+Run `tools/export_lite_seg_onnx.py` to train locally, then `experiments/eval_segmentation.py --count 128 --repeats 2` with the Release CLI, DLL and `segmentation_replay.exe`. The local LitePolypUNet used 640 training ROIs with box-inscribed ellipse targets and 256 synthetic examples over 320 steps. The 99,805-byte ONNX takes float32 RGB `[1,3,128,128]` in [0,1] and emits `[1,1,128,128]` logits. The native worker applies sigmoid, resizes the probability map, thresholds at 0.5 and selects the largest valid in-box component.
+
+### 9.1 Mask agreement
+
+All methods receive the same supplied box, so this isolates segmentation from detection. BOX fills it. HEURISTIC_ROI and ONNX_SEG use the production decoders with 10% and 12% context respectively. Score the pixel masks **before** reducing the contour to 24 display points. Each entry is the mean over ROIs; foreground mIoU excludes background. Boundary IoU compares inner bands formed by erosion, with width 2% of the evaluation crop diagonal rounded to at least one pixel.
+
+| Reference | ROIs | Method | Dice | Foreground mIoU | Boundary IoU |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Validation, Weak-GrabCut | 128 | BOX | 0.27215 | 0.18331 | 0.01845 |
+| Validation, Weak-GrabCut | 128 | HEURISTIC_ROI | 0.27879 | 0.19466 | 0.09281 |
+| Validation, Weak-GrabCut | 128 | ONNX_SEG | 0.31838 | 0.22442 | 0.03164 |
+| Synthetic, known mask | 128 | BOX | 0.76915 | 0.62715 | 0.03510 |
+| Synthetic, known mask | 128 | HEURISTIC_ROI | 0.98756 | 0.97599 | 0.83871 |
+| Synthetic, known mask | 128 | ONNX_SEG | 0.91690 | 0.84786 | 0.29114 |
+
+The validation split has box labels, not manual pixel outlines. GrabCut uses a foreground seed at the center and fixes the exterior of the box as background. Its edges can follow illumination or texture rather than the lesion. ONNX_SEG agrees more closely with this proxy on Dice and foreground IoU, but **its Boundary IoU is lower than the heuristic's** (0.03164 vs 0.09281). This is not evidence of more accurate lesion borders. On the separate synthetic shapes with known masks the heuristic leads on all three metrics. Neither comparison establishes clinical accuracy. Use `--mask-dir` with full-frame binary PNG labels for a pixel-annotated evaluation.
+
+### 9.2 Synthetic forceps calibration
+
+The fixture uses six projected jaw openings (36, 48, 60, 70, 84 and 96 px), each representing a fully open 7.0 mm reference, and a circular target of radius 48 px. A constant detector supplies the search boxes; native tip localization and segmentation run on lossless frames. For each span, score only the first positive area within 48 steps. The reference scale is `7 / span_px` mm/px. Scale MAPE tests tip localization; the area and equivalent-diameter MAEs also include segmentation error.
+
+| Run | Backend | Valid spans | Scale MAPE (%) | Diameter MAE (mm) | Area MAE (mm²) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full repeat | HEURISTIC_ROI | 4/6 | 1.0553 | 0.0948 | 1.4228 |
+| Full repeat | ONNX_SEG | 4/6 | 1.0330 | 0.4919 | 8.2823 |
+| Calibration only | HEURISTIC_ROI | 6/6 | 1.0584 | 0.1184 | 2.3719 |
+| Calibration only | ONNX_SEG | 6/6 | 1.0584 | 0.5804 | 11.9038 |
+
+In the full repeat, each backend returned a size for only four spans. Missing measurements are excluded, not scored as zero error. Repeating only the calibration with the same 48-step limit produced all six measurements for both backends, each at source index 3. The complete set reproduces the initial **1.0584%** scale MAPE. The same scale gave different size errors because the masks differed. The full run did not log which spans failed, so its lower errors are not evidence of improvement.
+
+This setup assumes that the fully open tips and the target lie in the same focal plane with the same local magnification. It does not test real instrument detection, tilt, partial opening, depth offsets, lens distortion or changes in working distance while a scale is held. The scale error is **not** a bound on lesion size error. In the live pipeline, the scale may persist for 75 source frames and the matched mask for 12; area uses the unsmoothed component pixel count times the squared scale. Diameter is the equal-area circle diameter, not the longest axis.
+
+### 9.3 Asynchronous cost
+
+The first P5 run reported an ONNX dispatch increment of **0.0189 ms per frame** and a mean worker time of **78.9047 ms per job**. The two timers have different denominators. Dispatch wraps the refiner call, including lookup and any crop copy and submission, over all frames including non-triggers. It excludes scale calibration and worker CPU contention. The `stage2_refine` event measures the background task, not just the ONNX call. These measurements do not show an equivalent reduction in end-to-end latency.
+
+The following **separate repeat** used `102.mp4`, the default FP32 detector, bounded FIFO, CPU EP, four Stage 1 ORT threads and `--no-governor`. Each backend processed all 242 frames twice, in forward then reverse order. OpenCV, FFmpeg and OpenBLAS thread limits were 1. Entries average the two runs, including the per-run P95s and the number of traced worker jobs. No valid scale was reported on this clip in any run.
+
+| Backend | Jobs/run | Mean dispatch (ms/frame) | P95 dispatch (ms/frame) | Mean worker (ms/job) | Stage 1 inference (ms/frame) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DISABLED | 0 | 0.0010 | 0.0014 | N/A | 312.0883 |
+| HEURISTIC_ROI | 59.5 | 0.0233 | 0.0783 | 207.1992 | 289.6276 |
+| ONNX_SEG | 62 | 0.4242 | 0.0716 | 158.7314 | 216.6055 |
+
+ONNX dispatch averaged 0.4232 ms/frame above DISABLED in the repeat. The mean exceeded the mean of the per-run P95s, so the first run's 0.0189 ms increment is not a stable upper bound. Stage 1 times also varied across runs; do not attribute their differences to the choice of segmenter. The CSV separates the original `initial-timing` figures from `fifo-timing` and leaves unreported values blank. To repeat just the calibration from the project root, run `python -c "from experiments import eval_segmentation as e; e.cv2.setNumThreads(1); e.calibration(e.MODEL)"`.
+
+**Repeatability note.** In two full test runs the constant-color ONNX bridge test received no contour within 48 steps. It passed in isolation and in two subsequent full runs (36 C++ and 81 Python tests each), one with the Python test process at above-normal priority and the last at normal priority. CPU utilization sampled between attempts reached 100%. The worker runs below normal priority, but the samples do not establish the cause of the intermittent failure or the missing calibration measurements.
 
 ## Engineering Limits
 

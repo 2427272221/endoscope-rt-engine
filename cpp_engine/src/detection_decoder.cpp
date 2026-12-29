@@ -1,6 +1,7 @@
 #include "detection_decoder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace rt {
@@ -11,6 +12,15 @@ constexpr float kConfidenceThreshold = 0.15f;
 constexpr float kIouThreshold = 0.45f;
 
 }  // namespace
+
+DetectionShape detection_shape(const std::vector<int64_t>& shape) {
+    // Fixed output buffers are bound once per arena slot; reject dynamic/oversized tensors.
+    if (shape.size() != 3 || shape[0] != 1 || shape[1] < 5 || shape[2] < 1 ||
+        shape[1] > (16LL << 20) / shape[2]) {
+        throw std::invalid_argument("expected static detector output [1,C>=5,N]");
+    }
+    return {static_cast<int>(shape[1]), static_cast<int>(shape[2])};
+}
 
 DetectionScratch::DetectionScratch() {
     candidates.reserve(kOutputBoxes);
@@ -39,14 +49,20 @@ std::size_t decode_detections(const float* output,
     const float max_y = static_cast<float>(frame_height);
 
     for (int index = 0; index < boxes; ++index) {
-        const float score = output[4 * boxes + index];
-        if (!(score >= kConfidenceThreshold)) {
+        int best = 4;
+        for (int c = 5; c < channels; ++c) {
+            if (output[c * boxes + index] > output[best * boxes + index]) best = c;
+        }
+        const float score = output[best * boxes + index];
+        if (best > 5 || !std::isfinite(score) || !(score >= kConfidenceThreshold)) {
             continue;
         }
         const float center_x = output[index];
         const float center_y = output[boxes + index];
         const float width = output[2 * boxes + index];
         const float height = output[3 * boxes + index];
+        if (!std::isfinite(center_x) || !std::isfinite(center_y) ||
+            !std::isfinite(width) || !std::isfinite(height)) continue;
         const float x1 = std::clamp((center_x - width * 0.5f) * scale_x, 0.0f, max_x);
         const float y1 = std::clamp((center_y - height * 0.5f) * scale_y, 0.0f, max_y);
         const float x2 = std::clamp((center_x + width * 0.5f) * scale_x, 0.0f, max_x);
@@ -54,7 +70,7 @@ std::size_t decode_detections(const float* output,
         if (!(x2 > x1 && y2 > y1)) {
             continue;
         }
-        scratch.candidates.push_back({x1, y1, x2, y2, score});
+        scratch.candidates.push_back({x1, y1, x2, y2, score, best - 4});
     }
 
     scratch.order.resize(scratch.candidates.size());
@@ -68,10 +84,12 @@ std::size_t decode_detections(const float* output,
               });
 
     scratch.kept.clear();
+    scratch.forceps.clear();
     for (const std::size_t index : scratch.order) {
         const Detection& candidate = scratch.candidates[index];
         bool suppressed = false;
-        for (const Detection& selected : scratch.kept) {
+        auto& kept = candidate.class_id == 0 ? scratch.kept : scratch.forceps;
+        for (const Detection& selected : kept) {
             const float inter_x1 = std::max(candidate.x1, selected.x1);
             const float inter_y1 = std::max(candidate.y1, selected.y1);
             const float inter_x2 = std::min(candidate.x2, selected.x2);
@@ -90,7 +108,7 @@ std::size_t decode_detections(const float* output,
             }
         }
         if (!suppressed) {
-            scratch.kept.push_back(candidate);
+            kept.push_back(candidate);
         }
     }
     return scratch.kept.size();

@@ -185,6 +185,21 @@ class RtTelemetryP4(RtTelemetryP2):
     ]
 
 
+class RtTelemetryP5(RtTelemetryP4):
+    _fields_ = [
+        ("seg_backend", c_int32),
+        ("scale_calibrated", c_int32),
+        ("forceps_span_mm", c_float),
+        ("scale_mm_per_px", c_float),
+        ("physical_diameter_mm", c_float),
+        ("physical_area_mm2", c_float),
+    ]
+
+    @property
+    def seg_backend_name(self):
+        return {0: "HEURISTIC_ROI", 1: "ONNX_SEG", 2: "DISABLED"}.get(self.seg_backend, "UNKNOWN")
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -283,6 +298,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p5"):
+            lib.rt_engine_poll_latest_view_p5.argtypes = [
+                c_void_p, POINTER(RtTelemetryP5), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p5.restype = c_int32
+            for fn in (lib.rt_engine_set_forceps_span_mm, lib.rt_engine_inject_forceps_span_px):
+                fn.argtypes = [c_void_p, c_float]
+                fn.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p4"):
             lib.rt_engine_poll_latest_view_p4.argtypes = [
                 c_void_p, POINTER(RtTelemetryP4), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -363,12 +386,14 @@ class CppCoreEngine:
         jpeg_quality=75,
         seg_model=None,
         latency_target_ms=120.0,
+        forceps_span_mm=7.0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p4", RtTelemetryP4), ("_p2", RtTelemetryP2),
+        for suffix, telemetry in (("_p5", RtTelemetryP5), ("_p4", RtTelemetryP4),
+                                  ("_p2", RtTelemetryP2),
                                   ("_ex", RtTelemetryEx), ("", RtTelemetry)):
             self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view" + suffix, None)
             if self._poll_view:
@@ -400,12 +425,12 @@ class CppCoreEngine:
             if jpeg_quality != 75:
                 self.set_jpeg_quality(jpeg_quality)
             if seg_model is not None or latency_target_ms != 120.0:
-                if not isinstance(self._telemetry, RtTelemetryP2):
-                    raise CppCoreError("Stage 2 configuration requires the P2 DLL")
-                self._check(
-                    self._lib.rt_engine_configure_stage2(handle, os.fsencode(seg_model or ""), latency_target_ms),
-                    "rt_engine_configure_stage2",
-                )
+                self.configure_stage2(seg_model, latency_target_ms)
+            if forceps_span_mm != 7.0:
+                if not isinstance(self._telemetry, RtTelemetryP5):
+                    raise CppCoreError("Forceps calibration requires the P5 DLL")
+                self._check(self._lib.rt_engine_set_forceps_span_mm(handle, forceps_span_mm),
+                            "rt_engine_set_forceps_span_mm")
         except Exception:
             self.destroy()
             raise
@@ -422,9 +447,26 @@ class CppCoreEngine:
         jpeg_quality=75,
         seg_model=None,
         latency_target_ms=120.0,
+        forceps_span_mm=7.0,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
-                   jpeg_quality, seg_model, latency_target_ms)
+                   jpeg_quality, seg_model, latency_target_ms, forceps_span_mm)
+
+    def configure_stage2(self, seg_model=None, latency_target_ms=120.0):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP2):
+                raise CppCoreError("Stage 2 configuration requires the P2 DLL")
+            return self._check(self._lib.rt_engine_configure_stage2(
+                self._require_handle(), os.fsencode(seg_model or ""), latency_target_ms),
+                "rt_engine_configure_stage2")
+
+    def inject_forceps_span_px(self, pixels):
+        """Supply one replay measurement for the next paused step."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP5):
+                raise CppCoreError("Forceps calibration requires the P5 DLL")
+            return self._check(self._lib.rt_engine_inject_forceps_span_px(
+                self._require_handle(), pixels), "rt_engine_inject_forceps_span_px")
 
     @property
     def alive(self):

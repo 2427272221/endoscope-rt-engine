@@ -38,7 +38,27 @@ private:
 };
 
 // Pixel metrics use the full component, not its display polygon.
-RtRefinement measure_mask(const cv::Mat& bbox_mask, double fov_area, double fov_diag);
+struct RefinedMask : RtRefinement {
+    int pixels = 0;  // Exact source component, independent of display EMA and current FOV.
+};
+
+RefinedMask measure_mask(const cv::Mat& bbox_mask, double fov_area, double fov_diag,
+                         const cv::Mat& probability = {}, cv::Mat* component = nullptr);
+
+cv::Rect padded_roi(cv::Rect box, cv::Rect bounds, int backend);
+
+// Single-threaded, shared by the async worker and offline pixel evaluator.
+class RoiSegmenter {
+public:
+    explicit RoiSegmenter(const std::string& path);
+    ~RoiSegmenter();
+    RefinedMask segment(const cv::Mat& roi, cv::Rect box, double fov_area, double fov_diag,
+                        cv::Mat* component = nullptr);
+    int backend() const { return model_ ? RT_SEG_ONNX : RT_SEG_HEURISTIC_ROI; }
+private:
+    class SegModel;
+    std::unique_ptr<SegModel> model_;
+};
 
 class AsyncRoiRefiner {
 public:
@@ -47,7 +67,8 @@ public:
     ~AsyncRoiRefiner();
 
     // Single Stage 1 caller. No frame storage is borrowed after return.
-    RtRefinement update(const cv::Mat& bgr, const TrackerFrame& frame, int level,
+    int backend() const;
+    RefinedMask update(const cv::Mat& bgr, const TrackerFrame& frame, int level,
                         int optical_modality = 0);
 
 private:

@@ -211,6 +211,14 @@
             <div title="Image motion only, not a physical withdrawal speed">Scan Speed QC <strong id="scanStatus" role="status">--</strong><span class="mono" id="scanSpeed">-- px/s</span></div>
             <div>Load Governor <strong id="governorLevel">--</strong><span>Stage 2 runs <b class="mono" id="stage2Runs">--</b></span></div>
           </div>
+          <div class="qc-readout refinement physical-readout">
+            <div title="Estimated equivalent diameter and area. Requires an open forceps reference in the lesion plane.">
+              Physical Size (mm)
+              <strong class="mono" id="physicalSize">--</strong>
+              <span class="scale-pill" id="scaleStatus" role="status">UNCALIBRATED</span>
+            </div>
+            <div>Stage 2 Backend <strong class="mono" id="segBackend">--</strong><span id="scaleValue" class="mono">-- mm/px</span></div>
+          </div>
           <div class="qc-readout refinement">
             <div title="Mask area EMA relative to FOV, and boundary circularity">Mask Area / Circularity <strong class="mono" id="maskShape">--</strong></div>
             <div title="Source box area not covered by the estimated mask">BBox overestimate <strong class="mono" id="bboxExcess">--</strong></div>
