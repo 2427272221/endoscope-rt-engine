@@ -105,6 +105,9 @@
     e2eDetailVal: document.getElementById("e2eDetailVal"),
     eventStream: document.getElementById("eventStream"),
     engineReadout: document.getElementById("engineReadout"),
+    dicomSrBtn: document.getElementById("dicomSrBtn"),
+    phiMaskedRegions: document.getElementById("phiMaskedRegions"),
+    hardCasesMined: document.getElementById("hardCasesMined"),
     exportBtn: document.getElementById("exportBtn"),
     traceExportBtn: document.getElementById("traceExportBtn"),
     eventCount: document.getElementById("eventCount"),
@@ -132,6 +135,7 @@
   let latencySamples = [];
   let areaSamples = [];
   let sessionTelemetry = [];
+  const lesionGroups = new Map();
   let latencyUpdate = 0;
   let lastObservedId = null;
   let lastDegraded = null;
@@ -422,10 +426,7 @@
       }
       const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
       const polygon = overlay.contour;
-      if (overlayState.contour && overlay.primary_track_measured &&
-          overlay.mask_track_id === overlay.primary_track_id && Array.isArray(polygon) &&
-          polygon.length >= 3 && polygon.length <= 24 && polygon.every((xy) =>
-            Array.isArray(xy) && xy.length === 2 && xy.every((v) => isFiniteNumber(v) && v >= 0 && v <= 1))) {
+      if (overlayState.contour && pairedMask(overlay) && validContour(polygon)) {
         ctx.save();
         ctx.beginPath();
         polygon.forEach(([x, y], index) => {
@@ -660,13 +661,15 @@
   function physicalReadout(right) {
     const mm = right?.forceps_span_mm;
     const scale = right?.scale_mm_per_px;
-    const calibrated = Boolean(right?.scale_calibrated) && isFiniteNumber(scale) && scale > 0
+    const calibrated = (right?.scale_calibrated === true || right?.scale_calibrated === 1) && isFiniteNumber(scale) && scale > 0
       && isFiniteNumber(mm) && mm > 0;
     const d = right?.physical_diameter_mm;
     const area = right?.physical_area_mm2;
     const measured = calibrated && isFiniteNumber(d) && d > 0 && isFiniteNumber(area) && area > 0;
     return {
-      backend: right?.seg_backend === "HEURISTIC_ROI" ? "HEURISTIC" : right?.seg_backend || "--",
+      backend: right?.seg_backend === "HEURISTIC_ROI" ? "HEURISTIC" :
+        right?.seg_backend === "ONNX_SEG" || right?.seg_backend === "DISABLED" || right?.seg_backend === "UNKNOWN"
+          ? right.seg_backend : "--",
       calibrated,
       status: calibrated ? `CALIBRATED ${mm.toFixed(1)}mm Forceps` : "UNCALIBRATED",
       scale: calibrated ? `${scale.toFixed(4)} mm/px` : "-- mm/px",
@@ -683,7 +686,7 @@
       speed: `${formatFixed(value, 1)} px/s${!calibrated && isFiniteNumber(raw) ? " raw" : ""}`,
       depth: `Depth ${depth}`,
       axial: formatFixed(right?.axial_motion_score, 2),
-      source: right?.depth_backend || "--",
+      source: right?.depth_backend === "PROXY" || right?.depth_backend === "ONNX" ? right.depth_backend : "--",
     };
   }
 
@@ -748,6 +751,8 @@
   }
 
   function updateInspectorMetrics(right) {
+    dom.phiMaskedRegions.textContent = right?.phi_mode === 2 ? "OFF" : formatInteger(right?.phi_masked_regions);
+    dom.hardCasesMined.textContent = formatInteger(right?.hard_cases_mined);
     dom.e2eFreshnessVal.textContent = right ? formatMs(right.e2e_latency_ms) : "--";
     dom.switchesVal.textContent = formatInteger(right?.id_switches);
     const captured = right?.packet_bytes ? right.frame_index + 1 : latest.capturedFrames;
@@ -758,8 +763,8 @@
 
   function radarCoverage(right) {
     const values = right?.quadrant_coverage;
-    return Array.isArray(values) && values.length === 4 && values.every(isFiniteNumber)
-      ? values.map((value) => clamp(value, 0, 100)) : null;
+    return Array.isArray(values) && values.length === 4 &&
+      values.every(value => isFiniteNumber(value) && value >= 0 && value <= 100) ? values : null;
   }
 
   function blindSpotNames(mask) {
@@ -896,6 +901,8 @@
     latencySamples = [];
     areaSamples = [];
     sessionTelemetry = [];
+    lesionGroups.clear();
+    dom.dicomSrBtn.disabled = true;
     latencyUpdate = 0;
     lastObservedId = null;
     lastDegraded = null;
@@ -1502,6 +1509,13 @@
       }
 
       dom.exportBtn.disabled = false;
+      dom.dicomSrBtn.disabled = false;
+      const measurement = lesionMeasurement(right);
+      if (measurement) {
+        // Keep one paired observation per track; prefer a calibrated one over later unscaled masks.
+        const previous = lesionGroups.get(measurement.track);
+        if (!previous?.area || measurement.area) lesionGroups.set(measurement.track, measurement);
+      }
       sessionTelemetry.push({
         frame: right.frame_index,
         latency: right.e2e_latency_ms,
@@ -1520,7 +1534,7 @@
         level: right.governor_level,
         runs: right.stage2_runs,
         physical: physicalReadout(right),
-        device: right.ep_device_label || right.active_ep || "--",
+        device: safeDeviceLabel(right) || "--",
         sweep: sweepReadout(right),
         stages: {
           decode: right.decode_ms,
@@ -1678,6 +1692,116 @@
     }
   }
 
+  function pairedMask(overlay) {
+    return (overlay.primary_track_measured === true || overlay.primary_track_measured === 1) &&
+      overlay.mask_track_id === overlay.primary_track_id &&
+      Number.isSafeInteger(overlay.mask_track_id) && overlay.mask_track_id > 0 &&
+      Number.isSafeInteger(overlay.mask_frame_index) && overlay.mask_frame_index >= 0 &&
+      Number.isSafeInteger(overlay.frame_index) && overlay.frame_index >= overlay.mask_frame_index;
+  }
+
+  function validContour(points) {
+    return Array.isArray(points) && points.length >= 3 && points.length <= 24 &&
+      points.every(p => Array.isArray(p) && p.length === 2 &&
+        p.every(v => isFiniteNumber(v) && v >= 0 && v <= 1));
+  }
+
+  // Only retain numeric, track-paired measurements, never packet strings or image payloads.
+  function lesionMeasurement(r) {
+    if (!pairedMask(r)) return null;
+    const positive = v => isFiniteNumber(v) && v > 0 ? v : null;
+    // Native RTFR uses integer flags; legacy JSON uses booleans.
+    const calibrated = (r.scale_calibrated === true || r.scale_calibrated === 1) &&
+      positive(r.scale_mm_per_px) && positive(r.forceps_span_mm);
+    return {
+      track: r.mask_track_id, frame: r.frame_index, source: r.mask_frame_index,
+      width: Number.isSafeInteger(r.frame_width) ? positive(r.frame_width) : null,
+      height: Number.isSafeInteger(r.frame_height) ? positive(r.frame_height) : null,
+      points: validContour(r.contour) ? r.contour.map(([x, y]) => [x, y]) : null,
+      scale: calibrated ? r.scale_mm_per_px : null,
+      forceps: calibrated ? r.forceps_span_mm : null,
+      diameter: calibrated ? positive(r.physical_diameter_mm) : null,
+      area: calibrated ? positive(r.physical_area_mm2) : null,
+    };
+  }
+
+  function safeDeviceLabel(r) {
+    const label = r?.ep_device_label;
+    return typeof label === "string" &&
+      /^(CPU(?::AVX2|:generic)?|DML:GPU\d{1,3}|OpenVINO:(CPU|GPU))$/.test(label) ? label : null;
+  }
+
+  function buildDicomSr(r, measurements) {
+    // TID 1500 semantic hierarchy, not a DICOM data-set encoding. Local concepts
+    // carry explicit units. Missing values stay null (not zero measurements).
+    const group = (name, children, code) => ({
+      ValueType: "CONTAINER", ConceptName: name, Code: code, ContentSequence: children,
+    });
+    const num = (name, value, unit) => ({
+      ValueType: "NUM", ConceptName: name, NumericValue: Number.isFinite(value) ? value : null, Unit: unit,
+    });
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+    const frames = count(r.frame_index) === null ? null : count(r.frame_index + 1);
+    const caution = count(r.caution_frames), rapid = count(r.rapid_frames);
+    const score = frames && caution !== null && rapid !== null && caution + rapid <= frames
+      ? 100 * (frames - caution - rapid) / frames : null;
+    const device = safeDeviceLabel(r);
+    const coverage = radarCoverage(r);
+    const lesions = measurements.map(m => group("Measurement Group", [
+      num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
+      num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
+      num("Estimated equivalent diameter", m.diameter, "mm"), num("Estimated area", m.area, "mm2"),
+      num("Forceps reference span", m.forceps, "mm"),
+      num("Display frame width", m.width, "px"), num("Display frame height", m.height, "px"),
+      { ValueType: "SCOORD", ConceptName: "Lesion contour", GraphicType: "POLYLINE",
+        CoordinateSystem: "Normalized display frame XY [0,1]", GraphicData: m.points },
+    ], "DCM:125007"));
+    return {
+      TemplateIdentifier: "1500", MappingResource: "DCMR", Modality: "SR",
+      Disclaimer: "TID 1500-inspired semantic research JSON only; not a conformant DICOM dataset, DICOM binary SR or clinical assessment.",
+      Limitations: [
+        "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
+        "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
+        "Corner masking is a heuristic, not guaranteed de-identification; masked-region count is per latest frame, mining counts are per session.",
+      ],
+      ...group("Imaging Measurement Report", [
+        group("Observer Context", [
+          { ValueType: "TEXT", ConceptName: "Device", TextValue: device },
+          num("Frame width", count(r.frame_width) > 0 ? r.frame_width : null, "px"),
+          num("Frame height", count(r.frame_height) > 0 ? r.frame_height : null, "px"),
+        ]),
+        group("Imaging Measurements", [
+          group("Withdrawal QC", [num("Score: NORMAL frames / all frames", score, "%"),
+            num("CAUTION frames", caution, "1"), num("RAPID frames", rapid, "1"),
+            num("Rapid events", count(r.rapid_events), "1")]),
+          group("Mucosal coverage", ["Superior", "Inferior", "Left", "Right"].map((name, i) =>
+            num(name, coverage?.[i], "%"))),
+          group("Privacy at latest snapshot", [
+            { ValueType: "TEXT", ConceptName: "Corner masking", TextValue:
+              Number.isInteger(r.phi_mode) ? ["auto", "corners", "off"][r.phi_mode] ?? null : null },
+            num("Masked regions this frame", count(r.phi_masked_regions), "1"),
+            num("Cases saved this session", count(r.hard_cases_mined), "1"),
+            num("Cases dropped", count(r.hard_cases_dropped), "1"),
+            num("Write errors", count(r.hard_case_errors), "1"),
+          ]), ...lesions,
+        ], "DCM:126010"),
+      ], "DCM:126000"),
+    };
+  }
+
+  function exportDicomSr() {
+    if (!latest.right) return;
+    const report = buildDicomSr(latest.right, [...lesionGroups.values()]);
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type: "application/json"}));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "research-dicom-sr.json";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
   function exportSummary() {
     if (!sessionTelemetry.length) return;
     const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -1697,7 +1821,7 @@
       : "--";
     const niceType = ["N/A", "NICE Type 1", "NICE Type 2"][latestRouting?.nice_type] || "N/A";
     const niceConfidence = latestRouting?.nice_type > 0
-      ? formatPct((latestRouting.nice_confidence ?? 0) * 100)
+      ? formatPct(latestRouting.nice_confidence * 100)
       : "--";
     const latestCoverage = latestRouting ? radarCoverage(latestRouting) : null;
     const latestBlindSpots = blindSpotNames(Number(latestRouting?.blind_spot_mask) || 0);
@@ -1721,7 +1845,7 @@
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
     const sweep = sweepReadout(qc);
     const summary = `<h2>Scan Speed QC</h2>
-      <p>Detector: ${escapeHtml(qc?.ep_device_label || qc?.active_ep || "--")} · Latest sweep: ${escapeHtml(sweep.speed)} · ${escapeHtml(sweep.depth)} (${escapeHtml(sweep.source)}) · Axial ${escapeHtml(sweep.axial)}</p>
+      <p>Detector: ${escapeHtml(qc?.ep_device_label && safeDeviceLabel(qc) || "--")} · Latest sweep: ${escapeHtml(sweep.speed)} · ${escapeHtml(sweep.depth)} (${escapeHtml(sweep.source)}) · Axial ${escapeHtml(sweep.axial)}</p>
       <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
       <p>Rapid alerts: ${formatInteger(qc?.rapid_events)} · Re-ID Recoveries: ${formatInteger(qc?.reid_recoveries)}</p>
       <p>Image motion only. Not a physical withdrawal speed. Missing native metrics are shown as --.</p>
@@ -1749,17 +1873,17 @@
       .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--inset)}table{width:100%;min-width:1050px;border-collapse:collapse}th,td{padding:9px 10px;border-bottom:1px solid rgba(148,163,184,.1);text-align:left;white-space:nowrap}th{color:var(--muted);font:600 10px var(--mono);letter-spacing:.04em;text-transform:uppercase}td{font:12px var(--mono);color:var(--text)}tr:last-child td{border-bottom:0}ul{margin:0;padding-left:20px}li{padding:4px 0;color:var(--muted)}
       @media(max-width:700px){body{padding:16px}.report-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}}
     </style></head><body><main class="report-shell">
-      <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
-      <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
+      <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
+      <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card">${summary}</section>
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
-      <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
+      <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `endoscope-summary-${latest.video || "session"}.html`;
+    anchor.download = "endoscope-summary.html";
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -1892,6 +2016,7 @@
     dom.pauseBtn.addEventListener("click", requestPauseToggle);
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
+    dom.dicomSrBtn.addEventListener("click", exportDicomSr);
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
     dom.modalitySelect.addEventListener("change", () => {

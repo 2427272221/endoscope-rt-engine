@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay. Section 9 separates P5 mask agreement, synthetic scale calibration and asynchronous timing. Section 10 reports P6 provider selection, CPU binding and synthetic depth-aware QC.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay. Section 9 separates P5 mask agreement, synthetic scale calibration and asynchronous timing. Section 10 reports P6 provider selection, CPU binding and synthetic depth-aware QC. Section 11 archives P7 privacy, mining and chaos results; Section 12 summarizes P0-P7 without treating the separate runs as a controlled cumulative speedup.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -313,6 +313,67 @@ The default prior samples non-clipped luma inside the FOV and estimates `z = sqr
 | Far withdrawal | ONNX | 1.7898 | 346.0505 | 76 | 79.17% detected | 3.9251 |
 
 Mean axial scores were −0.0006 near and +0.5873 far. Both corrections suppressed the near RAPID alerts but still missed 20 far frames. These fixtures deliberately couple brightness and motion to the scene label. Exposure control, reflectance, specular highlights, modality changes, tissue deformation and optical zoom can break that relationship. The real clips test throughput, not depth accuracy. Neither relative depth nor adjusted image speed is a physical measurement or a clinical threshold.
+
+## 11. P7 privacy, hard-example mining and chaos replay
+
+### 11.1 Privacy and report contracts
+
+`--phi-mask auto|corners|off` defaults to `auto`. Native AVX2 channel-gradient checks operate only in the corner spans outside a centered inscribed circular FOV. Triggered spans become a single coarsely quantized mosaic cell. `corners` masks without gradient detection; `off` leaves pixels unchanged. Masking runs before ring admission and recording, before native JPEG/RTFR publication, and at the Python display inputs. Tests cover exact central-disc and boundary preservation, odd/even dimensions, non-contiguous ROI sentinels, repeated masking and recording/view/packet agreement. The assumed circle is not a general FOV detector: off-center fields, other burned-in locations and low-contrast text can escape. This is not guaranteed de-identification or OCR-based PHI verification.
+
+Mining is disabled unless `--mine-dir` is provided. A below-normal-priority I/O thread consumes a bounded queue of owned frames and telemetry. Triggers are high-confidence bright transient candidates rejected by temporal confirmation, and actual HSV expired-gallery recoveries; they are not adjudicated false positives. Cases contain before/current/after frames where available; missing boundary frames are explicit. Real-time admission can drop at capacity; shutdown waits for space and drains accepted and pending jobs. Successful atomic directory publication increments `hard_cases_mined`; write failures and dropped jobs are separate. `data/hard_cases/` is ignored by Git.
+
+`RtTelemetryP7` is 648 bytes, with its tail at offset 616; previous telemetry layouts remain 216/264/512/536/560/616 bytes. Its dedicated Poll shares the BGR cursor with older Polls; RTFR has an independent cursor. `phi_masked_regions` counts this frame (0–4); mining counts are cumulative per start and may lag while I/O completes. Query mining stats after stop for drained totals. The 94 existing DOM IDs remain. Browser download is local TID 1500-inspired semantic research JSON, **not a conformant DICOM dataset or binary SR**. It includes device, withdrawal QC, four image-motion coverage quadrants, calibrated estimates, privacy counts and paired lesion contours. Unknown measurements remain null; video names, paths and free-text events are excluded. Neither structured export nor heuristic masking certifies clinical or privacy compliance.
+
+### 11.2 Recorded chaos conditions and results
+
+Source: [`p7_chaos_20261229T103303462835Z.jsonl`](p7_chaos_20261229T103303462835Z.jsonl), retained unchanged. Run `.venv/Scripts/python.exe experiments/benchmark_chaos.py`; the default creates a timestamped JSONL with exclusive creation, and `--output` also refuses an existing file. The archive contains metadata, 13 summaries with complete per-frame curves, and aggregate PHI timings. CSV adds 14 P7 rows (13 conditions plus PHI aggregate) and 8 qualitative architecture rows to the previous 128 records, for 150 records. Blank values mean unknown/not applicable, not zero. The architecture rows are not benchmark observations.
+
+Each condition replays all 242 frames of `102.mp4`, 560 × 480 at 25 source FPS, Static QDQ INT8, four detector threads, CPU:AVX2, auto masking, mining enabled and governor target 60 ms. Step execution is unpaced; these core processing times exclude JPEG/RTFR and browser receipt and are not Web E2E latency. No warm-up frames are removed from the archived frame series or PHI aggregate. Blur uses horizontal kernels 9/23/51 pixels; glare uses radii 22/58/105 pixels for two of every five frames; CPU contention uses 2/4/7 worker processes. Those windows are [44,108). Water replaces every source pixel for 16/48/64 frames beginning at frame 44, ending at 60/92/108; it does not inherit positive source labels.
+
+| Condition | Strength | Bad/window | Matched/labeled positives | Filtered candidates | Core P50 / P95 (ms) | Observed recovery (frames) | Cases saved |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| control | 0 | 0/64 | 6/8 | 0 | 592.484 / 1378.262 | 29 | 0 |
+| blur | 9 | 15/64 | 0/8 | 0 | 185.018 / 312.095 | 14 | 0 |
+| blur | 23 | 41/64 | 2/8 | 0 | 232.663 / 355.570 | 29 | 0 |
+| blur | 51 | 54/64 | 1/8 | 1 | 513.930 / 983.624 | 29 | 0 |
+| glare | 22 | 0/64 | 4/8 | 2 | 490.776 / 1041.477 | 14 | 0 |
+| glare | 58 | 0/64 | 2/8 | 7 | 491.465 / 853.651 | 29 | 3 |
+| glare | 105 | 0/64 | 1/8 | 5 | 282.198 / 599.681 | 14 | 0 |
+| wash | 16 | 16/16 | N/A | 0 | 189.193 / 399.913 | 20 | 0 |
+| wash | 48 | 48/48 | N/A | 0 | 626.524 / 1171.084 | 11 | 0 |
+| wash | 64 | 64/64 | N/A | 0 | 232.168 / 490.188 | 29 | 0 |
+| cpu | 2 | 0/64 | 6/8 | 0 | 281.696 / 389.831 | 29 | 0 |
+| cpu | 4 | 0/64 | 6/8 | 0 | 179.152 / 529.232 | 29 | 0 |
+| cpu | 7 | 0/64 | 6/8 | 0 | 404.322 / 799.184 | 29 | 0 |
+
+Observed recovery is the zero-based delay after injection ends to the first of three consecutive frames containing observed tracks. It does not require the original ID or a labeled lesion match. Quality recovered immediately (delay 0) after all windows. Only blur 9 and glare 22 had a sustained original-ID return (14 frames); this was not an HSV event. All conditions had **0 HSV and 0 expired-gallery recoveries**, including the three long water occlusions. The benchmark therefore does not demonstrate HSV long-occlusion recovery, although deterministic trigger and writer tests pass.
+
+Each condition has only 0.08 s of explicitly labeled real negatives, with zero false events; its extrapolated 0 FPM cannot establish a long-term false-alarm rate. The other non-water injection windows contain no explicitly labeled negatives: window FPM is N/A, not zero. Synthetic water windows have 0 events over 0.64/1.92/2.56 s (0 synthetic FPM); these are not pooled with real negatives. Filtered candidates are not ground-truth false alarms. Medium glare saved 3 cases; all other conditions saved 0, with 0 drops and 0 write errors. Case metadata counts matched the published directories before temporary case files were cleaned up.
+
+The host was already approximately 100% CPU-loaded in the control. Every condition had governor pre/peak/final **2/2/2**, with no sustained return to FULL. The non-monotonic timings do not isolate the effect of added CPU workers, and do not demonstrate governor recovery. Do not compare this saturated run to earlier P0-P6 timings as a controlled cumulative performance regression or improvement.
+
+### 11.3 PHI timing and acceptance limits
+
+| Frame calls | P50 (ms) | P95 (ms) | P99 (ms) | Maximum (ms) | At least 0.15 ms |
+|---:|---:|---:|---:|---:|---:|
+| 3146 | 0.139150 | 0.562500 | 4.115180 | 219.298600 | 1358 (43.17%) |
+
+These are wall-clock timings across 13 passes over the same source, not independent patient observations. P50 is at the requested 0.15 ms scale; P95 and the per-frame budget fail that threshold. Scheduling contention is included, and its share is not isolated. **No hard real-time guarantee is established.** Implementation acceptance passed 45 C++ and 106 Python tests (151 total, no skips), including old ABI canaries and the 94 legacy DOM IDs. Actual browser playback, privacy counters, report download, reset and 1920/1536/1280/390-width layouts were checked. Temporary mining directories, load workers and UI service were cleaned up.
+
+## 12. P0-P7 architecture evolution
+
+These stages describe capability evolution. Metrics were collected in separate experiments with different frame mixes, host load and timing boundaries; they are not a single additive speedup curve.
+
+| Phase | Architecture / capability | Recorded evidence | Boundary |
+| --- | --- | --- | --- |
+| P0 | Bounded freshness pipeline and Static QDQ INT8 | Historical four-video QDQ ring: 60.963 ms mean inference; 15.572 effective FPS; 36.319% stale drop | CPU-only; changed frame mix; 0.019638 absolute validation mAP50 loss |
+| P1 | 4-DoF optical flow, temporal gate and HSV appearance Re-ID | Historical P1: 0 primary switches; 43/68 matched positives; 1 coasting recovery; 0 expired-gallery recoveries | Sparse labels and four short clips; no long-occlusion recovery proof |
+| P2 | Low-priority asynchronous ROI refinement and load governor | No-drop dispatch mean/P95 0.012860/0.051515 ms; separate 240 ms control recovered on 101.mp4 | Dispatch excludes worker CPU; recovery not universal |
+| P3 | Native JPEG plus borrowed RTFR packet bridge | Paired loopback bytes reduced 23.31%; mean native packing increased 61.25% | WIC JPEG slower on host; not end-to-end acceleration |
+| P4 | Native WebSocket service, flight recorder and motion radar | 242 recorded frames CRC-checked; two replay speeds byte-identical; native residual lower by 8.005 ms | Native mean E2E higher by 5.298 ms; radar is image-motion evidence |
+| P5 | Local ONNX segmentation and forceps-referenced size estimate | Weak-reference ONNX Dice 0.31838; calibration-only scale MAPE 1.0584% | No manual pixel truth; full-open same-plane assumption; scale error is not size error |
+| P6 | Execution-provider probing and depth-aware image-speed QC | Only CPU:AVX2 available; final binding 68.8513 ms mean inference; synthetic far RAPID 76/96 | No GPU benchmark; depth fits synthetic illumination, not physical distance |
+| P7 | Corner PHI masking, asynchronous hard-case mining, research SR JSON and chaos replay | 151/151 implementation tests; 13 conditions / 3146 frames; 3 mined candidates; 94 legacy DOM IDs retained | PHI P95 0.5625 ms; HSV recovery 0; governor 2/2/2; semantic JSON not conformant DICOM SR |
 
 ## Engineering Limits
 

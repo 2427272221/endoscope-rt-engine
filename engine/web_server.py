@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from engine.phi_masker import mask_phi
 from engine.pipeline import (
     DEFAULT_MODEL,
     decode_detections,
@@ -286,11 +287,15 @@ class CompareEngine:
         ep="auto",
         gpu_id=0,
         io_binding=True,
+        phi_mask="auto",
+        mine_dir=None,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
         self.depth_model = depth_model
+        self.phi_mask = phi_mask
+        self.mine_dir = mine_dir
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -606,6 +611,7 @@ class CompareEngine:
                         render_annotations=False,
                         seg_model=self.seg_model,
                         depth_model=self.depth_model,
+                        phi_mask=self.phi_mask, mine_dir=self.mine_dir,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -619,6 +625,8 @@ class CompareEngine:
             if active_engine == "python":
                 if self.right_only:
                     raise RuntimeError("RTFR-only mode requires the C++ engine")
+                if self.mine_dir:
+                    raise RuntimeError("Hard example mining requires the native P7 engine")
                 roi_box = detect_roi_box(ctx.video_path, width, height)
                 ctx.right_session = self._python_model(ctx.model_precision)
             with ctx.condition:
@@ -724,6 +732,7 @@ class CompareEngine:
                     break
                 capture_ns = time.perf_counter_ns()
                 item = {
+                    "phi_masked_regions": mask_phi(frame, self.phi_mask),
                     "frame_index": frame_index,
                     "capture_ns": capture_ns,
                     "frame": frame,
@@ -889,6 +898,9 @@ class CompareEngine:
                     "cam_scale": None,
                     "camera_sweep_px_s": None,
                     "ep_device_label": "CPU",
+                    "phi_masked_regions": item["phi_masked_regions"],
+                    "phi_mode": ("auto", "corners", "off").index(self.phi_mask),
+                    "hard_cases_mined": 0,
                     "relative_depth": None,
                     "calibrated_sweep_speed": None,
                     "axial_motion_score": None,
@@ -1018,6 +1030,8 @@ def create_app(
     ep="auto",
     gpu_id=0,
     io_binding=True,
+    phi_mask="auto",
+    mine_dir=None,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1033,6 +1047,7 @@ def create_app(
                 latency_target_ms=latency_target_ms,
                 right_only=right_only,
                 forceps_span_mm=forceps_span_mm,
+                phi_mask=phi_mask, mine_dir=mine_dir,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1184,6 +1199,8 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
+    parser.add_argument("--mine-dir", type=Path, help="Enable local native hard-example capture")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
     parser.add_argument("--ep", choices=("auto", "cpu", "dml", "openvino"), default="auto")
@@ -1196,7 +1213,7 @@ if __name__ == "__main__":
     app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
                      right_only=args.right_only, forceps_span_mm=args.forceps_span_mm,
                      depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
-                     io_binding=not args.no_io_binding)
+                     phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

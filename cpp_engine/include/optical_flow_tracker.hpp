@@ -77,7 +77,15 @@ struct FlowVector {
     float dy = 0.0f;
 };
 
+struct MiningEvent {
+    enum class Kind { Transient, GalleryRecovery } kind;
+    int track_id, frame_index;
+    float confidence;
+    BBox box;
+};
+
 struct TrackerFrame {
+    std::vector<MiningEvent> mining_events;  // New events only, never inferred from cumulative counts.
     int frame_index = 0;
     int frame_gap = 1;
     int tentative_tracks = 0;

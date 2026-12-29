@@ -212,6 +212,14 @@ class RtTelemetryP6(RtTelemetryP5):
     ]
 
 
+class RtTelemetryP7(RtTelemetryP6):
+    _fields_ = [
+        ("phi_masked_regions", c_int32), ("hard_cases_mined", c_int32),
+        ("hard_cases_dropped", c_int32), ("hard_case_errors", c_int32),
+        ("gallery_recoveries", c_int32), ("phi_mode", c_int32), ("phi_mask_ms", c_double),
+    ]
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -310,6 +318,15 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p7"):
+            lib.rt_engine_poll_latest_view_p7.argtypes = [
+                c_void_p, POINTER(RtTelemetryP7), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p7.restype = c_int32
+            lib.rt_engine_configure_p7.argtypes = [c_void_p, c_char_p, c_char_p]
+            lib.rt_engine_configure_p7.restype = c_int32
+            lib.rt_engine_mining_stats.argtypes = [c_void_p] + [POINTER(c_int32)] * 3
+            lib.rt_engine_mining_stats.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p6"):
             lib.rt_engine_poll_latest_view_p6.argtypes = [
                 c_void_p, POINTER(RtTelemetryP6), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -415,12 +432,14 @@ class CppCoreEngine:
         gpu_id=0,
         io_binding=True,
         threads=0,
+        phi_mask=None,
+        mine_dir=None,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
+        for suffix, telemetry in (("_p7", RtTelemetryP7), ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
                                   ("_p2", RtTelemetryP2),
                                   ("_ex", RtTelemetryEx), ("", RtTelemetry)):
@@ -455,6 +474,14 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            # Explicit configuration (including the web gateway's default auto)
+            # must never silently fall back to an unmasked legacy DLL.
+            if phi_mask is not None or mine_dir is not None:
+                if not isinstance(self._telemetry, RtTelemetryP7):
+                    raise CppCoreError("Privacy configuration requires the P7 DLL")
+                mode = "auto" if phi_mask is None else phi_mask
+                self._check(self._lib.rt_engine_configure_p7(
+                    handle, mode.encode(), os.fsencode(mine_dir or "")), "rt_engine_configure_p7")
             if jpeg_quality != 75:
                 self.set_jpeg_quality(jpeg_quality)
             if seg_model is not None or latency_target_ms != 120.0:
@@ -486,10 +513,22 @@ class CppCoreEngine:
         gpu_id=0,
         io_binding=True,
         threads=0,
+        phi_mask=None,
+        mine_dir=None,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
-                   depth_model, ep, gpu_id, io_binding, threads)
+                   depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir)
+
+    def mining_stats(self):
+        """Completed, dropped and failed cases. Call after stop for drained totals."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP7):
+                raise CppCoreError("Mining statistics require the P7 DLL")
+            values = [c_int32() for _ in range(3)]
+            self._check(self._lib.rt_engine_mining_stats(
+                self._require_handle(), *(byref(v) for v in values)), "rt_engine_mining_stats")
+            return tuple(v.value for v in values)
 
     def configure_stage2(self, seg_model=None, latency_target_ms=120.0):
         with self._lock:

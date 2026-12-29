@@ -7,6 +7,8 @@
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
 #include "flight_recorder.hpp"
+#include "phi_masker.hpp"
+#include "hard_example_miner.hpp"
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
 #include "preprocessor.hpp"
@@ -117,6 +119,9 @@ struct SharedState {
 };
 
 struct FrameRow {
+    int phi_masked_regions = 0, gallery_recoveries = 0;
+    double phi_mask_ms = 0;
+    MiningStats mining;
     std::uint64_t frame_index = 0;
     std::uint64_t capture_ns = 0;
     std::uint64_t infer_start_ns = 0;
@@ -245,7 +250,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "coverage_superior,coverage_inferior,coverage_left,coverage_right,blind_spot_mask,"
               "seg_backend,forceps_span_mm,scale_calibrated,scale_mm_per_px,physical_diameter_mm,physical_area_mm2,"
               "ep_device_label,ep_fallback,depth_backend,relative_depth,calibrated_sweep_speed,"
-              "axial_motion_score,depth_ms,raw_withdrawal_status\n";
+              "axial_motion_score,depth_ms,raw_withdrawal_status,phi_masked_regions,phi_mask_ms,"
+              "hard_cases_mined,hard_cases_dropped,hard_case_errors,gallery_recoveries\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -296,7 +302,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
         output << ',' << summary.ep_device_label << ',' << summary.ep_fallback
                << ',' << (depth_model ? "ONNX" : "PROXY") << ',' << row.relative_depth
                << ',' << row.calibrated_sweep_speed << ',' << row.axial_motion_score
-               << ',' << row.depth_ms << ',' << row.raw_withdrawal_status << '\n';
+               << ',' << row.depth_ms << ',' << row.raw_withdrawal_status
+               << ',' << row.phi_masked_regions << ',' << row.phi_mask_ms
+               << ',' << row.mining.mined << ',' << row.mining.dropped << ',' << row.mining.errors
+               << ',' << row.gallery_recoveries << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -439,6 +448,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::vector<FrameRow> rows;
     rows.reserve(1024);
     std::uint64_t first_capture_ns = 0;
+    const auto phi_mode = parse_phi_mode(config.phi_mask);
+    std::vector<double> phi_times;
+    HardExampleMiner miner(config.mine_dir);
     std::size_t captured_frames = 0;
     LoadGovernor governor(config.latency_target_ms);
     AsyncRoiRefiner refiner(config.seg_model, config.stage2, &profiler);
@@ -617,6 +629,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     throw std::runtime_error(
                         "decoded frame does not match the preallocated 560x480 BGR slot");
                 }
+                const auto phi_start = steady_now_ns();
+                const int masked = mask_phi(frame, phi_mode);
+                phi_times.push_back(static_cast<double>(steady_now_ns() - phi_start) / 1e6);
                 if (recorder && !recorder->append(source_ts_us, frame.data, kRgbBytes)) {
                     throw std::runtime_error(".rtrec recorder: " + recorder->error());
                 }
@@ -643,6 +658,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 const std::uint64_t quality_done_ns = steady_now_ns();
                 trace.record("Quality_Eval", 0, quality_start_ns, quality_done_ns);
 
+                slot->phi_masked_regions = masked;
+                slot->phi_mask_ms = phi_times.back();
                 slot->frame_index = frame_index;
                 slot->capture_ns = capture_ns;
                 slot->video_decode_ms =
@@ -850,7 +867,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     slot->postprocess_done_ns = tracker_start_ns;
                     slot->detections = detections;
 
+                    miner.observe(bgr, tracked, slot->phi_masked_regions);
                     FrameRow row;
+                    row.mining = miner.stats();
+                    row.phi_mask_ms = slot->phi_mask_ms;
+                    row.phi_masked_regions = slot->phi_masked_regions;
+                    row.gallery_recoveries = tracked.gallery_recoveries;
                     row.frame_index = slot->frame_index;
                     row.capture_ns = slot->capture_ns;
                     row.infer_start_ns = slot->infer_start_ns;
@@ -942,6 +964,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (replay_thread.joinable()) replay_thread.join();
     infer_thread.join();
     postprocess_thread.join();
+    miner.finish();
     if (recorder) {
         recorder->close();
         if (!recorder->error().empty()) {
@@ -968,6 +991,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
 
     PipelineSummary summary;
+    summary.hard_cases_mined = miner.stats().mined;
+    summary.hard_cases_dropped = miner.stats().dropped;
+    summary.hard_case_errors = miner.stats().errors;
+    summary.phi_p50_ms = percentile(phi_times, 50);
+    summary.phi_p95_ms = percentile(phi_times, 95);
+    summary.phi_p99_ms = percentile(phi_times, 99);
+    summary.phi_max_ms = phi_times.empty() ? 0 : *std::max_element(phi_times.begin(), phi_times.end());
+    summary.phi_over_budget = std::count_if(phi_times.begin(), phi_times.end(), [](double t){ return t >= 0.15; });
     summary.captured = captured_frames;
     summary.inferred = rows.size();
     if (is_ring) {

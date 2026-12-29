@@ -1,4 +1,6 @@
 #include "aligned_arena.hpp"
+#include "phi_masker.hpp"
+#include "hard_example_miner.hpp"
 #include "async_roi_refiner.hpp"
 #include "scale_calibrator.hpp"
 #include "execution_profiler.hpp"
@@ -97,6 +99,241 @@ std::vector<std::uint8_t> make_pattern(std::size_t count, std::uint32_t seed) {
     return data;
 }
 
+void test_phi_corners() {
+    cv::Mat image(480, 560, CV_8UC3, cv::Scalar::all(0));
+    for (int y : {24, 472}) for (int x : {4, 482}) {
+        cv::putText(image, "TEST", {x, y}, cv::FONT_HERSHEY_SIMPLEX, .7, cv::Scalar::all(255), 2);
+    }
+    check(rt::mask_phi(image) == 4, "four text regions");
+    for (int y : {0, 450}) for (int x : {0, 480}) {
+        const auto corner = image(cv::Rect(x, y, 80, 30));
+        check(cv::norm(corner, cv::NORM_INF) < 128 &&
+              cv::norm(corner, cv::Mat(corner.size(), corner.type(), cv::Scalar::all(corner.at<cv::Vec3b>(0,0)[0])), cv::NORM_INF) == 0,
+              "no retained glyph edges");
+    }
+    check(rt::mask_phi(image) == 0, "uniform corners do not trigger");
+    image.setTo(cv::Scalar::all(0));
+    cv::putText(image, "TEST", {4,24}, cv::FONT_HERSHEY_SIMPLEX, .7, cv::Scalar::all(255), 2);
+    check(rt::mask_phi(image) == 1, "auto only treats the corner containing text");
+    check(rt::mask_phi(image) == 0, "already sanitized text is not counted twice");
+    image.setTo(cv::Scalar::all(55));
+    check(rt::mask_phi(image, rt::PhiMode::Auto) == 0, "uniform nonblack corners do not trigger");
+    check(rt::mask_phi(image, rt::PhiMode::Corners) == 4,
+          "corners mode treats uniform exterior without requiring a gradient");
+    check(rt::mask_phi(image) == 0, "forced mosaic does not create false gradients");
+}
+
+void test_phi_center_and_stride() {
+    for (cv::Size size : {cv::Size(560,480), cv::Size(417,417), cv::Size(320,480),
+                          cv::Size(480,320), cv::Size(418,417), cv::Size(417,418)}) {
+        cv::Mat padded(size.height + 2, size.width + 7, CV_8UC3);
+        cv::randu(padded, 0, 256);
+        auto frame = padded(cv::Rect({2,1}, size));
+        const auto original = frame.clone();
+        const auto original_padding = padded.clone();
+        cv::Mat guard(padded.size(), CV_8U, cv::Scalar(255));
+        guard(cv::Rect({2,1}, size)).setTo(0);
+        cv::Mat disc(size, CV_8U, cv::Scalar(0));
+        cv::circle(disc, {size.width / 2, size.height / 2}, std::min(size.width,size.height)/2, 255, -1);
+        const double radius = std::min(size.width, size.height) * .5;
+        for (int y = 0; y < size.height; ++y) for (int x = 0; x < size.width; ++x) {
+            const double dx = x - (size.width - 1) * .5, dy = y - (size.height - 1) * .5;
+            if (dx * dx + dy * dy <= radius * radius) disc.at<uchar>(y,x) = 255;
+        }
+        check(rt::mask_phi(frame, rt::PhiMode::Off) == 0 && cv::norm(padded, original_padding) == 0,
+              "off is pixel exact including strided padding");
+        for (auto mode : {rt::PhiMode::Auto, rt::PhiMode::Corners}) {
+            original.copyTo(frame);
+            check(rt::mask_phi(frame, mode) == 4 && cv::norm(frame, original, cv::NORM_INF, disc) == 0,
+                  "pixel-exact protected disc including its boundary on non-contiguous input");
+            check(cv::norm(padded, original_padding, cv::NORM_INF, guard) == 0,
+                  "masking never writes outside the borrowed image");
+        }
+        frame.setTo(cv::Scalar::all(0));
+        frame.setTo(cv::Scalar::all(255), disc);
+        const auto rim_only = frame.clone();
+        check(rt::mask_phi(frame) == 0 && cv::norm(frame, rim_only) == 0,
+              "bright circular FOV boundary alone is not PHI");
+    }
+    for (cv::Size size : {cv::Size(1,1), cv::Size(2,2), cv::Size(3,3), cv::Size(2,80), cv::Size(80,2)}) {
+        cv::Mat tiny(size, CV_8UC3, cv::Scalar::all(255));
+        const auto original = tiny.clone();
+        check(rt::mask_phi(tiny) == 0 && cv::norm(tiny, original) == 0,
+              "sub-corner images have no text evidence");
+        check(rt::mask_phi(tiny, rt::PhiMode::Corners) == 0 && cv::norm(tiny, original) == 0,
+              "sub-corner images cannot overwrite the protected FOV");
+    }
+    check(rt::parse_phi_mode("auto") == rt::PhiMode::Auto &&
+          rt::parse_phi_mode("corners") == rt::PhiMode::Corners &&
+          rt::parse_phi_mode("off") == rt::PhiMode::Off, "all privacy modes parse exactly");
+    cv::Mat empty, gray(4,4,CV_8U);
+    check(rt::mask_phi(empty, rt::PhiMode::Off) == 0, "off does not access absent pixels");
+    expect_throws("empty privacy input", [&]{ rt::mask_phi(empty); });
+    expect_throws("non-BGR privacy input", [&]{ rt::mask_phi(gray); });
+    expect_throws("unknown privacy setting", []{ rt::parse_phi_mode("invalid"); });
+}
+
+void test_mining_gate() {
+    const auto probe = [](float score, int gap, int brightness) {
+        rt::OpticalFlowTracker tracker(120, 100);
+        cv::Mat image(100, 120, CV_8UC3, cv::Scalar::all(brightness));
+        cv::Mat gray(100, 120, CV_8UC1, cv::Scalar(120));
+        tracker.update({{{35, 35, 60, 60}, score}}, 0, gray, 500, 0, 0, {}, image);
+        return tracker.update({}, gap, gray, 500, 0, gap / 25., {}, image);
+    };
+    const auto hit = probe(.95f, 1, 255);
+    check(hit.filtered_noise == 1 && hit.mining_events.size() == 1 &&
+          hit.mining_events[0].frame_index == 0, "mine the observed frame, not the rejection frame");
+    check(probe(.55f,1,255).mining_events.empty() && probe(.95f,1,120).mining_events.empty() &&
+          probe(.95f,2,255).mining_events.empty() && probe(.95f,50,255).mining_events.empty(),
+          "weak, dark and skipped samples excluded");
+}
+
+void test_mining_writer() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("rt-miner-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root)) throw std::runtime_error("temp directory collision");
+    struct Cleanup { fs::path p; ~Cleanup(){ std::error_code ec; fs::remove_all(p, ec); } } cleanup{root};
+    cv::Mat frame(64, 80, CV_8UC3);
+    rt::TrackerFrame t;
+    rt::HardExampleMiner off;
+    off.observe({}, t, 0);
+    off.finish();
+    check(fs::is_empty(root) && off.stats().mined == 0 && off.stats().dropped == 0 && off.stats().errors == 0,
+          "default-disabled miner neither accesses pixels nor creates output");
+    rt::HardExampleMiner miner((root / "cases").string());
+    for (int i = 0; i < 3; ++i) {
+        t.frame_index = i;
+        frame.setTo(cv::Scalar::all(20 + i));
+        if (i == 2) t.mining_events.push_back({rt::MiningEvent::Kind::Transient, 3, 1, .95f, {}});
+        off.observe(frame, t, 0);
+        miner.observe(frame, t, 0);
+    }
+    frame.setTo(cv::Scalar::all(99));
+    miner.finish(); miner.finish();
+    check(off.stats().mined == 0 && miner.stats().mined == 1 &&
+          miner.stats().dropped == 0 && miner.stats().errors == 0, "opt-in and drain exactly once");
+    if (!miner.stats().mined) return;
+    const auto path = fs::directory_iterator(root / "cases")->path();
+    int pixel = 20;
+    for (const auto* name : {"before.png", "current.png", "after.png"}) {
+        const auto sample = cv::imread((path / name).string());
+        check(!sample.empty() && cv::norm(sample, cv::Mat(frame.size(), frame.type(), cv::Scalar::all(pixel)),
+                                         cv::NORM_INF) == 0, "writer owns all pixels in all three frames");
+        ++pixel;
+    }
+    rt::HardExampleMiner broken((path / "metadata.json").string());
+    t.mining_events = {{rt::MiningEvent::Kind::GalleryRecovery, 3, 2, .95f, {}}};
+    broken.observe(frame, t, 0);
+    broken.finish();
+    check(broken.stats().errors == 1 && !broken.stats().mined, "failed final write is not a saved case");
+
+    const auto read_metadata = [](const fs::path& directory) {
+        std::ifstream stream(directory / "metadata.json");
+        return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    };
+    const auto saved_metadata = read_metadata(path);
+    check(saved_metadata.find("\"before\":{\"frame_index\":0,") != std::string::npos &&
+          saved_metadata.find("\"current\":{\"frame_index\":1,") != std::string::npos &&
+          saved_metadata.find("\"after\":{\"frame_index\":2,") != std::string::npos,
+          "transient metadata names the observed frame and its actual neighbors");
+
+    const auto recoveries = root / "recoveries";
+    rt::HardExampleMiner recovery(recoveries.string());
+    t = {};
+    for (int i = 0; i < 2; ++i) {
+        t.frame_index = 10 + i;
+        t.mining_events = {{rt::MiningEvent::Kind::GalleryRecovery, i, t.frame_index, .95f, {}}};
+        frame.setTo(cv::Scalar::all(30 + i));
+        recovery.observe(frame, t, i + 1);
+    }
+    frame.setTo(cv::Scalar::all(99));
+    recovery.finish();
+    recovery.observe(frame, t, 0);
+    recovery.finish();
+    check(recovery.stats().mined == 2 && recovery.stats().errors == 0 && recovery.stats().dropped == 0,
+          "finish flushes EOF recovery once and ignores subsequent observations");
+    int recovery_cases = 0;
+    for (const auto& entry : fs::directory_iterator(recoveries)) {
+        const auto metadata = read_metadata(entry.path());
+        const bool first = metadata.find("\"current\":{\"frame_index\":10,\"phi_masked_regions\":1,") != std::string::npos;
+        check(metadata.find("\"event\":\"hsv_gallery_recovery\"") != std::string::npos,
+              "recovery event type is persisted");
+        check(first ? metadata.find("\"before\":null") != std::string::npos &&
+                      metadata.find("\"after\":{\"frame_index\":11,") != std::string::npos &&
+                      !fs::exists(entry.path() / "before.png") :
+                      metadata.find("\"current\":{\"frame_index\":11,\"phi_masked_regions\":2,") != std::string::npos &&
+                      metadata.find("\"before\":{\"frame_index\":10,") != std::string::npos &&
+                      metadata.find("\"after\":null") != std::string::npos &&
+                      !fs::exists(entry.path() / "after.png"),
+              "stream endpoints explicitly omit unavailable neighboring frames");
+        for (const auto* name : {"before.png", "current.png", "after.png"}) {
+            const auto file = entry.path() / name;
+            if (!fs::exists(file)) continue;
+            const int expected = std::string_view(name) == "current.png" ? (first ? 30 : 31) : (first ? 31 : 30);
+            const auto sample = cv::imread(file.string());
+            check(!sample.empty() && cv::norm(sample, cv::Mat(frame.size(), frame.type(), cv::Scalar::all(expected)),
+                                             cv::NORM_INF) == 0,
+                  "pending recovery and EOF drain retain independent pixel ownership");
+        }
+        ++recovery_cases;
+    }
+    check(recovery_cases == 2, "both recovery directories are complete");
+
+    const auto stale_root = root / "stale-event";
+    rt::HardExampleMiner stale(stale_root.string());
+    t = {};
+    t.frame_index = 4;
+    stale.observe(frame, t, 0);
+    t.frame_index = 9;
+    t.mining_events = {{rt::MiningEvent::Kind::Transient, 1, 5, .95f, {}}};
+    stale.observe(frame, t, 0);
+    stale.finish();
+    check(stale.stats().dropped == 1 && stale.stats().mined == 0 && stale.stats().errors == 0 &&
+          !fs::exists(stale_root), "missing transient source is dropped instead of substituting a different frame");
+
+    const auto pressure_root = root / "pressure";
+    rt::HardExampleMiner pressure(pressure_root.string());
+    t = {};
+    constexpr int batches = 4, events_per_batch = 12, accepted_per_batch = 8;
+    for (int batch = 0; batch < batches; ++batch) {
+        t.frame_index = batch;
+        t.mining_events.clear();
+        for (int event = 0; event < events_per_batch; ++event)
+            t.mining_events.push_back({rt::MiningEvent::Kind::GalleryRecovery,
+                                      batch * events_per_batch + event, batch, .95f, {}});
+        pressure.observe(frame, t, 0);
+    }
+    const auto before_finish = pressure.stats();
+    pressure.finish();
+    const auto drained = pressure.stats();
+    check(before_finish.dropped >= batches * (events_per_batch - accepted_per_batch),
+          "pending recovery capacity is bounded even when one frame emits many events");
+    check(drained.errors == 0 && drained.dropped == before_finish.dropped &&
+          drained.mined + drained.dropped == batches * events_per_batch,
+          "finish drains all accepted queue and pending work without further drops");
+    int complete_cases = 0;
+    for (const auto& entry : fs::directory_iterator(pressure_root)) {
+        check(entry.path().extension() != ".part" && fs::exists(entry.path() / "metadata.json") &&
+              fs::exists(entry.path() / "current.png"), "drained cases are atomically complete");
+        ++complete_cases;
+    }
+    check(complete_cases == drained.mined, "drained stats match completed directories");
+
+    const auto cleanup_root = root / "partial-failure";
+    rt::HardExampleMiner partial(cleanup_root.string());
+    t = {};
+    partial.observe(frame, t, 0);
+    ++t.frame_index;
+    t.mining_events = {{rt::MiningEvent::Kind::GalleryRecovery, 1, 1, .95f, {}}};
+    cv::Mat unsupported(frame.size(), CV_8UC2, cv::Scalar::all(7));
+    partial.observe(unsupported, t, 0);
+    partial.finish();
+    check(partial.stats().errors == 1 && partial.stats().mined == 0 && fs::is_empty(cleanup_root),
+          "encoding failure removes metadata and the entire partial case directory");
+}
+
 void test_fast_jpeg_encoder() {
     constexpr int width = 64;
     constexpr int height = 48;
@@ -168,7 +405,8 @@ void test_execution_profiler_perfetto_export() {
 
 void test_frame_packet_p3_metadata() {
     rt::FramePacket packet;
-    RtTelemetryP6 snapshot{};
+    RtTelemetryP7 p7{};
+    auto& snapshot = p7.p6;
     auto& telemetry = snapshot.p5.p4.p2.qc;
     telemetry.base.frame_index = 7;
     telemetry.base.frame_gap = 1;
@@ -189,7 +427,7 @@ void test_frame_packet_p3_metadata() {
     const std::vector<RtTrackInfo> tracks;
     const std::vector<RtFlowVec> flows;
     const std::vector<std::uint8_t> jpeg{0xff, 0xd8, 0xff, 0xd9};
-    packet.pack(snapshot, tracks, flows, "CPUExecutionProvider", true,
+    packet.pack(p7, tracks, flows, "CPUExecutionProvider", true,
                 2, jpeg, 1.25);
     const RtPacketView view = packet.view();
     const std::string header(reinterpret_cast<const char*>(view.data + 8),
@@ -758,6 +996,8 @@ void test_appearance_reid() {
               restored.gallery_recoveries == 1 && restored.id_switches == 0 &&
               restored.confirmed_tracks == 1,
           "HSV must recover a confirmed ID after washing without counting a new identity");
+    check(restored.mining_events.size() == 1 && restored.mining_events.front().kind ==
+          rt::MiningEvent::Kind::GalleryRecovery, "gallery emits one recovery event");
     const auto early = replay(20, red, {{84, 40, 124, 80}, 0.9f}, false, 500);
     check(early.primary_track_id == 1 && early.primary_track_measured &&
               early.reid_recoveries == 1 && early.gallery_recoveries == 0 &&
@@ -1336,6 +1576,10 @@ void test_mucosal_coverage_radar() {
 
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
+        {"phi_corners", test_phi_corners},
+        {"phi_center_and_stride", test_phi_center_and_stride},
+        {"mining_gate", test_mining_gate},
+        {"mining_writer", test_mining_writer},
         {"fast_jpeg_encoder", test_fast_jpeg_encoder},
         {"execution_profiler_perfetto_export", test_execution_profiler_perfetto_export},
         {"frame_packet_p3_metadata", test_frame_packet_p3_metadata},

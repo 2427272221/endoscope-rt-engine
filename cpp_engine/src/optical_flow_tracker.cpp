@@ -433,6 +433,7 @@ struct OpticalFlowTracker::Impl {
         bool observed = false;
         bool low_conf = false;
         float confidence = 0.0f;
+        bool bright_candidate = false;
         BBox box;
         BBox predicted_box;
         float raw_area_px = 0.0f;
@@ -705,6 +706,23 @@ struct OpticalFlowTracker::Impl {
 
     static cv::Point2f center(const BBox& box) {
         return {(box.x1 + box.x2) * 0.5f, (box.y1 + box.y2) * 0.5f};
+    }
+
+    // A bright core supports a reflection/bubble hypothesis, not a ground-truth label.
+    static bool bright_core(const Track& track, const cv::Mat& bgr) {
+        if (bgr.empty() || track.confidence < 0.70f) return false;
+        const auto& b = track.last_detection;
+        const cv::Rect roi = cv::Rect(cv::Point(cvFloor(b.x1), cvFloor(b.y1)),
+                                     cv::Point(cvCeil(b.x2), cvCeil(b.y2))) & cv::Rect({}, bgr.size());
+        int bright = 0, total = 0;
+        for (int y = roi.y; y < roi.br().y; y += 2) {
+            const auto* p = bgr.ptr<cv::Vec3b>(y);
+            for (int x = roi.x; x < roi.br().x; x += 2) {
+                bright += std::min({p[x][0], p[x][1], p[x][2]}) >= 215;
+                ++total;
+            }
+        }
+        return bright >= 2 && bright * 200 >= total;
     }
 
     void retire(const Track& track) {
@@ -1078,6 +1096,7 @@ struct OpticalFlowTracker::Impl {
             }
         }
 
+        TrackerFrame frame;
         // Intervening skipped frames count before association. The current frame
         // can still recover an ID after exactly max_age missed frames.
         std::erase_if(tracks_, [&](Track& track) {
@@ -1131,6 +1150,12 @@ struct OpticalFlowTracker::Impl {
                 return false;
             }
             if (!track.confirmed) {
+                // A gap in the source is not evidence of a transient disappearance.
+                if (track.bright_candidate && frame_gap == 1 &&
+                    frame_index - track.start_frame == track.hits && track.hits <= 2) {
+                    frame.mining_events.push_back({MiningEvent::Kind::Transient, track.id,
+                        track.last_observed_frame, track.confidence, track.last_detection});
+                }
                 ++filtered_noise_;
                 return true;
             }
@@ -1156,13 +1181,21 @@ struct OpticalFlowTracker::Impl {
             return frame_index - lost.expired_at > 75;
         });
         for (Track& track : tracks_) {
-            if (track.hits < options_.min_hits) continue;
+            if (track.hits < options_.min_hits) {
+                track.bright_candidate = bright_core(track, bgr);
+                continue;
+            }
             const bool just_confirmed = !track.confirmed;
             track.confirmed = true;
             bool recovered = false;
             if (options_.appearance_reid && !bgr.empty() && track.observed &&
                 !is_degraded && !track.low_conf) {
+                const int before = gallery_recoveries_;
                 recovered = update_appearance(track, bgr, just_confirmed);
+                if (gallery_recoveries_ != before) {
+                    frame.mining_events.push_back({MiningEvent::Kind::GalleryRecovery, track.id,
+                        frame_index, track.confidence, track.last_detection});
+                }
             }
             if (just_confirmed && !recovered) ++confirmed_tracks_;
         }
@@ -1204,7 +1237,6 @@ struct OpticalFlowTracker::Impl {
             trace("ByteTrack_Assoc", association_start_ns, association_done_ns);
         }
 
-        TrackerFrame frame;
         frame.frame_index = frame_index;
         frame.frame_gap = frame_gap;
         frame.tentative_tracks = 0;

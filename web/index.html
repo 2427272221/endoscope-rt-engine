@@ -71,6 +71,7 @@
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
         </button>
+        <button id="dicomSrBtn" class="btn btn-quiet" type="button" title="Local TID 1500-inspired semantic research JSON; not a conformant DICOM dataset or binary SR" aria-describedby="srExportDisclaimer" disabled>Export DICOM-SR JSON</button>
         <button id="traceExportBtn" class="btn btn-quiet" type="button" title="Export Perfetto trace JSON" aria-label="Export Perfetto trace" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h4"/></svg>
           <span>Export Trace</span>
@@ -215,6 +216,11 @@
             </div>
             <div>Load Governor <strong id="governorLevel">--</strong><span>Stage 2 runs <b class="mono" id="stage2Runs">--</b></span></div>
           </div>
+          <div class="qc-readout refinement privacy-readout">
+            <div>PHI masked / frame <strong class="mono" id="phiMaskedRegions">--</strong></div>
+            <div>Hard cases saved / session <strong class="mono" id="hardCasesMined">--</strong></div>
+          </div>
+          <p class="research-note" id="srExportDisclaimer">Local TID 1500-inspired semantic research JSON only. Not a conformant DICOM dataset or binary SR; not for clinical assessment. PHI masking is a corner heuristic, not guaranteed de-identification.</p>
           <div class="qc-readout refinement physical-readout">
             <div title="Estimated equivalent diameter and area. Requires an open forceps reference in the lesion plane.">
               Physical Size (mm)

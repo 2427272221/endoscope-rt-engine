@@ -8,11 +8,16 @@ import cv2
 import numpy as np
 from ultralytics import RTDETR
 
+if __package__:
+    from .phi_masker import mask_phi
+else:
+    from phi_masker import mask_phi
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_video(video_path, model, output_path, metrics_path):
+def run_video(video_path, model, output_path, metrics_path, phi_mask="auto"):
     video_path = Path(video_path)
     output_path = Path(output_path)
     metrics_path = Path(metrics_path)
@@ -44,7 +49,8 @@ def run_video(video_path, model, output_path, metrics_path):
             if not ok:
                 break
 
-            infer_start = decode_end
+            mask_phi(frame, phi_mask)
+            infer_start = time.perf_counter_ns()
             result = model(frame, verbose=False)[0]
             infer_end = time.perf_counter_ns()
 
@@ -89,6 +95,7 @@ def main():
     parser.add_argument(
         "--video", type=Path, help="Input MP4; defaults to first test video"
     )
+    parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
     parser.add_argument("--model", default="rtdetr-l.pt")
     parser.add_argument(
         "--output", type=Path, default=PROJECT_ROOT / "experiments/serial_output.mp4"
@@ -109,7 +116,7 @@ def main():
 
     model = RTDETR(args.model)
     average_fps, mean_ms, p99_ms, frame_count = run_video(
-        video_path, model, args.output, args.metrics
+        video_path, model, args.output, args.metrics, args.phi_mask
     )
     print(f"Frames: {frame_count}")
     print(f"Average FPS: {average_fps:.2f}")

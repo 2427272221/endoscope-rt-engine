@@ -92,6 +92,17 @@ SUMMARY_FIELDS = (
     "ep_requested", "ep_device_label", "ep_fallback", "depth_backend", "avg_relative_depth",
     "avg_calibrated_sweep_speed", "avg_axial_motion_score", "avg_depth_ms", "p95_depth_ms",
     "max_depth_ms", "depth_over_budget_frames", "rapid_frame_pct",
+    "chaos_kind", "chaos_strength", "window_start", "window_end", "window_frames",
+    "quality_bad_frames", "observed_frames", "window_positive_frames", "window_matched_frames",
+    "window_filtered_noise", "window_negative_seconds", "window_false_events", "window_fpm",
+    "synthetic_negative_seconds", "synthetic_false_events", "synthetic_fpm",
+    "observed_recovery_frames", "same_id_recovery_frames", "gallery_recovery_frames", "quality_recovery_frames",
+    "governor_pre", "governor_peak", "governor_final", "governor_recovery_frames",
+    "core_p50_ms", "core_p95_ms", "core_p99_ms", "core_max_ms",
+    "phi_p50_ms", "phi_p95_ms", "phi_p99_ms", "phi_max_ms", "phi_over_budget_frames",
+    "phi_masked_regions", "hard_cases_mined", "hard_cases_dropped", "hard_case_errors",
+    "cpu_pre_pct", "cpu_window_pct", "cpu_post_pct",
+    "phase", "capability", "evidence", "limitations",
 )
 
 
@@ -124,8 +135,8 @@ def format_summary_row(row):
     formatted = {}
     for field in SUMMARY_FIELDS:
         value = row.get(field)
-        # Preserve measured precision for the separately archived P6 runs.
-        if row.get("experiment") == "p6":
+        # Keep separately archived measurements and qualitative evidence unchanged.
+        if row.get("experiment") in {"p6", "p7", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1201,7 +1212,7 @@ def main():
     # Keep the measurements collected separately from the scheduling runs.
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6"})
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "architecture"})
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

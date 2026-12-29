@@ -1,4 +1,5 @@
 #include "pipeline_engine.hpp"
+#include "phi_masker.hpp"
 #include "embedded_ws_server.hpp"
 
 #include <onnxruntime_cxx_api.h>
@@ -51,6 +52,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
+                << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
         }
@@ -90,6 +92,12 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         const std::string value = argv[++i];
         if (flag == "--model") {
             config.model = value;
+        } else if (flag == "--phi-mask") {
+            rt::parse_phi_mode(value);
+            config.phi_mask = value;
+        } else if (flag == "--mine-dir") {
+            if (value.empty()) throw std::invalid_argument("empty mining directory");
+            config.mine_dir = value;
         } else if (flag == "--gpu-id") {
             config.gpu_id = to_int(value, "--gpu-id");
             if (config.gpu_id < 0) throw std::invalid_argument("--gpu-id must be non-negative");
@@ -180,6 +188,8 @@ int main(int argc, char** argv) {
         const rt::PipelineConfig config = parse_args(argc, argv);
         if (config.serve) {
             rt::EmbeddedWsServerConfig server_config;
+            server_config.phi_mask = config.phi_mask;
+            server_config.mine_dir = config.mine_dir;
             server_config.port = config.serve_port;
             server_config.web_dir = config.web_dir;
             server_config.model = config.model;
@@ -258,6 +268,12 @@ int main(int argc, char** argv) {
                   << " avg_eq_diameter_pct=" << summary.avg_eq_diameter_pct << '\n';
         std::cout << "governor_level=" << summary.governor_level
                   << " stage2_runs=" << summary.stage2_runs << '\n';
+        std::cout << std::setprecision(6) << "phi_p50_ms=" << summary.phi_p50_ms
+                  << " phi_p95_ms=" << summary.phi_p95_ms << " phi_p99_ms=" << summary.phi_p99_ms
+                  << " phi_max_ms=" << summary.phi_max_ms << " phi_over_budget=" << summary.phi_over_budget
+                  << " hard_cases_mined=" << summary.hard_cases_mined
+                  << " hard_cases_dropped=" << summary.hard_cases_dropped
+                  << " hard_case_errors=" << summary.hard_case_errors << '\n';
         std::cout << "metrics_csv=" << metrics_path << '\n';
         std::cout << "trace_json=" << trace_path << '\n';
         if (!config.record_path.empty()) {

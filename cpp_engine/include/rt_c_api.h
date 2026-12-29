@@ -226,6 +226,29 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p6(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+/* P7: shared BGR cursor. Only this poll writes beyond the 616-byte P6 prefix.
+ * Counters reset at start. Writes can trail the event; query after stop for final totals. */
+typedef struct RtTelemetryP7 {
+    RtTelemetryP6 p6;
+    int32_t phi_masked_regions; /* this frame, 0..4 */
+    int32_t hard_cases_mined;   /* cumulative, successfully published directories */
+    int32_t hard_cases_dropped;
+    int32_t hard_case_errors;
+    int32_t gallery_recoveries; /* cumulative HSV recoveries after max_age */
+    int32_t phi_mode;            /* 0 auto, 1 corners, 2 off */
+    double phi_mask_ms;
+} RtTelemetryP7;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p7(
+    void* engine, RtTelemetryP7* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Default auto; an empty UTF-8 directory disables mining. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p7(
+    void* engine, const char* phi_mode, const char* mine_dir);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_mining_stats(
+    void* engine, int32_t* mined, int32_t* dropped, int32_t* errors);
+
 /* Empty depth_model selects the photometric proxy; threads=0 selects the native default. */
 RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
     const char* model_path, int32_t width, int32_t height, int32_t capacity,

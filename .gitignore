@@ -18,3 +18,4 @@ cpp_engine/build/
 *.exe
 *.dll
 *.rtrec
+data/hard_cases/

@@ -1,4 +1,6 @@
 #include "rt_c_api.h"
+#include "phi_masker.hpp"
+#include "hard_example_miner.hpp"
 
 #include "async_roi_refiner.hpp"
 #include "scale_calibrator.hpp"
@@ -47,6 +49,9 @@ static_assert(sizeof(RtTelemetry) == 216 && offsetof(RtTelemetry, norm_area_pct)
 static_assert(sizeof(RtTelemetryEx) == 264 && sizeof(RtTelemetryP2) == 512 &&
               sizeof(RtTelemetryP4) == 536 && sizeof(RtTelemetryP5) == 560 &&
               offsetof(RtTelemetryP6, ep_device_label) == sizeof(RtTelemetryP5));
+
+static_assert(sizeof(RtTelemetryP6) == 616 && sizeof(RtTelemetryP7) == 648 &&
+              offsetof(RtTelemetryP7, phi_masked_regions) == 616);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -316,6 +321,7 @@ public:
         } catch (const std::exception& e) {
             return fail(RT_RC_ERR_RUNTIME, std::string("Stage 2: ") + e.what());
         }
+        miner_ = std::make_unique<rt::HardExampleMiner>(mine_dir_);
         frame_index_ = 0;
         calibrator_ = rt::ScaleCalibrator(forceps_span_mm_);
         injected_span_px_ = 0;
@@ -345,6 +351,7 @@ public:
             worker_ = std::thread(&Engine::worker_loop, this);
         } catch (const std::exception& error) {
             started_ = false;
+            miner_.reset();
             capture_.release();
             return fail(RT_RC_ERR_RUNTIME,
                         std::string("failed to launch worker: ") + error.what());
@@ -408,6 +415,22 @@ public:
     }
 
     int32_t stop() { stop_worker(); return RT_RC_OK; }
+
+    int32_t configure_p7(const char* mode, const char* directory) {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P7");
+        if (!mode || !directory) return fail(RT_RC_ERR_ARGUMENT, "missing P7 configuration");
+        try {
+            phi_mode_ = rt::parse_phi_mode(mode);
+            mine_dir_ = directory;
+            return RT_RC_OK;
+        } catch (const std::invalid_argument& e) { return fail(RT_RC_ERR_ARGUMENT, e.what()); }
+    }
+
+    rt::MiningStats mining_stats() {
+        std::lock_guard lock(lifecycle_mutex_);
+        return miner_ ? miner_->stats() : rt::MiningStats{};
+    }
 
     int32_t configure_stage2(const char* path, double target_ms) {
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
@@ -538,7 +561,8 @@ public:
                         int32_t bgr_bytes, RtFrameView* view = nullptr,
                         RtTelemetryEx* extended = nullptr,
                         RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
-                        RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr) {
+                        RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr,
+                        RtTelemetryP7* p7 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -559,8 +583,9 @@ public:
             return fail(RT_RC_ERR_ARGUMENT,
                         "bgr frame buffer is smaller than frame size");
         }
-        const auto& p5 = latest_telemetry_.p5;
-        if (p6) *p6 = latest_telemetry_;
+        const auto& p5 = latest_telemetry_.p6.p5;
+        if (p7) *p7 = latest_telemetry_;
+        else if (p6) *p6 = latest_telemetry_.p6;
         else if (extended) *extended = p5.p4.p2.qc;
         else *telemetry = p5.p4.p2.qc.base;
         if (refinement) *refinement = p5.p4.p2.refinement;
@@ -639,6 +664,7 @@ private:
         if (to_join.joinable()) {
             to_join.join();
         }
+        if (miner_) miner_->finish();
         refiner_.reset();
         capture_.release();
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -692,6 +718,7 @@ private:
                 set_error("worker: unknown exception");
                 result = ProcessResult::Error;
             }
+            if (result != ProcessResult::Ok) miner_->finish();
             lock.lock();
             processing_ = false;
             if (result == ProcessResult::End) {
@@ -737,6 +764,9 @@ private:
             frame = frame.clone();
         }
 
+        const auto phi_start = steady_now_ns();
+        const int masked = rt::mask_phi(frame, phi_mode_);
+        const double phi_ms = ms_between(phi_start, steady_now_ns());
         const std::uint64_t preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "avx2_prep", "pipeline", frame_index_);
         rt::fused_preprocess_avx2(frame.data, width_, height_, kModelSize,
@@ -791,6 +821,7 @@ private:
         const auto physical = calibrator_.update(frame, tracked, detection_scratch.forceps,
             refiner_->backend(), refinement.pixels, injected_span_px_);
         injected_span_px_ = 0;
+        miner_->observe(frame, tracked, masked);
         if (render_annotations_) {
             draw_annotations(frame, tracked, width_, height_);
         }
@@ -908,7 +939,10 @@ private:
         current_.jpeg_encode_ms = jpeg_ms;
         dropped_ += std::max(0, telemetry.frame_gap - 1);
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
-        RtTelemetryP6 snapshot{};
+        const auto stats = miner_->stats();
+        RtTelemetryP7 p7{{}, masked, stats.mined, stats.dropped, stats.errors,
+                         tracked.gallery_recoveries, static_cast<int>(phi_mode_), phi_ms};
+        auto& snapshot = p7.p6;
         snapshot.p5 = {{{current_, refinement}, radar}, physical};
         const auto& runtime = model_->runtime;
         std::copy_n(runtime.device_label.c_str(),
@@ -920,12 +954,12 @@ private:
         snapshot.depth_model_active = !config_.depth_model.empty();
         snapshot.ep_fallback = runtime.fallback;
         snapshot.io_binding_fallback = config_.io_binding && !model_->binding;
-        pending_packet_.pack(snapshot, track_snapshot, flow_snapshot, runtime.active_ep,
+        pending_packet_.pack(p7, track_snapshot, flow_snapshot, runtime.active_ep,
                              model_->binding != nullptr, dropped_, jpeg_, jpeg_ms, total_start_ns);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = snapshot;
+            latest_telemetry_ = p7;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -984,7 +1018,10 @@ private:
     double latency_target_ms_ = 120.0;
     std::string seg_model_;
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
-    RtTelemetryP6 latest_telemetry_{};
+    RtTelemetryP7 latest_telemetry_{};
+    rt::PhiMode phi_mode_ = rt::PhiMode::Auto;
+    std::string mine_dir_;
+    std::unique_ptr<rt::HardExampleMiner> miner_;
     float forceps_span_mm_ = 7.0f;
     float injected_span_px_ = 0;
     rt::ScaleCalibrator calibrator_;
@@ -1315,6 +1352,37 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p6(
         return static_cast<Engine*>(engine)->poll_latest(
             &telemetry->p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p7(
+    void* engine, const char* mode, const char* directory) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->configure_p7(mode, directory) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_mining_stats(
+    void* engine, int32_t* mined, int32_t* dropped, int32_t* errors) {
+    if (!engine || !mined || !dropped || !errors) return RT_RC_ERR_ARGUMENT;
+    try {
+        const auto stats = static_cast<Engine*>(engine)->mining_stats();
+        *mined = stats.mined;
+        *dropped = stats.dropped;
+        *errors = stats.errors;
+        return RT_RC_OK;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p7(
+    void* engine, RtTelemetryP7* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

@@ -68,6 +68,8 @@ struct FrameSlot {
     std::size_t output_elements = 0;
 
     std::uint64_t frame_index = 0;
+    int phi_masked_regions = 0;
+    double phi_mask_ms = 0;
     std::uint64_t capture_ns = 0;
     std::uint64_t infer_start_ns = 0;
     std::uint64_t preprocess_done_ns = 0;

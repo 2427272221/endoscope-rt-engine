@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from engine.phi_masker import mask_phi
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import LOW_CONF, PolypTrackerAnalyzer
 
@@ -422,7 +423,7 @@ def draw_tracked_frame(frame, snapshot):
     return canvas
 
 
-def decoder_worker(video_path, raw_buffer, mode, stop_event, state):
+def decoder_worker(video_path, raw_buffer, mode, stop_event, state, phi_mask="auto"):
     capture = cv2.VideoCapture(str(video_path))
     frame_index = 0
     first_capture_ns = None
@@ -446,6 +447,7 @@ def decoder_worker(video_path, raw_buffer, mode, stop_event, state):
             if first_capture_ns is None:
                 first_capture_ns = capture_ns
             last_capture_ns = capture_ns
+            mask_phi(frame, phi_mask)
             raw_buffer.put((frame_index, capture_ns, frame))
             frame_index += 1
             next_deadline_ns += period_ns
@@ -696,7 +698,7 @@ def run_pipeline(args):
         ),
         threading.Thread(
             target=decoder_worker,
-            args=(video_path, raw_buffer, args.mode, stop_event, state),
+            args=(video_path, raw_buffer, args.mode, stop_event, state, getattr(args, "phi_mask", "auto")),
             name="decoder",
             daemon=True,
         ),
@@ -821,6 +823,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run the 3-stage overwrite ring buffer inference pipeline."
     )
+    parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
     parser.add_argument("--mode", choices=("ring", "queue"), default="ring")
     parser.add_argument("--video", type=Path, default=DEFAULT_VIDEO)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)

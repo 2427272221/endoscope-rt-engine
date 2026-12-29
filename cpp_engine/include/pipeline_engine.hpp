@@ -37,6 +37,8 @@ struct PipelineConfig {
         ExecutionProviderPreference::Auto;
     int gpu_id = 0;  // DirectML DXGI adapter index.
     std::string depth_model;
+    std::string phi_mask = "auto";
+    std::string mine_dir;
     bool io_binding = true;
     bool stage2 = true;
     bool governor = true;
@@ -80,6 +82,9 @@ struct PipelineSummary {
     int max_confirmed_tracks = 0;
     int id_switches = 0;
     int filtered_noise = 0;
+    int hard_cases_mined = 0, hard_cases_dropped = 0, hard_case_errors = 0;
+    std::size_t phi_over_budget = 0;
+    double phi_p50_ms = 0, phi_p95_ms = 0, phi_p99_ms = 0, phi_max_ms = 0;
     int degraded_frames = 0;
     double avg_norm_area_pct = 0.0;
     double avg_eq_diameter_pct = 0.0;

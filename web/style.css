@@ -407,6 +407,10 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .qc-readout [data-level="CAUTION"]::before, .qc-readout [data-level="BALANCED"]::before { transform: rotate(45deg); border-radius: 1px !important; }
 .qc-readout [data-level="RAPID"]::before, .qc-readout [data-level="DEGRADED"]::before { border-radius: 0 !important; }
 .qc-readout span { color: var(--soft); }
+.privacy-readout > div { justify-content: space-between; overflow-wrap: anywhere; }
+.privacy-readout strong { font-variant-numeric: tabular-nums; }
+#dicomSrBtn { white-space: nowrap; }
+.research-note { margin-top: 8px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
 .qc-readout .scan-qc { min-width: 0; font-variant-numeric: tabular-nums; }
 .scan-qc .depth-factor { color: var(--text); overflow-wrap: anywhere; }
 .refinement { margin-top: 6px; }
@@ -472,8 +476,17 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
   .events-card { flex-basis: 130px; }
   .event-stream { min-height: 54px; }
 }
+@media (min-width: 1101px) and (max-width: 1700px) {
+  .app-shell { grid-template-rows: auto minmax(0, 1fr) auto; }
+  .topbar { flex-wrap: wrap; padding-block: 8px; gap: 8px 12px; }
+  .selectors { flex-basis: 400px; max-width: none; }
+  .control-actions { flex-basis: 100%; justify-content: flex-end; }
+}
 @media (min-width: 1101px) and (max-width: 1450px) {
-  h1 span, #exportBtn span { display: none; }
+  h1 span, #exportBtn span, #traceExportBtn span { display: none; }
+  .control-actions .btn { padding-inline: 8px; }
+  .selectors { min-width: 0; }
+  .control-group { min-width: 0; }
 }
 @media (min-width: 1101px) and (max-width: 1290px) {
   .topbar { gap: 9px; padding: 0 10px; }
