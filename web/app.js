@@ -44,6 +44,7 @@
     base64Saving: document.getElementById("base64Saving"),
     scanStatus: document.getElementById("scanStatus"),
     scanSpeed: document.getElementById("scanSpeed"),
+    scanDepth: document.getElementById("scanDepth"),
     contourToggle: document.getElementById("contourToggle"),
     maskShape: document.getElementById("maskShape"),
     maskDiameter: document.getElementById("maskDiameter"),
@@ -151,10 +152,11 @@
   let runningSince = null;
   const headerDecoder = new TextDecoder("utf-8", { fatal: true });
 
-  function showBackend(ep, binding, protocol) {
-    const name = (ep || "--").replace(/ExecutionProvider$/, "");
+  function showBackend(ep, binding, protocol, device) {
+    const name = device || (ep || "--").replace(/ExecutionProvider$/, "");
     const io = typeof binding === "boolean" ? (binding ? "IoBinding | " : "Run | ") : "";
     dom.backendBadge.textContent = `EP: ${name} | ${io}${protocol}`;
+    dom.backendBadge.title = `${ep || "--"} · ${name}`;
   }
 
   const GOVERNOR = ["FULL", "BALANCED", "DEGRADED"];
@@ -672,6 +674,19 @@
     };
   }
 
+  function sweepReadout(right) {
+    const calibrated = isFiniteNumber(right?.calibrated_sweep_speed);
+    const raw = right?.camera_sweep_px_s;
+    const value = calibrated ? right.calibrated_sweep_speed : raw;
+    const depth = isFiniteNumber(right?.relative_depth) ? `${right.relative_depth.toFixed(2)}x` : "--";
+    return {
+      speed: `${formatFixed(value, 1)} px/s${!calibrated && isFiniteNumber(raw) ? " raw" : ""}`,
+      depth: `Depth ${depth}`,
+      axial: formatFixed(right?.axial_motion_score, 2),
+      source: right?.depth_backend || "--",
+    };
+  }
+
   function updateScanQc(right) {
     const physical = physicalReadout(right);
     dom.physicalSize.textContent = physical.size;
@@ -683,7 +698,11 @@
     dom.scanStatus.textContent = status || "--";
     if (status) dom.scanStatus.dataset.level = status;
     else delete dom.scanStatus.dataset.level;
-    dom.scanSpeed.textContent = `${formatFixed(right?.camera_sweep_px_s, 1)} px/s`;
+    const sweep = sweepReadout(right);
+    dom.scanSpeed.textContent = sweep.speed;
+    dom.scanSpeed.title = `Raw image motion: ${formatFixed(right?.camera_sweep_px_s, 1)} px/s`;
+    dom.scanDepth.textContent = sweep.depth;
+    dom.scanDepth.title = `${sweep.source} · Axial ${sweep.axial} (positive: contraction)`;
     dom.reidCount.textContent = formatInteger(right?.reid_recoveries);
     dom.maskShape.textContent = `${formatPct(right?.mask_area_pct)} / ${formatFixed(right?.circularity, 3)}`;
     dom.maskDiameter.textContent = formatPct(right?.mask_eq_diameter_pct);
@@ -701,7 +720,7 @@
     const alarms = (right.rapid_events ?? 0) - (previous?.rapid_events ?? 0);
     if (enteredRapid || alarms > 0) {
       const detail = right.withdrawal_status === 2
-        ? `${formatFixed(right.camera_sweep_px_s, 1)} px/s with blur`
+        ? `${sweepReadout(right).speed} with blur`
         : "between received frames";
       addEvent(`Scan Speed QC: RAPID (${detail}). Total alerts: ${formatInteger(right.rapid_events)}.`, "warn");
     }
@@ -817,7 +836,7 @@
       const base64Bytes = 4 * Math.ceil(right.payload_bytes / 3);
       dom.packetSize.textContent = `${(right.packet_bytes / 1000).toFixed(2)} KB`;
       dom.base64Saving.textContent = `${((1 - right.payload_bytes / base64Bytes) * 100).toFixed(1)} %`;
-      showBackend(right.active_ep, right.io_binding, "BIN");
+      showBackend(right.active_ep, right.io_binding, "BIN", right.ep_device_label);
     }
     if (right) {
       let tracking = "NO ACTIVE TRACK";
@@ -1327,7 +1346,7 @@
     modelPrecision = message.model_precision;
     if (modelPrecision) dom.precisionSelect.value = modelPrecision;
     if (message.active_ep && (changed || actualEngine !== message.active_engine)) {
-      showBackend(message.active_ep, null, message.active_engine === "cpp" ? "BIN" : "JSON");
+      showBackend(message.active_ep, null, message.active_engine === "cpp" ? "BIN" : "JSON", message.ep_device_label);
     }
     if (message.video) {
       latest.video = message.video;
@@ -1501,6 +1520,8 @@
         level: right.governor_level,
         runs: right.stage2_runs,
         physical: physicalReadout(right),
+        device: right.ep_device_label || right.active_ep || "--",
+        sweep: sweepReadout(right),
         stages: {
           decode: right.decode_ms,
           quality: right.quality_ms,
@@ -1688,6 +1709,7 @@
         `${formatPct(item.maskArea)} / ${formatFixed(item.circularity, 3)}`, formatPct(item.diameter),
         formatPct(item.excess), GOVERNOR[item.level] || "--", formatInteger(item.runs),
         item.physical.backend, item.physical.status, item.physical.scale, item.physical.size,
+        item.device, item.sweep.speed, item.sweep.depth, item.sweep.axial, item.sweep.source,
         item.coverage ? item.coverage.map(formatPct).join(" / ") : "--",
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / ")];
@@ -1697,7 +1719,9 @@
     const lastMask = valid.filter((item) => isFiniteNumber(item.maskArea)).at(-1);
     const qc = latest.right;
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
+    const sweep = sweepReadout(qc);
     const summary = `<h2>Scan Speed QC</h2>
+      <p>Detector: ${escapeHtml(qc?.ep_device_label || qc?.active_ep || "--")} · Latest sweep: ${escapeHtml(sweep.speed)} · ${escapeHtml(sweep.depth)} (${escapeHtml(sweep.source)}) · Axial ${escapeHtml(sweep.axial)}</p>
       <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
       <p>Rapid alerts: ${formatInteger(qc?.rapid_events)} · Re-ID Recoveries: ${formatInteger(qc?.reid_recoveries)}</p>
       <p>Image motion only. Not a physical withdrawal speed. Missing native metrics are shown as --.</p>
@@ -1728,7 +1752,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Video: <code>${escapeHtml(latest.video || "--")}</code> · Active engine: <code>${escapeHtml(actualEngine || "--")}</code></p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${escapeHtml(modelPrecision || "--")}</strong></div></section>
       <section class="report-card">${summary}</section>
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / JPEG + RTFR</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Events</h2><ul>${eventLog.map((item) => `<li><code>${escapeHtml(item.timestamp)}</code> ${escapeHtml(item.text)}</li>`).join("")}</ul></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });

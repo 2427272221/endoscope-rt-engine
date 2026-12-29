@@ -519,6 +519,7 @@ struct EmbeddedWsServer::Impl {
 
     void send_status() {
         const char* ep = engine ? rt_engine_active_ep(engine) : nullptr;
+        const char* device = engine ? rt_engine_ep_device_label(engine) : nullptr;
         std::string available;
         if (std::filesystem::is_regular_file(int8_model())) available = "\"int8_qdq\"";
         if (std::filesystem::is_regular_file(config.model)) {
@@ -526,6 +527,7 @@ struct EmbeddedWsServer::Impl {
             available += "\"fp32\"";
         }
         const std::string json = "{\"type\":\"status\",\"state\":\"" + state +
+            "\",\"ep_device_label\":\"" + json_escape(device ? device : "") +
             "\",\"active_ep\":\"" + json_escape(ep ? ep : "") + "\",\"active_engine\":\"cpp\""
             ",\"requested_engine\":\"cpp\",\"video\":\"" + json_escape(engine_video) +
             "\",\"total_frames\":" + std::to_string(total_frames) +
@@ -558,7 +560,9 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         const auto model = precision == "int8_qdq" ? int8_model() : std::filesystem::path(config.model);
-        engine = rt_engine_create(model.string().c_str(), width, height, 4, 0);
+        engine = rt_engine_create_p6(model.string().c_str(), width, height, 4, 0,
+                                     config.ep.c_str(), config.gpu_id, config.io_binding,
+                                     config.threads, config.depth_model.c_str());
         if (!engine) {
             error = rt_engine_last_error(nullptr);
             return false;

@@ -1,6 +1,14 @@
 #include "ort_session.hpp"
 
 #include <cpu_provider_factory.h>
+#include <opencv2/core.hpp>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <bit>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -55,11 +63,11 @@ std::vector<ExecutionProviderPreference> execution_provider_candidates(
     };
     if (requested == ExecutionProviderPreference::Auto) {
         std::vector<ExecutionProviderPreference> candidates;
-        if (available("OpenVINOExecutionProvider")) {
-            candidates.push_back(ExecutionProviderPreference::OpenVINO);
-        }
         if (available("DmlExecutionProvider")) {
             candidates.push_back(ExecutionProviderPreference::Dml);
+        }
+        if (available("OpenVINOExecutionProvider")) {
+            candidates.push_back(ExecutionProviderPreference::OpenVINO);
         }
         candidates.push_back(ExecutionProviderPreference::Cpu);
         return candidates;
@@ -92,58 +100,76 @@ const char* provider_runtime_name(ExecutionProviderPreference preference) {
     return "CPUExecutionProvider";
 }
 
-void append_execution_provider(
-    Ort::SessionOptions& options, ExecutionProviderPreference preference) {
-    switch (preference) {
-    case ExecutionProviderPreference::Cpu:
-        options.AppendExecutionProvider_CPU(1);
-        return;
-    case ExecutionProviderPreference::OpenVINO:
-        options.AppendExecutionProvider_OpenVINO_V2({});
-        return;
-    case ExecutionProviderPreference::Dml:
-        options.AppendExecutionProvider("DML", {});
-        return;
-    case ExecutionProviderPreference::Auto:
-        break;
+// Use the factory exported by the already loaded ORT DLL, never a system
+// DirectML DLL or a second (potentially ABI-incompatible) ORT installation.
+void append_dml(Ort::SessionOptions& options, int gpu_id) {
+    options.DisableMemPattern();
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+#ifdef _WIN32
+    using Factory = OrtStatus* (ORT_API_CALL*)(OrtSessionOptions*, int);
+    if (auto module = GetModuleHandleW(L"onnxruntime.dll")) {
+        if (auto fn = GetProcAddress(module, "OrtSessionOptionsAppendExecutionProvider_DML")) {
+            Ort::ThrowOnError(std::bit_cast<Factory>(fn)(options, gpu_id));
+            return;
+        }
     }
-    throw std::invalid_argument("auto is not a concrete execution provider");
+#endif
+    options.AppendExecutionProvider("DML", {{"device_id", std::to_string(gpu_id)}});
 }
 
 }  // namespace
 
 SessionBundle create_session_bundle(
     Ort::Env& environment, const std::filesystem::path& model_path,
-    int intra_threads, ExecutionProviderPreference requested) {
-    const std::vector<std::string> available = Ort::GetAvailableProviders();
-    const std::vector<ExecutionProviderPreference> candidates =
-        execution_provider_candidates(requested, available);
-
-    std::string last_error;
-    for (const ExecutionProviderPreference candidate : candidates) {
-        const char* provider = provider_runtime_name(candidate);
-        try {
-            Ort::SessionOptions options;
-            options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-            options.SetIntraOpNumThreads(intra_threads);
-            options.SetInterOpNumThreads(1);
-            append_execution_provider(options, candidate);
-            auto session = std::make_unique<Ort::Session>(
-                environment, model_path.c_str(), options);
-            const bool fallback =
-                (requested == ExecutionProviderPreference::Auto &&
-                 candidate == ExecutionProviderPreference::Cpu) ||
-                (requested != ExecutionProviderPreference::Auto &&
-                 candidate != requested);
-            return {std::move(session), provider, fallback};
-        } catch (const Ort::Exception& error) {
-            last_error = error.what();
-        } catch (const std::exception& error) {
-            last_error = error.what();
+    int intra_threads, ExecutionProviderPreference requested, int gpu_id) {
+    using EP = ExecutionProviderPreference;
+    if (gpu_id < 0) throw std::invalid_argument("negative DirectML adapter index");
+    const auto candidates = execution_provider_candidates(requested, Ort::GetAvailableProviders());
+    for (const auto candidate : candidates) {
+        // Do not use OpenVINO AUTO: it can silently choose CPU on a GPU host.
+        const bool ov = candidate == EP::OpenVINO;
+        for (int attempt = 0; attempt < (ov ? 2 : 1); ++attempt) {
+            try {
+                Ort::SessionOptions options;
+                options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+                options.SetIntraOpNumThreads(intra_threads);
+                options.SetInterOpNumThreads(1);
+                if (candidate != EP::Cpu) {
+                    options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+                }
+                std::string label;
+                if (candidate == EP::Dml) {
+                    append_dml(options, gpu_id);
+                    label = "DML:GPU" + std::to_string(gpu_id);
+                } else if (ov) {
+                    const char* device = attempt == 0 ? "GPU" : "CPU";
+                    options.AppendExecutionProvider_OpenVINO_V2({{"device_type", device}});
+                    label = std::string("OpenVINO:") + device;
+                } else {
+                    options.AppendExecutionProvider_CPU(1);
+                    label = cv::checkHardwareSupport(CV_CPU_AVX2) ? "CPU:AVX2" : "CPU:generic";
+                }
+                auto session = std::make_unique<Ort::Session>(environment, model_path.c_str(), options);
+                const char* provider = provider_runtime_name(candidate);
+                if (candidate != EP::Cpu) {
+                    // A successful append alone does not imply this model uses the EP.
+                    const auto graphs = session->GetEpGraphAssignmentInfo();
+                    if (std::none_of(graphs.begin(), graphs.end(), [&](const auto& graph) {
+                            return graph.GetEpName() == provider && !graph.GetNodes().empty();
+                        })) continue;
+                }
+                // BindInput may copy to a GPU at bind time, before a reused slot
+                // has been populated. Run with CPU tensors per frame in that case.
+                const bool host_binding = candidate == EP::Cpu || (ov && attempt == 1);
+                const bool fallback = attempt != 0 || (requested == EP::Auto
+                    ? candidate == EP::Cpu || candidate != candidates.front() : candidate != requested);
+                return {std::move(session), provider, label, host_binding, fallback};
+            } catch (const Ort::Exception&) {
+                if (candidate == EP::Cpu) throw;
+            }
         }
     }
-    throw std::runtime_error("unable to initialize an execution provider: " +
-                             last_error);
+    throw std::runtime_error("no execution provider available");
 }
 
 }  // namespace rt

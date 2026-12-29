@@ -1,4 +1,5 @@
 #include "optical_flow_tracker.hpp"
+#include "relative_depth.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -453,7 +454,7 @@ struct OpticalFlowTracker::Impl {
     };
 
     Impl(int width, int height, TrackerOptions options)
-        : width_(width), height_(height), options_(options) {
+        : width_(width), height_(height), options_(options), depth_(options.depth_model) {
         if (width <= 0 || height <= 0) {
             throw std::invalid_argument("tracker frame size must be positive");
         }
@@ -655,12 +656,17 @@ struct OpticalFlowTracker::Impl {
                                    : frame.blur_score;
         }
         const bool blurred = valid_blur && blur_ema_ < options_.blur_threshold;
-        const bool fast_blur = frame.frame_gap == 1 && vectors.size() >= 4 &&
-                               speed >= 300 && sweep_ema_ >= 300 && blurred &&
-                               frame.blur_score < options_.blur_threshold;
-        rapid_streak_ = fast_blur ? rapid_streak_ + 1 : 0;
+        const bool reliable_blur = frame.frame_gap == 1 && vectors.size() >= 4 &&
+                                   blurred && frame.blur_score < options_.blur_threshold;
+        const auto classify = [&](float instantaneous, float filtered, int& streak) {
+            streak = reliable_blur && instantaneous >= 300 && filtered >= 300 ? streak + 1 : 0;
+            return streak >= 3 ? 2 : (filtered >= 150 || blurred ? 1 : 0);
+        };
         frame.camera_sweep_px_s = sweep_ema_;
-        frame.withdrawal_status = rapid_streak_ >= 3 ? 2 : (sweep_ema_ >= 150 || blurred ? 1 : 0);
+        frame.calibrated_sweep_speed = sweep_ema_ * frame.relative_depth;
+        frame.raw_withdrawal_status = classify(speed, sweep_ema_, raw_rapid_streak_);
+        frame.withdrawal_status = classify(speed * frame.relative_depth,
+                                           frame.calibrated_sweep_speed, rapid_streak_);
     }
 
     void update_mucosal_radar(const FlowResult& flow, TrackerFrame& frame) {
@@ -1217,6 +1223,11 @@ struct OpticalFlowTracker::Impl {
         frame.cam_dtheta = flow.angle;
         frame.reid_recoveries = reid_recoveries_;
         frame.gallery_recoveries = gallery_recoveries_;
+        const auto depth_start = steady_now_ns();
+        const auto estimate = depth_.update(gray, bgr, fov_rect_, flow.scale, frame_gap, options_.fps);
+        frame.relative_depth = estimate.relative_depth;
+        frame.axial_motion_score = estimate.axial_motion_score;
+        frame.depth_ms = static_cast<double>(steady_now_ns() - depth_start) / 1e6;
         monitor_sweep(flow.vectors, frame);
         update_mucosal_radar(flow, frame);
         frame.flow_vectors = std::move(flow.vectors);
@@ -1252,6 +1263,7 @@ struct OpticalFlowTracker::Impl {
     int width_ = 0;
     int height_ = 0;
     TrackerOptions options_;
+    RelativeDepthEstimator depth_;
     ExecutionProfiler* profiler_ = nullptr;
     cv::Rect2f fov_rect_;
     float fov_area_ = 0.0f;
@@ -1264,7 +1276,7 @@ struct OpticalFlowTracker::Impl {
     float sweep_ema_ = 0.0f;
     float blur_ema_ = 0.0f;
     std::array<float, 36> angular_evidence_{};
-    int rapid_streak_ = 0;
+    int rapid_streak_ = 0, raw_rapid_streak_ = 0;
     int reid_recoveries_ = 0;
     int gallery_recoveries_ = 0;
     std::vector<LostTrack> gallery_;

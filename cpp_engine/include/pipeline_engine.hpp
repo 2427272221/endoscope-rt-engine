@@ -35,6 +35,8 @@ struct PipelineConfig {
     bool optical_flow = true;
     ExecutionProviderPreference execution_provider =
         ExecutionProviderPreference::Auto;
+    int gpu_id = 0;  // DirectML DXGI adapter index.
+    std::string depth_model;
     bool io_binding = true;
     bool stage2 = true;
     bool governor = true;
@@ -83,6 +85,8 @@ struct PipelineSummary {
     double avg_eq_diameter_pct = 0.0;
     int last_is_degraded = 0;
     std::string active_ep = "unknown";
+    std::string ep_device_label;
+    bool ep_fallback = false;
     std::string model_variant = "FP32";
     bool io_binding_enabled = false;
     bool io_binding_fallback = false;

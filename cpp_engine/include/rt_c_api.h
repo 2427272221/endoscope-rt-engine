@@ -209,6 +209,31 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p5(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+/* P6 shares the BGR cursor, but only the P6 entry point writes this tail. */
+typedef struct RtTelemetryP6 {
+    RtTelemetryP5 p5;
+    char ep_device_label[32];  /* NUL-terminated ASCII, detector session */
+    float relative_depth;  /* dimensionless [0.45, 2.20], not a metric depth */
+    float calibrated_sweep_speed;  /* px/s times relative_depth */
+    float axial_motion_score;  /* [-1, 1], positive for contraction */
+    int32_t depth_model_active;
+    int32_t ep_fallback;
+    int32_t io_binding_fallback;
+} RtTelemetryP6;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p6(
+    void* engine, RtTelemetryP6* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
+/* Empty depth_model selects the photometric proxy; threads=0 selects the native default. */
+RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
+    const char* model_path, int32_t width, int32_t height, int32_t capacity,
+    int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
+    int32_t threads, const char* depth_model);
+/* Borrowed until the next label query on the same thread. */
+RT_CORE_API const char* RT_CORE_CALL rt_engine_ep_device_label(void* engine);
+
 /* Configure before start. Inject one measured tip distance before a paused step. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_forceps_span_mm(void* engine, float span_mm);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_inject_forceps_span_px(void* engine, float span_px);

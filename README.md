@@ -10,8 +10,8 @@
 - Python 基线用 `PolypTrackerAnalyzer` 做两阶段关联。C++ `OpticalFlowTracker` 用光流和 RANSAC 估计平移、旋转和等比缩放，内点不足 6 个时回退到中位平移。新轨迹确认时，结合位置与 16 × 8 色相、饱和度直方图恢复旧 ID。
 - C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 支持调度实验、原生 Web 服务和 `.rtrec` 录放，`rt_core.dll` 用于 Python 网关的 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
-- C++ CLI 支持 `--ep auto|cpu|openvino|dml`，`auto` 与 DLL 按 OpenVINO、DirectML、CPU 探测并在会话创建失败时回退，输出实际 `active_ep`。
-- C++ 优先使用 `Ort::IoBinding` 绑定预分配输入和输出张量；EP 不接受预绑定输出时回退到标准 `session.Run`。
+- C++ CLI 与 Python 网关的原生右路支持 `--ep auto|cpu|openvino|dml`。`auto` 依次尝试 DirectML、OpenVINO（GPU、CPU）和 ORT CPU。使用 `--list-eps` 查看原生运行库注册的 EP，通过 `active_ep`、`ep_device_label` 和 `ep_fallback` 核对检测器实际选择。
+- CPU 路径优先使用 `Ort::IoBinding` 复用预分配输入和输出张量，绑定失败时回退到标准 `Run`。GPU 路径逐帧以主机张量调用 `Run`，避免绑定时复制尚未填充的输入；这不是 GPU 端到端零拷贝。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
 - Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
 - C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
@@ -66,9 +66,17 @@ Stage 1 只对当帧观测到的 `CONFIRMED` 主目标提交精修。它复制�
 
 `rt_engine_poll_latest_view_p5()`、RTFR、右侧面板与离线 HTML 摘要同步提供分割后端、标定状态、比例尺和估算尺寸。当前目标未实测、缺少有效掩码或比例尺时，RTFR 的直径和面积为 `null`，界面显示 `--`。`CALIBRATED` 仅表示比例尺可用，不能证明器械与目标同焦平面。
 
+### 2.4 P6 执行设备与相对深度测速
+
+`--gpu-id N` 指定 DirectML 适配器（默认 0）。DirectML 禁用内存模式并使用顺序执行。原生引擎检查非默认 EP 的计算图节点归属；设备标签表示有节点分配给该后端，不代表整图都在 GPU 上运行。系统有 `DirectML.dll` 并不意味着项目的 ORT 包含 DirectML EP。
+
+默认复用背景 4-DoF 光流的缩放分量，在视野内稀疏采样亮度，剔除暗边和过曝点，再结合径向光照衰减估计相对工作距离。`relative_depth` 限于 `[0.45, 2.20]`，光照证据不足时回到 `1.0`。`axial_motion_score` 为正表示背景收缩趋势，而非已确认退镜。也可用 `--depth-model models/endo_depth_lite.onnx` 加载独立单线程 CPU 网络。
+
+`calibrated_sweep_speed = camera_sweep_px_s × relative_depth`。近壁时下调图像速率，远腔时上调。分级仍保留清晰度、光流点数与连续帧条件。`rt_engine_poll_latest_view_p6()` 写入独立的 616 B 结构，P5 仍为 560 B。RTFR、顶部设备徽标、Scan Speed QC 和离线 HTML 使用同一帧数据，旧包缺少深度时标记原始速率。倍率不等于毫米距离，校准速率也不是 mm/s。
+
 ## 3. 消融实验与传输实测
 
-调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
+调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
 
 ### 3.1 调度架构消融
 
@@ -129,7 +137,7 @@ TTFD 从首个阳性标注到首次实测框匹配（IoU ≥ 0.5），追踪组�
 
 FPM 按连续阴性帧上的误报合并计次，除以阴性时长（分钟）。未标注帧和纯预测框不计。仅 11 帧有阴性标注，不能据此推断长期误报率。合成视频和 10 组短时误报注入分别统计，两组 C++ 都已滤除这些误报。
 
-退镜扫查监测按光流内点位移和源帧间隔估算图像速度，结合清晰度分级。两组内点不同，读数降低不代表实际退镜变慢，也不能判断运动方向。独立的快速模糊平移测试末帧为 448.2 px/s，16 帧中 10 帧为 RAPID，触发 1 次告警。
+P1 的未校准扫查监测按光流内点位移和源帧间隔估算图像速度，结合清晰度分级。两组内点不同，读数降低不代表实际退镜变慢，也不能判断运动方向。独立的快速模糊平移测试末帧为 448.2 px/s，16 帧中 10 帧为 RAPID，触发 1 次告警。
 
 ### 3.4 Python 与 C++20 系统端到端对比
 
@@ -227,6 +235,28 @@ E2E 从解码前到回环客户端收完整消息，不含浏览器绘制。剩�
 
 本次 ONNX 平均派发比关闭旁路多 0.4232 ms/帧，均值高于两轮 P95 的平均值。首轮开销不是稳定上限，主干推理耗时变化也不能归因于分割后端。三组在这段真实视频上的有效标定帧均为 0。详见[报告第 9 节](experiments/ablation_report.md#9-p5-segmentation-and-forceps-calibration)。
 
+### 3.9 P6 后端探测与相对深度测速
+
+Windows 11、i5-1135G7、Iris Xe。项目的原生和 Python ORT 1.32.0 仅列出 Azure、CPU；目标本地后端中只有 `CPU:AVX2` 可用。实测 `117.mp4` 上 `auto`、`dml`、`openvino` 全部回退到 `CPUExecutionProvider`。**没有 GPU 实测数据，也未验证 GPU 零拷贝。**
+
+四段视频每组 614 个源帧，Static QDQ INT8、Ring、4 个 ORT 线程。下表为最终复测，历史基线见 3.2。
+
+| CPU 路径 | 结果帧 | 平均推理 / P95 (ms) | 有效 FPS | 陈旧帧丢弃率 | 深度代理平均 / P95 / 最大 (ms) | ≥ 0.2 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 常规 Run | 355 | 67.7642 / 98.1747 | 14.0974 | 42.1824% | 0.014494 / 0.019890 / 0.296800 | 2/355 |
+| IoBinding | 349 | 68.8513 / 103.6322 | 13.8228 | 43.1596% | 0.013742 / 0.026320 / 0.082000 | 0/349 |
+
+本轮 IoBinding 未显示稳定加速。首次压测两组平均推理分别为 102.6559 和 105.3844 ms，主机运行波动明显。最终深度代理 702/704 帧低于 0.2 ms，不能保证最坏耗时。采样网格调整不能解释检测器耗时的全部变化。
+
+下表统计合成流中的 **RAPID 帧**，每个场景 3 个随机种子、每段 32 帧，计入初始化及连续帧确认。原始与校准判定复用同一份光流及模糊评分。
+
+| 场景与指标 | 原始像素测速 | 深度代理 | ONNX 深度网络 |
+|---|---:|---:|---:|
+| 近壁微颤误报率 | 75/96（78.13%） | 0/96（0.00%） | 0/96（0.00%） |
+| 远腔快速退镜检出率 | 0/96（0.00%） | 76/96（79.17%） | 76/96（79.17%） |
+
+代理将近壁平均速率从 332.9454 降到 237.0172 px/s，将远腔平均速率从 192.6358 提到 357.9634 px/s。远腔仍有 20 帧未达 RAPID。网络（67,780 B）拟合的是合成光照先验，没有真实内镜深度监督。曝光、反射率、镜面高光、光学模式和组织形变都会干扰估计。四段真实视频用于性能测量，不用于证明退镜速度准确性。
+
 ## 4. 环境、构建与启动
 
 ### 4.1 依赖
@@ -234,7 +264,7 @@ E2E 从解码前到回环客户端收完整消息，不含浏览器绘制。剩�
 - Windows 11 x64，Python 3.12，建议使用项目根目录的 `.venv`。
 - Python 依赖见 `requirements.txt`，包括 FastAPI、Uvicorn、OpenCV、NumPy、ONNX Runtime 等。
 - C++20 编译需要 CMake 3.20 以上和 MSVC x64 工具链。需要启用 AVX2 的 MSVC 编译选项。
-- `third_party/` 存放本地 OpenCV 和 ONNX Runtime 开发包，不纳入 Git。CMake 默认查找 `third_party/opencv/build` 和 `third_party/onnxruntime`；其中应分别提供 OpenCV CMake 配置、头文件、库文件以及运行时 DLL。
+- `third_party/` 存放本地 OpenCV 和 ONNX Runtime 开发包，不纳入 Git。CMake 默认查找 `third_party/opencv/build` 和 `third_party/onnxruntime`；其中应分别提供 OpenCV CMake 配置、头文件、库文件以及运行时 DLL。P6 使用 ORT 1.24 起提供的计算图归属接口，头文件和运行库需匹配，实测版本为 1.32.0。
 - `models/`、`data/` 和 `third_party/` 是本地资源目录，模型和视频不随仓库提交。
 
 ### 4.2 Python 环境与 C++20 构建
@@ -338,13 +368,23 @@ $env:OPENBLAS_NUM_THREADS = "1"
 .\cpp_engine\build\rt_engine_cli.exe --serve --port 2002 --web-dir web --seg-model models\polyp_seg_lite.onnx --forceps-span-mm 7.0
 ```
 
+单独复测 P6：准备四段视频和 `models/polyp_best_int8_qdq.onnx`。若深度模型已存在，跳过导出命令。脚本仅输出到终端，`--only ep` 和 `--only qc` 可分别测量后端与合成流。P6 验收通过 41 项 C++ 和 92 项 Python 测试。
+
+```powershell
+.\cpp_engine\build\rt_engine_cli.exe --list-eps
+.venv\Scripts\python.exe tools\export_lite_depth_onnx.py
+$env:OPENCV_FFMPEG_THREADS = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.venv\Scripts\python.exe experiments\benchmark_p6.py --threads 4 --gpu-id 0
+```
+
 CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engine/web_server.py` 均可用 `--latency-target-ms N` 调整目标。CLI 的 `--inject-infer-ms N` 仅用于实验，在预热后的第 4 至 8 次推理各额外等待 N 毫秒。完整消融命令：
 
 ```powershell
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照、P4 实测章节和 P5 数据，不会重新执行 P5 评测。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照、P4 实测章节及 P5、P6 数据，不会重新执行 P5、P6 专项评测。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py
@@ -354,7 +394,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 
 当前瓶颈仍是 CPU 推理和其前后的张量内存路径，而不是 Python 条件变量本身。四段视频汇总中 C++20 FP32 Lock-Free Ring 的 freshness 平均 179.985 ms、结果平均 266.893 ms，输入覆盖/跳过了 85 / 358 帧；Static QDQ INT8 将 freshness 降至 85.855 ms、结果延迟降至 118.677 ms，输入覆盖/跳过为 1 / 220。环形缓冲区只能限制排队延迟，不能凭空提高检测器的消费能力。
 
-动态 INT8 在本机卷积检测路径上明显退化：平均延迟 956.691 ms，只有 1.045 FPS，且 Val mAP@50 为 0.474920。Static QDQ INT8 单视频基准平均延迟为 58.857 ms、16.990 FPS，四段 C++ ring 的平均单帧推理延迟为 60.963 ms、有效 FPS 为 15.572，Val mAP@50 为 0.505863。`tracemalloc` 只反映 Python 堆，不包含 ONNX Runtime 原生内存池；绝对延迟也依赖 CPU、线程配置和短视频样本，不能外推到完整数据集或临床场景。
+动态 INT8 在本机卷积检测路径上明显退化：平均延迟 956.691 ms，只有 1.045 FPS，且 Val mAP@50 为 0.474920。Static QDQ INT8 单视频基准平均延迟为 58.857 ms、16.990 FPS，历史四段 C++ ring 的平均单帧推理延迟为 60.963 ms、有效 FPS 为 15.572，Val mAP@50 为 0.505863。`tracemalloc` 只反映 Python 堆，不包含 ONNX Runtime 原生内存池；绝对延迟也依赖 CPU、线程配置和短视频样本，不能外推到完整数据集或临床场景。
 
 后续演进方向：
 

@@ -1,6 +1,6 @@
 # Endoscope RT Engine Ablation Report
 
-Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay. Section 9 separates P5 mask agreement, synthetic scale calibration and asynchronous timing.
+Sections 3 and 7 report separate P1 and P2 runs of `101.mp4`, `102.mp4`, `103.mp4`, and `117.mp4` (614 source frames per pass). P1 used `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. The architecture and quantization tables retain the P0 measurements. Section 6 measures P3 packing. Section 8 measures the two P4 services and offline replay. Section 9 separates P5 mask agreement, synthetic scale calibration and asynchronous timing. Section 10 reports P6 provider selection, CPU binding and synthetic depth-aware QC.
 
 ## 1. Scheduling Architecture Ablation
 
@@ -92,7 +92,7 @@ One alarm per contiguous run of negative source frames with any observed output.
 | C++ translation | 113.514 | 455 | 159 | 0 | 0 |
 | C++ 4-DoF + Re-ID | 96.783 | 498 | 116 | 0 | 0 |
 
-Both modes use the same monitor on their own inliers. Mean flow magnitude is converted to px/s using the source gap. Speed and sharpness use EMA 0.3. Caution: smoothed speed >= 150 or smoothed sharpness < 80. Rapid: three consecutive gap-free updates with at least four vectors, raw and smoothed speed >= 300 and both sharpness scores < 80. These are demonstration thresholds, not a direction estimate, physical withdrawal speed or clinical limits.
+Both historical P1 modes used the same uncalibrated monitor on their own inliers. Mean flow magnitude is converted to px/s using the source gap. Speed and sharpness use EMA 0.3. Caution: smoothed speed >= 150 or smoothed sharpness < 80. Rapid: three consecutive gap-free updates with at least four vectors, raw and smoothed speed >= 300 and both sharpness scores < 80. These are demonstration thresholds, not a direction estimate, physical withdrawal speed or clinical limits.
 
 ## 4. Native Pipeline Versus Python
 
@@ -108,7 +108,7 @@ The C++ ring uses a fixed capacity of 4 and favors fresh results over complete f
 
 ## 5. Execution Provider and I/O Binding Notes
 
-`rt_engine_cli.exe` accepts `--ep auto|cpu|openvino|dml`. Auto probes OpenVINO, DirectML, and CPU in that order and safely falls back to CPU when a provider is unavailable or session creation fails. The measured host exposed only `CPUExecutionProvider`, so `active_ep=CPUExecutionProvider` for all eight processes. Each process reported `io_binding=1` and `io_binding_fallback=0`. The input and output buffers are 64-byte aligned and bound to preallocated `Ort::Value` tensors; the implementation falls back to standard `session.Run` if an execution provider rejects prebound output.
+`rt_engine_cli.exe` accepts `--ep auto|cpu|openvino|dml`. The historical runs in Section 2.1 used the former OpenVINO, DirectML, CPU order. P6 now tries DirectML first (Section 10). The original runs used only `CPUExecutionProvider`, so `active_ep=CPUExecutionProvider` for all eight processes. Each process reported `io_binding=1` and `io_binding_fallback=0`. The input and output buffers are 64-byte aligned and bound to preallocated `Ort::Value` tensors; the implementation falls back to standard `session.Run` if an execution provider rejects prebound output.
 
 ## 6. Right-frame packing and WebSocket transfer
 
@@ -259,6 +259,60 @@ The following **separate repeat** used `102.mp4`, the default FP32 detector, bou
 ONNX dispatch averaged 0.4232 ms/frame above DISABLED in the repeat. The mean exceeded the mean of the per-run P95s, so the first run's 0.0189 ms increment is not a stable upper bound. Stage 1 times also varied across runs; do not attribute their differences to the choice of segmenter. The CSV separates the original `initial-timing` figures from `fifo-timing` and leaves unreported values blank. To repeat just the calibration from the project root, run `python -c "from experiments import eval_segmentation as e; e.cv2.setNumThreads(1); e.calibration(e.MODEL)"`.
 
 **Repeatability note.** In two full test runs the constant-color ONNX bridge test received no contour within 48 steps. It passed in isolation and in two subsequent full runs (36 C++ and 81 Python tests each), one with the Python test process at above-normal priority and the last at normal priority. CPU utilization sampled between attempts reached 100%. The worker runs below normal priority, but the samples do not establish the cause of the intermittent failure or the missing calibration measurements.
+
+## 10. P6 provider probing and depth-aware withdrawal QC
+
+### 10.1 What ran on this host
+
+Windows 11 x64, Intel Core i5-1135G7, Intel Iris Xe, MSVC Release. Both the native SDK (`rt_engine_cli.exe --list-eps`) and Python ORT 1.32.0 listed `AzureExecutionProvider` and `CPUExecutionProvider`. Of the requested local backends only CPU was available. The system DirectML DLL is not an ORT EP. The system ORT 1.10.0 was not substituted for the project runtime.
+
+Auto tries DirectML, then OpenVINO GPU and CPU, then ORT CPU. DirectML uses `--gpu-id` (default 0), sequential execution and no memory pattern. A non-default provider must receive graph nodes; this does not guarantee full graph offload. With `117.mp4`, the Static QDQ INT8 detector and adapter 0, `auto`, `dml` and `openvino` each reported `active_ep=CPUExecutionProvider`, `ep_device_label=CPU:AVX2`, `ep_fallback=1`, `io_binding=1`, `io_binding_fallback=0`. These were fallback checks, **not GPU benchmarks**. Device-side zero-copy and GPU acceleration remain unverified.
+
+### 10.2 CPU binding and latency
+
+Run `experiments/benchmark_p6.py --only ep --threads 4 --gpu-id 0` with `OPENCV_FFMPEG_THREADS=1` and `OPENBLAS_NUM_THREADS=1`. Static QDQ INT8, ring capacity 4, three warm-ups per process, default governor and proxy. Each clip ran serially with alternating binding order. Both paths reuse host buffers; Run wraps the tensors per frame, while IoBinding reuses per-slot bindings. The two CPU paths reported no EP or binding fallback. Inference times are measured on published results, not all source frames. P95 pools those results. FPS divides results by summed first-capture to last-inference spans. Stale drop is 100 × (1 − results / captures), including skipped or overwritten inputs and outputs.
+
+| Pass | Binding | Results / source | Mean infer (ms) | P95 (ms) | Effective FPS | Stale drop (%) |
+|---|---|---:|---:|---:|---:|---:|
+| Initial, 24 × 24 grid | Run | 269 / 614 | 102.6559 | 180.7666 | 9.1350 | 56.1889 |
+| Initial, 24 × 24 grid | IoBinding | 272 / 614 | 105.3844 | 177.2880 | 8.9587 | 55.7003 |
+| Final, 16 × 16 grid | Run | 355 / 614 | 67.7642 | 98.1747 | 14.0974 | 42.1824 |
+| Final, 16 × 16 grid | IoBinding | 349 / 614 | 68.8513 | 103.6322 | 13.8228 | 43.1596 |
+
+| Final clip | Source | Run results | Run mean (ms) | Bound results | Bound mean (ms) |
+|---|---:|---:|---:|---:|---:|
+| 101.mp4 | 181 | 112 | 62.643 | 105 | 67.224 |
+| 102.mp4 | 242 | 133 | 72.117 | 135 | 70.231 |
+| 103.mp4 | 132 | 75 | 68.246 | 75 | 68.894 |
+| 117.mp4 | 59 | 35 | 66.581 | 34 | 68.307 |
+
+No consistent IoBinding gain was observed. The final bound run was slower than the historical 60.963 ms / 15.572 FPS / 36.319% drop reference in Section 2.1. These are not matched host-load measurements. The ring changes which frames reach inference. Proxy timing excludes the pre-existing LK fit; the small change in downstream proxy cost cannot explain the large between-pass detector timing difference.
+
+| Proxy wall time per result | Mean (ms) | P95 (ms) | Maximum (ms) | At least 0.2 ms |
+|---|---:|---:|---:|---:|
+| Initial Run | 0.032882 | 0.047560 | 1.677600 | not counted |
+| Initial IoBinding | 0.023936 | 0.051945 | 0.260500 | not counted |
+| Final Run | 0.014494 | 0.019890 | 0.296800 | 2 / 355 |
+| Final IoBinding | 0.013742 | 0.026320 | 0.082000 | 0 / 349 |
+
+702 of 704 final measurements were below 0.2 ms. This is not a hard worst-case guarantee.
+
+### 10.3 Paired synthetic withdrawal QC
+
+The default prior samples non-clipped luma inside the FOV and estimates `z = sqrt(106 × (1 − 0.35 r²) / luma)` at normalized radius `r`. The optional single-thread CPU CNN exported by `tools/export_lite_depth_onnx.py` (67,780 bytes) maps normalized RGB `[1,3,128,128]` to `[1,1,128,128]` values `d` in [0,1], decoded as `0.45 + 1.75 d`. It was fit to synthetic illumination, not measured endoscopic depth. Both paths use a center-weighted mean and the existing 4-DoF fit: `axial = clamp(−log(scale) × fps / frame_gap, −1, 1)`. Positive values indicate contraction. Depth is adjusted by `1 + 0.12 × axial`, clamped to [0.45, 2.20] and temporally smoothed. Insufficient photometric evidence returns 1.0.
+
+`calibrated_sweep_speed = camera_sweep_px_s × relative_depth`. Both instantaneous and EMA speeds use the same current multiplier. The raw control and calibrated branch share the same inliers, blur gates, 150/300 px/s thresholds and three-frame RAPID confirmation (Section 3.3). Run `experiments/benchmark_p6.py --only qc` after export. The FIFO fixture uses a constant detector, no Stage 2 or governor, real LK flow, lossless 560 × 480 video at 25 FPS, seeds 601–603 and 32 frames per seed. Near negatives oscillate by ±7.5 px on a bright field. Far positives contract by a factor of 0.976 per frame with 8 px drift on a dark field. Rates count RAPID **frames**, including initialization and debounce, not independent events. The raw branch is evaluated within each replay, not a separate timing run.
+
+| Scene | Method | Mean depth | Mean speed (px/s) | RAPID / 96 | RAPID rate | Mean depth cost (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| Near jitter | Raw | — | 332.9454 | 75 | 78.13% false positive | — |
+| Near jitter | Proxy | 0.7118 | 237.0172 | 0 | 0.00% false positive | 0.0121 |
+| Near jitter | ONNX | 0.6446 | 214.6107 | 0 | 0.00% false positive | 4.3674 |
+| Far withdrawal | Raw | — | 192.6358 | 0 | 0.00% detected | — |
+| Far withdrawal | Proxy | 1.8510 | 357.9634 | 76 | 79.17% detected | 0.0110 |
+| Far withdrawal | ONNX | 1.7898 | 346.0505 | 76 | 79.17% detected | 3.9251 |
+
+Mean axial scores were −0.0006 near and +0.5873 far. Both corrections suppressed the near RAPID alerts but still missed 20 far frames. These fixtures deliberately couple brightness and motion to the scene label. Exposure control, reflectance, specular highlights, modality changes, tissue deformation and optical zoom can break that relationship. The real clips test throughput, not depth accuracy. Neither relative depth nor adjusted image speed is a physical measurement or a clinical threshold.
 
 ## Engineering Limits
 

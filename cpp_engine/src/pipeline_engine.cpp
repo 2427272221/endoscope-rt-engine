@@ -156,6 +156,11 @@ struct FrameRow {
     float cam_dtheta = 0.0f;
     float cam_scale = 1.0f;
     float camera_sweep_px_s = 0.0f;
+    float relative_depth = 1.0f;
+    float calibrated_sweep_speed = 0;
+    float axial_motion_score = 0;
+    double depth_ms = 0;
+    int raw_withdrawal_status = 0;  // Paired pixel-only control, same flow/blur gates.
     std::array<float, 4> quadrant_coverage{};
     int blind_spot_mask = 0;
     int withdrawal_status = 0;
@@ -214,9 +219,7 @@ void pin_current_thread(int core) {
 }
 
 void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
-                   const std::string& active_ep,
-                   const std::string& model_variant_name,
-                   bool io_binding_enabled, bool io_binding_fallback) {
+                   const PipelineSummary& summary, bool depth_model) {
     const std::filesystem::path output_path(path);
     if (output_path.has_parent_path()) {
         std::filesystem::create_directories(output_path.parent_path());
@@ -240,11 +243,13 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "mask_track_id,mask_frame_index,mask_bbox_area_pct,mask_raw_area_pct,mask_area_pct,"
               "mask_eq_diameter_pct,circularity,bbox_overestimation_pct,"
               "coverage_superior,coverage_inferior,coverage_left,coverage_right,blind_spot_mask,"
-              "seg_backend,forceps_span_mm,scale_calibrated,scale_mm_per_px,physical_diameter_mm,physical_area_mm2\n";
+              "seg_backend,forceps_span_mm,scale_calibrated,scale_mm_per_px,physical_diameter_mm,physical_area_mm2,"
+              "ep_device_label,ep_fallback,depth_backend,relative_depth,calibrated_sweep_speed,"
+              "axial_motion_score,depth_ms,raw_withdrawal_status\n";
     for (const FrameRow& row : rows) {
-        output << active_ep << ',' << model_variant_name << ','
-               << (io_binding_enabled ? 1 : 0) << ','
-               << (io_binding_fallback ? 1 : 0) << ','
+        output << summary.active_ep << ',' << summary.model_variant << ','
+               << summary.io_binding_enabled << ','
+               << summary.io_binding_fallback << ','
                << row.frame_index << ',' << row.capture_ns << ','
                << row.infer_start_ns << ',' << row.preprocess_done_ns << ','
                << row.infer_done_ns << ',' << row.postprocess_start_ns << ','
@@ -288,7 +293,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << p.forceps_span_mm << ',' << p.scale_calibrated << ',' << p.scale_mm_per_px;
         if (p.physical_area_mm2 > 0) output << ',' << p.physical_diameter_mm << ',' << p.physical_area_mm2;
         else output << ",,";
-        output << '\n';
+        output << ',' << summary.ep_device_label << ',' << summary.ep_fallback
+               << ',' << (depth_model ? "ONNX" : "PROXY") << ',' << row.relative_depth
+               << ',' << row.calibrated_sweep_speed << ',' << row.axial_motion_score
+               << ',' << row.depth_ms << ',' << row.raw_withdrawal_status << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -332,7 +340,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "rt_engine_cli");
     const std::filesystem::path model_path(config.model);
     SessionBundle session_bundle = create_session_bundle(
-        environment, model_path, intra_threads, config.execution_provider);
+        environment, model_path, intra_threads, config.execution_provider, config.gpu_id);
     Ort::Session& session = *session_bundle.session;
     Ort::AllocatorWithDefaultOptions allocator;
     const Ort::AllocatedStringPtr input_name_owned =
@@ -358,7 +366,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     AlignedArena arena(kDefaultArenaSlots, detector.elements());
     std::vector<std::unique_ptr<SlotIoBinding>> slot_bindings;
-    bool io_binding_enabled = config.io_binding;
+    bool io_binding_enabled = config.io_binding && session_bundle.host_binding;
     bool io_binding_fallback = false;
     if (io_binding_enabled) {
         try {
@@ -477,6 +485,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     TrackerOptions tracker_options;
     tracker_options.fps = static_cast<float>(video_fps);
+    tracker_options.depth_model = config.depth_model;
     if (!config.optical_flow) {
         tracker_options.max_flow_points = 0;
     }
@@ -899,6 +908,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.cam_dtheta = tracked.cam_dtheta;
                     row.cam_scale = tracked.cam_scale;
                     row.camera_sweep_px_s = tracked.camera_sweep_px_s;
+                    row.relative_depth = tracked.relative_depth;
+                    row.calibrated_sweep_speed = tracked.calibrated_sweep_speed;
+                    row.axial_motion_score = tracked.axial_motion_score;
+                    row.depth_ms = tracked.depth_ms;
+                    row.raw_withdrawal_status = tracked.raw_withdrawal_status;
                     row.quadrant_coverage = tracked.quadrant_coverage;
                     row.blind_spot_mask = tracked.blind_spot_mask;
                     row.withdrawal_status = tracked.withdrawal_status;
@@ -1029,6 +1043,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.avg_norm_area_pct = average(norm_area_values);
     summary.avg_eq_diameter_pct = average(eq_diameter_values);
     summary.active_ep = session_bundle.active_ep;
+    summary.ep_device_label = session_bundle.device_label;
+    summary.ep_fallback = session_bundle.fallback;
     summary.model_variant = model_variant(config.model);
     summary.io_binding_enabled = io_binding_enabled;
     summary.io_binding_fallback = io_binding_fallback;
@@ -1038,9 +1054,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         ? static_cast<double>(rows.size()) / span_s
         : 0.0;
 
-    write_metrics(metrics_path, rows, session_bundle.active_ep,
-                  model_variant(config.model), io_binding_enabled,
-                  io_binding_fallback);
+    write_metrics(metrics_path, rows, summary, !config.depth_model.empty());
     return summary;
 }
 

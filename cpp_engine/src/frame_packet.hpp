@@ -24,12 +24,15 @@ struct FramePacket {
         return {data.data(), size, header_bytes, size - 8 - header_bytes};
     }
 
-    void pack(const RtTelemetryEx& qc, const RtRefinement& mask,
+    void pack(const RtTelemetryP6& snapshot,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, const std::vector<uint8_t>& jpeg, double jpeg_ms,
-              const RtRadar& radar = {}, std::uint64_t capture_ns = 0,
-              const RtPhysicalSize& physical = {}) {
+              std::uint64_t capture_ns = 0) {
+        const auto& qc = snapshot.p5.p4.p2.qc;
+        const auto& mask = snapshot.p5.p4.p2.refinement;
+        const auto& physical = snapshot.p5.physical;
+        const auto& radar = snapshot.p5.p4.radar;
         const auto& t = qc.base;
         const auto& coverage = radar.quadrant_coverage;
         const auto start = std::chrono::steady_clock::now();
@@ -37,6 +40,7 @@ struct FramePacket {
         auto out = std::back_inserter(data);
         std::format_to(out,
             R"({{"frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
+            R"("ep_device_label":"{}","ep_fallback":{},"io_binding_fallback":{},)"
             R"("telemetry":{{"frame_gap":{},"dropped_frames":{},"e2e_latency_ms":{:.3f},)"
             R"("decode_ms":{:.3f},"quality_ms":{:.3f},"preprocess_ms":{:.3f},)"
             R"("infer_ms":{:.3f},"postprocess_ms":{:.3f},"tracker_ms":{:.3f},"jpeg_ms":{:.3f},"jpeg_encode_ms":{:.6f},)"
@@ -44,7 +48,9 @@ struct FramePacket {
             R"("optical_modality":{},"nice_type":{},"nice_confidence":{},)"
             R"("tentative_tracks":{},"active_tracks":{},"confirmed_tracks":{},"coasting_tracks":{},)"
             R"("id_switches":{},"filtered_noise":{},"primary_track_measured":{},"primary_low_conf":{},)",
-            t.frame_index, capture_ns, ep, binding, jpeg.size(), t.frame_gap, dropped, t.last_total_ms,
+            t.frame_index, capture_ns, ep, binding, jpeg.size(), snapshot.ep_device_label,
+            snapshot.ep_fallback != 0, snapshot.io_binding_fallback != 0,
+            t.frame_gap, dropped, t.last_total_ms,
             t.last_decode_ms, t.last_quality_ms, t.last_preprocess_ms, t.last_infer_ms,
             t.last_postprocess_ms, t.last_tracker_ms, jpeg_ms, qc.jpeg_encode_ms,
             t.blur_score, t.glare_ratio,
@@ -59,6 +65,10 @@ struct FramePacket {
             qc.cam_scale, qc.camera_sweep_px_s, qc.withdrawal_status, qc.reid_recoveries,
             qc.caution_frames, qc.rapid_frames, qc.rapid_events,
             coverage[0], coverage[1], coverage[2], coverage[3], radar.blind_spot_mask);
+        std::format_to(out,
+            R"("relative_depth":{},"calibrated_sweep_speed":{},"axial_motion_score":{},"depth_backend":"{}",)",
+            snapshot.relative_depth, snapshot.calibrated_sweep_speed, snapshot.axial_motion_score,
+            snapshot.depth_model_active ? "ONNX" : "PROXY");
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);
         std::format_to(out,

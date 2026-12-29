@@ -44,6 +44,10 @@ static_assert(sizeof(RtTelemetry) == 216 && offsetof(RtTelemetry, norm_area_pct)
               offsetof(RtTelemetry, last_preprocess_ms) == 160 &&
               offsetof(RtTelemetryEx, cam_scale) == sizeof(RtTelemetry));
 
+static_assert(sizeof(RtTelemetryEx) == 264 && sizeof(RtTelemetryP2) == 512 &&
+              sizeof(RtTelemetryP4) == 536 && sizeof(RtTelemetryP5) == 560 &&
+              offsetof(RtTelemetryP6, ep_device_label) == sizeof(RtTelemetryP5));
+
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
     static_cast<std::size_t>(3) * kModelSize * kModelSize;
@@ -193,13 +197,14 @@ struct Model {
     Ort::Value output_value{nullptr};
     std::unique_ptr<Ort::IoBinding> binding;
 
-    Model(Ort::Env& env, const std::string& path)
+    Model(Ort::Env& env, const std::string& path, const rt::PipelineConfig& config)
         : tensor(kTensorElements) {
         if (!std::filesystem::is_regular_file(path)) {
             throw std::invalid_argument("model file not found: " + path);
         }
-        const int threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
-        runtime = rt::create_session_bundle(env, path, threads, rt::ExecutionProviderPreference::Auto);
+        const int threads = config.threads > 0 ? config.threads :
+            static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+        runtime = rt::create_session_bundle(env, path, threads, config.execution_provider, config.gpu_id);
         auto& session = *runtime.session;
         Ort::AllocatorWithDefaultOptions allocator;
         input_name = session.GetInputNameAllocated(0, allocator).get();
@@ -216,6 +221,7 @@ struct Model {
             memory, tensor.data(), tensor.size(), in.data(), in.size());
         output_value = Ort::Value::CreateTensor<float>(
             memory, output.data(), output.size(), out.data(), out.size());
+        if (!config.io_binding || !runtime.host_binding) return;
         try {
             binding = std::make_unique<Ort::IoBinding>(session);
             binding->BindInput(input_name.c_str(), input_value);
@@ -245,10 +251,10 @@ struct Model {
 
 class Engine {
 public:
-    Engine(std::string model_path, int width, int height, int capacity,
+    Engine(rt::PipelineConfig config, int width, int height, int capacity,
            bool render_annotations)
         : width_(width), height_(height), capacity_(capacity),
-          render_annotations_(render_annotations),
+          render_annotations_(render_annotations), config_(std::move(config)),
           env_(ORT_LOGGING_LEVEL_WARNING, "rt_core"),
           resized_(static_cast<std::size_t>(kModelSize) * kModelSize * 3) {
         if (width_ <= 0 || height_ <= 0 || width_ > INT32_MAX / 3 / height_) {
@@ -257,7 +263,7 @@ public:
         if (capacity_ < 1 || capacity_ > 256) {
             throw std::invalid_argument("ring capacity must be in [1, 256]");
         }
-        model_ = std::make_unique<Model>(env_, model_path);
+        model_ = std::make_unique<Model>(env_, config_.model, config_);
         jpeg_.reserve(128 * 1024);
         gray_.resize(static_cast<std::size_t>(width_) * height_);
     }
@@ -297,8 +303,12 @@ public:
         modality_detector_.reset();
         rt::TrackerOptions tracker_options;
         tracker_options.fps = static_cast<float>(fps_);
-        tracker_ = std::make_unique<rt::OpticalFlowTracker>(
-            width_, height_, tracker_options);
+        tracker_options.depth_model = config_.depth_model;
+        try {
+            tracker_ = std::make_unique<rt::OpticalFlowTracker>(width_, height_, tracker_options);
+        } catch (const std::exception& e) {
+            return fail(RT_RC_ERR_RUNTIME, std::string("tracker/depth: ") + e.what());
+        }
         tracker_->set_profiler(&profiler_);
         governor_ = rt::LoadGovernor{latency_target_ms_};
         try {
@@ -448,7 +458,7 @@ public:
             return fail(RT_RC_ERR_STATE, "pause before switching models");
         }
         try {
-            model_ = std::make_unique<Model>(env_, path);
+            model_ = std::make_unique<Model>(env_, path, config_);
         } catch (const std::exception& error) {
             return fail(RT_RC_ERR_RUNTIME, error.what());
         }
@@ -460,6 +470,13 @@ public:
     const char* active_ep() {
         std::lock_guard<std::mutex> lock(control_mutex_);
         return model_->runtime.active_ep;
+    }
+
+    const char* ep_device_label() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        thread_local std::string label;
+        label = model_->runtime.device_label;
+        return label.c_str();
     }
 
     int32_t set_jpeg_quality(int quality) {
@@ -521,7 +538,7 @@ public:
                         int32_t bgr_bytes, RtFrameView* view = nullptr,
                         RtTelemetryEx* extended = nullptr,
                         RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
-                        RtPhysicalSize* physical = nullptr) {
+                        RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -542,14 +559,13 @@ public:
             return fail(RT_RC_ERR_ARGUMENT,
                         "bgr frame buffer is smaller than frame size");
         }
-        if (extended) {
-            *extended = latest_telemetry_.qc;
-        } else {
-            *telemetry = latest_telemetry_.qc.base;
-        }
-        if (refinement) *refinement = latest_telemetry_.refinement;
-        if (radar) *radar = latest_radar_;
-        if (physical) *physical = latest_physical_;
+        const auto& p5 = latest_telemetry_.p5;
+        if (p6) *p6 = latest_telemetry_;
+        else if (extended) *extended = p5.p4.p2.qc;
+        else *telemetry = p5.p4.p2.qc.base;
+        if (refinement) *refinement = p5.p4.p2.refinement;
+        if (radar) *radar = p5.p4.radar;
+        if (physical) *physical = p5.physical;
         const auto written_tracks = std::min(track_capacity, telemetry->track_count);
         const auto written_flows = std::min(flow_capacity, telemetry->flow_count);
         if (written_tracks) {
@@ -892,15 +908,24 @@ private:
         current_.jpeg_encode_ms = jpeg_ms;
         dropped_ += std::max(0, telemetry.frame_gap - 1);
         governor_.observe(telemetry.last_total_ms, telemetry.frame_gap - 1);
-        pending_packet_.pack(current_, refinement, track_snapshot, flow_snapshot,
-                             model_->runtime.active_ep, model_->binding != nullptr,
-                             dropped_, jpeg_, jpeg_ms, radar, total_start_ns, physical);
+        RtTelemetryP6 snapshot{};
+        snapshot.p5 = {{{current_, refinement}, radar}, physical};
+        const auto& runtime = model_->runtime;
+        std::copy_n(runtime.device_label.c_str(),
+                    std::min(runtime.device_label.size(), sizeof(snapshot.ep_device_label) - 1),
+                    snapshot.ep_device_label);
+        snapshot.relative_depth = tracked.relative_depth;
+        snapshot.calibrated_sweep_speed = tracked.calibrated_sweep_speed;
+        snapshot.axial_motion_score = tracked.axial_motion_score;
+        snapshot.depth_model_active = !config_.depth_model.empty();
+        snapshot.ep_fallback = runtime.fallback;
+        snapshot.io_binding_fallback = config_.io_binding && !model_->binding;
+        pending_packet_.pack(snapshot, track_snapshot, flow_snapshot, runtime.active_ep,
+                             model_->binding != nullptr, dropped_, jpeg_, jpeg_ms, total_start_ns);
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             std::swap(pending_packet_, latest_packet_);
-            latest_telemetry_ = {current_, refinement};
-            latest_radar_ = radar;
-            latest_physical_ = physical;
+            latest_telemetry_ = snapshot;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -914,6 +939,7 @@ private:
     int height_ = 0;
     int capacity_ = 4;
     bool render_annotations_ = false;
+    const rt::PipelineConfig config_;
     Ort::Env env_;
     std::unique_ptr<Model> model_;
     std::vector<std::uint8_t> resized_;
@@ -958,12 +984,10 @@ private:
     double latency_target_ms_ = 120.0;
     std::string seg_model_;
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
-    RtTelemetryP2 latest_telemetry_{};
-    RtRadar latest_radar_{};
+    RtTelemetryP6 latest_telemetry_{};
     float forceps_span_mm_ = 7.0f;
     float injected_span_px_ = 0;
     rt::ScaleCalibrator calibrator_;
-    RtPhysicalSize latest_physical_{};
     std::vector<RtTrackInfo> latest_tracks_;
     std::vector<RtFlowVec> latest_flows_;
     std::uint64_t publish_version_ = 0;
@@ -990,14 +1014,25 @@ RT_CORE_API void* RT_CORE_CALL rt_engine_create(const char* model_path,
                                                 int32_t height,
                                                 int32_t capacity,
                                                 int32_t render_annotations) {
+    return rt_engine_create_p6(model_path, width, height, capacity, render_annotations,
+                               "auto", 0, 1, 0, "");
+}
+
+RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
+    const char* model_path, int32_t width, int32_t height, int32_t capacity,
+    int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
+    int32_t threads, const char* depth_model) {
     try {
-        if (model_path == nullptr) {
-            tls_creation_error = "model path is null";
-            return nullptr;
-        }
-        return new Engine(model_path, static_cast<int>(width),
-                          static_cast<int>(height), static_cast<int>(capacity),
-                          render_annotations != 0);
+        if (!model_path) throw std::invalid_argument("model path is null");
+        if (!ep || gpu_id < 0 || threads < 0) throw std::invalid_argument("invalid EP configuration");
+        rt::PipelineConfig config;
+        config.model = model_path;
+        config.execution_provider = rt::parse_execution_provider_preference(ep);
+        config.gpu_id = gpu_id;
+        config.threads = threads;
+        config.io_binding = io_binding != 0;
+        config.depth_model = depth_model ? depth_model : "";
+        return new Engine(std::move(config), width, height, capacity, render_annotations != 0);
     } catch (const std::exception& error) {
         tls_creation_error = error.what();
         return nullptr;
@@ -1262,6 +1297,24 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p5(
             &p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, &p2.qc, &p2.refinement,
             &telemetry->p4.radar, &telemetry->physical);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_ep_device_label(void* engine) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->ep_device_label() : nullptr;
+    } catch (...) { return nullptr; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p6(
+    void* engine, RtTelemetryP6* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

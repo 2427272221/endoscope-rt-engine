@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -39,6 +40,7 @@ struct TrackerOptions {
     float low_conf_r = 4.0f;
     bool similarity_flow = true;
     bool appearance_reid = true;
+    std::string depth_model;
 };
 
 enum class TrackState : std::int32_t {
@@ -103,6 +105,11 @@ struct TrackerFrame {
     float cam_dtheta = 0.0f;  // Radians in image coordinates.
     float cam_scale = 1.0f;
     float camera_sweep_px_s = 0.0f;
+    float relative_depth = 1.0f;
+    float calibrated_sweep_speed = 0;
+    float axial_motion_score = 0;
+    double depth_ms = 0;
+    int raw_withdrawal_status = 0;  // Paired pixel-only control, same flow/blur gates.
     int withdrawal_status = 0;  // 0 normal, 1 caution, 2 rapid.
     int reid_recoveries = 0;
     int gallery_recoveries = 0;  // Subset recovered after max_age.
@@ -136,7 +143,7 @@ public:
                         double glare_ratio,
                         double timestamp_s,
                         const TrackerTraceCallback& trace = {},
-                        const cv::Mat& bgr = {});  // Optional, borrowed for Re-ID only.
+                        const cv::Mat& bgr = {});  // Optional, borrowed for Re-ID and depth.
 
 private:
     struct Impl;

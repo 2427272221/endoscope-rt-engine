@@ -89,6 +89,9 @@ SUMMARY_FIELDS = (
     "full_frames", "balanced_frames", "degraded_frames", "peak_window_ms", "governor_trace",
     "dice", "foreground_miou", "boundary_iou", "calibration_trials", "forceps_span_mm", "scale_mape_pct",
     "diameter_mae_mm", "area_mae_mm2", "dispatch_delta_ms", "avg_worker_ms", "calibrated_frames",
+    "ep_requested", "ep_device_label", "ep_fallback", "depth_backend", "avg_relative_depth",
+    "avg_calibrated_sweep_speed", "avg_axial_motion_score", "avg_depth_ms", "p95_depth_ms",
+    "max_depth_ms", "depth_over_budget_frames", "rapid_frame_pct",
 )
 
 
@@ -121,7 +124,10 @@ def format_summary_row(row):
     formatted = {}
     for field in SUMMARY_FIELDS:
         value = row.get(field)
-        if field in (
+        # Preserve measured precision for the separately archived P6 runs.
+        if row.get("experiment") == "p6":
+            formatted[field] = "" if value is None else str(value)
+        elif field in (
             "frames_captured",
             "frames_inferred",
             "tracker_allocated_ids",
@@ -1195,7 +1201,7 @@ def main():
     # Keep the measurements collected separately from the scheduling runs.
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5"})
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6"})
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

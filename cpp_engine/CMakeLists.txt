@@ -43,7 +43,12 @@ set(RUNTIME_DLLS
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime.dll"
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_shared.dll"
 )
+# DML is normally built into ORT; OpenVINO also ships plugin dependencies.
+file(GLOB OPTIONAL_EP_RUNTIME CONFIGURE_DEPENDS
+    "${ONNXRUNTIME_RUNTIME_DIR}/openvino*.dll" "${ONNXRUNTIME_RUNTIME_DIR}/tbb*.dll")
 set(OPTIONAL_EP_DLLS
+    ${OPTIONAL_EP_RUNTIME}
+    "${ONNXRUNTIME_RUNTIME_DIR}/DirectML.dll"
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_openvino.dll"
     "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_dml.dll"
 )
@@ -145,8 +150,11 @@ target_include_directories(segmentation_replay PRIVATE "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(segmentation_replay PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 
 add_executable(tracker_replay src/tracker_replay.cpp src/execution_profiler.cpp src/optical_modality.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
-target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS})
+target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS} "${ONNXRUNTIME_INCLUDE_DIR}")
+target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core tracker_replay)
+    target_sources(${target} PRIVATE src/relative_depth.cpp)
+endforeach()
 
 if(MSVC)
     target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)

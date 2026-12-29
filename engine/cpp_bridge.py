@@ -200,6 +200,18 @@ class RtTelemetryP5(RtTelemetryP4):
         return {0: "HEURISTIC_ROI", 1: "ONNX_SEG", 2: "DISABLED"}.get(self.seg_backend, "UNKNOWN")
 
 
+class RtTelemetryP6(RtTelemetryP5):
+    _fields_ = [
+        ("ep_device_label", ctypes.c_char * 32),
+        ("relative_depth", c_float),
+        ("calibrated_sweep_speed", c_float),
+        ("axial_motion_score", c_float),
+        ("depth_model_active", c_int32),
+        ("ep_fallback", c_int32),
+        ("io_binding_fallback", c_int32),
+    ]
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -298,6 +310,17 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p6"):
+            lib.rt_engine_poll_latest_view_p6.argtypes = [
+                c_void_p, POINTER(RtTelemetryP6), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p6.restype = c_int32
+            lib.rt_engine_create_p6.argtypes = [
+                *lib.rt_engine_create.argtypes, c_char_p, c_int32, c_int32, c_int32, c_char_p
+            ]
+            lib.rt_engine_create_p6.restype = c_void_p
+            lib.rt_engine_ep_device_label.argtypes = [c_void_p]
+            lib.rt_engine_ep_device_label.restype = c_char_p
         if hasattr(lib, "rt_engine_poll_latest_view_p5"):
             lib.rt_engine_poll_latest_view_p5.argtypes = [
                 c_void_p, POINTER(RtTelemetryP5), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -387,12 +410,18 @@ class CppCoreEngine:
         seg_model=None,
         latency_target_ms=120.0,
         forceps_span_mm=7.0,
+        depth_model=None,
+        ep="auto",
+        gpu_id=0,
+        io_binding=True,
+        threads=0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p5", RtTelemetryP5), ("_p4", RtTelemetryP4),
+        for suffix, telemetry in (("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
+                                  ("_p4", RtTelemetryP4),
                                   ("_p2", RtTelemetryP2),
                                   ("_ex", RtTelemetryEx), ("", RtTelemetry)):
             self._poll_view = getattr(self._lib, "rt_engine_poll_latest_view" + suffix, None)
@@ -408,13 +437,17 @@ class CppCoreEngine:
         self.packet_ended = False
         self._borrowed = None
         model_bytes = os.fsencode(str(model_path))
-        handle = self._lib.rt_engine_create(
-            model_bytes,
-            int(width),
-            int(height),
-            int(capacity),
-            1 if render_annotations else 0,
-        )
+        args = (model_bytes, int(width), int(height), int(capacity), int(bool(render_annotations)))
+        if not 0 <= gpu_id <= 2**31 - 1 or not 0 <= threads <= 2**31 - 1:
+            raise ValueError("gpu_id and threads must be non-negative int32 values")
+        if depth_model or ep != "auto" or gpu_id or not io_binding or threads:
+            if not isinstance(self._telemetry, RtTelemetryP6):
+                raise CppCoreError("EP and depth configuration require the P6 DLL")
+            handle = self._lib.rt_engine_create_p6(
+                *args, os.fsencode(ep), gpu_id, int(io_binding), threads, os.fsencode(depth_model or "")
+            )
+        else:
+            handle = self._lib.rt_engine_create(*args)
         if not handle:
             raise CppCoreError(self._last_error(None) or "rt_engine_create failed")
         self._handle = handle
@@ -448,9 +481,15 @@ class CppCoreEngine:
         seg_model=None,
         latency_target_ms=120.0,
         forceps_span_mm=7.0,
+        depth_model=None,
+        ep="auto",
+        gpu_id=0,
+        io_binding=True,
+        threads=0,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
-                   jpeg_quality, seg_model, latency_target_ms, forceps_span_mm)
+                   jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
+                   depth_model, ep, gpu_id, io_binding, threads)
 
     def configure_stage2(self, seg_model=None, latency_target_ms=120.0):
         with self._lock:
@@ -496,6 +535,14 @@ class CppCoreEngine:
         with self._lock:
             ep = self._lib.rt_engine_active_ep(self._require_handle())
             return ep.decode("ascii") if ep else None
+
+    @property
+    def ep_device_label(self):
+        if not isinstance(self._telemetry, RtTelemetryP6):
+            return None
+        with self._lock:
+            label = self._lib.rt_engine_ep_device_label(self._require_handle())
+            return label.decode("ascii") if label else None
 
     def set_jpeg_quality(self, quality):
         if not isinstance(quality, int) or not 1 <= quality <= 100:

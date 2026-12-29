@@ -208,7 +208,11 @@
         <section class="quality-card panel">
           <header class="chart-head"><h2>Clinical Morphology &amp; QC</h2></header>
           <div class="qc-readout">
-            <div title="Image motion only, not a physical withdrawal speed">Scan Speed QC <strong id="scanStatus" role="status">--</strong><span class="mono" id="scanSpeed">-- px/s</span></div>
+            <div class="scan-qc" title="Relative image motion, not physical withdrawal speed">
+              Scan Speed QC <strong id="scanStatus" role="status">--</strong>
+              <span class="mono" id="scanSpeed">-- px/s</span>
+              <span class="mono depth-factor" id="scanDepth">Depth --</span>
+            </div>
             <div>Load Governor <strong id="governorLevel">--</strong><span>Stage 2 runs <b class="mono" id="stage2Runs">--</b></span></div>
           </div>
           <div class="qc-readout refinement physical-readout">

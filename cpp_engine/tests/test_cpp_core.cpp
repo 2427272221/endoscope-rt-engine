@@ -14,6 +14,8 @@
 #include "pipeline_engine.hpp"
 #include "preprocessor.hpp"
 #include "rt_c_api.h"
+#include "relative_depth.hpp"
+#include "../src/ort_session.hpp"
 
 #include <onnxruntime_cxx_api.h>
 #include <cpu_provider_factory.h>
@@ -166,7 +168,8 @@ void test_execution_profiler_perfetto_export() {
 
 void test_frame_packet_p3_metadata() {
     rt::FramePacket packet;
-    RtTelemetryEx telemetry{};
+    RtTelemetryP6 snapshot{};
+    auto& telemetry = snapshot.p5.p4.p2.qc;
     telemetry.base.frame_index = 7;
     telemetry.base.frame_gap = 1;
     telemetry.base.last_total_ms = 42.5;
@@ -180,13 +183,13 @@ void test_frame_packet_p3_metadata() {
     telemetry.nice_type = 2;
     telemetry.nice_confidence = 0.875f;
     telemetry.jpeg_encode_ms = 1.25;
-    RtRefinement refinement{};
+    auto& refinement = snapshot.p5.p4.p2.refinement;
     refinement.governor_level = 1;
     refinement.stage2_runs = 4;
     const std::vector<RtTrackInfo> tracks;
     const std::vector<RtFlowVec> flows;
     const std::vector<std::uint8_t> jpeg{0xff, 0xd8, 0xff, 0xd9};
-    packet.pack(telemetry, refinement, tracks, flows, "CPUExecutionProvider", true,
+    packet.pack(snapshot, tracks, flows, "CPUExecutionProvider", true,
                 2, jpeg, 1.25);
     const RtPacketView view = packet.view();
     const std::string header(reinterpret_cast<const char*>(view.data + 8),
@@ -489,10 +492,10 @@ void test_execution_provider_fallback_order() {
     const auto automatic = rt::execution_provider_candidates(
         rt::ExecutionProviderPreference::Auto, providers);
     check(automatic.size() == 3 &&
-              automatic[0] == rt::ExecutionProviderPreference::OpenVINO &&
-              automatic[1] == rt::ExecutionProviderPreference::Dml &&
+              automatic[0] == rt::ExecutionProviderPreference::Dml &&
+              automatic[1] == rt::ExecutionProviderPreference::OpenVINO &&
               automatic[2] == rt::ExecutionProviderPreference::Cpu,
-          "auto EP order must be OpenVINO, Dml, CPU");
+          "auto EP order must be Dml, OpenVINO, CPU");
 
     const auto unavailable = rt::execution_provider_candidates(
         rt::ExecutionProviderPreference::OpenVINO,
@@ -766,6 +769,75 @@ void test_appearance_reid() {
     check(replay(126, red, target, true, 500).reid_recoveries == 1 &&
               replay(127, red, target, true, 500).reid_recoveries == 0,
           "gallery must expire after 75 source frames even on skipped inputs");
+}
+
+void test_ep_device_selection() {
+    using EP = rt::ExecutionProviderPreference;
+    const auto explicit_dml = rt::execution_provider_candidates(EP::Dml,
+        {"OpenVINOExecutionProvider", "DmlExecutionProvider"});
+    check(explicit_dml == std::vector<EP>{EP::Dml, EP::Cpu}, "explicit DML never selects OpenVINO");
+    Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "test_ep_selection");
+    expect_throws("negative GPU id", [&] {
+        (void)rt::create_session_bundle(env, "unused", 1, EP::Dml, -1);
+    });
+    const auto path = std::filesystem::path("models/polyp_best.onnx");
+    if (std::filesystem::is_regular_file(path)) {
+        auto cpu = rt::create_session_bundle(env, path, 1, EP::Cpu);
+        check(cpu.host_binding && !cpu.fallback && cpu.device_label.starts_with("CPU:"),
+              "CPU session must identify actual host and allow host binding");
+    }
+}
+
+void test_depth_limits_and_occlusion() {
+    rt::RelativeDepthEstimator depth;
+    const cv::Rect2f roi(0, 0, 64, 64);
+    cv::Mat frame(64, 64, CV_8UC1, cv::Scalar(12));
+    check(depth.update(frame, {}, roi, 1, 1, 25).relative_depth == 2.2f, "cap far depth");
+    frame.setTo(255);
+    check(depth.update(frame, {}, roi, 1, 1, 25).relative_depth == 1, "ignore saturated glare");
+    frame.setTo(215);
+    frame(cv::Rect(0, 0, 32, 64)).setTo(0);
+    const auto near_wall = depth.update(frame, {}, roi, 1, 1, 25);
+    check(near_wall.relative_depth >= .45f && near_wall.relative_depth < .8f,
+          "ignore dark border and detect wall");
+}
+
+void test_axial_motion() {
+    const cv::Mat frame(64, 64, CV_8UC1, cv::Scalar(110));
+    const auto sample = [&](float scale, int gap) {
+        return rt::RelativeDepthEstimator().update(frame, {}, {0, 0, 64, 64}, scale, gap, 25);
+    };
+    const auto withdrawal = sample(.98f, 1);
+    const auto approach = sample(1.02f, 1);
+    check(withdrawal.axial_motion_score > 0 && approach.axial_motion_score < 0 &&
+          withdrawal.relative_depth > approach.relative_depth, "zoom direction must influence depth");
+    check(std::abs(withdrawal.axial_motion_score - sample(.98f * .98f, 2).axial_motion_score) < 1e-4f,
+          "normalize divergence by source frame gap");
+}
+
+rt::TrackerFrame replay_sweep(int luma, int pixels) {
+    rt::OpticalFlowTracker tracker(320, 240);
+    rt::TrackerFrame result;
+    for (int i = 0; i < 15; ++i) {
+        auto frame = make_tracker_texture(320, 240, (i % 2) * pixels, 0);
+        frame.convertTo(frame, CV_8U, 1, luma - 128);
+        result = tracker.update({}, i, frame, 10, 0, i / 25.0);
+    }
+    return result;
+}
+
+void test_near_wall_jitter() {
+    const auto result = replay_sweep(205, 15);
+    check(result.raw_withdrawal_status == 2 && result.camera_sweep_px_s > 300 &&
+          result.calibrated_sweep_speed < 300 && result.withdrawal_status != 2 &&
+          !result.blind_spot_mask, "near-wall jitter must suppress false rapid and radar alerts");
+}
+
+void test_far_sweep() {
+    const auto result = replay_sweep(40, 9);
+    check(result.raw_withdrawal_status != 2 && result.camera_sweep_px_s < 300 &&
+          result.calibrated_sweep_speed > 300 && result.withdrawal_status == 2 &&
+          result.blind_spot_mask, "far movement must reach rapid and update radar");
 }
 
 void test_rapid_sweep() {
@@ -1289,6 +1361,11 @@ int main() {
         {"optical_flow_translation_keeps_id", test_optical_flow_tracker_translation_keeps_id},
         {"similarity_zoom", test_similarity_zoom},
         {"appearance_reid", test_appearance_reid},
+        {"ep_device_selection", test_ep_device_selection},
+        {"depth_limits_and_occlusion", test_depth_limits_and_occlusion},
+        {"axial_motion", test_axial_motion},
+        {"near_wall_jitter", test_near_wall_jitter},
+        {"far_sweep", test_far_sweep},
         {"rapid_sweep", test_rapid_sweep},
         {"optical_flow_transient_noise_filter", test_optical_flow_tracker_filters_transient_noise},
         {"optical_flow_fov_morphology", test_optical_flow_tracker_fov_and_morphology},

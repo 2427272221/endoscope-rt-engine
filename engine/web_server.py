@@ -262,6 +262,7 @@ class _RunContext:
         self.native_engine = None
         self.right_session = None
         self.active_ep = None
+        self.ep_device_label = None
         self.available_models = []
         self.model_precision = None
         self.optical_modality_mode = "auto"
@@ -281,10 +282,18 @@ class CompareEngine:
         latency_target_ms=120.0,
         right_only=False,
         forceps_span_mm=7.0,
+        depth_model=None,
+        ep="auto",
+        gpu_id=0,
+        io_binding=True,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
+        self.depth_model = depth_model
+        self.ep = ep
+        self.gpu_id = gpu_id
+        self.io_binding = io_binding
         self.forceps_span_mm = forceps_span_mm
         self.video_dir = Path(video_dir)
         self.model_path = Path(model_path)
@@ -392,6 +401,7 @@ class CompareEngine:
                 try:
                     native.set_model(self.models[precision])
                     ctx.active_ep = native.active_ep
+                    ctx.ep_device_label = native.ep_device_label
                 finally:
                     if not ctx.paused:
                         native.resume()
@@ -539,6 +549,7 @@ class CompareEngine:
                 right["dropped_frames"] = int(ctx.ring.overwritten_count)
             return {
                 "active_ep": ctx.active_ep,
+                "ep_device_label": ctx.ep_device_label,
                 "model_precision": ctx.model_precision,
                 "available_models": ctx.available_models,
                 "optical_modality_mode": ctx.optical_modality_mode,
@@ -594,6 +605,8 @@ class CompareEngine:
                         capacity=self.capacity,
                         render_annotations=False,
                         seg_model=self.seg_model,
+                        depth_model=self.depth_model,
+                        ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
                     )
@@ -617,6 +630,7 @@ class CompareEngine:
                 ctx.source_fps = float(fps)
                 ctx.active_engine = active_engine
                 ctx.active_ep = native_engine.active_ep if native_engine else "CPUExecutionProvider"
+                ctx.ep_device_label = native_engine.ep_device_label if native_engine else "CPU"
                 ctx.fallback_reason = fallback_reason
                 ctx.native_engine = native_engine
                 native_engine = None  # Only the socket polls and closes the handle.
@@ -874,6 +888,10 @@ class CompareEngine:
                     "is_degraded": None,
                     "cam_scale": None,
                     "camera_sweep_px_s": None,
+                    "ep_device_label": "CPU",
+                    "relative_depth": None,
+                    "calibrated_sweep_speed": None,
+                    "axial_motion_score": None,
                     "withdrawal_status": None,
                     "quadrant_coverage": None,
                     "blind_spot_mask": None,
@@ -996,6 +1014,10 @@ def create_app(
     latency_target_ms=120.0,
     right_only=False,
     forceps_span_mm=7.0,
+    depth_model=None,
+    ep="auto",
+    gpu_id=0,
+    io_binding=True,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1011,6 +1033,7 @@ def create_app(
                 latency_target_ms=latency_target_ms,
                 right_only=right_only,
                 forceps_span_mm=forceps_span_mm,
+                depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
         engine_factory = build_engine
@@ -1079,7 +1102,7 @@ def create_app(
                 state = snapshot.get("state", "idle")
                 error = snapshot.get("error")
                 status = (state, error, snapshot.get("model_precision"),
-                          snapshot.get("active_ep"), snapshot.get("right_done"),
+                          snapshot.get("active_ep"), snapshot.get("ep_device_label"), snapshot.get("right_done"),
                           snapshot.get("optical_modality_mode"))
                 if status != last_status:
                     await websocket.send_json(
@@ -1089,6 +1112,7 @@ def create_app(
                             "available_models": snapshot.get("available_models", []),
                             "optical_modality_mode": snapshot.get("optical_modality_mode", "auto"),
                             "active_ep": snapshot.get("active_ep"),
+                            "ep_device_label": snapshot.get("ep_device_label"),
                             "right_done": snapshot.get("right_done", False),
                             "state": state,
                             "error": error,
@@ -1161,12 +1185,18 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
+    parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
+    parser.add_argument("--ep", choices=("auto", "cpu", "dml", "openvino"), default="auto")
+    parser.add_argument("--gpu-id", type=int, default=0, help="DirectML adapter index")
+    parser.add_argument("--no-io-binding", action="store_true")
     parser.add_argument("--forceps-span-mm", type=float, default=7.0)
     parser.add_argument("--latency-target-ms", type=float, default=120.0)
     parser.add_argument("--right-only", action="store_true", help="Forward C++ RTFR without the FIFO baseline")
     args = parser.parse_args()
     app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
-                     right_only=args.right_only, forceps_span_mm=args.forceps_span_mm)
+                     right_only=args.right_only, forceps_span_mm=args.forceps_span_mm,
+                     depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
+                     io_binding=not args.no_io_binding)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

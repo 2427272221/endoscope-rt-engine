@@ -1,6 +1,7 @@
 #include "pipeline_engine.hpp"
 #include "embedded_ws_server.hpp"
 
+#include <onnxruntime_cxx_api.h>
 #include <cstdlib>
 #include <cmath>
 #include <iomanip>
@@ -44,12 +45,19 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             std::cout
                 << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
                 << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
+                << "  [--list-eps] [--gpu-id N (DirectML)] [--depth-model path]\n"
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
+            std::exit(0);
+        }
+        if (flag == "--list-eps") {
+            std::cout << "ORT " << Ort::GetVersionString() << ':';
+            for (const auto& ep : Ort::GetAvailableProviders()) std::cout << ' ' << ep;
+            std::cout << '\n';
             std::exit(0);
         }
         if (flag == "--pin-cores") {
@@ -82,6 +90,11 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         const std::string value = argv[++i];
         if (flag == "--model") {
             config.model = value;
+        } else if (flag == "--gpu-id") {
+            config.gpu_id = to_int(value, "--gpu-id");
+            if (config.gpu_id < 0) throw std::invalid_argument("--gpu-id must be non-negative");
+        } else if (flag == "--depth-model") {
+            config.depth_model = value;
         } else if (flag == "--seg-model") {
             config.seg_model = value;
         } else if (flag == "--forceps-span-mm") {
@@ -171,6 +184,11 @@ int main(int argc, char** argv) {
             server_config.web_dir = config.web_dir;
             server_config.model = config.model;
             server_config.seg_model = config.seg_model;
+            server_config.depth_model = config.depth_model;
+            server_config.ep = rt::execution_provider_preference_name(config.execution_provider);
+            server_config.gpu_id = config.gpu_id;
+            server_config.io_binding = config.io_binding;
+            server_config.threads = config.threads;
             server_config.forceps_span_mm = config.forceps_span_mm;
             server_config.latency_target_ms = config.latency_target_ms;
             rt::EmbeddedWsServer server(server_config);
@@ -203,6 +221,9 @@ int main(int argc, char** argv) {
                   << " optical_flow=" << config.optical_flow
                   << " pin_cores=" << (config.pin_cores ? 1 : 0) << '\n';
         std::cout << "active_ep=" << summary.active_ep
+                  << " ep_device_label=" << summary.ep_device_label
+                  << " ep_fallback=" << summary.ep_fallback
+                  << " depth_backend=" << (config.depth_model.empty() ? "PROXY" : "ONNX")
                   << " model_variant=" << summary.model_variant
                   << " io_binding=" << (summary.io_binding_enabled ? 1 : 0)
                   << " io_binding_fallback="
