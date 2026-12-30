@@ -2,6 +2,12 @@
 
 import asyncio
 import base64
+import json
+import math
+import stat
+import struct
+from datetime import datetime, timezone
+from urllib.parse import quote
 import os
 import queue
 import re
@@ -17,9 +23,10 @@ import uvicorn
 
 cv2.setNumThreads(1)
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -49,6 +56,154 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
+
+
+def _safe_clip_path(directory, filename):
+    # ASGI already decodes the URL once. Reject residual encoding as well as
+    # Windows separators/ADS syntax, including on a POSIX gateway.
+    if (not filename or filename in {".", ".."} or
+            any(char in filename for char in "/\\:%") or
+            any(ord(char) < 32 or ord(char) == 127 for char in filename) or
+            filename.endswith((".", " ")) or Path(filename).suffix.lower() != ".mp4"):
+        return None
+    try:
+        if directory.is_symlink() or getattr(directory.lstat(), "st_file_attributes", 0) & 0x400:
+            return None
+        root = directory.resolve(strict=True)
+        candidate = root / filename
+        if (candidate.is_symlink() or getattr(candidate.lstat(), "st_file_attributes", 0) & 0x400 or
+                not candidate.is_file() or candidate.resolve(strict=True).parent != root):
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def _single_byte_range(value, size):
+    """RFC 7233 single range; unsupported/malformed (including multi) is ignored."""
+    if value is None or len(value) > 256:
+        return None
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value.strip(), flags=re.I)
+    if match is None or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if not first:
+        suffix = int(last)
+        return False if not size or not suffix else (max(0, size - suffix), size - 1)
+    start = int(first)
+    end = int(last) if last else size - 1
+    if last and start > end:
+        return None  # Invalid byte-range-spec: ignore, rather than label unsatisfiable.
+    return False if start >= size else (start, min(end, size - 1))
+
+
+def _clip_sei_json(path):
+    """Read project UUID SEI from AVCC NALs inside mdat, with bounded memory.
+
+    No frame decoding or guessed measurements. The recorder's AVCC length and
+    SEI type/size/UUID must all match before a JSON payload is accepted.
+    """
+    uuid = b"ENSC-RT-AV2-SEI0"
+    limit = 1024 * 1024
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        while stream.tell() + 8 <= size:
+            offset = stream.tell()
+            length, kind = struct.unpack(">I4s", stream.read(8))
+            header = 8
+            if length == 1:
+                extended = stream.read(8)
+                if len(extended) != 8:
+                    return
+                length = struct.unpack(">Q", extended)[0]
+                header = 16
+            if length == 0:
+                length = size - offset
+            if length < header or offset + length > size:
+                return
+            end = offset + length
+            if kind != b"mdat":
+                stream.seek(end)
+                continue
+            buffer = b""
+            need_read = True
+            while stream.tell() < end or buffer:
+                if need_read and stream.tell() < end:
+                    buffer += stream.read(min(64 * 1024, end - stream.tell()))
+                need_read = False
+                found = buffer.find(uuid)
+                if found < 0:
+                    buffer = buffer[-8192:] if stream.tell() < end else b""
+                    need_read = True
+                    continue
+                nal = buffer.rfind(b"\x06\x05", max(4, found - 8192), found)
+                payload_size = 0
+                cursor = nal + 2
+                if nal >= 4:
+                    while cursor < found and buffer[cursor] == 255:
+                        payload_size += 255
+                        cursor += 1
+                    if cursor < found:
+                        payload_size += buffer[cursor]
+                        cursor += 1
+                nal_size = int.from_bytes(buffer[nal - 4:nal], "big") if nal >= 4 else 0
+                if cursor != found or not len(uuid) <= payload_size <= limit or not payload_size + 3 <= nal_size <= 2 * limit:
+                    buffer = buffer[found + len(uuid):]
+                    continue
+                required = nal + nal_size
+                while len(buffer) < required and stream.tell() < end:
+                    buffer += stream.read(min(64 * 1024, end - stream.tell()))
+                if len(buffer) < required:
+                    break
+                rbsp = buffer[nal + 1:required].replace(b"\x00\x00\x03", b"\x00\x00")
+                cursor = 1
+                while cursor < len(rbsp) and rbsp[cursor] == 255:
+                    cursor += 1
+                cursor += 1
+                payload = rbsp[cursor:cursor + payload_size]
+                if (payload.startswith(uuid) and len(payload) == payload_size and
+                        rbsp[cursor + payload_size:] == b"\x80"):
+                    try:
+                        value = json.loads(payload[len(uuid):])
+                        if isinstance(value, dict) and isinstance(value.get("telemetry"), dict):
+                            yield value
+                    except (ValueError, UnicodeError, RecursionError):
+                        pass
+                buffer = buffer[required:]
+            stream.seek(end)
+
+
+def _inspect_clip(path):
+    metadata = {"available": False, "sei_frames": 0, "lesion_frames": None,
+                "track_ids": [], "max_diameter_mm": None, "max_area_mm2": None}
+    tracks = set()
+    lesion_frames = 0
+    try:
+        for frame in _clip_sei_json(path):
+            metadata["sei_frames"] += 1
+            raw_tracks = frame.get("tracks")
+            observed = [track for track in (raw_tracks if isinstance(raw_tracks, list) else [])
+                        if isinstance(track, dict) and (track.get("observed") is True or
+                            type(track.get("observed")) is int and track["observed"] == 1)]
+            lesion_frames += bool(observed)
+            tracks.update(track["id"] for track in observed
+                          if type(track.get("id")) is int and track["id"] > 0)
+            for source, target in (("physical_diameter_mm", "max_diameter_mm"),
+                                   ("physical_area_mm2", "max_area_mm2")):
+                value = frame["telemetry"].get(source)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                    metadata[target] = max(metadata[target] or value, value)
+    except (OSError, ValueError, struct.error):
+        pass
+    if metadata["sei_frames"]:
+        metadata.update(available=True, lesion_frames=lesion_frames, track_ids=sorted(tracks))
+    video = cv2.VideoCapture(str(path))
+    try:
+        fps, frames = video.get(cv2.CAP_PROP_FPS), video.get(cv2.CAP_PROP_FRAME_COUNT)
+        duration = frames / fps if fps > 0 and frames > 0 and math.isfinite(frames / fps) else None
+    finally:
+        video.release()
+    return duration, metadata
 
 
 def _create_inference_session(model_path, intra_threads, allow_spinning=True):
@@ -242,7 +397,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 16, "state": state, "healthy": False,
+        "schema_version": 17, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -258,6 +413,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "active_conf_threshold": None, "latest_clip_path": None,
         "avc_codec_string": None, "rtsp_sessions_reaped": None, "rtcp_nack_received": None,
         "rtp_retransmitted_packets": None, "shm_frames_published": None,
+        "hls_active_segments": None, "hls_sequence": None,
+        "vascular_enhance_active": None, "cold_start_first_frame_ms": None,
     }
 
 
@@ -344,7 +501,11 @@ class CompareEngine:
         clip_dir="",
         rtsp_timeout_sec=15,
         shm_sink="",
+        enhance_vascular="auto",
     ):
+        if enhance_vascular not in {"auto", "on", "off"}:
+            raise ValueError("enhance_vascular must be auto, on or off")
+        self.enhance_vascular = enhance_vascular
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
@@ -748,9 +909,11 @@ class CompareEngine:
                         "rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent",
                         "clips_saved_count", "active_conf_threshold", "latest_clip_path",
                         "avc_codec_string", "rtsp_sessions_reaped", "rtcp_nack_received",
-                        "rtp_retransmitted_packets", "shm_frames_published"):
+                        "rtp_retransmitted_packets", "shm_frames_published",
+                        "hls_active_segments", "hls_sequence", "vascular_enhance_active",
+                        "cold_start_first_frame_ms"):
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=16, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=17, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -773,14 +936,35 @@ class CompareEngine:
 
     def update_runtime_config(self, **values):
         """Serialize the whole update with session transitions and native polling."""
-        _validate_runtime_config(values)
+        runtime_values = dict(values)
+        enhancement = runtime_values.pop("enhance_vascular", None)
+        if "enhance_vascular" in values and enhancement not in ("auto", "on", "off"):
+            raise ValueError("enhance_vascular must be auto, on or off")
+        if runtime_values:
+            _validate_runtime_config(runtime_values)
+        elif enhancement is None:
+            raise ValueError("empty runtime configuration")
         with self._lock:
             ctx = self._ctx
             with ctx.condition:
                 if ctx.native_engine is None or ctx.stop_requested or ctx.state not in {"running", "paused"}:
                     raise CppCoreStateError("Runtime configuration requires an active native session")
-                ctx.native_engine.update_runtime_config(**values)
+                if enhancement is not None and not getattr(ctx.native_engine, "supports_vascular_enhancement", False):
+                    raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
+                if runtime_values:
+                    ctx.native_engine.update_runtime_config(**runtime_values)
+                if enhancement is not None:
+                    ctx.native_engine.set_vascular_enhancement(enhancement)
+                    self.enhance_vascular = enhancement
                 return self._health_locked(ctx)
+
+    def get_hls_resource(self, name):
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                if ctx.native_engine is None or ctx.stop_requested:
+                    raise CppCoreStateError("HLS requires an active native P17 session")
+                return ctx.native_engine.get_hls_resource(name)
 
     def trigger_event_clip(self):
         with self._lock:
@@ -848,6 +1032,7 @@ class CompareEngine:
                         aux_video=self.aux_video, log_file=self.log_file,
                         rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
+                        enhance_vascular=self.enhance_vascular,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -864,6 +1049,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.enhance_vascular != "auto":
+                    raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
                 if self.right_only:
                     raise RuntimeError("Binary streaming mode requires the C++ engine")
                 if self.mine_dir:
@@ -1347,7 +1534,10 @@ def create_app(
     clip_dir="",
     rtsp_timeout_sec=15,
     shm_sink="",
+    enhance_vascular="auto",
 ):
+    if enhance_vascular not in ("auto", "on", "off"):
+        raise ValueError("enhance_vascular must be auto, on or off")
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     _validate_av6_config(simd_enabled, async_media, rtcp_port)
     _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
@@ -1378,6 +1568,7 @@ def create_app(
                 rtsp_port=rtsp_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
                 rtsp_auth=rtsp_auth, clip_dir=clip_dir,
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
+                enhance_vascular=enhance_vascular,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1417,7 +1608,13 @@ def create_app(
     async def api_config(request: Request):
         try:
             values = await request.json()
-            _validate_runtime_config(values)
+            if not isinstance(values, dict) or not values:
+                raise ValueError("configuration must be a nonempty object")
+            runtime_values = {key: value for key, value in values.items() if key != "enhance_vascular"}
+            if "enhance_vascular" in values and values["enhance_vascular"] not in ("auto", "on", "off"):
+                raise ValueError("enhance_vascular must be auto, on or off")
+            if runtime_values:
+                _validate_runtime_config(runtime_values)
             engine = app.state.active_engine
             if engine is None:
                 raise CppCoreStateError("Runtime configuration requires an active native session")
@@ -1440,6 +1637,107 @@ def create_app(
                                 headers={"Cache-Control": "no-store"})
         except (ValueError, CppCoreError, AttributeError) as exc:
             return control_error(exc)
+
+    @app.api_route("/live/{name}", methods=["GET", "HEAD"])
+    def api_hls(name: str, request: Request):
+        headers = {"Cache-Control": "no-store"}
+        if not re.fullmatch(r"stream\.m3u8|init\.mp4|seg_[0-9]+\.m4s", name):
+            return Response(status_code=404, headers=headers)
+        engine = app.state.active_engine
+        if engine is None:
+            return Response(status_code=503, headers=headers)
+        try:
+            data = engine.get_hls_resource(name)
+        except ValueError:
+            return Response(status_code=404 if name.startswith("seg_") else 503, headers=headers)
+        except (CppCoreError, AttributeError):
+            return Response(status_code=503, headers=headers)
+        media_type = ("application/vnd.apple.mpegurl" if name == "stream.m3u8" else
+                      "video/mp4" if name == "init.mp4" else "video/iso.segment")
+        headers["Content-Length"] = str(len(data))
+        return Response(b"" if request.method == "HEAD" else data, media_type=media_type, headers=headers)
+
+    clip_cache = {}
+    clip_cache_lock = threading.Lock()
+
+    @app.get("/api/clips")
+    def api_clips():
+        clips = []
+        active_cache_keys = set()
+        directory = Path(clip_dir) if clip_dir else None
+        if directory is not None and directory.is_dir() and not directory.is_symlink():
+            for candidate in sorted(directory.iterdir(), key=lambda path: path.name):
+                try:
+                    path = _safe_clip_path(directory, candidate.name)
+                    if path is None:
+                        continue
+                    info = path.stat()
+                    key = (candidate.name, info.st_size, info.st_mtime_ns)
+                    with clip_cache_lock:
+                        if key not in clip_cache:
+                            clip_cache[key] = _inspect_clip(path)
+                        duration, metadata = clip_cache[key]
+                    active_cache_keys.add(key)
+                    clips.append({"filename": path.name, "size_bytes": info.st_size,
+                                  "created_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+                                  "duration_seconds": duration,
+                                  "url": "/api/clips/" + quote(path.name, safe=""), "metadata": metadata})
+                except OSError:
+                    continue  # A recorder or external owner can remove a clip during enumeration.
+        with clip_cache_lock:
+            for key in tuple(clip_cache):
+                if key not in active_cache_keys:
+                    del clip_cache[key]
+        return JSONResponse({"clips": clips}, headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/api/clips/{filename:path}", methods=["GET", "HEAD"])
+    def api_clip(filename: str, request: Request):
+        path = _safe_clip_path(Path(clip_dir), filename) if clip_dir else None
+        if path is None:
+            return Response(status_code=404)
+        handle = None
+        try:
+            handle = path.open("rb")
+            info = os.fstat(handle.fileno())
+            current = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, current) or
+                    getattr(current, "st_file_attributes", 0) & 0x400):
+                handle.close()
+                return Response(status_code=404)
+        except OSError:
+            if handle is not None:
+                handle.close()
+            return Response(status_code=404)
+        size = info.st_size
+        selected = (_single_byte_range(request.headers.get("range"), size)
+                    if request.method == "GET" and "if-range" not in request.headers else None)
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        if selected is False:
+            handle.close()
+            headers["Content-Range"] = f"bytes */{size}"
+            return Response(status_code=416, headers=headers)
+        start, end = selected if selected is not None else (0, size - 1)
+        length = max(0, end - start + 1)
+        headers["Content-Length"] = str(length)
+        if selected is not None:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        status = 206 if selected is not None else 200
+        if request.method == "HEAD":
+            handle.close()
+            return Response(status_code=status, media_type="video/mp4", headers=headers)
+
+        def chunks():
+            with handle:
+                handle.seek(start)
+                remaining = length
+                while remaining:
+                    data = handle.read(min(64 * 1024, remaining))
+                    if not data:
+                        return
+                    remaining -= len(data)
+                    yield data
+        return StreamingResponse(chunks(), status_code=status, media_type="video/mp4", headers=headers,
+                                 background=BackgroundTask(handle.close))
 
     @app.get("/api/videos")
     def api_videos():
@@ -1622,6 +1920,7 @@ if __name__ == "__main__":
     parser.add_argument("--log-file", type=Path, help="Local native asynchronous diagnostic log")
     parser.add_argument("--rtsp-auth", default="", help="Optional local RTSP username:password; never logged")
     parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
+    parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1648,7 +1947,7 @@ if __name__ == "__main__":
                      yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
-                     shm_sink=args.shm_sink)
+                     shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

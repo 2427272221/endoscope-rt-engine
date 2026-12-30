@@ -341,6 +341,57 @@ cpp_engine/build/rt_engine_cli.exe --serve --rtsp-port 8554 --rtsp-timeout-sec 1
 
 All 188 pre-AV9 CSV rows and original field strings remain preserved; each unique successful formal AV9 archive appends four rows idempotently.
 
+### 2.15 AV-10 / P17 冷启动实测、HTTP HLS 与病例回看
+
+Source: [av10_20261230T104156851381Z.json](experiments/av10_20261230T104156851381Z.json). Actual 242-frame source, separate full-source browser / HTTP acceptance.
+
+Start the native cockpit with `rt_engine_cli.exe --serve --port 2002 --clip-dir clips --enhance-vascular auto`, then select a source and press Start. H264 output publishes `/live/stream.m3u8`, `/live/init.mp4` and `/live/seg_<seq>.m4s` from memory. Complete short GOPs are grouped to at least one source second before an IDR boundary; the last six segments are retained, with a fixed two-second target duration and a shorter EOF tail. This prevents recovery IDRs from collapsing the live window to six frames. Readiness is HTTP503; invalid or evicted segments are404. Standard FFmpeg can read the playlist directly; native HLS support in a browser video element is browser-dependent.
+
+`GET /api/clips` lists completed MP4 clips and actual saved-SEI lesion statistics. Saved Clips Review opens the local native-video drawer. `GET /api/clips/<filename>` supports single closed, open-ended and suffix byte ranges with206/416 and byte-exact headers; malformed or multiple ranges are ignored, not represented as multipart responses. Clip downloads use bounded chunks and do not block native WebSocket polling.
+
+`--enhance-vascular auto|on|off` defaults to output-only NBI enhancement; WLI-auto and off preserve the input pixels. `POST /api/config` with `{"enhance_vascular":"on"}` changes the next frame's output without altering inference input. P17 adds a separate1800-byte telemetry poll while the1768-byte P16 and earlier ABIs remain unchanged; health, cockpit and offline exports include HLS counts, enhancement state and native first-packet timing.
+
+| Measurement | AV-10 observed result |
+| --- | --- |
+| Chromium / exact production frames | Chrome/159.0.8154.113 / 242 |
+| First output / first-four maximum, ms | 41.200000 / 41.200000 |
+| First four output delays, ms | 41.200000, 5.400000, 5.600000, 2.100000 |
+| All-frame mean / P95 / maximum, ms | 2.317355 / 4.295000 / 41.200000 |
+| Historical AV9 cold maximum, ms (not paired) | 814.900 |
+| Actual WebSocket UI first / first-four max, ms (second decoder) | 22.600000 / 34.400000 |
+| Native health first-frame pipeline time, ms (not decoder) | 23.494600 |
+| Independent HTTP HLS decoded frames / segments | 242 / 9 |
+| Actual clip bytes / exact Range cases | 1109491 / 4 |
+| Native video seek / playback end, seconds | 1.520000 / 1.630800 |
+| Enhancement off / on production step mean, ms | 227.977417 / 147.133746 |
+| Console errors / external browser requests | 0 / 0 |
+
+| Actual frame | Mean absolute channel difference | Changed pixels, % | PSNR, dB | Red-minus-green stddev off / on |
+| --- | --- | --- | --- | --- |
+| 0 | 1.702130 | 92.211310 | 37.015735 | 36.715771 / 36.419174 |
+| 1 | 1.779241 | 98.299851 | 36.972815 | 36.631538 / 36.296700 |
+| 121 | 1.268300 | 89.411458 | 39.874287 | 33.554474 / 33.640388 |
+| 241 | 1.367070 | 97.060640 | 39.467493 | 35.347519 / 35.143673 |
+
+Uses the project's established AV9/AV1 CDP workflow and the shipped decoder, not an external browser service. Binary HTTP preload completes before decoder creation, followed by source-PTS paced submissions (at most four pending) and one terminal flush. This differs from AV9's interleaved local HTTP fetching; the archived 814.900 ms maximum is not an apples-to-apples controlled baseline. Every cold frame stays in the mean, percentiles and maximum. Existing streaming x264 zerolatency/lookahead0/bframes0 settings are not a newly demonstrated cold-start fix. `hardwareAcceleration: no-preference` does not establish GPU use. HLS is decoded live by the repository's independent ffmpeg executable and compared frame-for-frame against exact HTTP-collected fragments. The drawer uses real local native-video seeking and decoding. Enhancement figures describe whole-pipeline on/off timing and uncalibrated image differences, not clinical benefit.
+
+CPU2 QDQ production-DLL paired off/on passes over actual102.mp4; independent full242 source replay in the shipped UI for HTTP HLS / clip acceptance. Smoke changes only paired/native decoder frame count and is never formal.
+
+Established project AV9/AV1 CDP workflow. All local HTTP binary packet preload finishes before constructing the shipped decoder; source-PTS paced submissions with max4 pending and actual task yields, no CDP packet-by-packet or submit-all/drain-all batching. Only one terminal flush. Every frame including first / first4 / global maximum remains archived. Accept-to-VideoFrame callback includes parser, configuration, decoder and scheduling, excludes packet fetch, inference and display. Fresh browser profile; no-preference does not verify GPU. Preloading before construction changes AV9's interleaved-fetch environment, so historical AV9 maximum814.900ms is not apples-to-apples or a controlled paired baseline or proof of an encoder fix; libx264 zerolatency/lookahead0/bframes0 already existed.
+
+Independent repository ffmpeg.exe reads native localhost live HTTP while real source runs; full per-frame framemd5 / PTS compared with independently decoded exact HTTP-fetched init plus all segments, plus contiguous embedded SEI frame IDs. Localhost continuity only, not WAN / packet-loss / capacity / glass-to-glass latency.
+
+Actual triggered native DVR file compared byte-for-byte with HTTP200 and closed/middle/suffix/open-end206 ranges;416 and encoded traversal rejected. End-to-end request timings include local transport and Python read. Real drawer controls select native video; actual HTMLMediaElement seek and decoded-frame playback, not mocked events.
+
+Two sequential CPU2 production-DLL stepped passes; step includes inference and media, includes first frame, excludes model construction and pixel comparisons. Difference is whole-pipeline observational overhead, not isolated filter runtime or causal speedup. Four or fewer paired actual rendered BGR previews; legacy annotation is enabled identically in both passes because the raw consumer view intentionally remains unenhanced. Burn OSD and PiP are disabled. Pixel difference, PSNR, luma and red-minus-green variability include those shared annotation pixels and are uncalibrated image statistics, not clinical benefit or lesion-detection accuracy.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av10.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av10-archive experiments/av10_20261230T104156851381Z.json
+```
+
+All 192 pre-AV10 CSV rows and their original field strings remain preserved; each unique successful formal AV10 archive appends five rows idempotently.
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

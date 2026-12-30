@@ -27,6 +27,7 @@ struct PipelineConfig {
     std::string video = "data/test_videos/102.mp4";
     std::string demuxer = "ffmpeg";
     std::string stream_codec = "h264";
+    std::string enhance_vascular = "auto";
     std::string audio_source = "auto";
     bool audio_mute = false;
     std::string clock_domain = "auto";

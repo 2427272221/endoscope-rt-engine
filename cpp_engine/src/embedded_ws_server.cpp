@@ -18,6 +18,11 @@
 #include "runtime_health.hpp"
 #include "runtime_config.hpp"
 #include "native_fault_guard.hpp"
+#include "h264_sei_codec.hpp"
+
+extern "C" {
+#include <libavformat/avformat.h>
+}
 
 #include <opencv2/videoio.hpp>
 
@@ -25,11 +30,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -278,7 +290,7 @@ std::string request_path(std::string_view request) {
     const auto query = target.find('?');
     if (query != std::string::npos) target.resize(query);
     const bool control = target == "/api/config" || target == "/api/clip/trigger";
-    if (control ? method != "POST" : (method != "GET" && !(method == "POST" && target == "/api/webrtc/offer"))) return {};
+    if (control ? method != "POST" : (method != "GET" && method != "HEAD" && !(method == "POST" && target == "/api/webrtc/offer"))) return {};
     return target;
 }
 
@@ -303,6 +315,341 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
          candidate_text.compare(0, root_text.size(), root_text) != 0 ||
          candidate_text[root_text.size()] != '/')) return {};
     return candidate;
+}
+
+struct HttpConfigPatch {
+    RtRuntimeConfig runtime{};
+    std::optional<std::string> enhancement;
+};
+
+HttpConfigPatch http_config_patch(std::string_view json) {
+    HttpConfigPatch patch;
+    std::string runtime = "{";
+    const auto invalid = [] { throw std::invalid_argument("invalid runtime configuration JSON"); };
+    const auto space = [&] { while (!json.empty() && std::string_view(" \r\n\t").find(json.front()) != std::string_view::npos) json.remove_prefix(1); };
+    space();
+    if (json.empty() || json.front() != '{') invalid();
+    json.remove_prefix(1);
+    space();
+    std::set<std::string> seen;
+    if (!json.empty() && json.front() == '}') invalid();
+    for (;;) {
+        space();
+        if (json.empty() || json.front() != '"') invalid();
+        json.remove_prefix(1);
+        const auto end = json.find('"');
+        if (end == std::string_view::npos) invalid();
+        const auto key = json.substr(0, end);
+        if (key.find('\\') != std::string_view::npos || !seen.insert(std::string(key)).second) invalid();
+        json.remove_prefix(end + 1);
+        space();
+        if (json.empty() || json.front() != ':') invalid();
+        json.remove_prefix(1);
+        space();
+        if (key == "enhance_vascular") {
+            if (json.empty() || json.front() != '"') invalid();
+            json.remove_prefix(1);
+            const auto quote = json.find('"');
+            if (quote == std::string_view::npos) invalid();
+            const auto mode = json.substr(0, quote);
+            if (mode != "auto" && mode != "on" && mode != "off") invalid();
+            patch.enhancement = std::string(mode);
+            json.remove_prefix(quote + 1);
+        } else {
+            const auto delimiter = json.find_first_of(",} \t\r\n");
+            const auto token = json.substr(0, delimiter);
+            if (token.empty()) invalid();
+            if (runtime.size() > 1) runtime += ',';
+            runtime += '"'; runtime += key; runtime += "\":"; runtime += token;
+            json.remove_prefix(token.size());
+        }
+        space();
+        if (json.empty()) invalid();
+        const auto delimiter = json.front();
+        json.remove_prefix(1);
+        if (delimiter == '}') break;
+        if (delimiter != ',') invalid();
+    }
+    space();
+    if (!json.empty()) invalid();
+    runtime += '}';
+    patch.runtime = parse_runtime_config_json(runtime);
+    if (!patch.runtime.mask && !patch.enhancement) invalid();
+    return patch;
+}
+
+std::string url_filename(std::string_view name) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string result;
+    for (unsigned char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') result += c;
+        else { result += '%'; result += hex[c >> 4]; result += hex[c & 15]; }
+    }
+    return result;
+}
+
+std::string decode_filename(std::string_view name) {
+    std::string result;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c == '%') {
+            if (i + 2 >= name.size()) return {};
+            unsigned value = 0;
+            const auto [ptr, error] = std::from_chars(name.data() + i + 1, name.data() + i + 3, value, 16);
+            if (error != std::errc{} || ptr != name.data() + i + 3) return {};
+            c = static_cast<unsigned char>(value);
+            i += 2;
+        }
+        if (c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '%') return {};
+        result += c;
+    }
+    if (result.empty() || result.back() == '.' || result.back() == ' ' ||
+        !valid_utf8(result.data(), result.size())) return {};
+    return result;
+}
+
+struct ByteRange {
+    bool partial = false;
+    bool unsatisfiable = false;
+    std::uint64_t start = 0, length = 0;
+};
+
+ByteRange byte_range(std::string value, std::uint64_t size) {
+    ByteRange result{false, false, 0, size};
+    value = trim(std::move(value));
+    if (value.empty() || value.size() > 256 || lower(value.substr(0, 6)) != "bytes=") return result;
+    const std::string_view spec(value.data() + 6, value.size() - 6);
+    const auto dash = spec.find('-');
+    if (dash == std::string_view::npos || spec.find_first_not_of("0123456789-") != std::string_view::npos ||
+        spec.find('-', dash + 1) != std::string_view::npos || spec.size() == 1) return result;
+    const auto number = [](std::string_view text) {
+        std::uint64_t number = 0;
+        const auto [ptr, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+        return error == std::errc::result_out_of_range ? std::numeric_limits<std::uint64_t>::max() : number;
+    };
+    const auto first = spec.substr(0, dash), last = spec.substr(dash + 1);
+    if (first.empty()) {
+        const auto suffix = number(last);
+        result.partial = true;
+        result.unsatisfiable = !size || !suffix;
+        result.length = std::min(size, suffix);
+        result.start = size - result.length;
+    } else {
+        result.start = number(first);
+        const auto end = last.empty() ? (size ? size - 1 : 0) : number(last);
+        if (!last.empty() && result.start > end) return {false, false, 0, size};
+        result.partial = true;
+        result.unsatisfiable = result.start >= size;
+        result.length = result.unsatisfiable ? 0 : std::min(end, size - 1) - result.start + 1;
+    }
+    return result;
+}
+
+std::string path_utf8(const std::filesystem::path& path) {
+    const auto utf8 = path.u8string();
+    return {reinterpret_cast<const char*>(utf8.data()), utf8.size()};
+}
+
+void json_space(std::string_view& text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    text.remove_prefix(first == std::string_view::npos ? text.size() : first);
+}
+
+// Non-owning JSON slices: telemetry contains booleans/null, which OpenCV's
+// persistence format does not reliably support as general-purpose JSON.
+std::string_view json_value(std::string_view& text, unsigned depth = 0) {
+    const auto invalid = [] { throw std::invalid_argument("invalid clip SEI JSON"); };
+    json_space(text);
+    if (text.empty() || depth > 64) invalid();
+    const auto original = text;
+    const char kind = text.front();
+    if (kind == '"') {
+        text.remove_prefix(1);
+        for (;;) {
+            if (text.empty()) invalid();
+            const auto c = static_cast<unsigned char>(text.front());
+            text.remove_prefix(1);
+            if (c == '"') break;
+            if (c < 32) invalid();
+            if (c == '\\') {
+                if (text.empty()) invalid();
+                const char escaped = text.front();
+                text.remove_prefix(1);
+                if (escaped == 'u') {
+                    if (text.size() < 4 || !std::all_of(text.begin(), text.begin() + 4,
+                        [](unsigned char digit) { return std::isxdigit(digit) != 0; })) invalid();
+                    text.remove_prefix(4);
+                } else if (std::string_view("\"\\/bfnrt").find(escaped) == std::string_view::npos) invalid();
+            }
+        }
+    } else if (kind == '{' || kind == '[') {
+        const char close = kind == '{' ? '}' : ']';
+        text.remove_prefix(1);
+        json_space(text);
+        if (!text.empty() && text.front() == close) text.remove_prefix(1);
+        else for (;;) {
+            if (kind == '{') {
+                json_space(text);
+                if (text.empty() || text.front() != '"') invalid();
+                json_value(text, depth + 1);
+                json_space(text);
+                if (text.empty() || text.front() != ':') invalid();
+                text.remove_prefix(1);
+            }
+            json_value(text, depth + 1);
+            json_space(text);
+            if (text.empty()) invalid();
+            const char delimiter = text.front();
+            text.remove_prefix(1);
+            if (delimiter == close) break;
+            if (delimiter != ',') invalid();
+        }
+    } else if (kind == 't' || kind == 'f' || kind == 'n') {
+        const std::string_view literal = kind == 't' ? "true" : kind == 'f' ? "false" : "null";
+        if (!text.starts_with(literal)) invalid();
+        text.remove_prefix(literal.size());
+    } else {
+        if (text.front() == '-') text.remove_prefix(1);
+        if (text.empty() || !std::isdigit(static_cast<unsigned char>(text.front()))) invalid();
+        if (text.front() == '0') text.remove_prefix(1);
+        else while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+        if (!text.empty() && text.front() == '.') {
+            text.remove_prefix(1);
+            const auto before = text.size();
+            while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+            if (text.size() == before) invalid();
+        }
+        if (!text.empty() && (text.front() == 'e' || text.front() == 'E')) {
+            text.remove_prefix(1);
+            if (!text.empty() && (text.front() == '+' || text.front() == '-')) text.remove_prefix(1);
+            const auto before = text.size();
+            while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+            if (text.size() == before) invalid();
+        }
+    }
+    return original.substr(0, original.size() - text.size());
+}
+
+std::string_view json_member(std::string_view object, std::string_view key) {
+    if (object.empty() || object.front() != '{') return {};
+    object.remove_prefix(1);
+    for (;;) {
+        json_space(object);
+        if (object.empty() || object.front() == '}') return {};
+        const auto name = json_value(object);
+        json_space(object);
+        object.remove_prefix(1); // Whole JSON has already been validated.
+        const auto value = json_value(object);
+        if (name.size() == key.size() + 2 && name.substr(1, key.size()) == key) return value;
+        json_space(object);
+        if (object.front() == '}') return {};
+        object.remove_prefix(1);
+    }
+}
+
+double json_positive_number(std::string_view text) {
+    if (text.empty()) return 0;
+    double number = 0;
+    const auto [ptr, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    return error == std::errc{} && ptr == text.data() + text.size() && std::isfinite(number) && number > 0 ? number : 0;
+}
+
+struct ClipInspection {
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type modified{};
+    std::string duration = "null";
+    std::string metadata = R"({"available":false,"sei_frames":0,"lesion_frames":null,"track_ids":[],"max_diameter_mm":null,"max_area_mm2":null})";
+};
+
+ClipInspection inspect_clip(const std::filesystem::path& path) {
+    ClipInspection result;
+    result.size = std::filesystem::file_size(path);
+    result.modified = std::filesystem::last_write_time(path);
+    AVFormatContext* format = nullptr;
+    const auto filename = path_utf8(path);
+    if (avformat_open_input(&format, filename.c_str(), nullptr, nullptr) < 0) return result;
+    struct FormatCloser { AVFormatContext*& value; ~FormatCloser() { avformat_close_input(&value); } } closer{format};
+    if (avformat_find_stream_info(format, nullptr) < 0) return result;
+    const int video = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (video < 0) return result;
+    auto* stream = format->streams[video];
+    unsigned length_size = 4;
+    if (stream->codecpar->extradata_size >= 5 && stream->codecpar->extradata[0] == 1)
+        length_size = (stream->codecpar->extradata[4] & 3) + 1;
+    AVPacket* packet = av_packet_alloc();
+    if (!packet) throw std::bad_alloc();
+    struct PacketCloser { AVPacket*& value; ~PacketCloser() { av_packet_free(&value); } } packet_closer{packet};
+    std::uint64_t frames = 0, lesion_frames = 0;
+    std::set<int> tracks;
+    double max_diameter = 0, max_area = 0;
+    std::int64_t first = AV_NOPTS_VALUE, last = AV_NOPTS_VALUE;
+    while (av_read_frame(format, packet) >= 0) {
+        if (packet->stream_index == video) {
+            if (packet->pts != AV_NOPTS_VALUE) {
+                first = first == AV_NOPTS_VALUE ? packet->pts : std::min(first, packet->pts);
+                const auto end = packet->pts + std::max<std::int64_t>(packet->duration, 0);
+                last = last == AV_NOPTS_VALUE ? end : std::max(last, end);
+            }
+            try {
+                for (const auto& json : H264SeiCodec::extract_sei_from_avcc(
+                        {packet->data, static_cast<std::size_t>(packet->size)}, length_size)) {
+                    std::string_view remaining(json);
+                    const auto document = json_value(remaining);
+                    json_space(remaining);
+                    if (!remaining.empty()) continue;
+                    const auto telemetry = json_member(document, "telemetry");
+                    if (telemetry.empty() || telemetry.front() != '{') continue;
+                    ++frames;
+                    bool lesion = false;
+                    auto list = json_member(document, "tracks");
+                    if (!list.empty() && list.front() == '[') {
+                        list.remove_prefix(1);
+                        for (;;) {
+                            json_space(list);
+                            if (list.empty() || list.front() == ']') break;
+                            const auto track = json_value(list);
+                            const auto observed = json_member(track, "observed");
+                            if (observed == "true" || observed == "1") {
+                                lesion = true;
+                                const auto id = json_positive_number(json_member(track, "id"));
+                                if (id <= INT_MAX && id == std::floor(id) && id > 0) tracks.insert(static_cast<int>(id));
+                            }
+                            json_space(list);
+                            if (list.front() == ']') break;
+                            list.remove_prefix(1);
+                        }
+                    }
+                    lesion_frames += lesion;
+                    max_diameter = std::max(max_diameter, json_positive_number(json_member(telemetry, "physical_diameter_mm")));
+                    max_area = std::max(max_area, json_positive_number(json_member(telemetry, "physical_area_mm2")));
+                }
+            } catch (const std::invalid_argument&) { /* Non-project/malformed SEI is not a measurement. */ }
+        }
+        av_packet_unref(packet);
+    }
+    if (first != AV_NOPTS_VALUE && last > first)
+        result.duration = std::to_string((last - first) * av_q2d(stream->time_base));
+    else if (format->duration > 0 && format->duration != AV_NOPTS_VALUE)
+        result.duration = std::to_string(static_cast<double>(format->duration) / AV_TIME_BASE);
+    if (frames) {
+        result.metadata = "{\"available\":true,\"sei_frames\":" + std::to_string(frames) +
+            ",\"lesion_frames\":" + std::to_string(lesion_frames) + ",\"track_ids\":[";
+        for (const auto id : tracks) {
+            if (result.metadata.back() != '[') result.metadata += ',';
+            result.metadata += std::to_string(id);
+        }
+        result.metadata += "],\"max_diameter_mm\":" + (max_diameter > 0 ? std::to_string(max_diameter) : "null") +
+            ",\"max_area_mm2\":" + (max_area > 0 ? std::to_string(max_area) : "null") + '}';
+    }
+    return result;
+}
+
+bool hls_name(std::string_view name) {
+    if (name == "stream.m3u8" || name == "init.mp4") return true;
+    if (!name.starts_with("seg_") || !name.ends_with(".m4s") || name.size() <= 8) return false;
+    const auto digits = name.substr(4, name.size() - 8);
+    return digits.find_first_not_of("0123456789") == std::string_view::npos;
 }
 
 void close_socket(SOCKET& socket) noexcept {
@@ -412,6 +759,10 @@ struct EmbeddedWsServer::Impl {
         SOCKET socket = INVALID_SOCKET;
         std::string request;
         std::chrono::steady_clock::time_point expires;
+        std::shared_ptr<void> clip;
+        std::uint64_t remaining = 0;
+        std::array<std::uint8_t, 64 * 1024> chunk{};
+        std::size_t chunk_size = 0, chunk_sent = 0;
     };
     std::array<HttpPeer, 8> http{};
     void* engine = nullptr;
@@ -426,6 +777,128 @@ struct EmbeddedWsServer::Impl {
     std::string fragments;
     bool fragmented = false;
     int packets_sent = 0;
+    bool head_request = false;
+    std::map<std::string, ClipInspection> clip_cache;
+
+    static void close_http(HttpPeer& peer) {
+        close_socket(peer.socket);
+        peer.clip.reset();
+    }
+
+    std::filesystem::path clip_path(std::string_view encoded) const {
+        if (config.clip_dir.empty()) return {};
+        const auto name = decode_filename(encoded);
+        if (name.empty()) return {};
+        const auto directory = std::filesystem::u8path(config.clip_dir);
+        const auto root_attributes = GetFileAttributesW(directory.c_str());
+        if (root_attributes == INVALID_FILE_ATTRIBUTES || (root_attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+        const auto candidate = directory / std::filesystem::u8path(name);
+        if (lower(candidate.extension().string()) != ".mp4") return {};
+        const auto attributes = GetFileAttributesW(candidate.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return {};
+        return candidate;
+    }
+
+    std::string clips_json() {
+        std::string json = "{\"clips\":[";
+        const auto directory = std::filesystem::u8path(config.clip_dir);
+        std::set<std::string> found;
+        std::error_code error;
+        if (!config.clip_dir.empty() && std::filesystem::is_directory(directory, error)) {
+            for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+                const auto name = path_utf8(entry.path().filename());
+                const auto path = clip_path(url_filename(name));
+                if (path.empty()) continue;
+                try {
+                    const auto size = std::filesystem::file_size(path);
+                    const auto modified = std::filesystem::last_write_time(path);
+                    auto it = clip_cache.find(name);
+                    if (it == clip_cache.end() || it->second.size != size || it->second.modified != modified)
+                        it = clip_cache.insert_or_assign(name, inspect_clip(path)).first;
+                    found.insert(name);
+                    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+                    SYSTEMTIME created{};
+                    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes) ||
+                        !FileTimeToSystemTime(&attributes.ftCreationTime, &created)) continue;
+                    std::tm utc{};
+                    utc.tm_year = created.wYear - 1900;
+                    utc.tm_mon = created.wMonth - 1;
+                    utc.tm_mday = created.wDay;
+                    utc.tm_hour = created.wHour;
+                    utc.tm_min = created.wMinute;
+                    utc.tm_sec = created.wSecond;
+                    std::ostringstream date;
+                    date << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+                    if (json.back() != '[') json += ',';
+                    json += "{\"filename\":\"" + json_escape(name) + "\",\"size_bytes\":" + std::to_string(size) +
+                        ",\"created_at\":\"" + date.str() + "\",\"duration_seconds\":" + it->second.duration +
+                        ",\"url\":\"/api/clips/" + url_filename(name) + "\",\"metadata\":" + it->second.metadata + '}';
+                } catch (const std::filesystem::filesystem_error&) { /* File removed during enumeration. */ }
+            }
+        }
+        for (auto it = clip_cache.begin(); it != clip_cache.end();) {
+            if (!found.contains(it->first)) it = clip_cache.erase(it);
+            else ++it;
+        }
+        return json + "]}";
+    }
+
+    void write_clip_chunk(HttpPeer& peer) {
+        if (peer.chunk_sent == peer.chunk_size) {
+            if (!peer.remaining) return close_http(peer);
+            DWORD bytes = 0;
+            if (!ReadFile(peer.clip.get(), peer.chunk.data(), static_cast<DWORD>(std::min<std::uint64_t>(peer.chunk.size(), peer.remaining)), &bytes, nullptr) || !bytes)
+                return close_http(peer);
+            peer.chunk_size = bytes;
+            peer.chunk_sent = 0;
+        }
+        const auto count = send(peer.socket, reinterpret_cast<const char*>(peer.chunk.data() + peer.chunk_sent),
+            static_cast<int>(peer.chunk_size - peer.chunk_sent), 0);
+        if (count == SOCKET_ERROR) {
+            if (WSAGetLastError() != WSAEWOULDBLOCK) close_http(peer);
+            return;
+        }
+        if (!count) return close_http(peer);
+        peer.chunk_sent += static_cast<std::size_t>(count);
+        peer.remaining -= static_cast<std::uint64_t>(count);
+        peer.expires = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        if (!peer.remaining) close_http(peer);
+    }
+
+    bool serve_clip(SOCKET socket, std::string_view encoded, std::string_view request) {
+        const auto path = clip_path(encoded);
+        if (path.empty()) return send_http(socket, 404, "text/plain", "Not found\n");
+        HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return send_http(socket, 404, "text/plain", "Not found\n");
+        std::shared_ptr<void> file(raw, [](void* value) { CloseHandle(value); });
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        LARGE_INTEGER size{};
+        if (!GetFileInformationByHandleEx(raw, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) || !GetFileSizeEx(raw, &size))
+            return send_http(socket, 404, "text/plain", "Not found\n");
+        const auto range = byte_range(head_request || !request_header(request, "If-Range").empty() ? std::string{} :
+            request_header(request, "Range"), static_cast<std::uint64_t>(size.QuadPart));
+        std::string extra = "Accept-Ranges: bytes\r\n";
+        if (range.unsatisfiable) return send_http(socket, 416, "video/mp4", "", extra +
+            "Content-Range: bytes */" + std::to_string(size.QuadPart) + "\r\n");
+        if (range.partial) extra += "Content-Range: bytes " + std::to_string(range.start) + '-' +
+            std::to_string(range.start + range.length - 1) + '/' + std::to_string(size.QuadPart) + "\r\n";
+        LARGE_INTEGER start{};
+        start.QuadPart = static_cast<LONGLONG>(range.start);
+        if (!SetFilePointerEx(raw, start, nullptr, FILE_BEGIN)) return send_http(socket, 500, "text/plain", "Cannot seek clip\n");
+        if (!send_http_headers(socket, range.partial ? 206 : 200, "video/mp4", range.length, extra)) return false;
+        if (head_request || !range.length) return true;
+        for (auto& peer : http) if (peer.socket == socket) {
+            peer.clip = std::move(file);
+            peer.remaining = range.length;
+            peer.chunk_size = peer.chunk_sent = 0;
+            u_long nonblocking = 1;
+            ioctlsocket(socket, FIONBIO, &nonblocking);
+            return true;
+        }
+        return false;
+    }
 
     bool destroy_engine(std::string* error = nullptr) {
         bool success = true;
@@ -496,25 +969,31 @@ struct EmbeddedWsServer::Impl {
         return json;
     }
 
-    bool send_http(SOCKET socket, int status, std::string_view type,
-                   const std::string& body, std::string_view extra = {}) {
-        const char* reason = status == 200 ? "OK" : status == 202 ? "Accepted" : status == 404 ? "Not Found" :
+    bool send_http_headers(SOCKET socket, int status, std::string_view type,
+                           std::uint64_t length, std::string_view extra = {}) {
+        const char* reason = status == 200 ? "OK" : status == 206 ? "Partial Content" : status == 416 ? "Range Not Satisfiable" : status == 202 ? "Accepted" : status == 404 ? "Not Found" :
                              status == 409 ? "Conflict" : status == 422 ? "Unprocessable Entity" :
                              status == 500 ? "Internal Server Error" : status == 503 ? "Service Unavailable" :
                              status == 501 ? "Not Implemented" : "Bad Request";
         std::ostringstream headers;
         headers << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
                 << "Content-Type: " << type << "\r\n"
-                << "Content-Length: " << body.size() << "\r\n"
+                << "Content-Length: " << length << "\r\n"
                 << "Cache-Control: no-store\r\n";
         if (!extra.empty()) headers << extra;
         headers << "Connection: close\r\n\r\n";
         const std::string header = headers.str();
-        return send_all(socket, reinterpret_cast<const std::uint8_t*>(header.data()), header.size()) &&
-               send_all(socket, reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
+        return send_all(socket, reinterpret_cast<const std::uint8_t*>(header.data()), header.size());
+    }
+
+    bool send_http(SOCKET socket, int status, std::string_view type,
+                   const std::string& body, std::string_view extra = {}) {
+        return send_http_headers(socket, status, type, body.size(), extra) &&
+               (head_request || send_all(socket, reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
     }
 
     bool handle_http(SOCKET socket, std::string_view request) {
+        head_request = request.starts_with("HEAD ");
         const std::string path = request_path(request);
         if (path.empty()) return send_http(socket, 400, "text/plain; charset=utf-8", "Bad request\n");
         const std::string upgrade = lower(request_header(request, "Upgrade"));
@@ -549,9 +1028,12 @@ struct EmbeddedWsServer::Impl {
             try {
                 if (path == "/api/config") {
                     body = request.substr(request.find("\r\n\r\n") + 4);
-                    const auto patch = parse_runtime_config_json(body);
-                    if (!patch.mask) throw std::invalid_argument("empty runtime configuration");
-                    code = rt_engine_update_runtime_config(engine, &patch);
+                    const auto patch = http_config_patch(body);
+                    code = patch.runtime.mask ? rt_engine_update_runtime_config(engine, &patch.runtime) : RT_RC_OK;
+                    if (code >= 0 && patch.enhancement) {
+                        code = rt_engine_set_vascular_enhancement(engine, patch.enhancement->c_str());
+                        if (code >= 0) config.enhance_vascular = *patch.enhancement;
+                    }
                 } else code = rt_engine_trigger_event_clip(engine);
             } catch (const std::invalid_argument&) {
                 return send_http(socket, 422, "application/json", R"({"detail":"invalid runtime configuration JSON"})");
@@ -567,6 +1049,23 @@ struct EmbeddedWsServer::Impl {
             return send_http(socket, 501, "application/json; charset=utf-8",
                 R"({"available":false,"webrtc":false,"transport":"websocket","protocols":["RTAV","RTFR"],"rtp_transport":false,"reason":"No local libdatachannel WebRTC transport is installed; use RTAV H264 over WebSocket or MJPEG fallback."})");
         }
+        if (path.starts_with("/live/")) {
+            const auto name = path.substr(6);
+            if (!hls_name(name)) return send_http(socket, 404, "text/plain", "Not found\n");
+            if (!engine) return send_http(socket, 503, "text/plain", "HLS is not ready\n");
+            RtPacketView resource{};
+            const auto code = rt_engine_get_hls_resource(engine, name.c_str(), &resource);
+            if (code < 0) return send_http(socket, code == RT_RC_ERR_ARGUMENT && name.starts_with("seg_") ? 404 : 503,
+                "text/plain", "HLS resource unavailable\n");
+            // The native API retains the immutable resource until the next HLS
+            // request. This loop serializes all calls and completes the send first.
+            const auto type = name == "stream.m3u8" ? "application/vnd.apple.mpegurl" :
+                name == "init.mp4" ? "video/mp4" : "video/iso.segment";
+            return send_http_headers(socket, 200, type, resource.size_bytes) &&
+                (head_request || send_all(socket, resource.data, resource.size_bytes));
+        }
+        if (path == "/api/clips") return send_http(socket, 200, "application/json; charset=utf-8", clips_json());
+        if (path.starts_with("/api/clips/")) return serve_clip(socket, std::string_view(path).substr(11), request);
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
         if (path == "/api/health")
             return send_http(socket, 200, "application/json; charset=utf-8", native_health_json());
@@ -697,6 +1196,7 @@ struct EmbeddedWsServer::Impl {
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||
             rt_engine_configure_p16(engine, config.rtsp_timeout_sec, config.shm_sink.c_str()) < 0 ||
+            rt_engine_set_vascular_enhancement(engine, config.enhance_vascular.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
@@ -919,7 +1419,11 @@ struct EmbeddedWsServer::Impl {
         setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
         for (auto& peer : http) {
             if (peer.socket != INVALID_SOCKET) continue;
-            peer = {socket, {}, std::chrono::steady_clock::now() + std::chrono::seconds(5)};
+            peer.socket = socket;
+            peer.request.clear();
+            peer.expires = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            peer.remaining = 0;
+            peer.chunk_size = peer.chunk_sent = 0;
             return;
         }
         close_socket(socket);
@@ -928,11 +1432,12 @@ struct EmbeddedWsServer::Impl {
     void read_http(HttpPeer& peer) {
         char data[8192];
         const int n = recv(peer.socket, data, sizeof(data), 0);
-        if (n <= 0) return close_socket(peer.socket);
+        if (n <= 0) return close_http(peer);
         peer.request.append(data, n);
-        if (peer.request.size() > kMaxHttpRequest) return close_socket(peer.socket);
+        if (peer.request.size() > kMaxHttpRequest) return close_http(peer);
         const auto end = peer.request.find("\r\n\r\n");
         if (end == std::string::npos) return;
+        head_request = peer.request.starts_with("HEAD ");
         std::size_t body_size = 0;
         const auto length = request_header(peer.request, "Content-Length");
         if (!length.empty()) {
@@ -940,16 +1445,17 @@ struct EmbeddedWsServer::Impl {
             if (error != std::errc{} || ptr != length.data() + length.size() ||
                 body_size > kMaxHttpRequest - (end + 4)) {
                 send_http(peer.socket, 400, "text/plain", "Invalid Content-Length\n");
-                return close_socket(peer.socket);
+                return close_http(peer);
             }
         }
         if (!request_header(peer.request, "Transfer-Encoding").empty()) {
             send_http(peer.socket, 400, "text/plain", "Transfer-Encoding is unsupported\n");
-            return close_socket(peer.socket);
+            return close_http(peer);
         }
         if (peer.request.size() < end + 4 + body_size) return;
         handle_http(peer.socket, std::string_view(peer.request).substr(0, end + 4 + body_size));
-        if (client != peer.socket) return close_socket(peer.socket);
+        if (peer.clip) { peer.request.clear(); return; }
+        if (client != peer.socket) return close_http(peer);
         peer.socket = INVALID_SOCKET;
         receive_buffer.assign(peer.request.begin() + end + 4, peer.request.end());
         consume_client_frames();
@@ -963,8 +1469,8 @@ struct EmbeddedWsServer::Impl {
             if (client != INVALID_SOCKET) fds[count++] = {client, POLLRDNORM, 0};
             for (auto& peer : http) {
                 if (peer.socket == INVALID_SOCKET) continue;
-                if (std::chrono::steady_clock::now() >= peer.expires) close_socket(peer.socket);
-                else fds[count++] = {peer.socket, POLLRDNORM, 0};
+                if (std::chrono::steady_clock::now() >= peer.expires) close_http(peer);
+                else fds[count++] = {peer.socket, static_cast<SHORT>(peer.clip ? POLLWRNORM : POLLRDNORM), 0};
             }
             const int timeout_ms = state == "running" ? 2 : 50;
             if (WSAPoll(fds, count, timeout_ms) == SOCKET_ERROR) break;
@@ -982,7 +1488,9 @@ struct EmbeddedWsServer::Impl {
                     } else {
                         for (auto& peer : http) {
                             if (peer.socket == fds[i].fd) {
-                                read_http(peer);
+                                if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) close_http(peer);
+                                else if (peer.clip) write_clip_chunk(peer);
+                                else read_http(peer);
                                 break;
                             }
                         }
@@ -994,7 +1502,7 @@ struct EmbeddedWsServer::Impl {
                 if (client != INVALID_SOCKET) close_ws(1011);
             }
         }
-        for (auto& peer : http) close_socket(peer.socket);
+        for (auto& peer : http) close_http(peer);
         disconnect();
         close_socket(listener);
         running_flag.store(false);
@@ -1002,6 +1510,10 @@ struct EmbeddedWsServer::Impl {
     }
 
     bool initialize(std::string& error) {
+        if (config.enhance_vascular != "auto" && config.enhance_vascular != "on" && config.enhance_vascular != "off") {
+            error = "enhance_vascular must be auto, on or off";
+            return false;
+        }
         if (config.port < 1 || config.port > 65535) {
             error = "port must be in [1, 65535]";
             return false;

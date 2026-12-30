@@ -70,6 +70,21 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
   box-shadow: var(--edge);
 }
 
+.clip-review { color: var(--text); width: min(1100px, 96vw); max-height: 92vh; margin: auto 0 auto auto; padding: 18px; }
+.clip-review::backdrop { background: rgba(0, 0, 0, .65); }
+.clip-review-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.clip-review-head h2 { flex: 1; }
+.clip-review-body { display: grid; grid-template-columns: minmax(190px, 28%) minmax(0, 1fr); gap: 16px; margin: 14px 0; }
+.clip-review-list { display: flex; flex-direction: column; gap: 8px; max-height: 60vh; overflow: auto; }
+.clip-review-item { display: block; width: 100%; text-align: left; padding: 12px; overflow-wrap: anywhere; background: var(--bg-inset); border: 1px solid var(--line); border-radius: 6px; }
+.clip-review-item[aria-pressed="true"] { border-color: var(--teal); color: var(--teal-bright); }
+.clip-review video { display: block; width: 100%; max-height: 48vh; background: var(--bg-inset); border: 1px solid var(--line); border-radius: 6px; }
+.clip-review-metadata { max-height: 20vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--soft); font-size: 11px; }
+@media (max-width: 650px) {
+  .clip-review-body { grid-template-columns: 1fr; }
+  .clip-review-list { max-height: 22vh; }
+}
+
 /* Command bar */
 .topbar, .brand, .selectors, .control-actions, .btn, .state-pill, .connection {
   display: flex;

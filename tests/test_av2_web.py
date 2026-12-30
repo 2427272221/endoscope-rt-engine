@@ -223,7 +223,17 @@ assert.equal(messages.length,2);
 
 class Av2BridgeGatewayTests(unittest.TestCase):
     def test_p9_poll_and_control_keep_old_abi_and_native_counters(self):
-        lib = Mock()
+        # Expose only this fixture's actual P9 exports, not automatically
+        # generated mocks for every future native capability.
+        lib = Mock(spec=[
+            "rt_engine_create", "rt_engine_destroy", "rt_engine_last_error",
+            "rt_engine_start", "rt_engine_pause", "rt_engine_resume",
+            "rt_engine_step", "rt_engine_stop", "rt_engine_poll_latest_view",
+            "rt_engine_poll_latest_view_p8", "rt_engine_poll_latest_view_p9",
+            "rt_engine_poll_latest_packet", "rt_engine_set_model",
+            "rt_engine_active_ep", "rt_engine_set_jpeg_quality",
+            "rt_engine_set_stream_codec", "rt_engine_request_keyframe",
+        ])
         lib.rt_engine_poll_latest_view_p16 = None
         lib.rt_engine_configure_p16 = None
         lib.rt_engine_poll_latest_view_p15 = None

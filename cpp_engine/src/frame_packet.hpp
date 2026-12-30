@@ -98,6 +98,23 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP17& p17,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        const auto& p16 = p17.p16;
+        const auto& p15 = p16.p15;
+        const auto& p14 = p15.p14;
+        const auto& p13 = p14.p13;
+        const auto& p12 = p13.p12;
+        pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12,
+             &p13, &p14, &p15, &p16, &p17);
+    }
+
     void pack(const RtTelemetryP16& p16,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
@@ -194,7 +211,7 @@ struct FramePacket {
               std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr,
               const RtTelemetryP12* p12 = nullptr, const RtTelemetryP13* p13 = nullptr,
               const RtTelemetryP14* p14 = nullptr, const RtTelemetryP15* p15 = nullptr,
-              const RtTelemetryP16* p16 = nullptr) {
+              const RtTelemetryP16* p16 = nullptr, const RtTelemetryP17* p17 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -217,6 +234,12 @@ struct FramePacket {
         std::format_to(out,
             R"("video_bytes":{},"audio_bytes":{},"audio_sample_rate":{},"audio_channels":1,"audio_format":"pcm_s16le","audio_pts_us":{},)",
             jpeg.size(), audio_bytes, audio_bytes ? 48000 : 0, p8.pts_us);
+        if (p17) {
+            std::format_to(out,
+                R"("hls_active_segments":{},"hls_sequence":{},"vascular_enhance_active":{},"cold_start_first_frame_ms":{},)",
+                p17->hls_active_segments, p17->hls_sequence, p17->vascular_enhance_active != 0,
+                p17->cold_start_first_frame_ms);
+        }
         std::format_to(out,
             R"("frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
             R"("ep_device_label":"{}","ep_fallback":{},"io_binding_fallback":{},)"
@@ -334,6 +357,12 @@ struct FramePacket {
                 R"("rtp_retransmitted_packets":{},"shm_frames_published":{},)",
                 p16->avc_codec_string, p16->rtsp_sessions_reaped, p16->rtcp_nack_received,
                 p16->rtp_retransmitted_packets, p16->shm_frames_published);
+        }
+        if (p17) {
+            std::format_to(out,
+                R"("hls_active_segments":{},"hls_sequence":{},"vascular_enhance_active":{},"cold_start_first_frame_ms":{},)",
+                p17->hls_active_segments, p17->hls_sequence, p17->vascular_enhance_active != 0,
+                p17->cold_start_first_frame_ms);
         }
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);

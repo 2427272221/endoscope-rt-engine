@@ -152,7 +152,7 @@ class Av6BridgeTests(unittest.TestCase):
         app.state.active_engine = engine
         with TestClient(app) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 16)
+            self.assertGreaterEqual(health["schema_version"], 16)
             for key, expected in METRICS.items():
                 self.assertEqual(health[key], expected)
             value.update(rtcp_rr_received=4, encode_queue_depth=1)
@@ -262,8 +262,8 @@ class Av6NativeSurfaceTests(unittest.TestCase):
             with bridge.CppCoreEngine(model, 96, 80, ep="cpu", threads=1,
                                       stream_codec="mjpeg", audio_source="off",
                                       simd_enabled=False, async_media=False) as core:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP16)
-                self.assertEqual(core.health()["schema_version"], 16)
+                self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP16)
+                self.assertGreaterEqual(core.health()["schema_version"], 16)
                 core.start(video)
                 core.step()
                 legacy, view = LegacyBuffer(), bridge.RtFrameView()
@@ -284,7 +284,7 @@ class Av6NativeSurfaceTests(unittest.TestCase):
                 self.assertEqual(core.poll_latest_view().frame_index, 1)
                 self.assertFalse(core.av6_telemetry()["osd_simd_active"])
                 health = core.health()
-                self.assertEqual(health["schema_version"], 16)
+                self.assertGreaterEqual(health["schema_version"], 16)
                 self.assertEqual(health["rtcp_rr_received"], 0)
                 self.assertEqual(health["encode_queue_depth"], 0)
                 self.assertIn("working_set_mb", health)

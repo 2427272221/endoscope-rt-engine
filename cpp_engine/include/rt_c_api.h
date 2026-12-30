@@ -554,6 +554,30 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p16(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p16(
     void* engine, int32_t rtsp_timeout_sec, const char* shm_sink);
 
+/* P17 appends to the unchanged 1768-byte P16 prefix. sizeof 1800. */
+typedef struct RtTelemetryP17 {
+    RtTelemetryP16 p16;
+    uint64_t hls_active_segments;
+    uint64_t hls_sequence;
+    int32_t vascular_enhance_active;
+    int32_t p17_reserved;
+    double cold_start_first_frame_ms; /* first media admission to produced packet */
+} RtTelemetryP17;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p17(
+    void* engine, RtTelemetryP17* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Thread-safe, applied at the next frame boundary; mode auto|on|off. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_vascular_enhancement(
+    void* engine, const char* mode);
+/* Exactly stream.m3u8, init.mp4 or seg_<decimal sequence>.m4s.
+ * OK: available; ERR_STATE: not ready; ERR_ARGUMENT: invalid/missing segment.
+ * Borrowed until the next HLS resource call (any name), restart or destroy.
+ * Serialize resource retrieval and immediate copying across all consumers. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_get_hls_resource(
+    void* engine, const char* name, RtPacketView* view);
+
 #define RT_CONFIG_CONF_THRESHOLD 1u
 #define RT_CONFIG_ABR_MIN_KBPS 2u
 #define RT_CONFIG_ABR_MAX_KBPS 4u

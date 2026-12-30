@@ -74,6 +74,7 @@
         <button id="stepBtn" class="btn" type="button" title="Step one frame (Right arrow)" disabled>Step</button>
         <button id="resetBtn" class="btn btn-quiet" type="button" title="Reset (R)" disabled>Reset</button>
         <button id="saveClipBtn" class="btn btn-quiet" type="button" title="Save the compressed pre/post-event clip locally; completion is reported by the saved count" disabled>Save Event Clip <span id="clipsSavedCount" class="mono" aria-label="Event clips saved">--</span></button>
+        <button id="clipReviewBtn" class="btn btn-quiet" type="button" aria-haspopup="dialog" aria-controls="clipReviewDrawer">Saved Clips Review</button>
         <button id="exportBtn" class="btn btn-quiet" type="button" title="Export Summary HTML" aria-label="Export HTML" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
@@ -131,6 +132,7 @@
           <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox" checked><span>Kalman</span></label>
           <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
           <label class="stream-codec-control">Stream <select id="streamCodecSelect" aria-label="Requested stream codec"><option value="h264">H.264</option><option value="mjpeg">MJPEG fallback</option></select></label>
+          <label class="stream-codec-control">Vascular <select id="vascularEnhanceSelect" aria-label="Vascular enhancement mode" disabled><option value="auto">Auto (NBI)</option><option value="on">On</option><option value="off">Off</option></select></label>
           <div class="wire" title="Binary WebSocket packet size; Base64 comparison uses payload bytes only">
             <span><b class="mono wire-value" id="streamProtocol">--</b> <b class="mono wire-value" id="packetSize">-- KB</b></span>
             <span>Binary saved vs Base64 <b class="mono wire-value" id="base64Saving">-- %</b></span>
@@ -244,6 +246,9 @@
             <div>RTCP NACK received <strong id="rtcpNackReceived">--</strong></div>
             <div>RTP retransmitted packets <strong id="rtpRetransmittedPackets">--</strong></div>
             <div>Shared-memory frames published <strong id="shmFramesPublished">--</strong></div>
+            <div>HLS segments / sequence <strong id="hlsSegments">-- / --</strong></div>
+            <div>Vascular enhancement <strong id="vascularEnhanceActive">--</strong></div>
+            <div title="Native job submission through first codec-produced packet; not browser decode latency">Native first output <strong id="coldStartFirstFrame">-- ms</strong></div>
           </div>
           <p class="research-note">Browser video uses WebSocket, not RTP/WebRTC. Active path reflects decoded H.264+SEI or received MJPEG, not the requested codec. WebCodecs uses no-preference acceleration. Optional native RTP/UDP and shared-memory output are independent; counters do not establish receiver consumption. Overlays use in-band SEI. MJPEG fallback is requested only when WebCodecs is unavailable or decoder errors repeat.</p>
         </section>
@@ -393,6 +398,22 @@
       <span class="demo-label">Research demo</span>
     </footer>
   </div>
+  <dialog id="clipReviewDrawer" class="clip-review panel" aria-labelledby="clipReviewTitle">
+    <header class="clip-review-head">
+      <h2 id="clipReviewTitle">Saved Clips Review</h2>
+      <button id="clipReviewRefresh" class="btn" type="button">Refresh</button>
+      <button id="clipReviewClose" class="btn btn-quiet" type="button" aria-label="Close saved clips review">Close</button>
+    </header>
+    <p id="clipReviewStatus" class="research-note" role="status" aria-live="polite">Open the drawer to load saved clips.</p>
+    <div class="clip-review-body">
+      <nav id="clipReviewList" class="clip-review-list" aria-label="Saved event clips"></nav>
+      <section class="clip-review-player" aria-label="Clip playback and metadata">
+        <video id="clipReviewVideo" controls playsinline preload="metadata" aria-label="Saved event clip playback"></video>
+        <pre id="clipReviewMetadata" class="clip-review-metadata mono">Select a clip to view its saved SEI lesion metadata.</pre>
+      </section>
+    </div>
+    <p class="research-note">Research playback only. The player seeks through local HTTP byte ranges. Saved SEI describes the recorded frames, not a new clinical assessment.</p>
+  </dialog>
   <script src="/vendor/echarts.min.js"></script>
   <script src="/app.js"></script>
 </body>

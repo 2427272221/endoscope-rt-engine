@@ -1779,6 +1779,9 @@ void test_av8_control();
 void test_av9_codec_abi();
 void test_av9_rtsp();
 void test_av9_shm();
+void test_av10_hls();
+void test_av10_enhancer();
+void test_av10_http();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1812,6 +1815,9 @@ int main(int argc, char** argv) {
         {"av9_sps_parameter_sets_and_p16_abi", test_av9_codec_abi},
         {"av9_rtsp_watchdog_and_nack", test_av9_rtsp},
         {"av9_shared_memory_video", test_av9_shm},
+        {"av10_memory_hls_and_cold_output", test_av10_hls},
+        {"av10_vascular_output_and_p17_abi", test_av10_enhancer},
+        {"av10_http_ranges_and_clip_metadata", test_av10_http},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

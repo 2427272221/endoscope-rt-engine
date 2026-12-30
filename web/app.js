@@ -163,6 +163,7 @@
       this.stats = { protocol: "--", codec: "--", activePath: "--", bitrateKbps: null, keyframe: false,
         seiMatched: 0, seiErrors: 0, decoded: 0, dropped: 0, decoderErrors: 0, recoveries: 0,
         configured: 0, submitted: 0, firstSubmittedFrame: null, firstDecodedFrame: null,
+        firstFrameOutputMs: null, firstFourOutputMaxMs: null,
         keyframes: 0, fallbackCount: newConnection ? 0 : this.stats?.fallbackCount || 0 };
       if (newConnection) this.fallback = false;
       this.publish();
@@ -201,6 +202,7 @@
     accept(packet) {
       if (this.fallback) return;
       if (!this.Decoder || !this.Chunk) { this.useMjpeg("WebCodecs VideoDecoder is unavailable"); return; }
+      const submittedAt = performance.now();
       let unit;
       try {
         unit = parseAv2AccessUnit(packet.header, packet.payload);
@@ -251,7 +253,12 @@
                 this.frames.delete(frame.timestamp);
                 this.stats.seiMatched += 1;
                 this.stats.activePath = "WebCodecs H264+SEI";
-                if (this.stats.firstDecodedFrame === null) this.stats.firstDecodedFrame = pending.unit.metadata.frame_index;
+                const outputMs = performance.now() - pending.submittedAt;
+                if (this.stats.firstDecodedFrame === null) {
+                  this.stats.firstDecodedFrame = pending.unit.metadata.frame_index;
+                  this.stats.firstFrameOutputMs = outputMs;
+                }
+                if (this.stats.decoded <= 4) this.stats.firstFourOutputMaxMs = Math.max(this.stats.firstFourOutputMaxMs ?? 0, outputMs);
                 this.recoveryErrors = 0;
                 this.onFrame(frame, pending.unit.metadata, pending.packet);
                 this.publish();
@@ -270,7 +277,7 @@
           this.stats.codec = this.codec;
           this.lastFrame = packet.header.frame_index;
         }
-        this.frames.set(packet.header.pts_us, { unit, packet });
+        this.frames.set(packet.header.pts_us, { unit, packet, submittedAt });
         this.decoder.decode(new this.Chunk({ type: unit.keyframe ? "key" : "delta",
           timestamp: packet.header.pts_us, data: packet.payload }));
         this.stats.submitted += 1;
@@ -554,6 +561,18 @@
     rtpRetransmittedPackets: document.getElementById("rtpRetransmittedPackets"),
     shmFramesPublished: document.getElementById("shmFramesPublished"),
     latestClipPath: document.getElementById("latestClipPath"),
+    clipReviewBtn: document.getElementById("clipReviewBtn"),
+    clipReviewDrawer: document.getElementById("clipReviewDrawer"),
+    clipReviewList: document.getElementById("clipReviewList"),
+    clipReviewVideo: document.getElementById("clipReviewVideo"),
+    clipReviewMetadata: document.getElementById("clipReviewMetadata"),
+    clipReviewStatus: document.getElementById("clipReviewStatus"),
+    clipReviewRefresh: document.getElementById("clipReviewRefresh"),
+    clipReviewClose: document.getElementById("clipReviewClose"),
+    vascularEnhanceSelect: document.getElementById("vascularEnhanceSelect"),
+    hlsSegments: document.getElementById("hlsSegments"),
+    vascularEnhanceActive: document.getElementById("vascularEnhanceActive"),
+    coldStartFirstFrame: document.getElementById("coldStartFirstFrame"),
     yuvSimd: document.getElementById("yuvSimd"),
     auxStream: document.getElementById("auxStream"),
     logDropped: document.getElementById("logDropped"),
@@ -1286,6 +1305,8 @@
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
+    dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending ||
+      av10Snapshot(latest.right).vascular_enhance_active === null;
   }
 
   function applyState(state, errorText) {
@@ -1426,6 +1447,121 @@
   let av8HealthRevision = 0;
   let av8HealthRequest = null;
 
+  let clipReviewRequest = null;
+  let clipReviewGeneration = 0;
+  let vascularMode = "auto";
+  let vascularPending = false;
+
+  function av10Snapshot(right) {
+    const data = {};
+    for (const key of ["hls_active_segments", "hls_sequence"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    const active = right?.vascular_enhance_active;
+    data.vascular_enhance_active = typeof active === "boolean" ? active : active === 0 ? false : active === 1 ? true : null;
+    const cold = right?.cold_start_first_frame_ms;
+    data.cold_start_first_frame_ms = isFiniteNumber(cold) && cold >= 0 ? cold : null;
+    return data;
+  }
+
+  function av10Readout(right) {
+    const data = av10Snapshot(right);
+    return {
+      hlsSegments: `${formatInteger(data.hls_active_segments)} / ${formatInteger(data.hls_sequence)}`,
+      vascularEnhanceActive: data.vascular_enhance_active === null ? "--" : data.vascular_enhance_active ? "ON" : "OFF",
+      coldStartFirstFrame: formatMs(data.cold_start_first_frame_ms),
+    };
+  }
+
+  function selectReviewClip(clip, button) {
+    for (const item of dom.clipReviewList.children) item.setAttribute("aria-pressed", String(item === button));
+    dom.clipReviewVideo.src = `${API_ORIGIN}/api/clips/${encodeURIComponent(clip.filename)}`;
+    dom.clipReviewVideo.load();
+    dom.clipReviewMetadata.textContent = JSON.stringify({
+      filename: clip.filename, size_bytes: clip.size_bytes, created_at: clip.created_at,
+      duration_seconds: clip.duration_seconds, metadata: clip.metadata ?? null,
+    }, null, 2);
+    dom.clipReviewStatus.textContent = `Selected ${clip.filename}. Use the player controls to play or seek.`;
+  }
+
+  async function loadReviewClips() {
+    clipReviewRequest?.abort();
+    const controller = new AbortController();
+    clipReviewRequest = controller;
+    const generation = ++clipReviewGeneration;
+    const timer = window.setTimeout(() => controller.abort(), 10000);
+    dom.clipReviewStatus.textContent = "Loading saved clips...";
+    dom.clipReviewRefresh.disabled = true;
+    try {
+      const response = await fetch(`${API_ORIGIN}/api/clips`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      if (!Array.isArray(result.clips)) throw new Error("Invalid clip list");
+      if (generation !== clipReviewGeneration) return;
+      dom.clipReviewList.replaceChildren();
+      let count = 0;
+      for (const clip of result.clips) {
+        if (!clip || typeof clip.filename !== "string" || clip.filename.length > 240 ||
+            !/\.mp4$/i.test(clip.filename) || /[\\/:%?\x00-\x1f\x7f]/.test(clip.filename) || clip.filename.includes("..") ||
+            !Number.isSafeInteger(clip.size_bytes) || clip.size_bytes < 0) continue;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "clip-review-item";
+        button.setAttribute("aria-pressed", "false");
+        button.textContent = `${clip.filename} · ${formatInteger(clip.size_bytes)} bytes · ${formatFixed(clip.duration_seconds, 2)} s`;
+        button.addEventListener("click", () => selectReviewClip(clip, button));
+        dom.clipReviewList.appendChild(button);
+        count += 1;
+      }
+      dom.clipReviewStatus.textContent = count ? `${count} saved clips. Select a clip to review.` : "No completed event clips saved.";
+    } catch (error) {
+      if (generation === clipReviewGeneration) {
+        dom.clipReviewList.replaceChildren();
+        dom.clipReviewStatus.textContent = `Unable to load saved clips: ${error.message}`;
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (generation === clipReviewGeneration) {
+        dom.clipReviewRefresh.disabled = false;
+        clipReviewRequest = null;
+      }
+    }
+  }
+
+  function closeClipReview() {
+    clipReviewRequest?.abort();
+    clipReviewRequest = null;
+    clipReviewGeneration += 1;
+    dom.clipReviewRefresh.disabled = false;
+    dom.clipReviewVideo.pause();
+    dom.clipReviewVideo.removeAttribute("src");
+    dom.clipReviewVideo.load();
+    dom.clipReviewMetadata.textContent = "Select a clip to view its saved SEI lesion metadata.";
+  }
+
+  async function updateVascularEnhancement() {
+    const value = dom.vascularEnhanceSelect.value;
+    if (vascularPending || !["auto", "on", "off"].includes(value)) return;
+    const revision = av8HealthRevision;
+    vascularPending = true;
+    updateButtons();
+    try {
+      const result = await postNativeControl("/api/config", { enhance_vascular: value });
+      if (revision !== av8HealthRevision) return;
+      if (result.status !== "applied") throw new Error("Native update was not applied");
+      vascularMode = value;
+      runtimeNotice(`Vascular enhancement: ${value}. Applies at the next frame boundary.`, "good");
+    } catch (error) {
+      if (revision === av8HealthRevision) {
+        dom.vascularEnhanceSelect.value = vascularMode;
+        runtimeNotice(`Vascular enhancement update failed: ${error.message}`, "error");
+      }
+    } finally {
+      vascularPending = false;
+      updateButtons();
+    }
+  }
+
   function av9Snapshot(right) {
     const data = {};
     const codec = right?.avc_codec_string;
@@ -1496,7 +1632,7 @@
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
-        Object.assign(latest.right, data, av9Snapshot(health));
+        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health));
         const rtsp = av7Snapshot(health);
         for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
           if (rtsp[key] !== null) latest.right[key] = rtsp[key];
@@ -1679,8 +1815,10 @@
     for (const [key, value] of Object.entries(av7Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av8Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av9Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av10Readout(right))) dom[key].textContent = value;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
+    dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending || av10Snapshot(right).vascular_enhance_active === null;
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
@@ -2704,6 +2842,7 @@
         av7: av7Snapshot(right),
         av8: av8Snapshot(right),
         av9: av9Snapshot(right),
+        av10: av10Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -2964,6 +3103,7 @@
       NativeDiagnostics: diagnostics,
       NativeEventClips: av8Snapshot(r),
       NativeTransportReliability: reliability,
+      NativeLiveReviewEnhancement: av10Snapshot(r),
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -3014,6 +3154,12 @@
             num("RTCP NACK received", reliability.rtcp_nack_received, "1"),
             num("RTP retransmitted packets", reliability.rtp_retransmitted_packets, "1"),
             num("Shared-memory frames published", reliability.shm_frames_published, "1"),
+          ]),
+          group("Native HLS and output enhancement", [
+            num("HLS active segments", av10Snapshot(r).hls_active_segments, "1"),
+            num("HLS media sequence", av10Snapshot(r).hls_sequence, "1"),
+            num("Vascular enhancement active", av10Snapshot(r).vascular_enhance_active === null ? null : Number(av10Snapshot(r).vascular_enhance_active), "1"),
+            num("Native first codec-produced packet", av10Snapshot(r).cold_start_first_frame_ms, "ms"),
           ]), ...lesions,
         ], "DCM:126010"),
       ], "DCM:126000"),
@@ -3131,6 +3277,13 @@
       <p>Cumulative native counters are independent of browser WebSocket delivery. Retransmission and publication do not establish receiver consumption. Missing or unsafe legacy measurements remain --.</p>`;
   }
 
+  function buildAv10Report(right) {
+    const view = av10Readout(right);
+    return `<h2>HLS / Clip Review / Vascular Enhancement</h2>
+      <p>HLS active segments / sequence: ${view.hlsSegments} · Vascular enhancement: ${view.vascularEnhanceActive} · Native first output: ${view.coldStartFirstFrame}.</p>
+      <p>First output measures native job submission through the first codec-produced packet, not browser decoder startup. Enhancement is an output-only research visualization, not validated IPCL classification. Saved clips require the local service; this offline report makes no network requests.</p>`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -3221,7 +3374,7 @@
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / "),
         ...Object.values(av5Readout(item.av5)), ...Object.values(av6Readout(item.av6)),
         ...Object.values(av7Readout(item.av7)), ...Object.values(av8Readout(item.av8)),
-        ...Object.values(av9Readout(item.av9))];
+        ...Object.values(av9Readout(item.av9)), ...Object.values(av10Readout(item.av10))];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const physical = sessionTelemetry.at(-1).physical;
@@ -3231,7 +3384,7 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}${buildAv9Report(qc)}<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}${buildAv9Report(qc)}${buildAv10Report(qc)}<h2>Streaming and SEI verification</h2>
       <p>Active browser path: ${escapeHtml(transport.activePath)} · Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Acceleration: no-preference; hardware decoding is not assumed.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
@@ -3271,7 +3424,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry, allowlisted backend labels and the explicitly requested latest local clip path are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -3425,6 +3578,17 @@
     dom.confidenceRange.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceRange));
     dom.confidenceInput.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceInput));
     dom.saveClipBtn.addEventListener("click", requestEventClip);
+    dom.clipReviewBtn.addEventListener("click", () => {
+      if (!dom.clipReviewDrawer.open) dom.clipReviewDrawer.showModal();
+      return loadReviewClips();
+    });
+    dom.clipReviewRefresh.addEventListener("click", loadReviewClips);
+    dom.clipReviewClose.addEventListener("click", () => dom.clipReviewDrawer.close());
+    dom.clipReviewDrawer.addEventListener("close", closeClipReview);
+    dom.clipReviewVideo.addEventListener("error", () => {
+      dom.clipReviewStatus.textContent = "Clip playback failed. Refresh the list or select another completed clip.";
+    });
+    dom.vascularEnhanceSelect.addEventListener("change", updateVascularEnhancement);
     dom.audioMuteBtn.addEventListener("click", async () => {
       const muted = !cuePlayer.muted;
       const activation = muted ? (cuePlayer.mute(), Promise.resolve(false)) : cuePlayer.activate();
@@ -3514,6 +3678,7 @@
       if (tag === "select" || tag === "input" || tag === "textarea" || (target && target.isContentEditable)) {
         return;
       }
+      if (dom.clipReviewDrawer.open) return;
       if (event.code === "Space") {
         if (tag === "button" || tag === "summary") {
           return;

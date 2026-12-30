@@ -1,4 +1,5 @@
 #include "pipeline_engine.hpp"
+#include "mucosal_enhancer.hpp"
 #include "phi_masker.hpp"
 #include "embedded_ws_server.hpp"
 #include "av_sync_controller.hpp"
@@ -62,6 +63,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
                 << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
+                << "  [--enhance-vascular auto|on|off]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -135,6 +137,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         if (flag == "--clock-domain") {
             rt::AvSyncController::resolve(value, false);
             config.clock_domain = value;
+        } else if (flag == "--enhance-vascular") {
+            rt::parse_vascular_enhancement_mode(value.c_str());
+            config.enhance_vascular = value;
         } else if (flag == "--aux-video") {
             config.aux_video = value;
         } else if (flag == "--log-file") {
@@ -313,6 +318,7 @@ int main_impl(int argc, char** argv) {
             server_config.depth_model = config.depth_model;
             server_config.demuxer = config.demuxer;
             server_config.stream_codec = config.stream_codec;
+            server_config.enhance_vascular = config.enhance_vascular;
             server_config.audio_source = config.audio_source;
             server_config.audio_mute = config.audio_mute;
             server_config.clock_domain = config.clock_domain;

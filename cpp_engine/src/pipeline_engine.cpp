@@ -1,4 +1,6 @@
 #include "pipeline_engine.hpp"
+#include "mucosal_enhancer.hpp"
+#include "optical_modality.hpp"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
 #include "rtp_udp_streamer.hpp"
@@ -642,6 +644,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     OsdCompositor compositor;
     compositor.set_simd_enabled(config.osd_simd);
     cv::Mat osd_output;
+    MucosalEnhancer mucosal_enhancer;
+    OpticalModalityDetector modality_detector;
+    const auto enhance_mode = parse_vascular_enhancement_mode(config.enhance_vascular.c_str());
     AuxiliaryVideoSource auxiliary;
     if (!config.aux_video.empty()) auxiliary.open(config.aux_video, config.yuv_simd);
     std::unique_ptr<AsyncRingLogger> logger;
@@ -689,6 +694,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (rtp || rtsp || clips) rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     FramePacket recording_metadata;
     std::atomic<double> stream_encode_ms{0};
+    std::atomic<double> cold_start_first_frame_ms{0};
     int applied_bitrate_kbps = 1200;
     std::atomic<std::int64_t> clip_trigger_pts{-1};
     std::int64_t encoded_pts = -1;
@@ -1208,7 +1214,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.e2e_freshness_ms =
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
                     const auto dispatch_start = steady_now_ns();
-                    const auto mask = refiner.update(bgr, tracked, config.governor ? governor.level() : 0);
+                    const int optical_modality = modality_detector.update(bgr, tracked.fov_rect);
+                    const auto mask = refiner.update(bgr, tracked, config.governor ? governor.level() : 0,
+                                                     optical_modality);
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
                     const auto ref = references.find(tracked.frame_index);
@@ -1270,7 +1278,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
                     row.osd_enabled = config.burn_osd;
                     if (logger) logger->log("info", "frame_published");
-                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || !config.aux_video.empty()) {
+                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || shm || !config.aux_video.empty()) {
                         auto& p12 = row.health.p12;
                         auto& p11 = p12.p11;
                         p12.working_set_mb = process_working_set_mb();
@@ -1341,6 +1349,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         qc.rapid_frames = rapid_frames += tracked.withdrawal_status == 2;
                         qc.rapid_events = rapid_events += tracked.withdrawal_status == 2 && previous_withdrawal != 2;
                         previous_withdrawal = tracked.withdrawal_status;
+                        qc.optical_modality = optical_modality;
                         qc.nice_type = mask.nice_type;
                         qc.nice_confidence = mask.nice_confidence;
                         p6.p5.p4.p2.refinement = mask;
@@ -1378,10 +1387,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         t.flow_count = static_cast<int32_t>(flows.size());
                         const auto aux_frame = auxiliary.sample(slot->pts_us);
                         compositor.set_aux_frame(aux_frame);
+                        // Keep the arena image unchanged for diagnostics, mining
+                        // and inference. Disabled/WLI-auto aliases it without a copy.
+                        const cv::Mat display = mucosal_enhancer.apply(bgr, optical_modality, enhance_mode);
                         cv::Mat rendered;
                         if (config.burn_osd || pip_enabled || !aux_frame.empty()) {
                             const auto compose_start = steady_now_ns();
-                            compositor.render_into(bgr, osd_output, p10, tracks, config.burn_osd, pip_enabled);
+                            compositor.render_into(display, osd_output, p10, tracks, config.burn_osd, pip_enabled);
                             rendered = osd_output;
                             p11.osd_compose_ms = row.osd_compose_ms =
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
@@ -1390,11 +1402,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         if (rtp || rtsp || clips || mp4_recorder || shm) {
                             // Worker jobs cannot borrow either the arena or reusable OSD output.
                             cv::Mat output = media_worker ?
-                                (!rendered.empty() ? rendered.clone() : bgr.clone()) :
-                                (!rendered.empty() ? rendered : bgr);
-                            RtTelemetryP16 p16;
-                            std::memset(&p16, 0, sizeof(p16));
-                            auto& p15 = p16.p15;
+                                (!rendered.empty() ? rendered.clone() : display.clone()) :
+                                (!rendered.empty() ? rendered : display);
+                            RtTelemetryP17 p17;
+                            std::memset(&p17, 0, sizeof(p17));
+                            p17.vascular_enhance_active = vascular_enhancement_active(enhance_mode, optical_modality);
+                            p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
+                            auto& p15 = p17.p16.p15;
                             auto& p14 = p15.p14;
                             p15.active_conf_threshold = 0.15f;
                             p14.p13 = row.health;
@@ -1414,7 +1428,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto pcm = audio.pcm();
                             const auto markers = audio.markers();
                             const auto cues = audio.cue_pcm();
-                            auto output_media = [&, output = std::move(output), telemetry = p16,
+                            const auto submitted_ns = steady_now_ns();
+                            auto output_media = [&, output = std::move(output), telemetry = p17, submitted_ns,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1426,22 +1441,23 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 poll_rtcp();
                                 const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
                                 const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
-                                auto& p15 = telemetry.p15;
+                                auto& p16 = telemetry.p16;
+                                auto& p15 = p16.p15;
                                 auto& health = p15.p14.p13.p12;
                                 if (shm) {
                                     const auto composed = config.burn_osd ? output : OsdCompositor::compose(
                                         output, health.p11.p10, tracks);
                                     shm->publish(composed, pts_us, health.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
-                                    telemetry.shm_frames_published = shm->frames_published();
+                                    p16.shm_frames_published = shm->frames_published();
                                 }
                                 if (rtsp) {
                                     const auto stats = rtsp->stats();
                                     p15.rtsp_tcp_sessions = stats.tcp_sessions;
                                     p15.rtsp_udp_sessions = stats.udp_sessions;
                                     p15.rtsp_audio_packets_sent = stats.audio_packets_sent;
-                                    telemetry.rtsp_sessions_reaped = stats.rtsp_sessions_reaped;
-                                    telemetry.rtcp_nack_received = stats.rtcp_nack_received;
-                                    telemetry.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
+                                    p16.rtsp_sessions_reaped = stats.rtsp_sessions_reaped;
+                                    p16.rtcp_nack_received = stats.rtcp_nack_received;
+                                    p16.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
                                 }
                                 if (clips) {
                                     const auto stats = clips->stats();
@@ -1455,7 +1471,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     if (unit.pts_us != pts_us || unit.annexb.empty())
                                         throw std::runtime_error("RTP encoder returned a delayed access unit");
                                     network_parameters.prepare(unit.annexb);
-                                    std::copy_n(network_parameters.codec().c_str(), network_parameters.codec().size(), telemetry.avc_codec_string);
+                                    std::copy_n(network_parameters.codec().c_str(), network_parameters.codec().size(), p16.avc_codec_string);
+                                    double unset = 0;
+                                    cold_start_first_frame_ms.compare_exchange_strong(unset,
+                                        static_cast<double>(steady_now_ns() - submitted_ns) / 1e6);
+                                    telemetry.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
                                     recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
                                         binding, dropped, {}, 0, capture_ns, network_parameters.codec(), true, frame_markers);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());

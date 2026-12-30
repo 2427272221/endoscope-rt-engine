@@ -181,7 +181,15 @@ class TrackingTelemetryTests(unittest.TestCase):
 
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
-        self.lib = Mock()
+        # A v1 DLL has no optional exports. Unconstrained Mock invents them
+        # during capability negotiation and no longer models a legacy library.
+        self.lib = Mock(spec=[
+            "rt_engine_create", "rt_engine_destroy", "rt_engine_last_error",
+            "rt_engine_start", "rt_engine_pause", "rt_engine_resume",
+            "rt_engine_step", "rt_engine_stop", "rt_engine_poll_latest_view",
+            "rt_engine_poll_latest_packet", "rt_engine_set_model",
+            "rt_engine_active_ep", "rt_engine_set_jpeg_quality",
+        ])
         self.lib.rt_engine_poll_latest_view_p16 = None
         self.lib.rt_engine_configure_p16 = None
         self.lib.rt_engine_poll_latest_view_p15 = None

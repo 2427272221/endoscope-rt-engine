@@ -85,7 +85,8 @@ add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/r
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/dicom_writer.cpp
     src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp
     src/rtsp_server.cpp src/shm_video_sink.cpp src/runtime_diag.cpp src/simd_color.cpp src/simd_color_avx2.cpp
-    src/aux_video_source.cpp src/rtp_aac_packetizer.cpp src/event_clip_recorder.cpp)
+    src/aux_video_source.cpp src/rtp_aac_packetizer.cpp src/event_clip_recorder.cpp
+    src/cmaf_hls_muxer.cpp src/mucosal_enhancer.cpp)
 set_target_properties(rt_media PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS}
     PRIVATE "${FFmpeg_INCLUDE_DIR}")
@@ -144,7 +145,8 @@ target_include_directories(rt_engine_cli PRIVATE
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
 target_compile_definitions(rt_engine_cli PRIVATE RT_CORE_BUILD)
-target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}" ${FFmpeg_LIBRARIES})
+target_include_directories(rt_engine_cli PRIVATE "${FFmpeg_INCLUDE_DIR}")
 
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
@@ -169,6 +171,9 @@ add_executable(test_cpp_core
     tests/test_av9_codec.cpp
     tests/test_av9_rtsp.cpp
     tests/test_av9_shm.cpp
+    tests/test_av10_hls.cpp
+    tests/test_av10_enhancer.cpp
+    tests/test_av10_http.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp

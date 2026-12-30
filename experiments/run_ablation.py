@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1196,6 +1196,138 @@ P16 appends 48 bytes to the unchanged 1720-byte P15 prefix (new size 1768). Olde
     print(f"Published AV9 observations from {source}", flush=True)
 
 
+AV10_REQUIRED_CHECKS = (
+    "all_production_frames_decoded_exact_sei", "first_four_and_all_cold_latencies_retained",
+    "no_decoder_fallback_errors", "no_external_requests_or_browser_errors", "actual_ui_h264_pixels",
+    "independent_http_hls_all_frames_continuous", "exact_native_clip_http_ranges",
+    "native_drawer_seek_and_play", "paired_enhancement_measured",
+)
+
+
+def refresh_av10(archive_path):
+    """Publish completed P17 measurements once; preserve every prior field string."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    checks = result.get("checks", {})
+    if (result.get("experiment") != "av10" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or result.get("smoke_only_no_archive")
+            or not checks or any(checks.get(key) is not True for key in AV10_REQUIRED_CHECKS)
+            or any(value is not True for value in checks.values())):
+        raise ValueError("AV10 publication requires a successful formal 242-frame archive")
+    browser, enhancement = result["browser"], result["enhancement"]
+    hls, clips, drawer = browser["hls"], browser["clips"], browser["drawer"]
+    if (browser["frames"] != 242 or len(browser["samples"]) != 242
+            or len(browser["first_four_ms"]) != 4 or hls["decoded_frames"] != 242
+            or any(enhancement["modes"][mode]["frames"] != 242 for mode in ("off", "on"))):
+        raise ValueError("AV10 archive is missing full-frame measured observations")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    common = {"experiment": "av10", "phase": "AV10", "video": "102.mp4",
+              "frames_captured": 242, "frames_inferred": 242, "source": source}
+    encode = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    boundaries = result["boundaries"]
+    rows = [
+        {**common, "variant": "Production WebCodecs paced cold-inclusive H264 + SEI", "scope": "browser-native-decoder",
+         **{key: browser[key] for key in ("frames", "exact_frame_sei_matches", "submission_to_output_mean_ms",
+                "submission_to_output_p95_ms", "submission_to_output_max_ms", "first_frame_ms", "first_four_max_ms",
+                "av9_historical_cold_max_ms", "max_minus_av9_historical_ms", "console_errors", "external_requests")},
+         "first_four_ms": encode(browser["first_four_ms"]), "all_frame_samples": encode(browser["samples"]),
+         "fallback_count": browser["stats"]["fallbackCount"], "decoder_errors": browser["stats"]["decoderErrors"],
+         "delivery": browser["delivery"],
+         "native_cold_start_first_frame_ms": result["native"]["cold_start_first_frame_ms"],
+         "actual_ui_first_frame_output_ms": browser["actual_ui"]["first_frame_output_ms"],
+         "actual_ui_first_four_output_max_ms": browser["actual_ui"]["first_four_output_max_ms"],
+         "limitations": boundaries["browser"] + " " + browser["actual_ui"]["boundary"]},
+        {**common, "variant": "Independent FFmpeg native HTTP CMAF HLS", "scope": "live-http-segment-continuity",
+         "hls_decoded_frames": hls["decoded_frames"], "hls_segments": len(hls["segments"]),
+         "hls_continuous_pts": hls["continuous_pts"],
+         "hls_exact_assembled_decode": hls["assembled_byte_exact_decode_match"],
+         "hls_wall_ms": hls["wall_ms"], "hls_segment_observations": encode(hls["segments"]),
+         "limitations": boundaries["hls"]},
+        {**common, "variant": "Native event clip exact HTTP Range", "scope": "dvr-download-and-traversal",
+         "clip_filename": clips["filename"], "record_bytes": clips["full_bytes"],
+         "clip_full_elapsed_ms": clips["full_elapsed_ms"], "clip_sha256": clips["full_sha256"],
+         "clip_exact_native_file": clips["exact_native_file"], "range_observations": encode(clips["ranges"]),
+         "traversal_observations": encode(clips["traversals"]), "clip_metadata": encode(clips["metadata"]),
+         "limitations": boundaries["clips"]},
+        {**common, "variant": "Actual clip drawer native video seek and playback", "scope": "browser-native-clip-review",
+         "clip_seek_seconds": drawer["seek_target_seconds"],
+         "clip_playback_start_seconds": drawer["playback_start_seconds"],
+         "clip_playback_end_seconds": drawer["playback_end_seconds"],
+         "clip_decoded_frames_before": drawer["decoded_frames_before"],
+         "clip_decoded_frames_after": drawer["decoded_frames_after"],
+         "clip_drawer_metadata": drawer["metadata_text"], "clip_media_error": drawer["media_error"],
+         "limitations": boundaries["clips"]},
+        {**common, "variant": "Vascular enhancement paired actual frames", "scope": "production-on-off-observation",
+         "enhance_off_step_mean_ms": enhancement["modes"]["off"]["step"]["mean_ms"],
+         "enhance_on_step_mean_ms": enhancement["modes"]["on"]["step"]["mean_ms"],
+         "enhance_on_minus_off_step_mean_ms": enhancement["on_minus_off_step_mean_ms"],
+         "enhance_off_over_on_step_mean_ratio": enhancement["off_over_on_step_mean_ratio"],
+         "enhance_paired_pixel_observations": encode(enhancement["paired_pixel_samples"]),
+         "limitations": boundaries["enhancement"]},
+    ]
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    identity = lambda row: tuple(str(row.get(key, "")) for key in
+                                 ("experiment", "variant", "scope", "video", "source"))
+    existing = {identity(row) for row in prior}
+    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    table = markdown_table(["Measurement", "AV-10 observed result"], [
+        ["Chromium / exact production frames", f"{browser['browser']} / {browser['exact_frame_sei_matches']}"],
+        ["First output / first-four maximum, ms", f"{browser['first_frame_ms']:.6f} / {browser['first_four_max_ms']:.6f}"],
+        ["First four output delays, ms", ", ".join(f"{value:.6f}" for value in browser["first_four_ms"])],
+        ["All-frame mean / P95 / maximum, ms", f"{browser['submission_to_output_mean_ms']:.6f} / {browser['submission_to_output_p95_ms']:.6f} / {browser['submission_to_output_max_ms']:.6f}"],
+        ["Historical AV9 cold maximum, ms (not paired)", f"{browser['av9_historical_cold_max_ms']:.3f}"],
+        ["Actual WebSocket UI first / first-four max, ms (second decoder)", f"{browser['actual_ui']['first_frame_output_ms']:.6f} / {browser['actual_ui']['first_four_output_max_ms']:.6f}"],
+        ["Native health first-frame pipeline time, ms (not decoder)", f"{result['native']['cold_start_first_frame_ms']:.6f}"],
+        ["Independent HTTP HLS decoded frames / segments", f"{hls['decoded_frames']} / {len(hls['segments'])}"],
+        ["Actual clip bytes / exact Range cases", f"{clips['full_bytes']} / {sum(item.get('exact_bytes') is True for item in clips['ranges'])}"],
+        ["Native video seek / playback end, seconds", f"{drawer['seek_target_seconds']:.6f} / {drawer['playback_end_seconds']:.6f}"],
+        ["Enhancement off / on production step mean, ms", f"{enhancement['modes']['off']['step']['mean_ms']:.6f} / {enhancement['modes']['on']['step']['mean_ms']:.6f}"],
+        ["Console errors / external browser requests", f"{browser['console_errors']} / {browser['external_requests']}"],
+    ])
+    quality = markdown_table(["Actual frame", "Mean absolute channel difference", "Changed pixels, %", "PSNR, dB", "Red-minus-green stddev off / on"], [
+        [item["frame_index"], f"{item['mean_absolute_channel_error']:.6f}", f"{item['changed_pixel_pct']:.6f}",
+         "identical" if item["psnr_db"] is None else f"{item['psnr_db']:.6f}",
+         f"{item['red_minus_green_stddev_off']:.6f} / {item['red_minus_green_stddev_on']:.6f}"]
+        for item in enhancement["paired_pixel_samples"]])
+    usage = (
+        "Start the native cockpit with `rt_engine_cli.exe --serve --port 2002 --clip-dir clips --enhance-vascular auto`, "
+        "then select a source and press Start. H264 output publishes `/live/stream.m3u8`, `/live/init.mp4` and `/live/seg_<seq>.m4s` "
+        "from memory. Complete short GOPs are grouped to at least one source second before an IDR boundary; the last six segments are retained, "
+        "with a fixed two-second target duration and a shorter EOF tail. This prevents recovery IDRs from collapsing the live window to six frames. "
+        "Readiness is HTTP503; invalid or evicted segments are404. Standard FFmpeg can read the playlist directly; native HLS support in a browser video element is browser-dependent.\n\n"
+        "`GET /api/clips` lists completed MP4 clips and actual saved-SEI lesion statistics. Saved Clips Review opens the local native-video drawer. "
+        "`GET /api/clips/<filename>` supports single closed, open-ended and suffix byte ranges with206/416 and byte-exact headers; "
+        "malformed or multiple ranges are ignored, not represented as multipart responses. Clip downloads use bounded chunks and do not block native WebSocket polling.\n\n"
+        "`--enhance-vascular auto|on|off` defaults to output-only NBI enhancement; WLI-auto and off preserve the input pixels. "
+        "`POST /api/config` with `{\"enhance_vascular\":\"on\"}` changes the next frame's output without altering inference input. "
+        "P17 adds a separate1800-byte telemetry poll while the1768-byte P16 and earlier ABIs remain unchanged; "
+        "health, cockpit and offline exports include HLS counts, enhancement state and native first-packet timing.\n\n")
+    reproduction = ("```bash\n.venv/Scripts/python.exe experiments/benchmark_av10.py\n"
+                    ".venv/Scripts/python.exe experiments/run_ablation.py --av10-archive " + source + "\n```\n")
+    protocol = ("Uses the project's established AV9/AV1 CDP workflow and the shipped decoder, not an external browser service. "
+                "Binary HTTP preload completes before decoder creation, followed by source-PTS paced submissions (at most four pending) and one terminal flush. "
+                "This differs from AV9's interleaved local HTTP fetching; the archived 814.900 ms maximum is not an apples-to-apples controlled baseline. "
+                "Every cold frame stays in the mean, percentiles and maximum. Existing streaming x264 zerolatency/lookahead0/bframes0 settings are not a newly demonstrated cold-start fix. "
+                "`hardwareAcceleration: no-preference` does not establish GPU use. "
+                "HLS is decoded live by the repository's independent ffmpeg executable and compared frame-for-frame against exact HTTP-collected fragments. "
+                "The drawer uses real local native-video seeking and decoding. Enhancement figures describe whole-pipeline on/off timing and uncalibrated image differences, not clinical benefit.\n\n")
+    for path, heading, marker in (
+            (REPORT_PATH, "## 22. AV-10 / P17 cold-inclusive decoding, HTTP HLS and clip review", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.15 AV-10 / P17 冷启动实测、HTTP HLS 与病例回看", "## 3. 消融实验与传输实测")):
+        document = path.read_text(encoding="utf-8")
+        prefix = "## 22. AV-10" if path == REPORT_PATH else "### 2.15 AV-10"
+        start = document.find(prefix)
+        end = document.index(marker, max(0, start))
+        link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
+        section = (heading + "\n\nSource: [" + archive_path.name + "](" + link + "). "
+                   "Actual 242-frame source, separate full-source browser / HTTP acceptance.\n\n" + usage + table + "\n\n" + quality +
+                   "\n\n" + protocol + "\n\n".join(boundaries.values()) + "\n\n" + reproduction +
+                   "\nAll 192 pre-AV10 CSV rows and their original field strings remain preserved; "
+                   "each unique successful formal AV10 archive appends five rows idempotently.\n\n")
+        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+    print(f"Published AV10 observations from {source}", flush=True)
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -1573,6 +1705,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av10-archive":
+        refresh_av10(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av9-archive":

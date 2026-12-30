@@ -357,8 +357,12 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
                 // bitrate-controlled encoding so RTCP feedback changes output.
                 if (!streaming) av_dict_set(&options, "crf", "23", 0);
                 av_dict_set(&options, "forced-idr", "1", 0);
+                if (streaming) {
+                    av_dict_set(&options, "bf", "0", 0);
+                    av_dict_set(&options, "rc-lookahead", "0", 0);
+                }
                 av_dict_set(&options, "x264-params", streaming
-                    ? "bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:annexb=1"
+                    ? "bframes=0:rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1:annexb=1"
                     : "bframes=0", 0);
             } else if (std::string_view(name) == "h264_qsv") {
                 av_dict_set(&options, "async_depth", "1", 0);

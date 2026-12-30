@@ -402,6 +402,27 @@ def _validate_av9_config(rtsp_timeout_sec, shm_sink):
         raise ValueError("shm_sink must be a mapping name without NUL characters")
 
 
+class RtTelemetryP17(RtTelemetryP16):
+    _fields_ = [
+        ("hls_active_segments", c_uint64), ("hls_sequence", c_uint64),
+        ("vascular_enhance_active", c_int32), ("p17_reserved", c_int32),
+        ("cold_start_first_frame_ms", c_double),
+    ]
+
+    def av10_dict(self):
+        return {
+            "hls_active_segments": int(self.hls_active_segments),
+            "hls_sequence": int(self.hls_sequence),
+            "vascular_enhance_active": bool(self.vascular_enhance_active),
+            "cold_start_first_frame_ms": float(self.cold_start_first_frame_ms),
+        }
+
+
+def _validate_enhance_vascular(mode):
+    if not isinstance(mode, str) or mode not in {"auto", "on", "off"}:
+        raise ValueError("enhance_vascular must be auto, on or off")
+
+
 class RtRuntimeConfig(Structure):
     _fields_ = [("mask", c_uint32), ("conf_threshold", c_float),
                 ("abr_min_kbps", c_int32), ("abr_max_kbps", c_int32),
@@ -594,6 +615,18 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p17"):
+            lib.rt_engine_poll_latest_view_p17.argtypes = [
+                c_void_p, POINTER(RtTelemetryP17), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p17.restype = c_int32
+        for name, arguments in (
+                ("rt_engine_set_vascular_enhancement", [c_void_p, c_char_p]),
+                ("rt_engine_get_hls_resource", [c_void_p, c_char_p, POINTER(RtPacketView)])):
+            function = getattr(lib, name, None)
+            if function is not None:
+                function.argtypes = arguments
+                function.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p16"):
             lib.rt_engine_poll_latest_view_p16.argtypes = [
                 c_void_p, POINTER(RtTelemetryP16), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -815,6 +848,7 @@ class CppCoreEngine:
         clip_dir="",
         rtsp_timeout_sec=15,
         shm_sink="",
+        enhance_vascular="auto",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -825,7 +859,8 @@ class CppCoreEngine:
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
-        for suffix, telemetry in (("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_enhance_vascular(enhance_vascular)
+        for suffix, telemetry in (("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -869,6 +904,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if hasattr(self._lib, "rt_engine_set_vascular_enhancement"):
+                self.set_vascular_enhancement(enhance_vascular)
+            elif enhance_vascular != "auto":
+                raise CppCoreUnsupportedError("Vascular enhancement requires the P17 DLL")
             if isinstance(self._telemetry, RtTelemetryP16):
                 self.configure_av9(rtsp_timeout_sec, shm_sink)
             elif rtsp_timeout_sec != 15 or shm_sink:
@@ -965,6 +1004,7 @@ class CppCoreEngine:
         clip_dir="",
         rtsp_timeout_sec=15,
         shm_sink="",
+        enhance_vascular="auto",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -972,7 +1012,51 @@ class CppCoreEngine:
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
-                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink)
+                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular)
+
+    @property
+    def supports_vascular_enhancement(self):
+        return hasattr(self._lib, "rt_engine_set_vascular_enhancement")
+
+    def set_vascular_enhancement(self, mode):
+        """Change output-only vascular enhancement at the next frame boundary."""
+        _validate_enhance_vascular(mode)
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_set_vascular_enhancement", None)
+            if function is None:
+                raise CppCoreUnsupportedError("Vascular enhancement requires the P17 DLL")
+            return self._check(function(self._require_handle(), mode.encode("ascii")),
+                               "rt_engine_set_vascular_enhancement")
+
+    def get_hls_resource(self, name):
+        """Copy one HLS resource under the engine lock; never expose native bytes.
+
+        Not-ready manifests raise CppCoreStateError; invalid names or missing/
+        expired segments raise CppCoreArgumentError (also a ValueError).
+        """
+        if not isinstance(name, str):
+            raise ValueError("HLS resource name must be a string")
+        segment = name.startswith("seg_") and name.endswith(".m4s")
+        digits = name[4:-4] if segment else ""
+        segment = bool(digits) and len(digits) <= 20 and digits.isascii() and digits.isdecimal()
+        if name not in {"stream.m3u8", "init.mp4"} and not segment:
+            raise ValueError("Invalid HLS resource name")
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_get_hls_resource", None)
+            if function is None:
+                raise CppCoreUnsupportedError("HLS output requires the P17 DLL")
+            view = RtPacketView()
+            self._check(function(self._require_handle(), name.encode("ascii"), byref(view)),
+                        "rt_engine_get_hls_resource")
+            if view.size_bytes <= 0 or not view.data:
+                raise CppCoreError("Native HLS resource is empty")
+            return ctypes.string_at(view.data, view.size_bytes)
+
+    def av10_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP17):
+                raise CppCoreUnsupportedError("AV10 telemetry requires the P17 DLL")
+            return self._telemetry.av10_dict()
 
     def configure_av9(self, rtsp_timeout_sec=15, shm_sink=""):
         """Configure the session watchdog and named video bus while stopped."""

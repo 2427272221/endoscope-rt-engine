@@ -49,6 +49,7 @@ struct EmbeddedWsServerConfig {
     std::string shm_sink;
     std::string rtsp_auth;
     std::string clip_dir;
+    std::string enhance_vascular = "auto";
     bool yuv_simd = true;
     std::string aux_video;
     std::string log_file;

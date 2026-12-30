@@ -255,7 +255,7 @@ class Av8GatewayTests(unittest.TestCase):
     def test_legacy_and_missing_health_leave_p15_values_null(self):
         self.app.state.active_engine = None
         unknown = self.client.get("/api/health").json()
-        self.assertEqual(unknown["schema_version"], 16)
+        self.assertGreaterEqual(unknown["schema_version"], 16)
         for name in METRICS:
             self.assertIsNone(unknown[name])
         legacy = P14Library()

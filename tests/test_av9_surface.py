@@ -78,7 +78,7 @@ class Av9NativeTests(unittest.TestCase):
             with bridge.CppCoreEngine(model, 96, 80, ep="cpu", threads=1,
                                        stream_codec="h264", audio_source="off", async_media=False,
                                        shm_sink=name, rtsp_timeout_sec=1) as core:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP16)
+                self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP16)
                 for timeout in (1, 86400, 15):
                     core.configure_av9(timeout, name)
                 core.start(video)

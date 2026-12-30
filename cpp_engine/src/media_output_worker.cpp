@@ -12,7 +12,9 @@ bool MediaOutputWorker::submit(std::function<void()> job) {
     rethrow_if_failed();
     if (closed_.load(std::memory_order_acquire)) return false;
     if (!job) throw std::invalid_argument("empty media output job");
-    auto entry = std::make_shared<Job>(Job{submitted_.load(std::memory_order_relaxed) + 1, std::move(job)});
+    const auto sequence = submitted_.load(std::memory_order_relaxed) + 1;
+    if (sequence == 1) first_admission_ = std::chrono::steady_clock::now();
+    auto entry = std::make_shared<Job>(Job{sequence, first_admission_, std::move(job)});
     for (;;) {
         std::size_t target = 0;
         Entry oldest = slots_[0].load(std::memory_order_acquire);
@@ -60,7 +62,12 @@ void MediaOutputWorker::run() {
     for (;;) {
         if (auto job = take_oldest()) {
             const auto start = std::chrono::steady_clock::now();
-            try { job->run(); } catch (...) { retain_error(); }
+            try {
+                job->run();
+                if (cold_start_ms_.load(std::memory_order_relaxed) == 0)
+                    cold_start_ms_.store(std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - job->origin).count(), std::memory_order_relaxed);
+            } catch (...) { retain_error(); }
             encode_ms_.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
             completed_.fetch_add(1, std::memory_order_relaxed);
             settled_.fetch_add(1, std::memory_order_release);
@@ -101,6 +108,7 @@ MediaOutputStats MediaOutputWorker::stats() const noexcept {
     result.dropped_frames = dropped_.load(std::memory_order_relaxed);
     result.completed = completed_.load(std::memory_order_relaxed);
     result.async_encode_ms = encode_ms_.load(std::memory_order_relaxed);
+    result.cold_start_first_frame_ms = cold_start_ms_.load(std::memory_order_relaxed);
     return result;
 }
 }  // namespace rt
