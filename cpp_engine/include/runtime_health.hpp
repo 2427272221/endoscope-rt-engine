@@ -123,4 +123,13 @@ inline std::string health_json(const RtTelemetryP17& p, std::string_view state) 
         p.cold_start_first_frame_ms);
     return json;
 }
+inline std::string health_json(const RtTelemetryP18& p, std::string_view state) {
+    auto json = health_json(p.p17, state);
+    json.replace(json.find("\"schema_version\":17"), 19, "\"schema_version\":18");
+    json.pop_back();
+    std::format_to(std::back_inserter(json),
+        R"(,"srtp_active":{},"srtp_protected_packets":{},"srtp_auth_failures":{},"hls_variant_count":{}}})",
+        p.srtp_active != 0, p.srtp_protected_packets, p.srtp_auth_failures, p.hls_variant_count);
+    return json;
+}
 } // namespace rt

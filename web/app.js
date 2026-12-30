@@ -565,12 +565,17 @@
     clipReviewDrawer: document.getElementById("clipReviewDrawer"),
     clipReviewList: document.getElementById("clipReviewList"),
     clipReviewVideo: document.getElementById("clipReviewVideo"),
+    clipReviewOverlay: document.getElementById("clipReviewOverlay"),
     clipReviewMetadata: document.getElementById("clipReviewMetadata"),
     clipReviewStatus: document.getElementById("clipReviewStatus"),
     clipReviewRefresh: document.getElementById("clipReviewRefresh"),
     clipReviewClose: document.getElementById("clipReviewClose"),
     vascularEnhanceSelect: document.getElementById("vascularEnhanceSelect"),
     hlsSegments: document.getElementById("hlsSegments"),
+    hlsVariantCount: document.getElementById("hlsVariantCount"),
+    srtpActive: document.getElementById("srtpActive"),
+    srtpProtectedPackets: document.getElementById("srtpProtectedPackets"),
+    srtpAuthFailures: document.getElementById("srtpAuthFailures"),
     vascularEnhanceActive: document.getElementById("vascularEnhanceActive"),
     coldStartFirstFrame: document.getElementById("coldStartFirstFrame"),
     yuvSimd: document.getElementById("yuvSimd"),
@@ -1449,8 +1454,189 @@
 
   let clipReviewRequest = null;
   let clipReviewGeneration = 0;
+  let clipTimelineRequest = null;
+  let clipTimelineGeneration = 0;
+  let clipTimeline = null;
+  let clipOverlayAnimation = null;
+  let clipOverlayObserver = null;
+
+  function reviewTimeline(data) {
+    if (!data || !Number.isSafeInteger(data.width) || data.width <= 0 ||
+        !Number.isSafeInteger(data.height) || data.height <= 0 || !Array.isArray(data.frames)) {
+      throw new Error("Invalid recorded metadata timeline");
+    }
+    const frames = data.frames.filter(frame => frame && isFiniteNumber(frame.pts_sec) && frame.pts_sec >= 0 &&
+      frame.metadata && typeof frame.metadata === "object" && !Array.isArray(frame.metadata) &&
+      frame.metadata.telemetry && typeof frame.metadata.telemetry === "object" &&
+      !Array.isArray(frame.metadata.telemetry));
+    frames.sort((a, b) => a.pts_sec - b.pts_sec);
+    return { width: data.width, height: data.height, frames };
+  }
+
+  function nearestReviewFrame(frames, time) {
+    if (!frames.length || !isFiniteNumber(time)) return null;
+    let low = 0, high = frames.length;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (frames[middle].pts_sec < time) low = middle + 1; else high = middle;
+    }
+    if (!low) return frames[0];
+    if (low === frames.length) return frames[low - 1];
+    return time - frames[low - 1].pts_sec <= frames[low].pts_sec - time ? frames[low - 1] : frames[low];
+  }
+
+  function stopReviewAnimation() {
+    if (clipOverlayAnimation !== null) window.cancelAnimationFrame?.(clipOverlayAnimation);
+    clipOverlayAnimation = null;
+  }
+
+  function clearReviewOverlay() {
+    const canvas = dom.clipReviewOverlay;
+    const context = canvas.getContext?.("2d");
+    if (context) {
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    delete canvas.dataset.framePts;
+    delete canvas.dataset.frameIndex;
+  }
+
+  function drawReviewOverlay() {
+    clearReviewOverlay();
+    const video = dom.clipReviewVideo, canvas = dom.clipReviewOverlay;
+    const context = canvas.getContext?.("2d");
+    const frame = clipTimeline && nearestReviewFrame(clipTimeline.frames, video.currentTime);
+    const width = video.clientWidth, height = video.clientHeight;
+    if (!context || !frame || !(width > 0 && height > 0) || !(video.videoWidth > 0 && video.videoHeight > 0)) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pixelWidth = Math.round(width * dpr), pixelHeight = Math.round(height * dpr);
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+    const imageWidth = video.videoWidth * scale, imageHeight = video.videoHeight * scale;
+    const left = (width - imageWidth) / 2, top = (height - imageHeight) / 2;
+    const sx = imageWidth / clipTimeline.width, sy = imageHeight / clipTimeline.height;
+    const record = frame.metadata, telemetry = record.telemetry;
+    context.save();
+    context.beginPath(); context.rect(left, top, imageWidth, imageHeight); context.clip();
+    context.strokeStyle = COLOR.optimizedBright;
+    context.lineWidth = 1.5;
+    context.font = '12px "Cascadia Code", Consolas, monospace';
+    context.textBaseline = "top";
+    const tracks = Array.isArray(record.tracks) ? record.tracks : [];
+    for (const track of tracks) {
+      if (!track || !Array.isArray(track.box) || track.box.length !== 4 ||
+          !track.box.every(isFiniteNumber)) continue;
+      const [x1, y1, x2, y2] = track.box;
+      if (x2 <= x1 || y2 <= y1) continue;
+      context.strokeStyle = track.observed === false || track.observed === 0 ? COLOR.kalman : COLOR.optimizedBright;
+      context.strokeRect(left + x1 * sx, top + y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
+      const labels = [];
+      if (Number.isSafeInteger(track.id) && track.id > 0) labels.push(`#${track.id}`);
+      // Global physical/NICE fields describe the primary track only.
+      if (track.id === telemetry.primary_track_id) {
+        if (isFiniteNumber(telemetry.physical_diameter_mm) && telemetry.physical_diameter_mm > 0)
+          labels.push(`${telemetry.physical_diameter_mm.toFixed(1)} mm`);
+        if ([1, 2, 3].includes(telemetry.nice_type)) labels.push(`NICE ${telemetry.nice_type}`);
+      }
+      if (labels.length) {
+        const text = labels.join(" / ");
+        const textWidth = context.measureText(text).width;
+        const x = clamp(left + x1 * sx, left, Math.max(left, left + imageWidth - textWidth - 8));
+        const y = clamp(top + y1 * sy - 20, top, Math.max(top, top + imageHeight - 20));
+        context.fillStyle = "rgba(11, 14, 20, .82)";
+        context.fillRect(x, y, textWidth + 8, 19);
+        context.fillStyle = COLOR.optimizedBright;
+        context.fillText(text, x + 4, y + 2);
+      }
+    }
+    const polygon = record.contour ?? telemetry.contour;
+    if (validContour(polygon)) {
+      context.beginPath();
+      polygon.forEach(([x, y], index) => {
+        if (!index) context.moveTo(left + x * imageWidth, top + y * imageHeight);
+        else context.lineTo(left + x * imageWidth, top + y * imageHeight);
+      });
+      context.closePath();
+      context.strokeStyle = COLOR.optimizedBright;
+      context.fillStyle = "rgba(20, 184, 166, .16)";
+      context.fill(); context.stroke();
+    }
+    context.restore();
+    canvas.dataset.framePts = String(frame.pts_sec);
+    if (Number.isSafeInteger(record.frame_index)) canvas.dataset.frameIndex = String(record.frame_index);
+  }
+
+  function animateReviewOverlay() {
+    stopReviewAnimation();
+    drawReviewOverlay();
+    if (clipTimeline?.frames.length && !dom.clipReviewVideo.paused && !dom.clipReviewVideo.ended)
+      clipOverlayAnimation = window.requestAnimationFrame(animateReviewOverlay);
+  }
+
+  function resetReviewTimeline() {
+    clipTimelineRequest?.abort();
+    clipTimelineRequest = null;
+    clipTimelineGeneration += 1;
+    clipTimeline = null;
+    stopReviewAnimation();
+    clearReviewOverlay();
+    clipOverlayObserver?.disconnect();
+    clipOverlayObserver = null;
+  }
+
+  async function loadReviewTimeline(filename) {
+    resetReviewTimeline();
+    const generation = clipTimelineGeneration;
+    const controller = new AbortController();
+    clipTimelineRequest = controller;
+    if (window.ResizeObserver) {
+      clipOverlayObserver = new window.ResizeObserver(drawReviewOverlay);
+      clipOverlayObserver.observe(dom.clipReviewVideo);
+    }
+    const timer = window.setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(`${API_ORIGIN}/api/clips/${encodeURIComponent(filename)}/sei`,
+        { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const timeline = reviewTimeline(await response.json());
+      if (generation !== clipTimelineGeneration) return;
+      clipTimeline = timeline;
+      dom.clipReviewStatus.textContent = timeline.frames.length
+        ? `${filename}: ${timeline.frames.length} recorded metadata frames. Research playback only.`
+        : `${filename}: no recorded SEI observations. Video playback remains available.`;
+      animateReviewOverlay();
+    } catch (error) {
+      if (generation !== clipTimelineGeneration) return;
+      dom.clipReviewStatus.textContent = `Recorded overlays unavailable: ${error.message}. Video playback remains available.`;
+    } finally {
+      window.clearTimeout(timer);
+      if (generation === clipTimelineGeneration) clipTimelineRequest = null;
+    }
+  }
   let vascularMode = "auto";
   let vascularPending = false;
+
+  function av11Snapshot(right) {
+    const data = {};
+    for (const key of ["srtp_protected_packets", "srtp_auth_failures", "hls_variant_count"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    const active = right?.srtp_active;
+    data.srtp_active = typeof active === "boolean" ? active : active === 0 ? false : active === 1 ? true : null;
+    return data;
+  }
+
+  function av11Readout(right) {
+    const data = av11Snapshot(right);
+    return {
+      srtpActive: data.srtp_active === null ? "--" : data.srtp_active ? "ON" : "OFF",
+      srtpProtectedPackets: formatInteger(data.srtp_protected_packets),
+      srtpAuthFailures: formatInteger(data.srtp_auth_failures),
+      hlsVariantCount: formatInteger(data.hls_variant_count),
+    };
+  }
 
   function av10Snapshot(right) {
     const data = {};
@@ -1475,13 +1661,15 @@
 
   function selectReviewClip(clip, button) {
     for (const item of dom.clipReviewList.children) item.setAttribute("aria-pressed", String(item === button));
+    const timeline = loadReviewTimeline(clip.filename);
     dom.clipReviewVideo.src = `${API_ORIGIN}/api/clips/${encodeURIComponent(clip.filename)}`;
     dom.clipReviewVideo.load();
     dom.clipReviewMetadata.textContent = JSON.stringify({
       filename: clip.filename, size_bytes: clip.size_bytes, created_at: clip.created_at,
       duration_seconds: clip.duration_seconds, metadata: clip.metadata ?? null,
     }, null, 2);
-    dom.clipReviewStatus.textContent = `Selected ${clip.filename}. Use the player controls to play or seek.`;
+    dom.clipReviewStatus.textContent = `Selected ${clip.filename}. Loading recorded overlays; playback is available.`;
+    return timeline;
   }
 
   async function loadReviewClips() {
@@ -1529,6 +1717,7 @@
   }
 
   function closeClipReview() {
+    resetReviewTimeline();
     clipReviewRequest?.abort();
     clipReviewRequest = null;
     clipReviewGeneration += 1;
@@ -1632,7 +1821,7 @@
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
-        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health));
+        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health));
         const rtsp = av7Snapshot(health);
         for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
           if (rtsp[key] !== null) latest.right[key] = rtsp[key];
@@ -1816,6 +2005,7 @@
     for (const [key, value] of Object.entries(av8Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av9Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av10Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av11Readout(right))) dom[key].textContent = value;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending || av10Snapshot(right).vascular_enhance_active === null;
@@ -2843,6 +3033,7 @@
         av8: av8Snapshot(right),
         av9: av9Snapshot(right),
         av10: av10Snapshot(right),
+        av11: av11Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -3104,6 +3295,7 @@
       NativeEventClips: av8Snapshot(r),
       NativeTransportReliability: reliability,
       NativeLiveReviewEnhancement: av10Snapshot(r),
+      NativeSecureTransport: av11Snapshot(r),
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -3279,9 +3471,13 @@
 
   function buildAv10Report(right) {
     const view = av10Readout(right);
+    const secure = av11Readout(right);
     return `<h2>HLS / Clip Review / Vascular Enhancement</h2>
       <p>HLS active segments / sequence: ${view.hlsSegments} · Vascular enhancement: ${view.vascularEnhanceActive} · Native first output: ${view.coldStartFirstFrame}.</p>
-      <p>First output measures native job submission through the first codec-produced packet, not browser decoder startup. Enhancement is an output-only research visualization, not validated IPCL classification. Saved clips require the local service; this offline report makes no network requests.</p>`;
+      <p>First output measures native job submission through the first codec-produced packet, not browser decoder startup. Enhancement is an output-only research visualization, not validated IPCL classification. Saved clips require the local service; this offline report makes no network requests.</p>
+      <h2>Native Secure Transport / Adaptive HLS</h2>
+      <p>srtp_active: ${secure.srtpActive} · srtp_protected_packets: ${secure.srtpProtectedPackets} · srtp_auth_failures: ${secure.srtpAuthFailures} · hls_variant_count: ${secure.hlsVariantCount}.</p>
+      <p>Native SRTP counters do not establish receiver consumption. No transport key is included in this report.</p>`;
   }
 
   function buildOfflineCharts(source, samples, coverage, mask) {
@@ -3586,8 +3782,19 @@
     dom.clipReviewClose.addEventListener("click", () => dom.clipReviewDrawer.close());
     dom.clipReviewDrawer.addEventListener("close", closeClipReview);
     dom.clipReviewVideo.addEventListener("error", () => {
+      resetReviewTimeline();
       dom.clipReviewStatus.textContent = "Clip playback failed. Refresh the list or select another completed clip.";
     });
+    for (const event of ["timeupdate", "loadedmetadata", "resize"]) {
+      dom.clipReviewVideo.addEventListener(event, drawReviewOverlay);
+    }
+    dom.clipReviewVideo.addEventListener("seeking", () => { stopReviewAnimation(); clearReviewOverlay(); });
+    dom.clipReviewVideo.addEventListener("seeked", animateReviewOverlay);
+    dom.clipReviewVideo.addEventListener("play", animateReviewOverlay);
+    for (const event of ["pause", "ended"]) {
+      dom.clipReviewVideo.addEventListener(event, () => { stopReviewAnimation(); drawReviewOverlay(); });
+    }
+    window.addEventListener("resize", drawReviewOverlay);
     dom.vascularEnhanceSelect.addEventListener("change", updateVascularEnhancement);
     dom.audioMuteBtn.addEventListener("click", async () => {
       const muted = !cuePlayer.muted;

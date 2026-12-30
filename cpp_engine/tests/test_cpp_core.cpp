@@ -1782,6 +1782,12 @@ void test_av9_shm();
 void test_av10_hls();
 void test_av10_enhancer();
 void test_av10_http();
+void test_av11_srtp();
+void test_av11_hls_variants();
+void test_av11_hls_validation();
+void test_av11_hls_audio();
+void test_av11_http();
+void test_av11_p18();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1818,6 +1824,12 @@ int main(int argc, char** argv) {
         {"av10_memory_hls_and_cold_output", test_av10_hls},
         {"av10_vascular_output_and_p17_abi", test_av10_enhancer},
         {"av10_http_ranges_and_clip_metadata", test_av10_http},
+        {"av11_srtp_vectors_auth_replay", test_av11_srtp},
+        {"test_av11_hls_variants", test_av11_hls_variants},
+        {"test_av11_hls_validation", test_av11_hls_validation},
+        {"test_av11_hls_audio", test_av11_hls_audio},
+        {"av11_sei_http_timeline", test_av11_http},
+        {"av11_p18_abi", test_av11_p18},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

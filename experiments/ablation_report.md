@@ -747,6 +747,43 @@ Two sequential CPU2 production-DLL stepped passes; step includes inference and m
 
 All 192 pre-AV10 CSV rows and their original field strings remain preserved; each unique successful formal AV10 archive appends five rows idempotently.
 
+## 23. AV-11 / P18 secure media, adaptive HLS and saved SEI review
+
+Source: [av11_20261230T113433895866Z.json](av11_20261230T113433895866Z.json).
+
+`--srtp-key` accepts exactly16-byte master key plus14-byte master salt encoded as60 hex or40 base64 characters. Native CNG (`bcrypt.lib`) implements RFC3711 AES-CM/HMAC-SHA1-80, per-SSRC ROC and64-packet replay windows. RTP UDP SDP and RTSP use `RTP/SAVP` plus SDES `a=crypto`. Protect the SDP/signaling and provisioning; SRTP is not DTLS, RTSP TLS or SRTCP, and keys must not be committed or logged.
+
+`/live/master.m3u8` advertises independently encoded `high/stream.m3u8` and `low/stream.m3u8`; low uses even-rounded half dimensions and300kbps target. Both six-segment windows publish together on aligned IDRs. The existing `/live/stream.m3u8`, init and segment routes remain high aliases.
+
+`GET /api/clips/<filename>.mp4/sei` demuxes embedded saved SEI without pixel decoding; frames expose clip-relative `pts_sec` and original metadata. Saved Clips Review renders historical boxes, contours, NICE and calibrated mm on a transparent, letterbox-aligned canvas while seeking or playing. Missing calibration is not invented. P18 adds a separate1824-byte poll, retaining1800-byte P17 and older layouts; health and offline exports expose SRTP activity/counters and HLS variant count.
+
+| Measurement | AV-11 observed result |
+| --- | --- |
+| Actual source / encrypted RTP packets | 242 frames / 1288 |
+| Plain header validation only, us/packet | 0.078494 |
+| SRTP protect / unprotect, us/packet | 17.180280 / 11.950311 |
+| Protect / unprotect serialized capacity, Mbit/s | 499.770609 / 718.491684 |
+| Authentication tag wire overhead, % | 0.931728 |
+| High / low average CMAF, kbit/s | 1130.421488 / 293.828099 |
+| High / low independently decoded frames | 242 / 242 |
+| Saved clip SEI / video frames | 62 / 62 |
+| Saved clip PTS alignment, % | 100.000000 |
+| SEI endpoint elapsed, ms | 30.718500 |
+| Actual overlay seeks / browser errors / external requests | 2 / 0 / 0 |
+
+CNG on actual encoded source RTP packets; sequential per-packet protect/unprotect timing excludes vector preparation and equality comparison, includes CNG calls and replay bookkeeping. Plain reference measures only RTP header validation, not a cipher. Throughput is serialized CPU service capacity, not network delivery. Public RFC3711 test material, no deployment key archived. Tags add10 bytes per packet; RTCP remains plaintext, no SRTCP claim. SDES requires trusted confidential signaling; no DTLS or key-exchange claim.
+
+Actual full242-frame source independently encoded1200/300kbps at full/even-half dimensions using existing encoder backend. CMAF segments are collected from the native dual muxer before six-segment eviction, then independently FFmpeg-decoded over localhost HTTP as an all-segment VOD snapshot. Production native master/high/low routes are separately checked in the actual UI pass. Average rate includes fragment container bytes, excludes init/HTTP overhead; localhost readability does not establish adaptive-player switching or WAN behavior.
+
+Separate full-source production CLI/UI run with actual model inference, triggered native DVR, endpoint metadata compared against independently decoded MP4 timestamps; actual saved-lesion canvas pixels at two native seeks and advancing playback. No injected app state or synthetic detections. Alignment denominator is saved clip video frames, not all source frames. Research overlay, not a clinical sizing accuracy claim.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av11.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av11-archive experiments/av11_20261230T113433895866Z.json
+```
+
+All197 pre-AV11 CSV rows and original field strings remain preserved; each unique formal archive appends three rows idempotently.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

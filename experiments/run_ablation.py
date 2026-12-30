@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1328,6 +1328,101 @@ def refresh_av10(archive_path):
     print(f"Published AV10 observations from {source}", flush=True)
 
 
+AV11_REQUIRED_CHECKS = (
+    "actual_source_242", "srtp_all_packets_exact", "both_variants_decode_242",
+    "low_bitrate_below_high", "saved_clip_sei_pts_exact", "native_drawer_seek_overlay_play",
+    "no_browser_errors_external_requests",
+)
+
+
+def refresh_av11(archive_path):
+    """Append three measured P18 rows idempotently; preserve all historical strings."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    checks = result.get("checks", {})
+    if (result.get("experiment") != "av11" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or result.get("smoke_only_no_archive")
+            or any(checks.get(name) is not True for name in AV11_REQUIRED_CHECKS)
+            or any(value is not True for value in checks.values())):
+        raise ValueError("AV11 publication requires successful full242-frame observations")
+    native, variants, review = result["native"], result["variants"], result["review"]
+    if (native["frames"] != 242 or native["packets"] <= 0 or not native["roundtrip_exact"]
+            or any(variants[name]["decoded_frames"] != 242 for name in ("high", "low"))
+            or variants["low"]["average_cmaf_kbps"] >= variants["high"]["average_cmaf_kbps"]
+            or review["sei_frames"] != review["decoded_frames"] or review["decoded_frames"] <= 0
+            or review["alignment_pct"] != 100 or review["console_errors"] or review["external_requests"]
+            or len(review["seek_observations"]) < 2
+            or any(item["nontransparent_pixels"] <= 0 for item in review["seek_observations"])):
+        raise ValueError("AV11 archive is missing independent full-source or visible overlay evidence")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    encode = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    common = {"experiment": "av11", "phase": "P18", "video": "102.mp4",
+              "frames_captured": 242, "frames_inferred": 242, "source": source}
+    boundaries = result["boundaries"]
+    rows = [
+        {**common, "variant": "CNG AES-CM-128 HMAC-SHA1-80 actual RTP", "scope": "serialized-packet-service",
+         **{name: native[name] for name in ("packets", "plain_bytes", "protected_bytes", "plain_header_check_mean_us",
+             "protect_mean_us", "unprotect_mean_us", "protect_payload_mbps", "unprotect_payload_mbps")},
+         "srtp_tag_overhead_pct": (native["protected_bytes"] / native["plain_bytes"] - 1) * 100,
+         "limitations": boundaries["srtp"]},
+        {**common, "variant": "Independent dual CMAF variants full-source HTTP decode", "scope": "collected-native-cmaf-http",
+         "hls_high_kbps": variants["high"]["average_cmaf_kbps"],
+         "hls_low_kbps": variants["low"]["average_cmaf_kbps"],
+         "bandwidth_saved_pct": (1 - variants["low"]["average_cmaf_kbps"] / variants["high"]["average_cmaf_kbps"]) * 100,
+         "hls_variant_observations": encode(variants), "limitations": boundaries["hls"]},
+        {**common, "variant": "Native DVR SEI endpoint and synchronized canvas", "scope": "saved-clip-frame-alignment",
+         "sei_aligned_frames": review["sei_frames"], "sei_alignment_pct": review["alignment_pct"],
+         "record_decoded_frames": review["decoded_frames"], "clip_sei_endpoint_ms": review["endpoint_ms"],
+         "clip_sei_endpoint_bytes": review["endpoint_bytes"], "overlay_seek_observations": encode(review["seek_observations"]),
+         "overlay_playback": encode(review["playback"]), "limitations": boundaries["review"]},
+    ]
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    identity = lambda row: tuple(str(row.get(name, "")) for name in ("experiment", "variant", "scope", "video", "source"))
+    identities = {identity(row) for row in prior}
+    write_summary_rows(prior + [row for row in rows if identity(row) not in identities])
+    table = markdown_table(["Measurement", "AV-11 observed result"], [
+        ["Actual source / encrypted RTP packets", f"242 frames / {native['packets']}"],
+        ["Plain header validation only, us/packet", f"{native['plain_header_check_mean_us']:.6f}"],
+        ["SRTP protect / unprotect, us/packet", f"{native['protect_mean_us']:.6f} / {native['unprotect_mean_us']:.6f}"],
+        ["Protect / unprotect serialized capacity, Mbit/s", f"{native['protect_payload_mbps']:.6f} / {native['unprotect_payload_mbps']:.6f}"],
+        ["Authentication tag wire overhead, %", f"{rows[0]['srtp_tag_overhead_pct']:.6f}"],
+        ["High / low average CMAF, kbit/s", f"{variants['high']['average_cmaf_kbps']:.6f} / {variants['low']['average_cmaf_kbps']:.6f}"],
+        ["High / low independently decoded frames", "242 / 242"],
+        ["Saved clip SEI / video frames", f"{review['sei_frames']} / {review['decoded_frames']}"],
+        ["Saved clip PTS alignment, %", f"{review['alignment_pct']:.6f}"],
+        ["SEI endpoint elapsed, ms", f"{review['endpoint_ms']:.6f}"],
+        ["Actual overlay seeks / browser errors / external requests", f"{len(review['seek_observations'])} / {review['console_errors']} / {review['external_requests']}"],
+    ])
+    usage = (
+        "`--srtp-key` accepts exactly16-byte master key plus14-byte master salt encoded as60 hex or40 base64 characters. "
+        "Native CNG (`bcrypt.lib`) implements RFC3711 AES-CM/HMAC-SHA1-80, per-SSRC ROC and64-packet replay windows. "
+        "RTP UDP SDP and RTSP use `RTP/SAVP` plus SDES `a=crypto`. Protect the SDP/signaling and provisioning; "
+        "SRTP is not DTLS, RTSP TLS or SRTCP, and keys must not be committed or logged.\n\n"
+        "`/live/master.m3u8` advertises independently encoded `high/stream.m3u8` and `low/stream.m3u8`; "
+        "low uses even-rounded half dimensions and300kbps target. Both six-segment windows publish together on aligned IDRs. "
+        "The existing `/live/stream.m3u8`, init and segment routes remain high aliases.\n\n"
+        "`GET /api/clips/<filename>.mp4/sei` demuxes embedded saved SEI without pixel decoding; frames expose "
+        "clip-relative `pts_sec` and original metadata. Saved Clips Review renders historical boxes, contours, NICE and calibrated mm "
+        "on a transparent, letterbox-aligned canvas while seeking or playing. Missing calibration is not invented. "
+        "P18 adds a separate1824-byte poll, retaining1800-byte P17 and older layouts; health and offline exports expose "
+        "SRTP activity/counters and HLS variant count.\n\n")
+    reproduction = ("```bash\n.venv/Scripts/python.exe experiments/benchmark_av11.py\n"
+                    ".venv/Scripts/python.exe experiments/run_ablation.py --av11-archive " + source + "\n```\n")
+    for path, heading, marker in (
+            (REPORT_PATH, "## 23. AV-11 / P18 secure media, adaptive HLS and saved SEI review", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.16 AV-11 / P18 SRTP、多码率 HLS 与录像 SEI 同步回放", "## 3. 消融实验与传输实测")):
+        document = path.read_text(encoding="utf-8")
+        prefix = "## 23. AV-11" if path == REPORT_PATH else "### 2.16 AV-11"
+        start = document.find(prefix)
+        end = document.index(marker, max(start, 0))
+        link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
+        section = (heading + "\n\nSource: [" + archive_path.name + "](" + link + ").\n\n" + usage + table + "\n\n" +
+                   "\n\n".join(boundaries.values()) + "\n\n" + reproduction +
+                   "\nAll197 pre-AV11 CSV rows and original field strings remain preserved; each unique formal archive appends three rows idempotently.\n\n")
+        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+    print(f"Published AV11 observations from {source}", flush=True)
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -1705,6 +1800,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av11-archive":
+        refresh_av11(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av10-archive":

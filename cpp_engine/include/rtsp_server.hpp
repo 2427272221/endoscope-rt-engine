@@ -17,6 +17,8 @@ struct RtspServerStats {
     std::uint64_t rtsp_sessions_reaped = 0;
     std::uint64_t rtcp_nack_received = 0;
     std::uint64_t rtp_retransmitted_packets = 0;
+    std::uint64_t srtp_protected_packets = 0;
+    std::uint64_t srtp_auth_failures = 0;
 };
 
 // IPv4 RTSP/1.0 server for /live (H264/PT96, optional mono AAC/PT97).
@@ -30,7 +32,8 @@ class RtspLiteServer {
 public:
     explicit RtspLiteServer(std::uint16_t port, int width, int height, double fps,
                             std::string auth = {}, bool audio_enabled = false,
-                            std::string audio_config = "1188", double timeout_sec = 15.0);
+                            std::string audio_config = "1188", double timeout_sec = 15.0,
+                            std::string srtp_key = {});
     ~RtspLiteServer();
     RtspLiteServer(const RtspLiteServer&) = delete;
     RtspLiteServer& operator=(const RtspLiteServer&) = delete;

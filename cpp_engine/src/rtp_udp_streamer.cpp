@@ -18,6 +18,7 @@
 
 #include "rtp_udp_streamer.hpp"
 #include "h264_sei_codec.hpp"
+#include "srtp_cipher.hpp"
 
 #include <algorithm>
 #include <array>
@@ -126,6 +127,15 @@ bool same_endpoint(const sockaddr_storage& first, const sockaddr_storage& second
     return a.sin6_port == b.sin6_port && a.sin6_scope_id == b.sin6_scope_id &&
         std::equal(std::begin(a.sin6_addr.s6_addr), std::end(a.sin6_addr.s6_addr),
                    std::begin(b.sin6_addr.s6_addr));
+}
+
+RtpH264Config wire_packetizer_config(const RtpUdpConfig& config) {
+    auto result = config.packetizer;
+    if (!config.srtp_key.empty()) {
+        if (result.mtu < 25) throw std::invalid_argument("SRTP MTU must be at least 25 bytes");
+        result.mtu -= 10;  // Keep the configured wire MTU, including the auth tag.
+    }
+    return result;
 }
 
 struct PendingSdp {
@@ -335,6 +345,8 @@ struct RtpUdpStreamer::Impl {
     SocketOwner rtcp_socket;
     RtpUdpConfig config;
     RtpH264Packetizer packetizer;
+    std::unique_ptr<SrtpCipher> srtp;
+    std::atomic<std::uint64_t> srtp_protected_packets{0};
     sockaddr_storage address{};
     int address_size = 0;
     sockaddr_storage rtcp_address{};
@@ -357,9 +369,14 @@ struct RtpUdpStreamer::Impl {
     std::chrono::steady_clock::time_point last_rtp_time{}, next_rtcp_time{};
 
     explicit Impl(RtpUdpConfig settings)
-        : config(std::move(settings)), packetizer(config.packetizer) {
+        : config(std::move(settings)), packetizer(wire_packetizer_config(config)) {
         if (config.packetizer.payload_type != 96 || config.packetizer.mtu > 65507)
             throw std::invalid_argument("RTP UDP requires payload type 96 and MTU <= 65507");
+        if (!config.srtp_key.empty()) {
+            srtp = std::make_unique<SrtpCipher>(config.srtp_key);
+            std::fill(config.srtp_key.begin(), config.srtp_key.end(), '\0');
+            config.srtp_key.clear();
+        }
         const auto destination = parse_destination(config.destination);
         addrinfo hints{};
         hints.ai_family = destination.family;
@@ -523,11 +540,13 @@ struct RtpUdpStreamer::Impl {
              << (ipv6 ? " ::1" : " 127.0.0.1")
              << "\r\ns=Endoscope RTP\r\nc=IN " << family << ' ' << numeric_host
              << (ipv4_multicast ? "/1" : "")
-             << "\r\nt=0 0\r\nm=video " << port << " RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+             << "\r\nt=0 0\r\nm=video " << port << (srtp ? " RTP/SAVP 96\r\n" : " RTP/AVP 96\r\n")
+             << "a=rtpmap:96 H264/90000\r\n"
              << "a=fmtp:96 packetization-mode=1;profile-level-id="
              << std::hex << std::setfill('0') << std::setw(2) << unsigned(sps[1])
              << std::setw(2) << unsigned(sps[2]) << std::setw(2) << unsigned(sps[3])
              << ";sprop-parameter-sets=" << base64(sps) << ',' << base64(pps) << "\r\na=sendonly\r\n";
+        if (srtp) text << "a=crypto:1 AES_CM_128_HMAC_SHA1_80 " << srtp->inline_key() << "\r\n";
         {
             std::ofstream output(pending.path, std::ios::binary | std::ios::trunc);
             output.exceptions(std::ios::failbit | std::ios::badbit);
@@ -557,14 +576,20 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
     impl_->observe_parameter_sets(annexb);
     const auto sent_time = std::chrono::steady_clock::now();
     bool sent_any = false;
-    for (const auto& packet : packets) {
+    for (auto& packet : packets) {
+        const auto payload_octets = packet.size() - 12;
+        if (impl_->srtp) {
+            if (!impl_->srtp->protect_rtp(packet))
+                throw std::runtime_error("SRTP rejected outgoing RTP packet");
+            impl_->srtp_protected_packets.fetch_add(1, std::memory_order_relaxed);
+        }
         const auto sent = sendto(impl_->socket.value,
             reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
             reinterpret_cast<const sockaddr*>(&impl_->address), impl_->address_size);
         if (sent >= 0 && static_cast<std::size_t>(sent) == packet.size()) {
             impl_->packets_sent.fetch_add(1, std::memory_order_relaxed);
             impl_->bytes_sent.fetch_add(packet.size(), std::memory_order_relaxed);
-            impl_->payload_octets_sent += packet.size() - 12;
+            impl_->payload_octets_sent += payload_octets;
             sent_any = true;
         } else {
             const int error = sent < 0 ? socket_error() : 0;
@@ -604,7 +629,8 @@ RtpUdpStats RtpUdpStreamer::stats() const noexcept {
         impl_->rtcp_fraction_lost.load(std::memory_order_relaxed),
         impl_->rtcp_jitter_ms.load(std::memory_order_relaxed),
         impl_->rtcp_rr_received.load(std::memory_order_relaxed),
-        impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed)};
+        impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed),
+        impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0};
 }
 
 }  // namespace rt

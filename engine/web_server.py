@@ -6,6 +6,8 @@ import json
 import math
 import stat
 import struct
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from urllib.parse import quote
 import os
@@ -43,7 +45,7 @@ from engine.pipeline import (
 from engine.cpp_bridge import (
     CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
-    _validate_av8_config, _validate_av9_config, _validate_runtime_config,
+    _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -171,6 +173,135 @@ def _clip_sei_json(path):
                         pass
                 buffer = buffer[required:]
             stream.seek(end)
+
+
+def _ffprobe_bytes(dump):
+    """Decode ffprobe's offset/hex/ASCII format without consuming its ASCII column."""
+    chunks = []
+    for line in dump.splitlines():
+        match = re.fullmatch(r"[0-9a-fA-F]+: ([0-9a-fA-F ]+?)(?:  .*|$)", line)
+        if match:
+            chunks.append(bytes.fromhex(match.group(1)))
+    return b"".join(chunks)
+
+
+def _reject_json_constant(_):
+    raise ValueError("Non-finite JSON constant")
+
+
+def _avcc_sei_records(data, length_size):
+    """Project UUID user_data_unregistered SEI; never decode video pixels."""
+    uuid = b"ENSC-RT-AV2-SEI0"
+    offset = 0
+    while offset < len(data):
+        if offset + length_size > len(data):
+            raise ValueError("Truncated AVCC length")
+        size = int.from_bytes(data[offset:offset + length_size], "big")
+        offset += length_size
+        if not size or offset + size > len(data):
+            raise ValueError("Truncated AVCC NAL")
+        nal = data[offset:offset + size]
+        offset += size
+        if nal[0] & 0x80 or not 1 <= nal[0] & 31 <= 23:
+            raise ValueError("Invalid NAL header")
+        if nal[0] & 31 != 6:
+            continue
+        rbsp = bytearray()
+        cursor = 1
+        zeros = 0
+        while cursor < len(nal):
+            value = nal[cursor]
+            cursor += 1
+            if zeros >= 2:
+                if value == 3:
+                    if cursor >= len(nal) or nal[cursor] > 3:
+                        raise ValueError("Invalid SEI emulation prevention")
+                    zeros = 0
+                    continue
+                if value <= 2:
+                    raise ValueError("Missing SEI emulation prevention")
+            rbsp.append(value)
+            zeros = zeros + 1 if value == 0 else 0
+        cursor = 0
+        records = []
+        while cursor < len(rbsp) and rbsp[cursor:] != b"\x80":
+            values = []
+            for _ in range(2):
+                total = 0
+                while cursor < len(rbsp) and rbsp[cursor] == 255:
+                    total += 255
+                    cursor += 1
+                if cursor >= len(rbsp):
+                    raise ValueError("Truncated SEI length")
+                total += rbsp[cursor]
+                cursor += 1
+                values.append(total)
+            kind, length = values
+            if cursor + length > len(rbsp):
+                raise ValueError("Truncated SEI payload")
+            payload = rbsp[cursor:cursor + length]
+            cursor += length
+            if kind == 5 and payload.startswith(uuid):
+                try:
+                    record = json.loads(payload[len(uuid):], parse_constant=_reject_json_constant)
+                    if isinstance(record, dict) and isinstance(record.get("telemetry"), dict):
+                        records.append(record)
+                except (ValueError, UnicodeError, RecursionError):
+                    pass
+        if rbsp[cursor:] != b"\x80":
+            raise ValueError("Missing SEI trailing bits")
+        yield from records
+
+
+def _read_clip_sei(path):
+    """Return packet-PTS metadata on the browser's edit-list-adjusted video timeline."""
+    bundled = PROJECT_ROOT / "third_party/ffmpeg/bin/ffprobe.exe"
+    probe = str(bundled) if bundled.is_file() else shutil.which("ffprobe")
+    if probe is None:
+        raise CppCoreUnsupportedError("Local ffprobe is unavailable")
+    try:
+        completed = subprocess.run(
+            [probe, "-v", "error", "-nofind_stream_info", "-protocol_whitelist", "file,pipe", "-f", "mov", "-select_streams", "v:0",
+             "-show_packets", "-show_streams", "-show_data", "-show_entries",
+             "stream=codec_name,width,height,start_time,duration,extradata:packet=pts_time,data",
+             "-of", "json", str(path)], capture_output=True, timeout=30, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Recorded clip metadata read timed out") from exc
+    if completed.returncode:
+        raise ValueError("Unreadable recorded clip")
+    document = json.loads(completed.stdout)
+    streams = document.get("streams", [])
+    if not streams:
+        raise ValueError("Recorded clip has no video stream")
+    stream = streams[0]
+    def number(value):
+        try:
+            value = float(value)
+            return value if math.isfinite(value) else None
+        except (ValueError, TypeError):
+            return None
+    duration = number(stream.get("duration"))
+    result = {"filename": path.name, "width": stream.get("width", 0), "height": stream.get("height", 0),
+              "duration_seconds": duration if duration is not None and duration >= 0 else None, "frames": []}
+    if stream.get("codec_name") != "h264":
+        return result
+    extra = _ffprobe_bytes(stream.get("extradata", ""))
+    length_size = (extra[4] & 3) + 1 if len(extra) >= 5 and extra[0] == 1 else 4
+    packets = document.get("packets", [])
+    origin = number(stream.get("start_time"))
+    if origin is None:
+        origin = min((pts for item in packets if (pts := number(item.get("pts_time"))) is not None), default=0)
+    for packet in packets:
+        pts = number(packet.get("pts_time"))
+        if pts is None or pts < origin:
+            continue
+        try:
+            records = list(_avcc_sei_records(_ffprobe_bytes(packet.get("data", "")), length_size))
+        except ValueError:
+            continue
+        result["frames"].extend({"pts_sec": pts - origin, "metadata": record} for record in records)
+    result["frames"].sort(key=lambda frame: frame["pts_sec"])
+    return result
 
 
 def _inspect_clip(path):
@@ -397,7 +528,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 17, "state": state, "healthy": False,
+        "schema_version": 18, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -414,6 +545,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "avc_codec_string": None, "rtsp_sessions_reaped": None, "rtcp_nack_received": None,
         "rtp_retransmitted_packets": None, "shm_frames_published": None,
         "hls_active_segments": None, "hls_sequence": None,
+        "srtp_active": None, "srtp_protected_packets": None, "srtp_auth_failures": None,
+        "hls_variant_count": None,
         "vascular_enhance_active": None, "cold_start_first_frame_ms": None,
     }
 
@@ -502,10 +635,13 @@ class CompareEngine:
         rtsp_timeout_sec=15,
         shm_sink="",
         enhance_vascular="auto",
+        srtp_key="",
     ):
         if enhance_vascular not in {"auto", "on", "off"}:
             raise ValueError("enhance_vascular must be auto, on or off")
         self.enhance_vascular = enhance_vascular
+        _validate_srtp_key(srtp_key)
+        self.srtp_key = srtp_key
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
@@ -911,9 +1047,10 @@ class CompareEngine:
                         "avc_codec_string", "rtsp_sessions_reaped", "rtcp_nack_received",
                         "rtp_retransmitted_packets", "shm_frames_published",
                         "hls_active_segments", "hls_sequence", "vascular_enhance_active",
-                        "cold_start_first_frame_ms"):
+                        "cold_start_first_frame_ms", "srtp_active", "srtp_protected_packets",
+                        "srtp_auth_failures", "hls_variant_count"):
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=17, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=18, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -1033,6 +1170,7 @@ class CompareEngine:
                         rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
                         enhance_vascular=self.enhance_vascular,
+                        srtp_key=self.srtp_key,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1049,6 +1187,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.srtp_key:
+                    raise CppCoreUnsupportedError("SRTP requires the native P18 engine")
                 if self.enhance_vascular != "auto":
                     raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
                 if self.right_only:
@@ -1535,6 +1675,7 @@ def create_app(
     rtsp_timeout_sec=15,
     shm_sink="",
     enhance_vascular="auto",
+    srtp_key="",
 ):
     if enhance_vascular not in ("auto", "on", "off"):
         raise ValueError("enhance_vascular must be auto, on or off")
@@ -1543,6 +1684,7 @@ def create_app(
     _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
     _validate_av8_config(rtsp_auth, clip_dir)
     _validate_av9_config(rtsp_timeout_sec, shm_sink)
+    _validate_srtp_key(srtp_key)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1569,6 +1711,7 @@ def create_app(
                 rtsp_auth=rtsp_auth, clip_dir=clip_dir,
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 enhance_vascular=enhance_vascular,
+                srtp_key=srtp_key,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1638,10 +1781,10 @@ def create_app(
         except (ValueError, CppCoreError, AttributeError) as exc:
             return control_error(exc)
 
-    @app.api_route("/live/{name}", methods=["GET", "HEAD"])
+    @app.api_route("/live/{name:path}", methods=["GET", "HEAD"])
     def api_hls(name: str, request: Request):
         headers = {"Cache-Control": "no-store"}
-        if not re.fullmatch(r"stream\.m3u8|init\.mp4|seg_[0-9]+\.m4s", name):
+        if not re.fullmatch(r"master\.m3u8|(?:(?:high|low)/)?(?:stream\.m3u8|init\.mp4|seg_[0-9]+\.m4s)", name):
             return Response(status_code=404, headers=headers)
         engine = app.state.active_engine
         if engine is None:
@@ -1649,11 +1792,11 @@ def create_app(
         try:
             data = engine.get_hls_resource(name)
         except ValueError:
-            return Response(status_code=404 if name.startswith("seg_") else 503, headers=headers)
+            return Response(status_code=404 if name.endswith(".m4s") else 503, headers=headers)
         except (CppCoreError, AttributeError):
             return Response(status_code=503, headers=headers)
-        media_type = ("application/vnd.apple.mpegurl" if name == "stream.m3u8" else
-                      "video/mp4" if name == "init.mp4" else "video/iso.segment")
+        media_type = ("application/vnd.apple.mpegurl" if name.endswith(".m3u8") else
+                      "video/mp4" if name.endswith(".mp4") else "video/iso.segment")
         headers["Content-Length"] = str(len(data))
         return Response(b"" if request.method == "HEAD" else data, media_type=media_type, headers=headers)
 
@@ -1689,6 +1832,24 @@ def create_app(
                 if key not in active_cache_keys:
                     del clip_cache[key]
         return JSONResponse({"clips": clips}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/clips/{filename:path}/sei")
+    def api_clip_sei(filename: str):
+        headers = {"Cache-Control": "no-store"}
+        path = _safe_clip_path(Path(clip_dir), filename) if clip_dir else None
+        if path is None:
+            return Response(status_code=404, headers=headers)
+        try:
+            before = path.lstat()
+            timeline = _read_clip_sei(path)
+            current = _safe_clip_path(Path(clip_dir), filename)
+            if current is None or not os.path.samestat(before, current.lstat()):
+                return Response(status_code=404, headers=headers)
+            return JSONResponse(timeline, headers=headers)
+        except (CppCoreUnsupportedError, FileNotFoundError):
+            return JSONResponse({"detail": "Local clip metadata reader unavailable"}, status_code=503, headers=headers)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return JSONResponse({"detail": "Unreadable recorded clip"}, status_code=422, headers=headers)
 
     @app.api_route("/api/clips/{filename:path}", methods=["GET", "HEAD"])
     def api_clip(filename: str, request: Request):
@@ -1921,6 +2082,7 @@ if __name__ == "__main__":
     parser.add_argument("--rtsp-auth", default="", help="Optional local RTSP username:password; never logged")
     parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
     parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1947,7 +2109,8 @@ if __name__ == "__main__":
                      yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
-                     shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular)
+                     shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
+                     srtp_key=args.srtp_key)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

@@ -20,6 +20,8 @@ struct RtpUdpConfig {
     // SR/SDES always goes to the receiver's RTP port + 1. Set a distinct local
     // port when sender and receiver share a host; receivers can reply to SR source.
     std::uint16_t rtcp_port = 0;
+    // Empty preserves RTP/AVP. Otherwise AES_CM_128_HMAC_SHA1_80 master key+salt.
+    std::string srtp_key;
 };
 
 struct RtcpSenderReport {
@@ -61,6 +63,8 @@ struct RtpUdpStats {
     double rtcp_jitter_ms = 0;
     std::uint64_t rtcp_rr_received = 0;
     int abr_target_bitrate_kbps = 1200;
+    std::uint64_t srtp_protected_packets = 0;
+    std::uint64_t srtp_auth_failures = 0;
 };
 
 // Single-producer UDP sender. Construction resolves host:port (or [IPv6]:port),

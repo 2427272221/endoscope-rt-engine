@@ -1,6 +1,7 @@
 #include "rt_c_api.h"
 #include "mucosal_enhancer.hpp"
 #include "cmaf_hls_muxer.hpp"
+#include "srtp_cipher.hpp"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
 #include "media_output_worker.hpp"
@@ -97,6 +98,9 @@ static_assert(sizeof(RtTelemetryP16) == 1768 && offsetof(RtTelemetryP16, avc_cod
 static_assert(sizeof(RtTelemetryP17) == 1800 &&
               offsetof(RtTelemetryP17, hls_active_segments) == sizeof(RtTelemetryP16) &&
               offsetof(RtTelemetryP17, cold_start_first_frame_ms) == 1792);
+
+static_assert(sizeof(RtTelemetryP18) == 1824 && offsetof(RtTelemetryP18, srtp_active) == 1800 &&
+              offsetof(RtTelemetryP18, srtp_protected_packets) == 1808);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -341,6 +345,7 @@ public:
         { std::lock_guard borrow(hls_borrow_mutex_); hls_borrowed_.reset(); }
         hls_active_segments_.store(0);
         hls_sequence_.store(0);
+        hls_variant_count_.store(0);
         vascular_enhance_active_.store(false);
         cold_start_first_frame_ms_.store(0);
         active_conf_threshold_.store(runtime_snapshot().conf_threshold);
@@ -379,6 +384,7 @@ public:
             if (!rtp_dst_.empty()) {
                 rt::RtpUdpConfig network{rtp_dst_, sdp_out_};
                 network.rtcp_port = static_cast<std::uint16_t>(rtcp_port_);
+                network.srtp_key = srtp_key_;
                 rtp_streamer_ = std::make_unique<rt::RtpUdpStreamer>(network);
             }
             osd_.reset();
@@ -409,7 +415,7 @@ public:
             const auto audio_config = aac_encoder_ ? aac_encoder_->config_hex() : "1188";
             if (rtsp_port_) rtsp_server_ = std::make_unique<rt::RtspLiteServer>(
                 static_cast<std::uint16_t>(rtsp_port_), width_, height_, fps_, rtsp_auth_,
-                aac_encoder_ != nullptr, audio_config, rtsp_timeout_sec_);
+                aac_encoder_ != nullptr, audio_config, rtsp_timeout_sec_, srtp_key_);
             if (!clip_dir_.empty()) {
                 rt::EventClipRecorderConfig clips;
                 clips.directory = clip_dir_;
@@ -441,6 +447,7 @@ public:
         }
         last_pts_us_ = -1;
         stream_encoder_.reset();
+        hls_low_encoder_.reset();
         stream_generation_ = UINT64_MAX;
         stream_failed_ = false;
         stream_bitrate_kbps_ = 0;
@@ -723,6 +730,40 @@ public:
         return p16;
     }
 
+    int32_t configure_srtp(const char* key) {
+        std::lock_guard lifecycle(lifecycle_mutex_);
+        std::lock_guard control(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring SRTP");
+        if (!key) return fail(RT_RC_ERR_ARGUMENT, "missing SRTP configuration");
+        try {
+            if (*key) { rt::SrtpCipher validation(key); }
+            srtp_key_ = key;
+            return RT_RC_OK;
+        } catch (const std::invalid_argument&) {
+            return fail(RT_RC_ERR_ARGUMENT, "SRTP requires a 30-byte hex or base64 master key and salt");
+        }
+    }
+
+    RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
+                               int enhancement = -1) const {
+        RtTelemetryP18 p18;
+        std::memset(&p18, 0, sizeof(p18));
+        p18.p17 = p17_snapshot(p13, confidence, enhancement);
+        p18.hls_variant_count = hls_variant_count_.load();
+        p18.srtp_active = !srtp_key_.empty() && (rtp_streamer_ || rtsp_server_);
+        if (rtp_streamer_) {
+            const auto stats = rtp_streamer_->stats();
+            p18.srtp_protected_packets += stats.srtp_protected_packets;
+            p18.srtp_auth_failures += stats.srtp_auth_failures;
+        }
+        if (rtsp_server_) {
+            const auto stats = rtsp_server_->stats();
+            p18.srtp_protected_packets += stats.srtp_protected_packets;
+            p18.srtp_auth_failures += stats.srtp_auth_failures;
+        }
+        return p18;
+    }
+
     int32_t set_vascular_enhancement(const char* mode) {
         try {
             vascular_mode_.store(static_cast<int>(rt::parse_vascular_enhancement_mode(mode)),
@@ -751,10 +792,13 @@ public:
         std::lock_guard borrow(hls_borrow_mutex_);
         hls_borrowed_.reset();
         const std::string_view resource(name);
-        const bool manifest = resource == "stream.m3u8" || resource == "init.mp4";
-        bool segment = resource.size() > 8 && resource.starts_with("seg_") && resource.ends_with(".m4s");
+        auto leaf = resource;
+        if (leaf.starts_with("high/")) leaf.remove_prefix(5);
+        else if (leaf.starts_with("low/")) leaf.remove_prefix(4);
+        const bool manifest = resource == "master.m3u8" || leaf == "stream.m3u8" || leaf == "init.mp4";
+        bool segment = leaf.size() > 8 && leaf.starts_with("seg_") && leaf.ends_with(".m4s");
         if (segment) {
-            const auto digits = resource.substr(4, resource.size() - 8);
+            const auto digits = leaf.substr(4, leaf.size() - 8);
             segment = digits.size() <= 20 && std::all_of(digits.begin(), digits.end(),
                 [](char c) { return c >= '0' && c <= '9'; });
         }
@@ -858,7 +902,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p17_snapshot(p13), state);
+        result = rt::health_json(p18_snapshot(p13), state);
         return result.c_str();
     }
 
@@ -1075,7 +1119,7 @@ public:
                         RtTelemetryP11* p11 = nullptr, RtTelemetryP12* p12 = nullptr,
                         RtTelemetryP13* p13 = nullptr, RtTelemetryP14* p14 = nullptr,
                         RtTelemetryP15* p15 = nullptr, RtTelemetryP16* p16 = nullptr,
-                        RtTelemetryP17* p17 = nullptr) {
+                        RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1089,7 +1133,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p17) *p17 = p17_snapshot(latest_p13_);
+            if (p18) *p18 = p18_snapshot(latest_p13_);
+            else if (p17) *p17 = p17_snapshot(latest_p13_);
             else if (p16) *p16 = p16_snapshot(latest_p13_);
             else if (p15) *p15 = p15_snapshot(latest_p13_);
             else if ((ended_ || errored_) && p14) *p14 = p14_snapshot(latest_p13_);
@@ -1099,7 +1144,7 @@ public:
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -1108,7 +1153,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p17) *p17 = p17_snapshot(latest_p13_);
+        if (p18) *p18 = p18_snapshot(latest_p13_);
+        else if (p17) *p17 = p17_snapshot(latest_p13_);
         else if (p16) *p16 = p16_snapshot(latest_p13_);
         else if (p15) *p15 = p15_snapshot(latest_p13_);
         else if (p14) *p14 = p14_snapshot(latest_p13_);
@@ -1454,6 +1500,7 @@ private:
         const auto generation = stream_control_.load(std::memory_order_acquire);
         if (stream_generation_ != generation) {
             stream_encoder_.reset();
+            hls_low_encoder_.reset();
             stream_failed_ = false;
             stream_generation_ = generation;
             stream_rfc6381_.clear();
@@ -1464,6 +1511,7 @@ private:
             hls_finished_ = false;
             hls_active_segments_.store(0);
             hls_sequence_.store(0);
+            hls_variant_count_.store(0);
         }
         if (rtsp_server_) {
             rtsp_server_->poll();
@@ -1510,6 +1558,7 @@ private:
                 // Real encoder unavailability is a controlled RTFR fallback,
                 // never an H264 label on JPEG bytes or a synthetic media stream.
                 stream_encoder_.reset();
+                hls_low_encoder_.reset();
                 stream_failed_ = true;
                 h264 = false;
             }
@@ -1577,7 +1626,7 @@ private:
         const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
         std::string_view metadata;
         if (h264 || mp4_recorder_ || rtp_streamer_ || rtsp_server_ || clip_recorder_) {
-            metadata_packet_.pack(p17_snapshot(p13, job.runtime.conf_threshold, job.vascular_enhance_active), track_snapshot, flow_snapshot, job.active_ep.c_str(),
+            metadata_packet_.pack(p18_snapshot(p13, job.runtime.conf_threshold, job.vascular_enhance_active), track_snapshot, flow_snapshot, job.active_ep.c_str(),
                 job.io_binding, job.dropped, {}, encode_ms, total_start_ns, codec, h264,
                 job.markers);
             metadata = metadata_packet_.metadata_json();
@@ -1599,17 +1648,26 @@ private:
             ++sei_packets_injected_;
         }
         if (h264) {
+            if (!hls_low_encoder_) {
+                hls_low_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                hls_low_encoder_->open(2 * std::max(1, width_ / 4), 2 * std::max(1, height_ / 4), fps_);
+                hls_low_encoder_->set_bitrate_kbps(300);
+            }
+            cv::resize(output_frame, hls_low_frame_,
+                cv::Size(2 * std::max(1, width_ / 4), 2 * std::max(1, height_ / 4)), 0, 0, cv::INTER_AREA);
+            if (unit.keyframe) hls_low_encoder_->request_keyframe();
+            auto low = hls_low_encoder_->encode(hls_low_frame_, unit.pts_us);
             std::lock_guard lock(hls_mutex_);
             if (!hls_muxer_ && unit.keyframe) {
                 hls_muxer_ = std::make_unique<rt::CmafHlsMuxer>();
-                hls_muxer_->open(width_, height_, fps_, unit, aac_encoder_ != nullptr,
+                hls_muxer_->open_variants(width_, height_, fps_, unit, low, aac_encoder_ != nullptr,
                     aac_encoder_ ? aac_encoder_->config_hex() : "1188");
             }
             if (hls_muxer_) {
-                // The same SEI-bearing AU goes to RTAV, HLS and native outputs.
-                hls_muxer_->append_video(unit);
+                hls_muxer_->append_video(unit, low);
                 hls_active_segments_.store(hls_muxer_->active_segments());
                 hls_sequence_.store(hls_muxer_->sequence());
+                hls_variant_count_.store(static_cast<int>(hls_muxer_->variant_count()));
             }
         }
         if (rtp_streamer_ || rtsp_server_ || clip_recorder_) {
@@ -1662,7 +1720,7 @@ private:
             p13.encode_queue_depth = queue.queue_depth;
             p13.encode_dropped_frames = queue.dropped_frames;
         }
-        pending_packet_.pack(p17_snapshot(p13, job.runtime.conf_threshold, job.vascular_enhance_active), track_snapshot, flow_snapshot, job.active_ep.c_str(),
+        pending_packet_.pack(p18_snapshot(p13, job.runtime.conf_threshold, job.vascular_enhance_active), track_snapshot, flow_snapshot, job.active_ep.c_str(),
             job.io_binding, job.dropped, h264 ? std::span<const uint8_t>(unit.annexb) :
             std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
             codec, h264, job.markers, job.cues);
@@ -2083,6 +2141,10 @@ private:
     rt::FramePacket pending_packet_;
     rt::FramePacket metadata_packet_;
     std::unique_ptr<rt::H264StreamEncoder> stream_encoder_;
+    std::unique_ptr<rt::H264StreamEncoder> hls_low_encoder_;
+    cv::Mat hls_low_frame_;
+    std::atomic<int> hls_variant_count_{0};
+    std::string srtp_key_;
     std::unique_ptr<rt::H264StreamEncoder> rtp_encoder_;
     std::unique_ptr<rt::RtpUdpStreamer> rtp_streamer_;
     rt::OsdCompositor osd_;
@@ -2670,16 +2732,16 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p12(
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
     try {
         if (engine) return static_cast<Engine*>(engine)->health();
-        RtTelemetryP17 idle;
+        RtTelemetryP18 idle;
         std::memset(&idle, 0, sizeof(idle));
-        idle.p16.p15.p14.p13.p12.working_set_mb = rt::process_working_set_mb();
-        idle.p16.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
-        idle.p16.p15.p14.p13.abr_target_bitrate_kbps = 1200;
-        idle.p16.p15.active_conf_threshold = 0.15f;
+        idle.p17.p16.p15.p14.p13.p12.working_set_mb = rt::process_working_set_mb();
+        idle.p17.p16.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
+        idle.p17.p16.p15.p14.p13.abr_target_bitrate_kbps = 1200;
+        idle.p17.p16.p15.active_conf_threshold = 0.15f;
         thread_local std::string json;
         json = rt::health_json(idle, "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":17,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":18,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -2803,6 +2865,24 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p17(
             tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_srtp(void* engine, const char* key) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_srtp(key) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p18(
+    void* engine, RtTelemetryP18* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

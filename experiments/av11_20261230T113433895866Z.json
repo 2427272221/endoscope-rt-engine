@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "experiment": "av11",
+  "source_clip": "102",
+  "requested_frames": 242,
+  "measured_at_utc": "2026-12-30T11:34:33.871401+00:00",
+  "native": {
+    "frames": 242,
+    "width": 560,
+    "height": 480,
+    "low_width": 280,
+    "low_height": 240,
+    "duration_seconds": 9.68,
+    "segments": 10,
+    "high_annexb_kbps": 1128.6628099173554,
+    "low_annexb_kbps": 292.06942148760334,
+    "packets": 1288,
+    "plain_bytes": 1382378,
+    "protected_bytes": 1395258,
+    "plain_header_check_mean_us": 0.07849378881987515,
+    "protect_mean_us": 17.180279503105623,
+    "unprotect_mean_us": 11.95031055900622,
+    "protect_payload_mbps": 499.770609448576,
+    "unprotect_payload_mbps": 718.4916839916834,
+    "roundtrip_exact": true
+  },
+  "variants": {
+    "high": {
+      "decoded_frames": 242,
+      "segments": 10,
+      "segment_bytes": 1367810,
+      "average_cmaf_kbps": 1130.4214876033059,
+      "first_pts_us": 0,
+      "last_pts_us": 9640000,
+      "continuous_pts": true,
+      "decoded_framemd5_sha256": "4c1933fceb4753548c4a3eaf91d9f97d2493093cf59d29df4e1e9a6c2f20a525"
+    },
+    "low": {
+      "decoded_frames": 242,
+      "segments": 10,
+      "segment_bytes": 355532,
+      "average_cmaf_kbps": 293.82809917355377,
+      "first_pts_us": 0,
+      "last_pts_us": 9640000,
+      "continuous_pts": true,
+      "decoded_framemd5_sha256": "9260db5c8525fbb52c6349dbd437ac40ea2422d85c1098ad0f9e98310148caa5"
+    }
+  },
+  "review": {
+    "browser": "Chrome/159.0.8154.113",
+    "clip": "event_17986304394505897_0_1.mp4",
+    "decoded_frames": 62,
+    "sei_frames": 62,
+    "alignment_pct": 100.0,
+    "endpoint_ms": 30.718499998329207,
+    "endpoint_bytes": 420145,
+    "seek_observations": [
+      {
+        "time": 1.12,
+        "frame_pts": 1.1199999999999999,
+        "frame_index": 28,
+        "nontransparent_pixels": 915,
+        "width": 456,
+        "height": 206
+      },
+      {
+        "time": 1.799999,
+        "frame_pts": 1.7999999999999998,
+        "frame_index": 45,
+        "nontransparent_pixels": 836,
+        "width": 456,
+        "height": 206
+      }
+    ],
+    "playback": {
+      "time": 1.9184,
+      "frames": 27
+    },
+    "console_errors": 0,
+    "external_requests": 0,
+    "screenshot": {
+      "filename": "av11-preview.png",
+      "sha256": "dd089215e9a80d9529a08d39e5c5931fa14754830aa7e232a882c7ccb2588739"
+    },
+    "health": {
+      "available": true,
+      "native": true,
+      "schema_version": 18,
+      "state": "ended",
+      "healthy": true,
+      "working_set_mb": 101.01171875,
+      "queues": {
+        "worker": {
+          "current": 0,
+          "high_water": 0
+        },
+        "audio_capture": {
+          "current": 0,
+          "high_water": 0
+        },
+        "audio_cue": {
+          "current": 0,
+          "high_water": 0
+        },
+        "audio_marker": {
+          "current": 0,
+          "high_water": 0
+        }
+      },
+      "stages_ms": {
+        "demux": 0,
+        "decode": 0.0465,
+        "sws": 0.6249,
+        "quality": 0.6386,
+        "preprocess": 2.6422,
+        "infer": 62.4175,
+        "postprocess": 0.0475,
+        "tracker": 21.6601,
+        "osd": 0,
+        "stream_encode": 7.7021,
+        "total": 89.3452
+      },
+      "rtp": {
+        "packets_sent": 0,
+        "bytes_sent": 0,
+        "packets_dropped": 0,
+        "send_errors": 0
+      },
+      "vad": {
+        "bandpass_rms_dbfs": -120,
+        "zero_crossing_rate": 0,
+        "noise_suppressed": 0
+      },
+      "pip_enabled": false,
+      "osd_simd_active": true,
+      "abr_target_bitrate_kbps": 1200,
+      "rtcp_fraction_lost": 0,
+      "rtcp_jitter_ms": 0,
+      "rtcp_rr_received": 0,
+      "encode_queue_depth": 0,
+      "encode_dropped_frames": 0,
+      "async_encode_ms": 4.473,
+      "rtcp": {
+        "fraction_lost": 0,
+        "jitter_ms": 0,
+        "rr_received": 0
+      },
+      "async_encode": {
+        "queue_depth": 0,
+        "dropped_frames": 0,
+        "encode_ms": 4.473
+      },
+      "rtsp_port": 0,
+      "rtsp_active_sessions": 0,
+      "yuv_simd_active": true,
+      "aux_stream_active": false,
+      "log_dropped_entries": 0,
+      "log_queue_depth": 0,
+      "log_queue_high_water": 0,
+      "async_log": {
+        "current": 0,
+        "high_water": 0,
+        "dropped": 0
+      },
+      "rtsp_tcp_sessions": 0,
+      "rtsp_udp_sessions": 0,
+      "rtsp_audio_packets_sent": 0,
+      "clips_saved_count": 2,
+      "active_conf_threshold": 0.15,
+      "latest_clip_path": "C:\\Users\\24272\\AppData\\Local\\Temp\\endoscope_av11_vkui75xs\\clips\\event_17986304394505897_0_2.mp4",
+      "avc_codec_string": "avc1.42c01e",
+      "rtsp_sessions_reaped": 0,
+      "rtcp_nack_received": 0,
+      "rtp_retransmitted_packets": 0,
+      "shm_frames_published": 0,
+      "hls_active_segments": 6,
+      "hls_sequence": 9,
+      "vascular_enhance_active": false,
+      "cold_start_first_frame_ms": 41.0499,
+      "srtp_active": false,
+      "srtp_protected_packets": 0,
+      "srtp_auth_failures": 0,
+      "hls_variant_count": 2
+    }
+  },
+  "checks": {
+    "actual_source_242": true,
+    "srtp_all_packets_exact": true,
+    "both_variants_decode_242": true,
+    "low_bitrate_below_high": true,
+    "saved_clip_sei_pts_exact": true,
+    "native_drawer_seek_overlay_play": true,
+    "no_browser_errors_external_requests": true
+  },
+  "artifacts": {
+    "video": {
+      "path": "data/test_videos/102.mp4",
+      "sha256": "ff1be46bf27fa49c13d9317ea04bfbc625f751181c093d76b4ee4a71fc3b1fcb"
+    },
+    "probe": {
+      "path": "cpp_engine/build/av11_probe.exe",
+      "sha256": "1d0b2ae9b6c87659683d9f7003e26ec2d005d590e64695837274721e4806ba48"
+    },
+    "native_cli": {
+      "path": "cpp_engine/build/rt_engine_cli.exe",
+      "sha256": "30b7df96b3c5e42c50c4afa0bbbed37da001b985532622fbdf974e929eda4f71"
+    },
+    "app_js": {
+      "path": "web/app.js",
+      "sha256": "81598e41a31bbac7a14f5d1f56c34452329c9d5d13246f48dcc31494c77824c0"
+    }
+  },
+  "boundaries": {
+    "srtp": "CNG on actual encoded source RTP packets; sequential per-packet protect/unprotect timing excludes vector preparation and equality comparison, includes CNG calls and replay bookkeeping. Plain reference measures only RTP header validation, not a cipher. Throughput is serialized CPU service capacity, not network delivery. Public RFC3711 test material, no deployment key archived. Tags add10 bytes per packet; RTCP remains plaintext, no SRTCP claim. SDES requires trusted confidential signaling; no DTLS or key-exchange claim.",
+    "hls": "Actual full242-frame source independently encoded1200/300kbps at full/even-half dimensions using existing encoder backend. CMAF segments are collected from the native dual muxer before six-segment eviction, then independently FFmpeg-decoded over localhost HTTP as an all-segment VOD snapshot. Production native master/high/low routes are separately checked in the actual UI pass. Average rate includes fragment container bytes, excludes init/HTTP overhead; localhost readability does not establish adaptive-player switching or WAN behavior.",
+    "review": "Separate full-source production CLI/UI run with actual model inference, triggered native DVR, endpoint metadata compared against independently decoded MP4 timestamps; actual saved-lesion canvas pixels at two native seeks and advancing playback. No injected app state or synthetic detections. Alignment denominator is saved clip video frames, not all source frames. Research overlay, not a clinical sizing accuracy claim."
+  }
+}

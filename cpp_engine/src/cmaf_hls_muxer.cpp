@@ -56,10 +56,65 @@ void extradata(AVCodecParameters* codec, const Bytes& bytes) {
     std::copy(bytes.begin(), bytes.end(), codec->extradata);
     codec->extradata_size = static_cast<int>(bytes.size());
 }
+bool is_idr(const EncodedAccessUnit& packet) {
+    bool idr = false;
+    for (const auto nal : split_h264_annexb(packet.annexb)) idr = idr || (nal[0] & 31) == 5;
+    if (idr != packet.keyframe) throw std::invalid_argument("CMAF keyframe flag does not match H.264 NALs");
+    return idr;
+}
+struct VideoHeader {
+    Bytes sps, pps;
+    std::string codec;
+};
+VideoHeader variant_header(const EncodedAccessUnit& packet, int width, int height) {
+    if (!is_idr(packet)) throw std::invalid_argument("CMAF variants must start at IDR");
+    VideoHeader header;
+    for (const auto nal : split_h264_annexb(packet.annexb)) {
+        if ((nal[0] & 31) == 7) header.sps.assign(nal.begin(), nal.end());
+        if ((nal[0] & 31) == 8) header.pps.assign(nal.begin(), nal.end());
+    }
+    if (header.sps.size() < 4 || header.pps.empty() || packet.annexb.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("CMAF variants require valid SPS/PPS");
+    // Parse actual SPS dimensions, not caller labels. Padding is required by
+    // libavcodec's bitstream readers even when the whole AU is supplied.
+    const auto parser_delete = [](AVCodecParserContext* p) { av_parser_close(p); };
+    const auto codec_delete = [](AVCodecContext* p) { avcodec_free_context(&p); };
+    std::unique_ptr<AVCodecParserContext, decltype(parser_delete)> parser(av_parser_init(AV_CODEC_ID_H264), parser_delete);
+    std::unique_ptr<AVCodecContext, decltype(codec_delete)> codec(avcodec_alloc_context3(nullptr), codec_delete);
+    if (!parser || !codec) throw std::bad_alloc();
+    codec->codec_id = AV_CODEC_ID_H264;
+    codec->codec_type = AVMEDIA_TYPE_VIDEO;
+    Packet input(av_packet_alloc());
+    if (!input) throw std::bad_alloc();
+    check(av_new_packet(input.get(), static_cast<int>(packet.annexb.size())), "allocate HLS SPS parser input");
+    std::copy(packet.annexb.begin(), packet.annexb.end(), input->data);
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    std::uint8_t* parsed = nullptr;
+    int parsed_size = 0;
+    check(av_parser_parse2(parser.get(), codec.get(), &parsed, &parsed_size, input->data, input->size,
+                          AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0), "parse HLS variant SPS");
+    if (parser->width != width || parser->height != height)
+        throw std::invalid_argument("CMAF variant SPS dimensions do not match configuration");
+    constexpr char digits[] = "0123456789abcdef";
+    header.codec = "avc1.";
+    for (std::size_t i = 1; i <= 3; ++i) {
+        header.codec += digits[header.sps[i] >> 4];
+        header.codec += digits[header.sps[i] & 15];
+    }
+    return header;
+}
 }  // namespace
 
 struct CmafHlsMuxer::Impl {
     struct Segment { std::uint64_t sequence; double duration; Snapshot bytes; };
+    struct View { Snapshot init, playlist; std::deque<Segment> segments; };
+    struct Publication { View high, low; Snapshot master; };
+    std::unique_ptr<Impl> low;
+    std::shared_ptr<const Publication> published;
+    VideoHeader header;
+    std::string audio_codec;
+    int width = 0, height = 0;
+    std::uint64_t bandwidth = 0;
     AVFormatContext* format = nullptr;
     AVIOContext* io = nullptr;
     AVStream* video = nullptr;
@@ -162,6 +217,81 @@ struct CmafHlsMuxer::Impl {
         if (keyframe) packet->flags |= AV_PKT_FLAG_KEY;
         return {std::move(packet), pts_us};
     }
+    bool validate_video(const EncodedAccessUnit& packet) const {
+        require_open();
+        const auto idr = is_idr(packet);
+        if ((video_pts == AV_NOPTS_VALUE && (!idr || packet.pts_us != origin)) ||
+            (video_pts != AV_NOPTS_VALUE && packet.pts_us <= video_pts))
+            throw std::invalid_argument("invalid CMAF video timeline");
+        const auto group_start = boundaries.empty() ? segment_start : boundaries.back();
+        // Subtract only after ordering checks and use long double to avoid
+        // signed overflow for hostile source timestamps.
+        const auto elapsed = static_cast<long double>(packet.pts_us) - group_start +
+            (idr && video_pts != AV_NOPTS_VALUE ? 0 : nominal_duration);
+        if (elapsed > static_cast<long double>(target_duration) * 1000000 ||
+            packet.pts_us > std::numeric_limits<std::int64_t>::max() - nominal_duration)
+            throw std::invalid_argument("CMAF GOP exceeds fixed HLS target duration");
+        if (!header.sps.empty()) {
+            for (const auto nal : split_h264_annexb(packet.annexb)) {
+                const auto type = nal[0] & 31;
+                const auto& expected = type == 7 ? header.sps : header.pps;
+                if ((type == 7 || type == 8) && !std::equal(nal.begin(), nal.end(), expected.begin(), expected.end()))
+                    throw std::invalid_argument("CMAF variant parameter sets changed; reopen required");
+            }
+        }
+        return idr;
+    }
+    void queue_video(Queued packet, bool idr) {
+        const auto pts = packet.pts_us;
+        const auto group_start = boundaries.empty() ? segment_start : boundaries.back();
+        // Keep short IDR GOPs together until a complete source second.
+        if (idr && video_pts != AV_NOPTS_VALUE && pts - group_start >= 1000000)
+            boundaries.push_back(pts);
+        videos.push_back(std::move(packet));
+        video_pts = pts;
+    }
+    void validate_audio(const EncodedAudioPacket& packet) const {
+        require_open();
+        if (!audio) throw std::logic_error("CMAF audio is not open");
+        if (packet.duration_samples <= 0 || (audio_pts != AV_NOPTS_VALUE && packet.pts_us <= audio_pts) ||
+            (next_sequence && packet.pts_us < segment_start) ||
+            packet.pts_us > std::numeric_limits<std::int64_t>::max() -
+                av_rescale_q(packet.duration_samples, kAudio, kUs))
+            throw std::invalid_argument("invalid CMAF audio timeline");
+    }
+    void queue_audio(Queued packet, int samples) {
+        audio_pts = packet.pts_us;
+        audio_end_us = packet.pts_us + av_rescale_q(samples, kAudio, kUs);
+        audios.push_back(std::move(packet));
+    }
+    void publish_pair() {
+        if (!low || !init || !low->init || segments.empty() || low->segments.empty()) return;
+        if (published && published->high.playlist == playlist && published->low.playlist == low->playlist) return;
+        if (next_sequence != low->next_sequence || segments.size() != low->segments.size() || finished != low->finished)
+            throw std::logic_error("CMAF variants lost segment alignment");
+        for (std::size_t i = 0; i < segments.size(); ++i)
+            if (segments[i].sequence != low->segments[i].sequence || segments[i].duration != low->segments[i].duration)
+                throw std::logic_error("CMAF variants lost source alignment");
+        auto next = std::make_shared<Publication>();
+        next->high = {init, playlist, segments};
+        next->low = {low->init, low->playlist, low->segments};
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n";
+        const auto entry = [&](const Impl& variant, const char* name) {
+            text << "#EXT-X-STREAM-INF:BANDWIDTH=" << variant.bandwidth
+                 << ",RESOLUTION=" << variant.width << 'x' << variant.height
+                 << ",CODECS=\"" << variant.header.codec << audio_codec << "\"\n"
+                 << name << "/stream.m3u8\n";
+        };
+        entry(*this, "high");
+        entry(*low, "low");
+        const auto value = text.str();
+        next->master = std::make_shared<const Bytes>(value.begin(), value.end());
+        // Only this assignment exposes a new aligned pair. Byte storage is
+        // shared, and already-acquired resources survive eviction and reopen.
+        published = std::move(next);
+    }
     void seal(std::int64_t end_us) {
         if (videos.empty() || videos.front().pts_us >= end_us) return;
         if ((end_us - segment_start) / 1000000.0 > target_duration)
@@ -188,7 +318,12 @@ struct CmafHlsMuxer::Impl {
         check(av_write_frame(format, nullptr), "flush initial CMAF fragment");
         auto bytes = collect();
         if (bytes.empty()) throw std::runtime_error("CMAF muxer emitted no GOP fragment");
-        segments.push_back({next_sequence++, (end_us - segment_start) / 1000000.0,
+        const auto duration = (end_us - segment_start) / 1000000.0;
+        // Include container overhead and burst headroom, and never advertise
+        // less than the configured 1200/300 kbps video plus AAC allowance.
+        if (!header.codec.empty())
+            bandwidth = std::max(bandwidth, static_cast<std::uint64_t>(std::ceil(bytes.size() * 8.0 * 1.1 / duration)));
+        segments.push_back({next_sequence++, duration,
                             std::make_shared<const Bytes>(std::move(bytes))});
         if (segments.size() > 6) segments.pop_front();
         segment_start = end_us;
@@ -203,6 +338,19 @@ struct CmafHlsMuxer::Impl {
             seal(boundaries.front());
             boundaries.pop_front();
         }
+    }
+    void finish_stream() {
+        if (finished) return;
+        seal_ready(true);
+        if (!videos.empty()) {
+            auto end = videos.back().pts_us + nominal_duration;
+            if (audio_end_us != AV_NOPTS_VALUE) end = std::max(end, audio_end_us);
+            seal(end);
+        }
+        check(av_write_trailer(format), "finish CMAF stream");
+        collect();
+        finished = true;
+        if (init) update_playlist();
     }
     void require_open() const {
         if (finished) throw std::logic_error("CMAF muxer is finished");
@@ -283,62 +431,97 @@ void CmafHlsMuxer::open(int width, int height, double fps, const EncodedAccessUn
     next->collect();
     impl_ = std::move(next);
 }
+void CmafHlsMuxer::open_variants(int width, int height, double fps,
+                                const EncodedAccessUnit& high_first, const EncodedAccessUnit& low_first,
+                                bool audio_enabled, std::string_view audio_config) {
+    if (width <= 0 || height <= 0 || high_first.pts_us != low_first.pts_us || high_first.pts_us == AV_NOPTS_VALUE)
+        throw std::invalid_argument("invalid CMAF variant configuration or source PTS");
+    const auto low_width = 2 * std::max(1, width / 4);
+    const auto low_height = 2 * std::max(1, height / 4);
+    auto high_header = variant_header(high_first, width, height);
+    auto low_header = variant_header(low_first, low_width, low_height);
+    CmafHlsMuxer high, low;
+    high.open(width, height, fps, high_first, audio_enabled, audio_config);
+    low.open(low_width, low_height, fps, low_first, audio_enabled, audio_config);
+    high.impl_->header = std::move(high_header);
+    low.impl_->header = std::move(low_header);
+    high.impl_->width = width;
+    high.impl_->height = height;
+    low.impl_->width = low_width;
+    low.impl_->height = low_height;
+    high.impl_->bandwidth = 1500000 + (audio_enabled ? 96000 : 0);
+    low.impl_->bandwidth = 375000 + (audio_enabled ? 96000 : 0);
+    if (audio_enabled) {
+        const auto object_type = ((hex_digit(audio_config[0]) << 4) | hex_digit(audio_config[1])) >> 3;
+        if (object_type == 0 || object_type == 31)
+            throw std::invalid_argument("unsupported CMAF AAC object type");
+        high.impl_->audio_codec = ",mp4a.40." + std::to_string(object_type);
+    }
+    high.impl_->low = std::move(low.impl_);
+    impl_ = std::move(high.impl_);
+}
 void CmafHlsMuxer::append_video(const EncodedAccessUnit& packet) {
     if (!impl_) throw std::logic_error("CMAF muxer is not open");
     auto& self = *impl_;
-    self.require_open();
-    bool idr = false;
-    for (const auto nal : split_h264_annexb(packet.annexb)) idr = idr || (nal[0] & 31) == 5;
-    if (idr != packet.keyframe) throw std::invalid_argument("CMAF keyframe flag does not match H.264 NALs");
-    if ((self.video_pts == AV_NOPTS_VALUE && (!idr || packet.pts_us != self.origin)) ||
-        (self.video_pts != AV_NOPTS_VALUE && packet.pts_us <= self.video_pts))
-        throw std::invalid_argument("invalid CMAF video timeline");
-    const auto group_start = self.boundaries.empty() ? self.segment_start : self.boundaries.back();
-    const auto group_end = packet.pts_us + (idr && self.video_pts != AV_NOPTS_VALUE ? 0 : self.nominal_duration);
-    if ((group_end - group_start) / 1000000.0 > self.target_duration)
-        throw std::invalid_argument("CMAF GOP exceeds fixed HLS target duration");
-    // Recovery/preview consumers may request an IDR every frame. A six-item
-    // window must represent seconds of media, not six such frames: retain
-    // complete short GOPs together until an IDR reaches one source second.
-    // Queue selected boundaries independently of the delayed AAC watermark.
-    if (idr && self.video_pts != AV_NOPTS_VALUE && packet.pts_us - group_start >= 1000000)
-        self.boundaries.push_back(packet.pts_us);
-    self.videos.push_back(self.make_packet(packet.annexb, packet.pts_us, self.nominal_duration, kUs, self.video, idr));
-    self.video_pts = packet.pts_us;
+    if (self.low) throw std::logic_error("dual CMAF requires paired video access units");
+    const auto idr = self.validate_video(packet);
+    self.queue_video(self.make_packet(packet.annexb, packet.pts_us, self.nominal_duration, kUs, self.video, idr), idr);
     self.seal_ready();
+}
+void CmafHlsMuxer::append_video(const EncodedAccessUnit& high, const EncodedAccessUnit& low) {
+    if (!impl_ || !impl_->low) throw std::logic_error("CMAF variants are not open");
+    auto& self = *impl_;
+    const auto high_idr = self.validate_video(high);
+    const auto low_idr = self.low->validate_video(low);
+    if (high.pts_us != low.pts_us || high_idr != low_idr)
+        throw std::invalid_argument("CMAF variants require matching source PTS and IDRs");
+    auto high_packet = self.make_packet(high.annexb, high.pts_us, self.nominal_duration, kUs, self.video, high_idr);
+    auto low_packet = self.low->make_packet(low.annexb, low.pts_us, self.low->nominal_duration, kUs, self.low->video, low_idr);
+    self.queue_video(std::move(high_packet), high_idr);
+    self.low->queue_video(std::move(low_packet), low_idr);
+    self.seal_ready();
+    self.low->seal_ready();
+    self.publish_pair();
 }
 void CmafHlsMuxer::append_audio(const EncodedAudioPacket& packet) {
-    if (!impl_ || !impl_->audio) throw std::logic_error("CMAF audio is not open");
+    if (!impl_) throw std::logic_error("CMAF audio is not open");
     auto& self = *impl_;
-    self.require_open();
-    if (packet.duration_samples <= 0 || (self.audio_pts != AV_NOPTS_VALUE && packet.pts_us <= self.audio_pts) ||
-        (self.next_sequence && packet.pts_us < self.segment_start))
-        throw std::invalid_argument("invalid CMAF audio timeline");
-    self.audios.push_back(self.make_packet(packet.data, packet.pts_us, packet.duration_samples, kAudio, self.audio, true));
-    self.audio_pts = packet.pts_us;
-    self.audio_end_us = packet.pts_us + av_rescale_q(packet.duration_samples, kAudio, kUs);
+    self.validate_audio(packet);
+    if (self.low) self.low->validate_audio(packet);
+    auto audio = self.make_packet(packet.data, packet.pts_us, packet.duration_samples, kAudio, self.audio, true);
+    if (self.low) {
+        Packet shared(av_packet_clone(audio.packet.get()));
+        if (!shared) throw std::bad_alloc();
+        shared->stream_index = self.low->audio->index;
+        self.low->queue_audio({std::move(shared), packet.pts_us}, packet.duration_samples);
+    }
+    self.queue_audio(std::move(audio), packet.duration_samples);
     self.seal_ready();
+    if (self.low) {
+        self.low->seal_ready();
+        self.publish_pair();
+    }
 }
 void CmafHlsMuxer::finish() {
-    if (!impl_ || impl_->finished) return;
-    auto& self = *impl_;
-    self.seal_ready(true);
-    if (!self.videos.empty()) {
-        auto end = self.videos.back().pts_us + self.nominal_duration;
-        // A short-GOP boundary may already have consumed the final AAC packet
-        // even though its samples extend beyond the trailing video interval.
-        if (self.audio_end_us != AV_NOPTS_VALUE) end = std::max(end, self.audio_end_us);
-        self.seal(end);
+    if (!impl_) return;
+    impl_->finish_stream();
+    if (impl_->low) {
+        impl_->low->finish_stream();
+        impl_->publish_pair();
     }
-    check(av_write_trailer(self.format), "finish CMAF stream");
-    self.collect();
-    self.finished = true;
-    if (self.init) self.update_playlist();
 }
 std::shared_ptr<const std::vector<std::uint8_t>> CmafHlsMuxer::shared_resource(std::string_view name) const {
     if (!impl_) return {};
-    if (name == "init.mp4") return impl_->init;
-    if (name == "stream.m3u8") return impl_->playlist;
+    const Impl::View* view = nullptr;
+    if (impl_->low) {
+        if (!impl_->published) return {};
+        if (name == "master.m3u8") return impl_->published->master;
+        view = &impl_->published->high;
+        if (name.starts_with("high/")) name.remove_prefix(5);
+        else if (name.starts_with("low/")) { name.remove_prefix(4); view = &impl_->published->low; }
+    }
+    if (name == "init.mp4") return view ? view->init : impl_->init;
+    if (name == "stream.m3u8") return view ? view->playlist : impl_->playlist;
     if (!name.starts_with("seg_") || !name.ends_with(".m4s")) return {};
     name.remove_prefix(4);
     name.remove_suffix(4);
@@ -346,13 +529,24 @@ std::shared_ptr<const std::vector<std::uint8_t>> CmafHlsMuxer::shared_resource(s
     std::uint64_t sequence = 0;
     const auto result = std::from_chars(name.data(), name.data() + name.size(), sequence);
     if (result.ec != std::errc{} || result.ptr != name.data() + name.size()) return {};
-    for (const auto& segment : impl_->segments) if (segment.sequence == sequence) return segment.bytes;
+    for (const auto& segment : view ? view->segments : impl_->segments)
+        if (segment.sequence == sequence) return segment.bytes;
     return {};
 }
 std::vector<std::uint8_t> CmafHlsMuxer::resource(std::string_view name) const {
     const auto snapshot = shared_resource(name);
     return snapshot ? *snapshot : Bytes{};
 }
-std::uint64_t CmafHlsMuxer::active_segments() const { return impl_ ? impl_->segments.size() : 0; }
-std::uint64_t CmafHlsMuxer::sequence() const { return impl_ && impl_->next_sequence ? impl_->next_sequence - 1 : 0; }
+std::uint64_t CmafHlsMuxer::variant_count() const { return impl_ ? (impl_->low ? 2 : 1) : 0; }
+std::uint64_t CmafHlsMuxer::active_segments() const {
+    if (!impl_) return 0;
+    if (impl_->low) return impl_->published ? impl_->published->high.segments.size() : 0;
+    return impl_->segments.size();
+}
+std::uint64_t CmafHlsMuxer::sequence() const {
+    if (!impl_) return 0;
+    if (impl_->low) return impl_->published && !impl_->published->high.segments.empty() ?
+        impl_->published->high.segments.back().sequence : 0;
+    return impl_->next_sequence ? impl_->next_sequence - 1 : 0;
+}
 }  // namespace rt

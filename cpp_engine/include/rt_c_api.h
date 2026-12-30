@@ -568,10 +568,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p17(
     void* engine, RtTelemetryP17* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P18 preserves the complete 1800-byte P17 prefix; sizeof 1824. */
+typedef struct RtTelemetryP18 {
+    RtTelemetryP17 p17;
+    int32_t srtp_active;
+    int32_t hls_variant_count;
+    uint64_t srtp_protected_packets;
+    uint64_t srtp_auth_failures;
+} RtTelemetryP18;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p18(
+    void* engine, RtTelemetryP18* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Empty disables SRTP; otherwise 30-byte hex or base64 key+salt.
+ * Key provisioning and SDP confidentiality are the caller's responsibility. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_srtp(void* engine, const char* key);
+
 /* Thread-safe, applied at the next frame boundary; mode auto|on|off. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_vascular_enhancement(
     void* engine, const char* mode);
-/* Exactly stream.m3u8, init.mp4 or seg_<decimal sequence>.m4s.
+/* master.m3u8, or [high/|low/]stream.m3u8, init.mp4, seg_<decimal>.m4s.
  * OK: available; ERR_STATE: not ready; ERR_ARGUMENT: invalid/missing segment.
  * Borrowed until the next HLS resource call (any name), restart or destroy.
  * Serialize resource retrieval and immediate copying across all consumers. */

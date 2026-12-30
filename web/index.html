@@ -247,6 +247,10 @@
             <div>RTP retransmitted packets <strong id="rtpRetransmittedPackets">--</strong></div>
             <div>Shared-memory frames published <strong id="shmFramesPublished">--</strong></div>
             <div>HLS segments / sequence <strong id="hlsSegments">-- / --</strong></div>
+            <div>HLS variants <strong id="hlsVariantCount">--</strong></div>
+            <div>Native SRTP <strong id="srtpActive">--</strong></div>
+            <div>SRTP protected packets <strong id="srtpProtectedPackets">--</strong></div>
+            <div>SRTP authentication failures <strong id="srtpAuthFailures">--</strong></div>
             <div>Vascular enhancement <strong id="vascularEnhanceActive">--</strong></div>
             <div title="Native job submission through first codec-produced packet; not browser decode latency">Native first output <strong id="coldStartFirstFrame">-- ms</strong></div>
           </div>
@@ -408,7 +412,10 @@
     <div class="clip-review-body">
       <nav id="clipReviewList" class="clip-review-list" aria-label="Saved event clips"></nav>
       <section class="clip-review-player" aria-label="Clip playback and metadata">
-        <video id="clipReviewVideo" controls playsinline preload="metadata" aria-label="Saved event clip playback"></video>
+        <div class="clip-review-stage">
+          <video id="clipReviewVideo" controls playsinline preload="metadata" aria-label="Saved event clip playback"></video>
+          <canvas id="clipReviewOverlay" aria-hidden="true"></canvas>
+        </div>
         <pre id="clipReviewMetadata" class="clip-review-metadata mono">Select a clip to view its saved SEI lesion metadata.</pre>
       </section>
     </div>

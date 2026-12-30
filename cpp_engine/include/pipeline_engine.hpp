@@ -46,6 +46,7 @@ struct PipelineConfig {
     std::string log_file;
     std::string rtp_dst;
     std::string sdp_out;
+    std::string srtp_key;
     bool live_loop = false;
     int io_timeout_ms = 2000;
     std::string record_mp4_path;

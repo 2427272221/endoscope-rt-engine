@@ -23,12 +23,22 @@ public:
     CmafHlsMuxer& operator=(const CmafHlsMuxer&) = delete;
     void open(int width, int height, double fps, const EncodedAccessUnit& first_video,
               bool audio_enabled = true, std::string_view audio_config = "1188");
+    // Both inputs are independently encoded SPS/PPS-bearing IDRs at one PTS.
+    // Low dimensions are 2*max(1,width/4) by 2*max(1,height/4): even half,
+    // rounded down, with a minimum of two pixels. Neither first AU is appended.
+    void open_variants(int width, int height, double fps,
+                       const EncodedAccessUnit& high_first, const EncodedAccessUnit& low_first,
+                       bool audio_enabled = true, std::string_view audio_config = "1188");
+    // Dual mode requires paired calls; PTS and actual IDR status must match.
+    void append_video(const EncodedAccessUnit& high, const EncodedAccessUnit& low);
     void append_video(const EncodedAccessUnit& packet);
     void append_audio(const EncodedAudioPacket& packet);
     void finish();
     std::vector<std::uint8_t> resource(std::string_view name) const;
     // Immutable storage can outlive eviction/reopen; lookup does not copy bytes.
     std::shared_ptr<const std::vector<std::uint8_t>> shared_resource(std::string_view name) const;
+    // Zero before open, one for legacy open(), two for open_variants().
+    std::uint64_t variant_count() const;
     std::uint64_t active_segments() const;
     // Sequence of the newest published segment; zero before the first segment.
     std::uint64_t sequence() const;

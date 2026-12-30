@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 import ipaddress
 import json
@@ -423,6 +425,34 @@ def _validate_enhance_vascular(mode):
         raise ValueError("enhance_vascular must be auto, on or off")
 
 
+class RtTelemetryP18(RtTelemetryP17):
+    _fields_ = [("srtp_active", c_int32), ("hls_variant_count", c_int32),
+                ("srtp_protected_packets", c_uint64), ("srtp_auth_failures", c_uint64)]
+
+    def av11_dict(self):
+        return {"srtp_active": bool(self.srtp_active),
+                "hls_variant_count": int(self.hls_variant_count),
+                "srtp_protected_packets": int(self.srtp_protected_packets),
+                "srtp_auth_failures": int(self.srtp_auth_failures)}
+
+
+def _validate_srtp_key(key):
+    if not isinstance(key, str):
+        raise ValueError("SRTP key must be a 30-byte hex or base64 string")
+    if not key:
+        return
+    value = key.removeprefix("inline:")
+    try:
+        if len(value) == 60:
+            material = bytes.fromhex(value)
+        else:
+            material = base64.b64decode(value, validate=True)
+        if len(material) != 30 or len(value) not in {40, 60}:
+            raise ValueError
+    except (ValueError, binascii.Error):
+        raise ValueError("SRTP key must encode exactly 16 key bytes and 14 salt bytes") from None
+
+
 class RtRuntimeConfig(Structure):
     _fields_ = [("mask", c_uint32), ("conf_threshold", c_float),
                 ("abr_min_kbps", c_int32), ("abr_max_kbps", c_int32),
@@ -615,6 +645,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p18"):
+            lib.rt_engine_poll_latest_view_p18.argtypes = [
+                c_void_p, POINTER(RtTelemetryP18), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p18.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_srtp"):
+            lib.rt_engine_configure_srtp.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_configure_srtp.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p17"):
             lib.rt_engine_poll_latest_view_p17.argtypes = [
                 c_void_p, POINTER(RtTelemetryP17), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -849,6 +887,7 @@ class CppCoreEngine:
         rtsp_timeout_sec=15,
         shm_sink="",
         enhance_vascular="auto",
+        srtp_key="",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -860,7 +899,8 @@ class CppCoreEngine:
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
         _validate_enhance_vascular(enhance_vascular)
-        for suffix, telemetry in (("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_srtp_key(srtp_key)
+        for suffix, telemetry in (("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -904,6 +944,8 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if srtp_key:
+                self.configure_srtp(srtp_key)
             if hasattr(self._lib, "rt_engine_set_vascular_enhancement"):
                 self.set_vascular_enhancement(enhance_vascular)
             elif enhance_vascular != "auto":
@@ -1005,6 +1047,7 @@ class CppCoreEngine:
         rtsp_timeout_sec=15,
         shm_sink="",
         enhance_vascular="auto",
+        srtp_key="",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1012,7 +1055,23 @@ class CppCoreEngine:
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
-                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular)
+                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key)
+
+    def configure_srtp(self, key=""):
+        """Set the RTP key while stopped; never log or echo key material."""
+        _validate_srtp_key(key)
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_configure_srtp", None)
+            if function is None:
+                raise CppCoreUnsupportedError("SRTP requires the P18 DLL")
+            return self._check(function(self._require_handle(), key.encode("ascii")),
+                               "rt_engine_configure_srtp")
+
+    def av11_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP18):
+                raise CppCoreUnsupportedError("AV11 telemetry requires the P18 DLL")
+            return self._telemetry.av11_dict()
 
     @property
     def supports_vascular_enhancement(self):
@@ -1036,10 +1095,11 @@ class CppCoreEngine:
         """
         if not isinstance(name, str):
             raise ValueError("HLS resource name must be a string")
-        segment = name.startswith("seg_") and name.endswith(".m4s")
-        digits = name[4:-4] if segment else ""
+        leaf = name.removeprefix("high/") if name.startswith("high/") else name.removeprefix("low/")
+        segment = leaf.startswith("seg_") and leaf.endswith(".m4s")
+        digits = leaf[4:-4] if segment else ""
         segment = bool(digits) and len(digits) <= 20 and digits.isascii() and digits.isdecimal()
-        if name not in {"stream.m3u8", "init.mp4"} and not segment:
+        if name != "master.m3u8" and leaf not in {"stream.m3u8", "init.mp4"} and not segment:
             raise ValueError("Invalid HLS resource name")
         with self._lock:
             function = getattr(self._lib, "rt_engine_get_hls_resource", None)

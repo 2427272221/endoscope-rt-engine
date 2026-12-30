@@ -48,6 +48,7 @@ struct EmbeddedWsServerConfig {
     int rtsp_timeout_sec = 15;
     std::string shm_sink;
     std::string rtsp_auth;
+    std::string srtp_key;
     std::string clip_dir;
     std::string enhance_vascular = "auto";
     bool yuv_simd = true;

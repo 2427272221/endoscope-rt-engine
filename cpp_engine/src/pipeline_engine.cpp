@@ -674,7 +674,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::unique_ptr<RtspLiteServer> rtsp;
     if (config.rtsp_port) rtsp = std::make_unique<RtspLiteServer>(
         static_cast<std::uint16_t>(config.rtsp_port), kFrameWidth, kFrameHeight, video_fps,
-        config.rtsp_auth, aac != nullptr, audio_config, config.rtsp_timeout_sec);
+        config.rtsp_auth, aac != nullptr, audio_config, config.rtsp_timeout_sec, config.srtp_key);
     std::unique_ptr<SharedMemoryVideoSink> shm;
     if (!config.shm_sink.empty()) shm = std::make_unique<SharedMemoryVideoSink>(
         config.shm_sink, kFrameWidth, kFrameHeight);
@@ -689,6 +689,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         rtp_config.destination = config.rtp_dst;
         rtp_config.sdp_path = config.sdp_out.empty() ? "stream.sdp" : config.sdp_out;
         rtp_config.rtcp_port = static_cast<std::uint16_t>(config.rtcp_port);
+        rtp_config.srtp_key = config.srtp_key;
         rtp = std::make_unique<RtpUdpStreamer>(std::move(rtp_config));
     }
     if (rtp || rtsp || clips) rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
@@ -1404,8 +1405,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             cv::Mat output = media_worker ?
                                 (!rendered.empty() ? rendered.clone() : display.clone()) :
                                 (!rendered.empty() ? rendered : display);
-                            RtTelemetryP17 p17;
-                            std::memset(&p17, 0, sizeof(p17));
+                            RtTelemetryP18 p18;
+                            std::memset(&p18, 0, sizeof(p18));
+                            auto& p17 = p18.p17;
+                            p18.srtp_active = !config.srtp_key.empty() && (rtp || rtsp);
                             p17.vascular_enhance_active = vascular_enhancement_active(enhance_mode, optical_modality);
                             p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
                             auto& p15 = p17.p16.p15;
@@ -1429,7 +1432,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto markers = audio.markers();
                             const auto cues = audio.cue_pcm();
                             const auto submitted_ns = steady_now_ns();
-                            auto output_media = [&, output = std::move(output), telemetry = p17, submitted_ns,
+                            auto output_media = [&, output = std::move(output), telemetry = p18, submitted_ns,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1441,7 +1444,17 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 poll_rtcp();
                                 const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
                                 const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
-                                auto& p16 = telemetry.p16;
+                                auto& p16 = telemetry.p17.p16;
+                                if (rtp) {
+                                    const auto stats = rtp->stats();
+                                    telemetry.srtp_protected_packets += stats.srtp_protected_packets;
+                                    telemetry.srtp_auth_failures += stats.srtp_auth_failures;
+                                }
+                                if (rtsp) {
+                                    const auto stats = rtsp->stats();
+                                    telemetry.srtp_protected_packets += stats.srtp_protected_packets;
+                                    telemetry.srtp_auth_failures += stats.srtp_auth_failures;
+                                }
                                 auto& p15 = p16.p15;
                                 auto& health = p15.p14.p13.p12;
                                 if (shm) {
@@ -1475,7 +1488,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     double unset = 0;
                                     cold_start_first_frame_ms.compare_exchange_strong(unset,
                                         static_cast<double>(steady_now_ns() - submitted_ns) / 1e6);
-                                    telemetry.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
+                                    telemetry.p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
                                     recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
                                         binding, dropped, {}, 0, capture_ns, network_parameters.codec(), true, frame_markers);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());

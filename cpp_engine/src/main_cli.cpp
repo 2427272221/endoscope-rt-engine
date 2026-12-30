@@ -4,6 +4,7 @@
 #include "embedded_ws_server.hpp"
 #include "av_sync_controller.hpp"
 #include "native_fault_guard.hpp"
+#include "srtp_cipher.hpp"
 
 #include <onnxruntime_cxx_api.h>
 #include <cstdlib>
@@ -62,6 +63,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
                 << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
                 << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
+                << "  [--srtp-key hex_or_base64_master_key_and_salt]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
                 << "  [--enhance-vascular auto|on|off]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
@@ -179,6 +181,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 throw std::invalid_argument("--rtcp-port must be in [0, 65535]");
         } else if (flag == "--rtp-dst") {
             config.rtp_dst = value;
+        } else if (flag == "--srtp-key") {
+            rt::SrtpCipher validation(value);
+            config.srtp_key = value;
         } else if (flag == "--sdp-out") {
             config.sdp_out = value;
         } else if (flag == "--io-timeout-ms") {

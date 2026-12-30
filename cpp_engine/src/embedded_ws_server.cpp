@@ -1,4 +1,6 @@
 #include "embedded_ws_server.hpp"
+#include "clip_sei_reader.hpp"
+#include "clip_sei_json.hpp"
 
 #ifdef _WIN32
 
@@ -18,12 +20,6 @@
 #include "runtime_health.hpp"
 #include "runtime_config.hpp"
 #include "native_fault_guard.hpp"
-#include "h264_sei_codec.hpp"
-
-extern "C" {
-#include <libavformat/avformat.h>
-}
-
 #include <opencv2/videoio.hpp>
 
 #include <algorithm>
@@ -451,109 +447,10 @@ std::string path_utf8(const std::filesystem::path& path) {
     return {reinterpret_cast<const char*>(utf8.data()), utf8.size()};
 }
 
-void json_space(std::string_view& text) {
-    const auto first = text.find_first_not_of(" \t\r\n");
-    text.remove_prefix(first == std::string_view::npos ? text.size() : first);
-}
-
-// Non-owning JSON slices: telemetry contains booleans/null, which OpenCV's
-// persistence format does not reliably support as general-purpose JSON.
-std::string_view json_value(std::string_view& text, unsigned depth = 0) {
-    const auto invalid = [] { throw std::invalid_argument("invalid clip SEI JSON"); };
-    json_space(text);
-    if (text.empty() || depth > 64) invalid();
-    const auto original = text;
-    const char kind = text.front();
-    if (kind == '"') {
-        text.remove_prefix(1);
-        for (;;) {
-            if (text.empty()) invalid();
-            const auto c = static_cast<unsigned char>(text.front());
-            text.remove_prefix(1);
-            if (c == '"') break;
-            if (c < 32) invalid();
-            if (c == '\\') {
-                if (text.empty()) invalid();
-                const char escaped = text.front();
-                text.remove_prefix(1);
-                if (escaped == 'u') {
-                    if (text.size() < 4 || !std::all_of(text.begin(), text.begin() + 4,
-                        [](unsigned char digit) { return std::isxdigit(digit) != 0; })) invalid();
-                    text.remove_prefix(4);
-                } else if (std::string_view("\"\\/bfnrt").find(escaped) == std::string_view::npos) invalid();
-            }
-        }
-    } else if (kind == '{' || kind == '[') {
-        const char close = kind == '{' ? '}' : ']';
-        text.remove_prefix(1);
-        json_space(text);
-        if (!text.empty() && text.front() == close) text.remove_prefix(1);
-        else for (;;) {
-            if (kind == '{') {
-                json_space(text);
-                if (text.empty() || text.front() != '"') invalid();
-                json_value(text, depth + 1);
-                json_space(text);
-                if (text.empty() || text.front() != ':') invalid();
-                text.remove_prefix(1);
-            }
-            json_value(text, depth + 1);
-            json_space(text);
-            if (text.empty()) invalid();
-            const char delimiter = text.front();
-            text.remove_prefix(1);
-            if (delimiter == close) break;
-            if (delimiter != ',') invalid();
-        }
-    } else if (kind == 't' || kind == 'f' || kind == 'n') {
-        const std::string_view literal = kind == 't' ? "true" : kind == 'f' ? "false" : "null";
-        if (!text.starts_with(literal)) invalid();
-        text.remove_prefix(literal.size());
-    } else {
-        if (text.front() == '-') text.remove_prefix(1);
-        if (text.empty() || !std::isdigit(static_cast<unsigned char>(text.front()))) invalid();
-        if (text.front() == '0') text.remove_prefix(1);
-        else while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-        if (!text.empty() && text.front() == '.') {
-            text.remove_prefix(1);
-            const auto before = text.size();
-            while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-            if (text.size() == before) invalid();
-        }
-        if (!text.empty() && (text.front() == 'e' || text.front() == 'E')) {
-            text.remove_prefix(1);
-            if (!text.empty() && (text.front() == '+' || text.front() == '-')) text.remove_prefix(1);
-            const auto before = text.size();
-            while (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
-            if (text.size() == before) invalid();
-        }
-    }
-    return original.substr(0, original.size() - text.size());
-}
-
-std::string_view json_member(std::string_view object, std::string_view key) {
-    if (object.empty() || object.front() != '{') return {};
-    object.remove_prefix(1);
-    for (;;) {
-        json_space(object);
-        if (object.empty() || object.front() == '}') return {};
-        const auto name = json_value(object);
-        json_space(object);
-        object.remove_prefix(1); // Whole JSON has already been validated.
-        const auto value = json_value(object);
-        if (name.size() == key.size() + 2 && name.substr(1, key.size()) == key) return value;
-        json_space(object);
-        if (object.front() == '}') return {};
-        object.remove_prefix(1);
-    }
-}
-
-double json_positive_number(std::string_view text) {
-    if (text.empty()) return 0;
-    double number = 0;
-    const auto [ptr, error] = std::from_chars(text.data(), text.data() + text.size(), number);
-    return error == std::errc{} && ptr == text.data() + text.size() && std::isfinite(number) && number > 0 ? number : 0;
-}
+using clip_detail::json_space;
+using clip_detail::json_value;
+using clip_detail::json_member;
+using clip_detail::json_positive_number;
 
 struct ClipInspection {
     std::uintmax_t size = 0;
@@ -566,72 +463,41 @@ ClipInspection inspect_clip(const std::filesystem::path& path) {
     ClipInspection result;
     result.size = std::filesystem::file_size(path);
     result.modified = std::filesystem::last_write_time(path);
-    AVFormatContext* format = nullptr;
-    const auto filename = path_utf8(path);
-    if (avformat_open_input(&format, filename.c_str(), nullptr, nullptr) < 0) return result;
-    struct FormatCloser { AVFormatContext*& value; ~FormatCloser() { avformat_close_input(&value); } } closer{format};
-    if (avformat_find_stream_info(format, nullptr) < 0) return result;
-    const int video = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (video < 0) return result;
-    auto* stream = format->streams[video];
-    unsigned length_size = 4;
-    if (stream->codecpar->extradata_size >= 5 && stream->codecpar->extradata[0] == 1)
-        length_size = (stream->codecpar->extradata[4] & 3) + 1;
-    AVPacket* packet = av_packet_alloc();
-    if (!packet) throw std::bad_alloc();
-    struct PacketCloser { AVPacket*& value; ~PacketCloser() { av_packet_free(&value); } } packet_closer{packet};
+    ClipSeiTimeline timeline;
+    try { timeline = read_clip_sei(path); }
+    catch (const std::invalid_argument&) { return result; }
     std::uint64_t frames = 0, lesion_frames = 0;
     std::set<int> tracks;
     double max_diameter = 0, max_area = 0;
-    std::int64_t first = AV_NOPTS_VALUE, last = AV_NOPTS_VALUE;
-    while (av_read_frame(format, packet) >= 0) {
-        if (packet->stream_index == video) {
-            if (packet->pts != AV_NOPTS_VALUE) {
-                first = first == AV_NOPTS_VALUE ? packet->pts : std::min(first, packet->pts);
-                const auto end = packet->pts + std::max<std::int64_t>(packet->duration, 0);
-                last = last == AV_NOPTS_VALUE ? end : std::max(last, end);
-            }
-            try {
-                for (const auto& json : H264SeiCodec::extract_sei_from_avcc(
-                        {packet->data, static_cast<std::size_t>(packet->size)}, length_size)) {
-                    std::string_view remaining(json);
-                    const auto document = json_value(remaining);
-                    json_space(remaining);
-                    if (!remaining.empty()) continue;
-                    const auto telemetry = json_member(document, "telemetry");
-                    if (telemetry.empty() || telemetry.front() != '{') continue;
-                    ++frames;
-                    bool lesion = false;
-                    auto list = json_member(document, "tracks");
-                    if (!list.empty() && list.front() == '[') {
-                        list.remove_prefix(1);
-                        for (;;) {
-                            json_space(list);
-                            if (list.empty() || list.front() == ']') break;
-                            const auto track = json_value(list);
-                            const auto observed = json_member(track, "observed");
-                            if (observed == "true" || observed == "1") {
-                                lesion = true;
-                                const auto id = json_positive_number(json_member(track, "id"));
-                                if (id <= INT_MAX && id == std::floor(id) && id > 0) tracks.insert(static_cast<int>(id));
-                            }
-                            json_space(list);
-                            if (list.front() == ']') break;
-                            list.remove_prefix(1);
-                        }
-                    }
-                    lesion_frames += lesion;
-                    max_diameter = std::max(max_diameter, json_positive_number(json_member(telemetry, "physical_diameter_mm")));
-                    max_area = std::max(max_area, json_positive_number(json_member(telemetry, "physical_area_mm2")));
+    for (const auto& frame : timeline.frames) {
+        std::string_view remaining(frame.metadata_json);
+        const auto document = json_value(remaining);
+        const auto telemetry = json_member(document, "telemetry");
+        ++frames;
+        bool lesion = false;
+        auto list = json_member(document, "tracks");
+        if (!list.empty() && list.front() == '[') {
+            list.remove_prefix(1);
+            for (;;) {
+                json_space(list);
+                if (list.empty() || list.front() == ']') break;
+                const auto track = json_value(list);
+                const auto observed = json_member(track, "observed");
+                if (observed == "true" || observed == "1") {
+                    lesion = true;
+                    const auto id = json_positive_number(json_member(track, "id"));
+                    if (id <= INT_MAX && id == std::floor(id) && id > 0) tracks.insert(static_cast<int>(id));
                 }
-            } catch (const std::invalid_argument&) { /* Non-project/malformed SEI is not a measurement. */ }
+                json_space(list);
+                if (list.front() == ']') break;
+                list.remove_prefix(1);
+            }
         }
-        av_packet_unref(packet);
+        lesion_frames += lesion;
+        max_diameter = std::max(max_diameter, json_positive_number(json_member(telemetry, "physical_diameter_mm")));
+        max_area = std::max(max_area, json_positive_number(json_member(telemetry, "physical_area_mm2")));
     }
-    if (first != AV_NOPTS_VALUE && last > first)
-        result.duration = std::to_string((last - first) * av_q2d(stream->time_base));
-    else if (format->duration > 0 && format->duration != AV_NOPTS_VALUE)
-        result.duration = std::to_string(static_cast<double>(format->duration) / AV_TIME_BASE);
+    if (timeline.duration_seconds >= 0) result.duration = std::to_string(timeline.duration_seconds);
     if (frames) {
         result.metadata = "{\"available\":true,\"sei_frames\":" + std::to_string(frames) +
             ",\"lesion_frames\":" + std::to_string(lesion_frames) + ",\"track_ids\":[";
@@ -646,6 +512,8 @@ ClipInspection inspect_clip(const std::filesystem::path& path) {
 }
 
 bool hls_name(std::string_view name) {
+    if (name == "master.m3u8") return true;
+    if (name.starts_with("high/") || name.starts_with("low/")) name.remove_prefix(name.find('/') + 1);
     if (name == "stream.m3u8" || name == "init.mp4") return true;
     if (!name.starts_with("seg_") || !name.ends_with(".m4s") || name.size() <= 8) return false;
     const auto digits = name.substr(4, name.size() - 8);
@@ -865,6 +733,27 @@ struct EmbeddedWsServer::Impl {
         if (!peer.remaining) close_http(peer);
     }
 
+    bool serve_clip_sei(SOCKET socket, std::string_view encoded) {
+        const auto path = clip_path(encoded);
+        if (path.empty()) return send_http(socket, 404, "application/json", R"({"detail":"Clip not found"})");
+        // Keep the validated file non-replaceable while FFmpeg opens/reads it.
+        HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) return send_http(socket, 404, "application/json", R"({"detail":"Clip not found"})");
+        std::shared_ptr<void> file(raw, [](void* value) { CloseHandle(value); });
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (!GetFileInformationByHandleEx(raw, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+            return send_http(socket, 404, "application/json", R"({"detail":"Clip not found"})");
+        try {
+            const auto timeline = read_clip_sei(path);
+            return send_http(socket, 200, "application/json; charset=utf-8",
+                clip_sei_timeline_json(timeline, path_utf8(path.filename())));
+        } catch (const std::invalid_argument&) {
+            return send_http(socket, 422, "application/json", R"({"detail":"Unreadable recorded clip"})");
+        }
+    }
+
     bool serve_clip(SOCKET socket, std::string_view encoded, std::string_view request) {
         const auto path = clip_path(encoded);
         if (path.empty()) return send_http(socket, 404, "text/plain", "Not found\n");
@@ -957,12 +846,12 @@ struct EmbeddedWsServer::Impl {
     std::string native_health_json() const {
         std::string json;
         if (state == "error" && !engine) {
-            RtTelemetryP16 snapshot;
+            RtTelemetryP18 snapshot;
             std::memset(&snapshot, 0, sizeof(snapshot));
-            snapshot.p15.p14.p13.p12.working_set_mb = process_working_set_mb();
-            snapshot.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
-            snapshot.p15.p14.p13.abr_target_bitrate_kbps = 1200;
-            snapshot.p15.active_conf_threshold = 0.15f;
+            snapshot.p17.p16.p15.p14.p13.p12.working_set_mb = process_working_set_mb();
+            snapshot.p17.p16.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
+            snapshot.p17.p16.p15.p14.p13.abr_target_bitrate_kbps = 1200;
+            snapshot.p17.p16.p15.active_conf_threshold = 0.15f;
             json = health_json(snapshot, "error");
         } else json = rt_engine_get_health_json(engine);
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
@@ -1055,16 +944,18 @@ struct EmbeddedWsServer::Impl {
             if (!engine) return send_http(socket, 503, "text/plain", "HLS is not ready\n");
             RtPacketView resource{};
             const auto code = rt_engine_get_hls_resource(engine, name.c_str(), &resource);
-            if (code < 0) return send_http(socket, code == RT_RC_ERR_ARGUMENT && name.starts_with("seg_") ? 404 : 503,
+            if (code < 0) return send_http(socket, code == RT_RC_ERR_ARGUMENT && name.ends_with(".m4s") ? 404 : 503,
                 "text/plain", "HLS resource unavailable\n");
             // The native API retains the immutable resource until the next HLS
             // request. This loop serializes all calls and completes the send first.
-            const auto type = name == "stream.m3u8" ? "application/vnd.apple.mpegurl" :
-                name == "init.mp4" ? "video/mp4" : "video/iso.segment";
+            const auto type = name.ends_with(".m3u8") ? "application/vnd.apple.mpegurl" :
+                name.ends_with(".mp4") ? "video/mp4" : "video/iso.segment";
             return send_http_headers(socket, 200, type, resource.size_bytes) &&
                 (head_request || send_all(socket, resource.data, resource.size_bytes));
         }
         if (path == "/api/clips") return send_http(socket, 200, "application/json; charset=utf-8", clips_json());
+        if (path.starts_with("/api/clips/") && path.ends_with("/sei"))
+            return serve_clip_sei(socket, std::string_view(path).substr(11, path.size() - 15));
         if (path.starts_with("/api/clips/")) return serve_clip(socket, std::string_view(path).substr(11), request);
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
         if (path == "/api/health")
@@ -1196,6 +1087,7 @@ struct EmbeddedWsServer::Impl {
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||
             rt_engine_configure_p16(engine, config.rtsp_timeout_sec, config.shm_sink.c_str()) < 0 ||
+            rt_engine_configure_srtp(engine, config.srtp_key.c_str()) < 0 ||
             rt_engine_set_vascular_enhancement(engine, config.enhance_vascular.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
