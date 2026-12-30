@@ -250,6 +250,9 @@ void OsdCompositor::reset() {
     static_spans_.clear();
     pip_ = {};
     pip_map_extent_ = 0;
+    aux_frame_.release();
+    aux_ = {};
+    aux_map_source_ = aux_map_destination_ = {};
 }
 
 void OsdCompositor::cache_pip_maps(int extent) {
@@ -310,12 +313,48 @@ void OsdCompositor::cache_layout(cv::Size size) {
 
 void OsdCompositor::translucent_polygon(cv::Mat& image, const cv::Point* points, int count,
                                        const cv::Scalar& color) {
-    const cv::Mat vertices(count, 1, CV_32SC2, const_cast<cv::Point*>(points));
-    const auto bounds = cv::boundingRect(vertices) & cv::Rect(0, 0, image.cols, image.rows);
+    int left = image.cols, right = -1, top = image.rows, bottom = -1;
+    for (int i = 0; i < count; ++i) {
+        left = std::min(left, points[i].x); right = std::max(right, points[i].x);
+        top = std::min(top, points[i].y); bottom = std::max(bottom, points[i].y);
+    }
+    const cv::Rect bounds = cv::Rect(left, top, right - left + 1, bottom - top + 1) &
+                            cv::Rect(0, 0, image.cols, image.rows);
     if (bounds.empty()) return;
     auto mask = mask_(bounds);
     mask.setTo(0);
-    cv::fillPoly(mask, &points, &count, 1, cv::Scalar(255), cv::LINE_AA, 0, -bounds.tl());
+    // OpenCV's LINE_AA polygon is an AA edge pass followed by an even/odd
+    // 16.16 scan conversion. Fixed edge/active arrays replace fillPoly's two
+    // per-call vectors; all supplied vertices are already clipped integer pixels.
+    constexpr std::int64_t unit = 1 << 16;
+    int edge_count = 0;
+    for (int i = 0; i < count; ++i) {
+        auto a = points[(i + count - 1) % count] - bounds.tl();
+        auto b = points[i] - bounds.tl();
+        cv::line(mask, a, b, cv::Scalar(255), 1, cv::LINE_AA);
+        if (a.y == b.y) continue;
+        if (a.y > b.y) std::swap(a, b);
+        polygon_edges_[edge_count++] = {a.y, b.y, std::int64_t(a.x) * unit,
+            (std::int64_t(b.x) - a.x) * unit / (b.y - a.y)};
+    }
+    for (int y = 0; y < bounds.height; ++y) {
+        int active = 0;
+        for (int i = 0; i < edge_count; ++i) {
+            auto& edge = polygon_edges_[i];
+            if (edge.top <= y && y < edge.bottom) active_edges_[active++] = &edge;
+        }
+        std::sort(active_edges_.begin(), active_edges_.begin() + active,
+            [](const PolygonEdge* a, const PolygonEdge* b) {
+                return a->x < b->x || (a->x == b->x && a->dx < b->dx);
+            });
+        auto* row = mask.ptr<unsigned char>(y);
+        for (int i = 0; i + 1 < active; i += 2) {
+            const int first = std::max(0, int((active_edges_[i]->x + unit - 1) >> 16));
+            const int last = std::min(bounds.width - 1, int(active_edges_[i + 1]->x >> 16));
+            if (first <= last) std::fill_n(row + first, last - first + 1, 255);
+        }
+        for (int i = 0; i < active; ++i) active_edges_[i]->x += active_edges_[i]->dx;
+    }
     const auto ink = bgr_color(color);
     for (int y = 0; y < bounds.height; ++y) {
         const auto* alpha = mask.ptr<unsigned char>(y);
@@ -327,7 +366,8 @@ void OsdCompositor::translucent_polygon(cv::Mat& image, const cv::Point* points,
             blend_span_(pixels + begin, x - begin, ink, (coverage * 56 + 127) / 255);
         }
     }
-    cv::polylines(image, &points, &count, 1, true, color, 1, cv::LINE_AA);
+    for (int i = 0; i < count; ++i)
+        cv::line(image, points[(i + count - 1) % count], points[i], color, 1, cv::LINE_AA);
 }
 
 void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
@@ -410,6 +450,78 @@ void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
     pip_.visible = true;
 }
 
+void OsdCompositor::set_aux_frame(const cv::Mat& bgr) {
+    if (bgr.empty()) {
+        aux_frame_.release();
+        aux_ = {};
+        return;
+    }
+    if (bgr.dims != 2 || bgr.type() != CV_8UC3)
+        throw std::invalid_argument("AUX feed requires a two-dimensional CV_8UC3 image");
+    bgr.copyTo(aux_frame_);
+}
+
+void OsdCompositor::cache_aux_maps(cv::Size destination) {
+    if (aux_map_source_ == aux_frame_.size() && aux_map_destination_ == destination) return;
+    const auto axis = [](PipAxis& map, int source, int target) {
+        const double scale = double(source) / target;
+        for (int i = 0; i < target; ++i) {
+            const double position = (i + 0.5) * scale - 0.5;
+            const int first = int(std::floor(position));
+            map.first[i] = std::clamp(first, 0, source - 1);
+            map.second[i] = std::clamp(first + 1, 0, source - 1);
+            map.weight[i] = int(std::lround((position - first) * 2048));
+        }
+    };
+    axis(aux_x_, aux_frame_.cols, destination.width);
+    axis(aux_y_, aux_frame_.rows, destination.height);
+    aux_map_source_ = aux_frame_.size();
+    aux_map_destination_ = destination;
+}
+
+void OsdCompositor::render_aux(cv::Mat& output, bool hud) {
+    aux_ = {};
+    if (aux_frame_.empty()) return;
+    const int top = hud ? header_height + 8 : 8;
+    const int available_height = size_.height - (hud ? 28 : 8) - top - 18;
+    const int available_width = std::min(144, size_.width - 18);
+    if (available_width < 64 || available_height < 48) return;
+    const double scale = std::min(double(available_width) / aux_frame_.cols,
+        double(std::min(108, available_height)) / aux_frame_.rows);
+    const int width = std::max(1, int(std::lround(aux_frame_.cols * scale)));
+    const int height = std::max(1, int(std::lround(aux_frame_.rows * scale)));
+    const cv::Rect image(9, top + 19, width, height);
+    const cv::Rect panel(8, top, std::max(66, width + 2), height + 20);
+    // On narrow frames keep the lesion crop in preference to the auxiliary
+    // panel, including its label and both panels' one-pixel borders.
+    if (pip_.visible && !(panel & cv::Rect(pip_.destination_roi.x - 1,
+            pip_.destination_roi.y - 1, pip_extent + 2, pip_extent + 2)).empty()) return;
+    cache_aux_maps(image.size());
+    for (int y = 0; y < height; ++y) {
+        const auto* a = aux_frame_.ptr<cv::Vec3b>(aux_y_.first[y]);
+        const auto* b = aux_frame_.ptr<cv::Vec3b>(aux_y_.second[y]);
+        auto* upper = pip_rows_[0].data();
+        auto* lower = pip_rows_[1].data();
+        for (int x = 0; x < width; ++x) {
+            const int wx = aux_x_.weight[x];
+            const int x0 = aux_x_.first[x], x1 = aux_x_.second[x];
+            for (int c = 0; c < 3; ++c) {
+                upper[x * 3 + c] = static_cast<short>((a[x0][c] * (2048 - wx) + a[x1][c] * wx) >> 4);
+                lower[x * 3 + c] = static_cast<short>((b[x0][c] * (2048 - wx) + b[x1][c] * wx) >> 4);
+            }
+        }
+        // Reuse the lesion PiP's persistent rows and runtime-dispatched AVX2
+        // vertical stage; the two panels are composed sequentially.
+        auto* dst = output.ptr<unsigned char>(image.y + y) + image.x * 3;
+        pip_vertical_(upper, lower, dst, width * 3, aux_y_.weight[y]);
+    }
+    const cv::Rect label(8, top, panel.width, 18);
+    cv::rectangle(output, label, cv::Scalar(0, 0, 0), cv::FILLED);
+    glyph_text(output, "AUX FEED", {9, top + 16});
+    cv::rectangle(output, {image.x - 1, image.y - 1, width + 2, height + 2}, white, 1);
+    aux_ = {true, aux_frame_.size(), image, label};
+}
+
 cv::Mat OsdCompositor::compose(const cv::Mat& bgr, const RtTelemetryP10& telemetry,
                               std::span<const RtTrackInfo> tracks) {
     return OsdCompositor{}.render(bgr, telemetry, tracks);
@@ -417,8 +529,21 @@ cv::Mat OsdCompositor::compose(const cv::Mat& bgr, const RtTelemetryP10& telemet
 
 cv::Mat OsdCompositor::render(const cv::Mat& bgr, const RtTelemetryP10& telemetry,
                              std::span<const RtTrackInfo> tracks, bool hud, bool pip) {
+    cv::Mat output;
+    render_into(bgr, output, telemetry, tracks, hud, pip);
+    return output;
+}
+
+void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
+                                const RtTelemetryP10& telemetry,
+                                std::span<const RtTrackInfo> tracks, bool hud, bool pip) {
     if (bgr.empty() || bgr.dims != 2 || bgr.type() != CV_8UC3)
         throw std::invalid_argument("OSD requires a nonempty two-dimensional CV_8UC3 image");
+    if (!image.empty() && reinterpret_cast<std::uintptr_t>(image.datastart) <
+            reinterpret_cast<std::uintptr_t>(bgr.dataend) &&
+        reinterpret_cast<std::uintptr_t>(bgr.datastart) <
+            reinterpret_cast<std::uintptr_t>(image.dataend))
+        throw std::invalid_argument("OSD render_into source and destination must not share storage");
     if (bgr.size() != size_) {
         size_ = bgr.size();
         mask_.release();
@@ -426,11 +551,12 @@ cv::Mat OsdCompositor::render(const cv::Mat& bgr, const RtTelemetryP10& telemetr
         pip_ = {};
     }
     if (hud) cache_layout(bgr.size());
-    cv::Mat image = bgr.clone();
+    bgr.copyTo(image);
     if (!pip) pip_ = {};
     if (!hud) {
         if (pip) render_pip(bgr, image, tracks, false);
-        return image;
+        render_aux(image, false);
+        return;
     }
     const auto& p6 = telemetry.p9.p8.p7.p6;
     const auto& physical = p6.p5.physical;
@@ -519,7 +645,7 @@ cv::Mat OsdCompositor::render(const cv::Mat& bgr, const RtTelemetryP10& telemetr
         glyph_text(image, "COVERAGE %", {center.x - 62, center.y - 73});
     }
     if (pip) render_pip(bgr, image, tracks, true);
-    return image;
+    render_aux(image, true);
 }
 
 }  // namespace rt

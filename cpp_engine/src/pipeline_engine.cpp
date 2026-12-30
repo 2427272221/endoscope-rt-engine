@@ -2,6 +2,9 @@
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
 #include "rtp_udp_streamer.hpp"
+#include "rtsp_server.hpp"
+#include "runtime_diag.hpp"
+#include "aux_video_source.hpp"
 #include "runtime_health.hpp"
 #include "h264_sei_codec.hpp"
 #include "media_output_worker.hpp"
@@ -573,6 +576,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     double video_fps = 25.0;
     std::unique_ptr<FlightReplay> replay;
     FFmpegVideoReader media_reader;
+    media_reader.set_yuv_simd_enabled(config.yuv_simd);
     cv::VideoCapture capture;
     // Observe console cancellation even while a reader blocks in demux/open.
     // request_interrupt only signals cancellation; reader ownership stays here.
@@ -634,6 +638,17 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     OsdCompositor compositor;
     compositor.set_simd_enabled(config.osd_simd);
+    cv::Mat osd_output;
+    AuxiliaryVideoSource auxiliary;
+    if (!config.aux_video.empty()) auxiliary.open(config.aux_video, config.yuv_simd);
+    std::unique_ptr<AsyncRingLogger> logger;
+    if (!config.log_file.empty()) {
+        logger = std::make_unique<AsyncRingLogger>(config.log_file);
+        logger->log("info", "pipeline_start");
+    }
+    std::unique_ptr<RtspLiteServer> rtsp;
+    if (config.rtsp_port) rtsp = std::make_unique<RtspLiteServer>(
+        static_cast<std::uint16_t>(config.rtsp_port), kFrameWidth, kFrameHeight, video_fps);
     const bool pip_enabled = config.pip_zoom < 0 ? config.burn_osd : config.pip_zoom != 0;
     if (config.rtp_dst.empty() && !config.sdp_out.empty())
         throw std::invalid_argument("--sdp-out requires --rtp-dst");
@@ -645,12 +660,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         rtp_config.sdp_path = config.sdp_out.empty() ? "stream.sdp" : config.sdp_out;
         rtp_config.rtcp_port = static_cast<std::uint16_t>(config.rtcp_port);
         rtp = std::make_unique<RtpUdpStreamer>(std::move(rtp_config));
-        rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     }
+    if (rtp || rtsp) rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     FramePacket recording_metadata;
     std::atomic<double> stream_encode_ms{0};
     int applied_bitrate_kbps = 1200;
     const auto poll_rtcp = [&] {
+        if (rtsp) {
+            rtsp->poll();
+            if (rtsp->take_keyframe_request()) rtp_encoder.request_keyframe();
+        }
         if (!rtp) return;
         rtp->poll_rtcp();
         const int target = rtp->stats().abr_target_bitrate_kbps;
@@ -662,7 +681,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     // Declared after every resource used by a job so exceptional unwinding also
     // joins the worker before the encoder, recorder or metadata buffer dies.
     std::unique_ptr<MediaOutputWorker> media_worker;
-    if (config.async_media && (rtp || mp4_recorder)) {
+    if ((config.async_media && (rtp || mp4_recorder)) || rtsp) {
         media_worker = std::make_unique<MediaOutputWorker>(poll_rtcp);
     }
     const auto fill_media_stats = [&](RtTelemetryP13& p13) {
@@ -914,6 +933,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->media_decode_ms = media.decode_ms;
                 slot->sws_ms = media.sws_ms;
                 slot->hw_decode_active = media.hw_decode_active;
+                slot->yuv_simd_active = media.yuv_simd_active;
                 slot->quality_ms =
                     static_cast<double>(quality_done_ns - quality_start_ns) / 1e6;
                 slot->blur_score = quality.blur_score;
@@ -1200,7 +1220,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     audio.fill(row.audio);
                     row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
                     row.osd_enabled = config.burn_osd;
-                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp) {
+                    if (logger) logger->log("info", "frame_published");
+                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || !config.aux_video.empty()) {
                         auto& p12 = row.health.p12;
                         auto& p11 = p12.p11;
                         p12.working_set_mb = process_working_set_mb();
@@ -1306,22 +1327,40 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         auto flows = snapshot_flows(tracked);
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
+                        const auto aux_frame = auxiliary.sample(slot->pts_us);
+                        compositor.set_aux_frame(aux_frame);
                         cv::Mat rendered;
-                        if (config.burn_osd || pip_enabled) {
+                        if (config.burn_osd || pip_enabled || !aux_frame.empty()) {
                             const auto compose_start = steady_now_ns();
-                            rendered = compositor.render(bgr, p10, tracks, config.burn_osd, pip_enabled);
+                            compositor.render_into(bgr, osd_output, p10, tracks, config.burn_osd, pip_enabled);
+                            rendered = osd_output;
                             p11.osd_compose_ms = row.osd_compose_ms =
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                         }
                         fill_media_stats(row.health);
-                        if (rtp || mp4_recorder) {
-                            // Rendered images already own their pixels; arena views must
-                            // be cloned before the slot is returned to the producer.
-                            cv::Mat output = !rendered.empty() ? std::move(rendered) :
-                                (media_worker ? bgr.clone() : bgr);
+                        if (rtp || rtsp || mp4_recorder) {
+                            // Worker jobs cannot borrow either the arena or reusable OSD output.
+                            cv::Mat output = media_worker ?
+                                (!rendered.empty() ? rendered.clone() : bgr.clone()) :
+                                (!rendered.empty() ? rendered : bgr);
+                            RtTelemetryP14 p14{};
+                            p14.p13 = row.health;
+                            p14.yuv_simd_active = slot->yuv_simd_active;
+                            p14.aux_stream_active = !aux_frame.empty();
+                            if (rtsp) {
+                                const auto net = rtsp->stats();
+                                p14.rtsp_port = net.port;
+                                p14.rtsp_active_sessions = net.active_sessions;
+                            }
+                            if (logger) {
+                                const auto log = logger->stats();
+                                p14.log_dropped_entries = log.dropped_entries;
+                                p14.log_queue_depth = log.queue_depth;
+                                p14.log_queue_high_water = log.queue_high_water;
+                            }
                             const auto pcm = audio.pcm();
                             const auto markers = audio.markers();
-                            auto output_media = [&, output = std::move(output), telemetry = row.health,
+                            auto output_media = [&, output = std::move(output), telemetry = p14,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers,
                                 pcm = media_worker && mp4_recorder ? std::vector<float>(pcm.begin(), pcm.end()) : std::vector<float>{},
@@ -1332,8 +1371,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 poll_rtcp();
                                 const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
                                 const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
-                                auto& health = telemetry.p12;
-                                if (rtp) {
+                                auto& health = telemetry.p13.p12;
+                                if (rtp || rtsp) {
                                     const auto encode_start = steady_now_ns();
                                     auto unit = rtp_encoder.encode(output, pts_us);
                                     if (unit.pts_us != pts_us || unit.annexb.empty())
@@ -1342,12 +1381,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                         binding, dropped, {}, 0, capture_ns, {}, true, frame_markers);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
                                     unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
-                                    rtp->send(unit.annexb, pts_us);
-                                    const auto net = rtp->stats();
-                                    health.p11.p10.p9.rtp_packets_sent = net.packets_sent;
-                                    health.rtp_bytes_sent = net.bytes_sent;
-                                    health.rtp_packets_dropped = net.packets_dropped;
-                                    health.rtp_send_errors = net.send_errors;
+                                    if (rtsp) rtsp->send(unit.annexb, pts_us);
+                                    if (rtp) {
+                                        rtp->send(unit.annexb, pts_us);
+                                        const auto net = rtp->stats();
+                                        health.p11.p10.p9.rtp_packets_sent = net.packets_sent;
+                                        health.rtp_bytes_sent = net.bytes_sent;
+                                        health.rtp_packets_dropped = net.packets_dropped;
+                                        health.rtp_send_errors = net.send_errors;
+                                    }
                                     health.stream_encode_ms = static_cast<double>(steady_now_ns() - encode_start) / 1e6;
                                     stream_encode_ms.store(health.stream_encode_ms, std::memory_order_relaxed);
                                 }
@@ -1365,6 +1407,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     media_worker->rethrow_if_failed();
                                     throw std::runtime_error("media output worker is closed");
                                 }
+                                if (!config.async_media) media_worker->drain();
                             } else {
                                 output_media();
                             }

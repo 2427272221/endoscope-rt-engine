@@ -41,12 +41,15 @@ class ArchivePreservationTests(unittest.TestCase):
                      "pip_predicate_coverage_pct": "98.7603305785124",
                      "ffmpeg_rtp_decoded_frames": "", "vad_noise_markers": "0",
                      "limitations": "historical ratio is not a controlled paired speedup"})
+        rows.append({"experiment": "av7", "variant": "native P14 sentinel",
+                     "color_convert_mean_ms": "0.0123456789012345", "log_dropped_entries": "0",
+                     "rtsp_active_sessions": "1", "limitations": "historical precision survives reruns"})
         with patch.object(ab, "SUMMARY_PATH", self.summary):
             ab.write_summary_rows(rows)
         self.original_report = ab.REPORT_PATH.read_text(encoding="utf8")
         self.report.write_text(self.original_report, encoding="utf8")
         self.archived = [row for row in ab.read_csv_rows(self.summary)
-                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "architecture"}]
+                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}]
         self.assertTrue(self.archived, "The fixture must contain the P7 archive")
         sentinel = next(row for row in self.archived if row["variant"] == "native P12 sentinel")
         self.assertEqual(sentinel["osd_historical_mean_ratio"], "7.364917769012345")
@@ -62,7 +65,7 @@ class ArchivePreservationTests(unittest.TestCase):
 
     def assert_archive_preserved(self):
         rows = [row for row in ab.read_csv_rows(self.summary)
-                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "architecture"}]
+                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}]
         self.assertEqual(rows, self.archived)
         report = self.report.read_text(encoding="utf8")
         self.assertEqual(report.count("## 11. P7"), 1)
@@ -76,7 +79,7 @@ class ArchivePreservationTests(unittest.TestCase):
         current = ab.read_csv_rows(self.summary)
         self.assertEqual([{key: row[key] for key in original}
                           for row, original in zip(current, self.legacy)], self.legacy)
-        self.assertEqual(len(current), len(self.legacy) + 5)
+        self.assertEqual(len(current), len(self.legacy) + 6)
         self.assert_archive_preserved()
 
     def test_p2_refresh_keeps_p7_precision_unknowns_and_report(self):

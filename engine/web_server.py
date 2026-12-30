@@ -32,7 +32,10 @@ from engine.pipeline import (
     prepare_frame,
     probe_video,
 )
-from engine.cpp_bridge import CppCoreEngine, CppCoreError, cpp_core_available, _validate_av5_config, _validate_av6_config
+from engine.cpp_bridge import (
+    CppCoreEngine, CppCoreError, cpp_core_available,
+    _validate_av5_config, _validate_av6_config, _validate_av7_config,
+)
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
 
@@ -237,7 +240,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 13, "state": state, "healthy": False,
+        "schema_version": 14, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -245,6 +248,9 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "rtcp_fraction_lost": None, "rtcp_jitter_ms": None, "rtcp_rr_received": None,
         "encode_queue_depth": None, "encode_dropped_frames": None, "async_encode_ms": None,
         "rtcp": None, "async_encode": None,
+        "rtsp_port": None, "rtsp_active_sessions": None, "yuv_simd_active": None,
+        "aux_stream_active": None, "log_dropped_entries": None,
+        "log_queue_depth": None, "log_queue_high_water": None,
     }
 
 
@@ -323,6 +329,10 @@ class CompareEngine:
         simd_enabled=True,
         async_media=True,
         rtcp_port=0,
+        rtsp_port=0,
+        yuv_simd=True,
+        aux_video="",
+        log_file="",
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -355,6 +365,11 @@ class CompareEngine:
         self.simd_enabled = simd_enabled
         self.async_media = async_media
         self.rtcp_port = rtcp_port
+        _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
+        self.rtsp_port = rtsp_port
+        self.yuv_simd = yuv_simd
+        self.aux_video = aux_video
+        self.log_file = log_file
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -700,7 +715,13 @@ class CompareEngine:
                     "error" if ctx.error else "ended" if ctx.state == "finished" else ctx.state,
                     ctx.active_engine, "Native core does not provide readable P12 health telemetry")
                 return dict(ctx.health_snapshot)
-            snapshot.update(available=True, native=True, backend="cpp")
+            for key in ("osd_simd_active", "abr_target_bitrate_kbps", "rtcp_fraction_lost",
+                        "rtcp_jitter_ms", "rtcp_rr_received", "encode_queue_depth",
+                        "encode_dropped_frames", "async_encode_ms", "rtcp", "async_encode",
+                        "rtsp_port", "rtsp_active_sessions", "yuv_simd_active", "aux_stream_active",
+                        "log_dropped_entries", "log_queue_depth", "log_queue_high_water"):
+                snapshot.setdefault(key, None)
+            snapshot.update(schema_version=14, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -775,6 +796,8 @@ class CompareEngine:
                         live_loop=self.live_loop, io_timeout_ms=self.io_timeout_ms,
                         pip_zoom=self.pip_zoom, rtp_dst=self.rtp_dst, sdp_out=self.sdp_out,
                         simd_enabled=self.simd_enabled, async_media=self.async_media, rtcp_port=self.rtcp_port,
+                        rtsp_port=self.rtsp_port, yuv_simd=self.yuv_simd,
+                        aux_video=self.aux_video, log_file=self.log_file,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -797,6 +820,8 @@ class CompareEngine:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
                     raise RuntimeError("MP4 recording requires the native P8 engine")
+                if self.rtsp_port or not self.yuv_simd or self.aux_video or self.log_file:
+                    raise RuntimeError("RTSP, YUV SIMD, auxiliary video and logging configuration require the native P14 engine")
                 if (self.simd_enabled, self.async_media, self.rtcp_port) != (True, True, 0):
                     raise RuntimeError("SIMD, async media and RTCP configuration require the native P13 engine")
                 if self.pip_zoom is not None or self.rtp_dst or self.sdp_out:
@@ -1260,9 +1285,14 @@ def create_app(
     simd_enabled=True,
     async_media=True,
     rtcp_port=0,
+    rtsp_port=0,
+    yuv_simd=True,
+    aux_video="",
+    log_file="",
 ):
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     _validate_av6_config(simd_enabled, async_media, rtcp_port)
+    _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1285,6 +1315,7 @@ def create_app(
                 live_loop=live_loop, io_timeout_ms=io_timeout_ms,
                 pip_zoom=pip_zoom, rtp_dst=rtp_dst, sdp_out=sdp_out,
                 simd_enabled=simd_enabled, async_media=async_media, rtcp_port=rtcp_port,
+                rtsp_port=rtsp_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1486,6 +1517,10 @@ if __name__ == "__main__":
     parser.add_argument("--no-simd", action="store_true", help="Use scalar native OSD composition")
     parser.add_argument("--async-media", choices=("on", "off"), default="on")
     parser.add_argument("--rtcp-port", type=int, default=0, help="Native RTCP receiver port; 0 disables feedback")
+    parser.add_argument("--rtsp-port", type=int, default=0, help="Native RTSP server port; 0 disables RTSP")
+    parser.add_argument("--yuv-simd", choices=("on", "off"), default="on")
+    parser.add_argument("--aux-video", type=Path, help="Local auxiliary video for output-only PiP")
+    parser.add_argument("--log-file", type=Path, help="Local native asynchronous diagnostic log")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1508,7 +1543,9 @@ if __name__ == "__main__":
                      pip_zoom=None if args.pip_zoom is None else args.pip_zoom == "on",
                      rtp_dst=args.rtp_dst, sdp_out=args.sdp_out or "",
                      simd_enabled=not args.no_simd, async_media=args.async_media == "on",
-                     rtcp_port=args.rtcp_port)
+                     rtcp_port=args.rtcp_port, rtsp_port=args.rtsp_port,
+                     yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
+                     log_file=args.log_file or "")
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

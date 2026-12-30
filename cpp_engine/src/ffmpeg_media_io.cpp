@@ -1,6 +1,7 @@
 #include "ffmpeg_media_io.hpp"
 #include "bounded_queue.hpp"
 #include "h264_sei_codec.hpp"
+#include "simd_color.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -606,6 +607,7 @@ struct FFmpegVideoReader::Impl {
     std::uint64_t published = 0;
     double demux_pending_ms = 0;
     double decode_pending_ms = 0;
+    bool yuv_simd_enabled = true;
 
     ~Impl() { close(); }
 
@@ -645,6 +647,10 @@ struct FFmpegVideoReader::Impl {
             result.pts_us = last_pts + pts_step;
         }
         const auto conversion_start = Clock::now();
+        const auto colorspace = frame->colorspace == AVCOL_SPC_UNSPECIFIED
+            ? input->codec->colorspace : frame->colorspace;
+        const auto color_range = frame->color_range == AVCOL_RANGE_UNSPECIFIED
+            ? input->codec->color_range : frame->color_range;
         result.hw_decode_active = frame->format == AV_PIX_FMT_D3D11 && frame->hw_frames_ctx;
         if (result.hw_decode_active) {
             av_frame_unref(input->software.get());
@@ -660,16 +666,44 @@ struct FFmpegVideoReader::Impl {
         if (frame->width <= 0 || frame->height <= 0) {
             throw std::runtime_error("invalid decoded video dimensions");
         }
-        input->sws = sws_getCachedContext(input->sws, frame->width, frame->height,
-            static_cast<AVPixelFormat>(frame->format), frame->width, frame->height,
-            AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!input->sws) throw std::runtime_error("create decoded BGR converter");
         result.bgr.create(frame->height, frame->width, CV_8UC3);
-        std::uint8_t* destination[4]{result.bgr.data, nullptr, nullptr, nullptr};
-        int stride[4]{static_cast<int>(result.bgr.step), 0, 0, 0};
-        const int rows = sws_scale(input->sws, frame->data, frame->linesize, 0,
-                                  frame->height, destination, stride);
-        if (rows != frame->height) throw std::runtime_error("incomplete decoded BGR conversion");
+        // swscale's default for untagged YUV420P is limited-range BT.601.
+        // Explicit full-range/other matrices retain their configured swscale path.
+        const bool bt601_limited = frame->format == AV_PIX_FMT_YUV420P &&
+            (color_range == AVCOL_RANGE_MPEG || color_range == AVCOL_RANGE_UNSPECIFIED) &&
+            (colorspace == AVCOL_SPC_SMPTE170M || colorspace == AVCOL_SPC_BT470BG ||
+             colorspace == AVCOL_SPC_UNSPECIFIED);
+        if (bt601_limited) {
+            result.yuv_simd_active = convert_yuv420p_to_bgr24(frame->data[0], frame->data[1],
+                frame->data[2], frame->linesize[0], frame->linesize[1], frame->linesize[2],
+                result.bgr.data, static_cast<std::ptrdiff_t>(result.bgr.step),
+                frame->width, frame->height, yuv_simd_enabled);
+        } else {
+            input->sws = sws_getCachedContext(input->sws, frame->width, frame->height,
+                static_cast<AVPixelFormat>(frame->format), frame->width, frame->height,
+                AV_PIX_FMT_BGR24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!input->sws) throw std::runtime_error("create decoded BGR converter");
+            int matrix = SWS_CS_DEFAULT;
+            switch (colorspace) {
+            case AVCOL_SPC_BT709: matrix = SWS_CS_ITU709; break;
+            case AVCOL_SPC_FCC: matrix = SWS_CS_FCC; break;
+            case AVCOL_SPC_BT470BG:
+            case AVCOL_SPC_SMPTE170M: matrix = SWS_CS_ITU601; break;
+            case AVCOL_SPC_SMPTE240M: matrix = SWS_CS_SMPTE240M; break;
+            case AVCOL_SPC_BT2020_NCL:
+            case AVCOL_SPC_BT2020_CL: matrix = SWS_CS_BT2020; break;
+            default: break;
+            }
+            const auto* coefficients = sws_getCoefficients(matrix);
+            check_av(sws_setColorspaceDetails(input->sws, coefficients,
+                color_range == AVCOL_RANGE_JPEG, coefficients, 1, 0, 1 << 16, 1 << 16),
+                "configure decoded color matrix");
+            std::uint8_t* destination[4]{result.bgr.data, nullptr, nullptr, nullptr};
+            int stride[4]{static_cast<int>(result.bgr.step), 0, 0, 0};
+            const int rows = sws_scale(input->sws, frame->data, frame->linesize, 0,
+                                      frame->height, destination, stride);
+            if (rows != frame->height) throw std::runtime_error("incomplete decoded BGR conversion");
+        }
         result.sws_ms = elapsed_ms(conversion_start);
         result.demux_ms = demux_pending_ms;
         result.decode_ms = decode_pending_ms;
@@ -776,6 +810,7 @@ void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int 
     close();
     auto next = std::make_shared<Impl>();
     next->path = path;
+    next->yuv_simd_enabled = yuv_simd_enabled_;
     next->io.timeout_ms = timeout_ms;
     next->io.live = is_live_input(path);
     std::unique_lock lock(next->lifecycle_mutex);

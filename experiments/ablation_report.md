@@ -607,6 +607,28 @@ Observed target-change timeline: f1@67.6ms: 1200→750; f3@710.2ms: 750→450; f
 
 The encoder applies each changed target to the next frame using a safe zero-delay reopen/IDR. This is local application-level controlled impairment, not WAN congestion-control validation or physical network-loss emulation. Objective acceptance flags are retained in JSON; no browser, medical-device, clinical, remote capacity or hard-real-time claim follows from these timings. All 173 pre-AV6 CSV rows remain unchanged; each new archive adds six independent AV6 rows and republishing the same archive is idempotent.
 
+## 19. AV-7 / P14 embedded RTSP, reusable OSD, AVX2 color and auxiliary PiP
+
+Source: [av7_20261230T071215263063Z.json](av7_20261230T071215263063Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av7.py --publish`; `--frames 4` is only a narrow check.
+
+| Measurement | AV7 observed |
+| --- | --- |
+| Warmed HUD + lesion PiP mean / P95, ms | 0.427643 / 0.599245 |
+| Warmed HUD + dual PiP mean / P95, ms | 0.557528 / 0.809080 |
+| YUV420P scalar / swscale / AVX2 mean, ms | 1.848964 / 0.180386 / 0.319807 |
+| Scalar / AVX2 and swscale / AVX2 time ratio | 5.781492 / 0.564044 |
+| Scalar / AVX2 max channel error, LSB | 0 |
+| RTSP client decoded H264 / UUID SEI frames | 239 / 239 |
+| Async log records / dropped / high-water | 244 / 0 / 1 |
+
+Real decoded 102.mp4 YUV420P planes; fixed-point BT601 limited-range scalar/AVX2 and swscale timed separately on same planes. OSD render_into uses reusable output after eight untimed warmups; full HUD/12-point contour/radar/lesion PiP, dual case also AUX FEED. Synthetic diagnostic overlays, not detector predictions. Decode, comparison, auxiliary scaling and encode outside single-OSD timing; dual timing includes cached auxiliary compositing.
+
+Mean / P95 below 1 ms: **True / True**. P95 below historical AV6 1.111 ms: **True**. AV6 included independent output allocation and first-use cache construction; AV7 uses warmed `render_into`, so the historical difference is not a paired speedup or hard-real-time deadline. Native tests separately count warmed OpenCV allocations. All color timings are paired on actual decoded planes; swscale is an optimized reference, not assumed slower.
+
+RTSP uses bounded nonblocking TCP control and client-specific RTP/RTCP UDP sockets. The independent local FFmpeg client negotiates OPTIONS/DESCRIBE/SETUP/PLAY and exits through TEARDOWN; ffprobe decodes the received H264 while UUID SEI frame order and P14 fields are checked. Initial SPS/PPS priming and client bootstrap are excluded from the requested 239 received frames. Auxiliary stream actually observed: **True**. Model/startup/initial SPS-PPS frame excluded; synchronous stepped source with auxiliary loop. Client exits after bounded frame count and TEARDOWN; temporary files removed.
+
+`RtTelemetryP14` is 1176 bytes with the unchanged 1136-byte P13 prefix. Native/Python health and online/offline HTML/SR JSON expose RTSP, auxiliary, color dispatch and log counters. JSON SR remains research semantics, not a clinical DICOM-SR conformance claim. MiniDump tests write diagnostics on demand and check MDMP without crashing. Crash dumps may contain process memory: keep them local, access-controlled and out of version control. No WAN, clinical, crash recovery, zero-allocation encoder or full-pipeline allocation claim follows from this experiment. All 179 pre-AV7 CSV rows and original field precision are preserved; each unique formal archive adds six rows idempotently.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

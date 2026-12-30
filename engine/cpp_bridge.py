@@ -352,6 +352,32 @@ class RtTelemetryP13(RtTelemetryP12):
         return values
 
 
+class RtTelemetryP14(RtTelemetryP13):
+    _fields_ = [
+        ("rtsp_active_sessions", c_int32), ("rtsp_port", c_int32),
+        ("yuv_simd_active", c_int32), ("aux_stream_active", c_int32),
+        ("log_dropped_entries", c_uint64), ("log_queue_depth", c_uint64),
+        ("log_queue_high_water", c_uint64),
+    ]
+
+    def av7_dict(self):
+        values = {name: getattr(self, name) for name, _ in RtTelemetryP14._fields_}
+        values["yuv_simd_active"] = bool(self.yuv_simd_active)
+        values["aux_stream_active"] = bool(self.aux_stream_active)
+        return values
+
+
+def _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file):
+    if isinstance(rtsp_port, bool) or not isinstance(rtsp_port, int) or not 0 <= rtsp_port <= 65535:
+        raise ValueError("rtsp_port must be an integer in 0..65535")
+    if not isinstance(yuv_simd, bool):
+        raise ValueError("yuv_simd must be a boolean")
+    for name, value in (("aux_video", aux_video), ("log_file", log_file)):
+        if (not isinstance(value, (str, os.PathLike))
+                or not isinstance(os.fspath(value), str) or "\x00" in os.fspath(value)):
+            raise ValueError(f"{name} must be a local path without NUL characters")
+
+
 def _validate_av6_config(simd_enabled, async_media, rtcp_port):
     if not isinstance(simd_enabled, bool) or not isinstance(async_media, bool):
         raise ValueError("simd_enabled and async_media must be booleans")
@@ -485,6 +511,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p14"):
+            lib.rt_engine_poll_latest_view_p14.argtypes = [
+                c_void_p, POINTER(RtTelemetryP14), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p14.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p14"):
+            lib.rt_engine_configure_p14.argtypes = [c_void_p, c_int32, c_int32, c_char_p, c_char_p]
+            lib.rt_engine_configure_p14.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p13"):
             lib.rt_engine_poll_latest_view_p13.argtypes = [
                 c_void_p, POINTER(RtTelemetryP13), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -669,6 +703,10 @@ class CppCoreEngine:
         simd_enabled=True,
         async_media=True,
         rtcp_port=0,
+        rtsp_port=0,
+        yuv_simd=True,
+        aux_video="",
+        log_file="",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -676,7 +714,9 @@ class CppCoreEngine:
         self._lock = threading.RLock()
         _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
-        for suffix, telemetry in (("_p13", RtTelemetryP13), ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
+        _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
+        for suffix, telemetry in (("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+                                  ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
@@ -719,6 +759,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP14):
+                self.configure_p14(rtsp_port, yuv_simd, aux_video, log_file)
+            elif rtsp_port or not yuv_simd or aux_video or log_file:
+                raise CppCoreError("AV7 configuration requires the P14 DLL")
             if isinstance(self._telemetry, RtTelemetryP13):
                 self.configure_p13(simd_enabled, async_media, rtcp_port)
             elif (simd_enabled, async_media, rtcp_port) != (True, True, 0):
@@ -795,13 +839,34 @@ class CppCoreEngine:
         simd_enabled=True,
         async_media=True,
         rtcp_port=0,
+        rtsp_port=0,
+        yuv_simd=True,
+        aux_video="",
+        log_file="",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
-                   simd_enabled, async_media, rtcp_port)
+                   simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file)
+
+    def configure_p14(self, rtsp_port=0, yuv_simd=True, aux_video="", log_file=""):
+        """Configure RTSP, YUV SIMD, auxiliary video and local logging while stopped."""
+        _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP14):
+                raise CppCoreError("AV7 configuration requires the P14 DLL")
+            return self._check(self._lib.rt_engine_configure_p14(
+                self._require_handle(), rtsp_port, int(yuv_simd), os.fsencode(aux_video),
+                os.fsencode(log_file)), "rt_engine_configure_p14")
+
+    def av7_telemetry(self):
+        """Return the last P14 snapshot without consuming a frame or packet."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP14):
+                raise CppCoreError("AV7 telemetry requires the P14 DLL")
+            return self._telemetry.av7_dict()
 
     def configure_p13(self, simd_enabled=True, async_media=True, rtcp_port=0):
         """Configure SIMD OSD, asynchronous media and RTCP feedback while stopped."""

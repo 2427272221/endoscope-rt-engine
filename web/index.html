@@ -221,6 +221,8 @@
             <div title="Cumulative receiver reports this session; does not establish current connectivity">RTCP feedback <strong id="rtcpLink" role="status">UNAVAILABLE</strong></div>
             <div>RTCP jitter <strong id="rtcpJitter">-- ms</strong></div>
             <div>Receiver reports <strong id="rtcpReports">--</strong></div>
+            <div>Native RTSP <strong id="rtspState" role="status">UNAVAILABLE</strong></div>
+            <div>RTSP active sessions <strong id="rtspSessions">--</strong></div>
           </div>
           <p class="research-note">Browser video uses WebSocket, not RTP/WebRTC. Optional native RTP/UDP output is independent; counters describe sender activity, not receiver delivery. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
         </section>
@@ -255,8 +257,12 @@
             <div>Async encode queue <strong id="encodeQueue">--</strong></div>
             <div>Encode frames dropped <strong id="encodeDropped">--</strong></div>
             <div>Async encode duration <strong id="asyncEncode">-- ms</strong></div>
+            <div>YUV conversion <strong id="yuvSimd">--</strong></div>
+            <div>Auxiliary video <strong id="auxStream">--</strong></div>
+            <div>Log entries dropped <strong id="logDropped">--</strong></div>
+            <div>Log queue current / high-water <strong id="logQueue">-- / --</strong></div>
           </div>
-          <p class="research-note">Queues show current / high-water depth. Missing native measurements remain --. PiP is an output-only zoom, not a second inference. Band-limited VAD is an energy/noise heuristic, not speech recognition or a clinical measurement.</p>
+          <p class="research-note">Queues show current / high-water depth. Missing native measurements remain --. PiP and auxiliary video are output-only, not a second inference. Native RTSP sessions are independent of browser WebSocket delivery; frame snapshots are not live connectivity checks. Local auxiliary and log paths are omitted from reports. Band-limited VAD is an energy/noise heuristic, not speech recognition or a clinical measurement.</p>
         </section>
 
         <section class="pipeline-card panel">

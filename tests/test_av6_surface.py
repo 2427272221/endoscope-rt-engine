@@ -152,6 +152,7 @@ class Av6BridgeTests(unittest.TestCase):
         app.state.active_engine = engine
         with TestClient(app) as client:
             health = client.get("/api/health").json()
+            self.assertEqual(health["schema_version"], 14)
             for key, expected in METRICS.items():
                 self.assertEqual(health[key], expected)
             value.update(rtcp_rr_received=4, encode_queue_depth=1)
@@ -236,7 +237,7 @@ for(const data of [undefined,{},unsafe]){
 
 @unittest.skipUnless(bridge.DEFAULT_DLL_PATH.is_file(), "Built native rt_core required")
 class Av6NativeSurfaceTests(unittest.TestCase):
-    def test_production_p12_canary_p13_poll_packet_and_health(self):
+    def test_production_p12_canary_p14_poll_packet_and_health(self):
         import tempfile
         from pathlib import Path
         import cv2
@@ -261,8 +262,8 @@ class Av6NativeSurfaceTests(unittest.TestCase):
             with bridge.CppCoreEngine(model, 96, 80, ep="cpu", threads=1,
                                       stream_codec="mjpeg", audio_source="off",
                                       simd_enabled=False, async_media=False) as core:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP13)
-                self.assertEqual(core.health()["schema_version"], 13)
+                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP14)
+                self.assertEqual(core.health()["schema_version"], 14)
                 core.start(video)
                 core.step()
                 legacy, view = LegacyBuffer(), bridge.RtFrameView()
@@ -283,7 +284,7 @@ class Av6NativeSurfaceTests(unittest.TestCase):
                 self.assertEqual(core.poll_latest_view().frame_index, 1)
                 self.assertFalse(core.av6_telemetry()["osd_simd_active"])
                 health = core.health()
-                self.assertEqual(health["schema_version"], 13)
+                self.assertEqual(health["schema_version"], 14)
                 self.assertEqual(health["rtcp_rr_received"], 0)
                 self.assertEqual(health["encode_queue_depth"], 0)
                 self.assertIn("working_set_mb", health)

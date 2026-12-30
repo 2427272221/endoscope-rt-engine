@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -895,12 +895,18 @@ The encoder applies each changed target to the next frame using a safe zero-dela
     report = REPORT_PATH.read_text(encoding="utf-8")
     start = report.find("## 18. AV-6")
     end = report.index("## Engineering Limits", max(0, start))
+    next_section = report.find("## 19. AV-7", max(0, start))
+    if next_section >= 0:
+        end = min(end, next_section)
     report = report[:end if start < 0 else start] + section + "\n" + report[end:]
     REPORT_PATH.write_text(report, encoding="utf-8")
     readme_path = PROJECT_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
     start = readme.find("### 2.11 AV-6")
     end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    next_section = readme.find("### 2.12 AV-7", max(0, start))
+    if next_section >= 0:
+        end = min(end, next_section)
     readme_section = f"""### 2.11 AV-6 / P13 SIMD OSD、异步媒体与 RTCP 自适应码率
 
 OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插值；`--osd-simd off` 保留标量对照。`--async-media on|off` 控制有界媒体工作线程，默认开启；四个待处理槽位满时覆盖最旧任务，`encode_dropped_frames` 如实累计，停止/EOF 排空。任务拥有独立 BGR、音频及同帧追踪/遥测，不借用可复用推理 arena。旧 `step()` 保持编码完成语义，新增 `step_async()` 只等待推理结果发布；发布 FPS 不等于编码交付 FPS。
@@ -923,6 +929,100 @@ OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插
 """
     readme_path.write_text(readme[:end if start < 0 else start] + readme_section + readme[end:], encoding="utf-8")
     print(f"Published AV6 observations from {source}", flush=True)
+
+
+def refresh_av7(archive_path):
+    """Append measured AV7 rows idempotently; preserve all historical field strings."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    if (result.get("experiment") != "av7" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or not result.get("checks")
+            or any(value is not True for value in result["checks"].values())):
+        raise ValueError("AV7 publication requires the successful formal 242-frame archive")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    kernels, network = result["kernels"], result["rtsp"]
+    common = {"experiment": "av7", "video": "102.mp4", "frames_captured": 242,
+              "frames_inferred": 242, "phase": "AV7", "source": source}
+    rows = []
+    for variant, prefix in (("Reusable HUD + lesion PiP", "osd"),
+                            ("Reusable HUD + lesion + auxiliary PiP", "dual_osd")):
+        rows.append({**common, "variant": variant, "scope": "warmed-osd",
+                     "osd_compose_mean_ms": kernels[prefix + "_mean_ms"],
+                     "osd_compose_p95_ms": kernels[prefix + "_p95_ms"],
+                     "limitations": result["osd_boundary"]})
+    for variant, key in (("BT601 scalar", "scalar"), ("BT601 AVX2", "avx2"), ("FFmpeg swscale", "sws")):
+        rows.append({**common, "variant": variant, "scope": "paired-yuv420p-bgr24",
+                     "color_convert_mean_ms": kernels[key + "_mean_ms"],
+                     "color_scalar_avx2_speedup": kernels["scalar_avx2_speedup"],
+                     "color_sws_avx2_speedup": kernels["sws_avx2_speedup"],
+                     "color_max_channel_error": kernels["max_channel_error"],
+                     "yuv_simd_active": kernels["yuv_simd_active"],
+                     "limitations": "Identical decoded YUV420P planes; scalar/AVX2 exact fixed-point reference. swscale may use different rounding; performance advantage is not assumed."})
+    rows.append({**common, "variant": "FFmpeg RTSP UDP H264 + SEI", "scope": "rtsp-loopback",
+                 **{key: network[key] for key in ("decoded_h264_frames", "sei_frames", "received_bytes",
+                    "aux_stream_observed", "log_entries", "log_dropped_entries", "log_queue_high_water")},
+                 "limitations": network["boundary"]})
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    identity = lambda row: tuple(row.get(key, "") for key in ("experiment", "variant", "scope", "video", "source"))
+    existing = {identity(row) for row in prior}
+    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    table = markdown_table(["Measurement", "AV7 observed"], [
+        ["Warmed HUD + lesion PiP mean / P95, ms", f"{kernels['osd_mean_ms']:.6f} / {kernels['osd_p95_ms']:.6f}"],
+        ["Warmed HUD + dual PiP mean / P95, ms", f"{kernels['dual_osd_mean_ms']:.6f} / {kernels['dual_osd_p95_ms']:.6f}"],
+        ["YUV420P scalar / swscale / AVX2 mean, ms", f"{kernels['scalar_mean_ms']:.6f} / {kernels['sws_mean_ms']:.6f} / {kernels['avx2_mean_ms']:.6f}"],
+        ["Scalar / AVX2 and swscale / AVX2 time ratio", f"{kernels['scalar_avx2_speedup']:.6f} / {kernels['sws_avx2_speedup']:.6f}"],
+        ["Scalar / AVX2 max channel error, LSB", kernels['max_channel_error']],
+        ["RTSP client decoded H264 / UUID SEI frames", f"{network['decoded_h264_frames']} / {network['sei_frames']}"],
+        ["Async log records / dropped / high-water", f"{network['log_entries']} / {network['log_dropped_entries']} / {network['log_queue_high_water']}"],
+    ])
+    status = result["targets"]
+    section = f"""## 19. AV-7 / P14 embedded RTSP, reusable OSD, AVX2 color and auxiliary PiP
+
+Source: [{archive_path.name}]({archive_path.relative_to(EXPERIMENTS).as_posix()}). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av7.py --publish`; `--frames 4` is only a narrow check.
+
+{table}
+
+{result['osd_boundary']}
+
+Mean / P95 below 1 ms: **{status['osd_mean_below_1ms']} / {status['osd_p95_below_1ms']}**. P95 below historical AV6 1.111 ms: **{status['p95_below_historical_av6_1_111ms']}**. AV6 included independent output allocation and first-use cache construction; AV7 uses warmed `render_into`, so the historical difference is not a paired speedup or hard-real-time deadline. Native tests separately count warmed OpenCV allocations. All color timings are paired on actual decoded planes; swscale is an optimized reference, not assumed slower.
+
+RTSP uses bounded nonblocking TCP control and client-specific RTP/RTCP UDP sockets. The independent local FFmpeg client negotiates OPTIONS/DESCRIBE/SETUP/PLAY and exits through TEARDOWN; ffprobe decodes the received H264 while UUID SEI frame order and P14 fields are checked. Initial SPS/PPS priming and client bootstrap are excluded from the requested {network['requested_client_frames']} received frames. Auxiliary stream actually observed: **{network['aux_stream_observed']}**. {network['boundary']}
+
+`RtTelemetryP14` is 1176 bytes with the unchanged 1136-byte P13 prefix. Native/Python health and online/offline HTML/SR JSON expose RTSP, auxiliary, color dispatch and log counters. JSON SR remains research semantics, not a clinical DICOM-SR conformance claim. MiniDump tests write diagnostics on demand and check MDMP without crashing. Crash dumps may contain process memory: keep them local, access-controlled and out of version control. No WAN, clinical, crash recovery, zero-allocation encoder or full-pipeline allocation claim follows from this experiment. All 179 pre-AV7 CSV rows and original field precision are preserved; each unique formal archive adds six rows idempotently.
+"""
+    report = REPORT_PATH.read_text(encoding="utf-8")
+    start = report.find("## 19. AV-7")
+    end = report.index("## Engineering Limits", max(0, start))
+    REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
+    readme_path = PROJECT_ROOT / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    start = readme.find("### 2.12 AV-7")
+    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    introduction = f"""### 2.12 AV-7 / P14 RTSP 拉流、零分配 OSD、AVX2 色彩与双路 PiP
+
+`--rtsp-port 8554` 开启默认关闭的 `/live` RTSP/1.0 服务，支持 OPTIONS、DESCRIBE、SETUP、PLAY、TEARDOWN；SDP 使用最新真实 SPS/PPS。每个客户端协商独立 RTP/RTCP UDP 端口，首帧等待新 IDR；断连释放会话。最多 16 个客户端、有界请求/响应和非阻塞发送。仅 IPv4 单播 UDP 媒体，不实现 RTP-over-RTSP/TCP、认证、TLS、音频或公网防护；仅在可信网络/本机使用。没有播放器按需鉴权，不能直接暴露至公网。
+
+`--yuv-simd on|off` 控制 BT.601 limited-range YUV420P 的 16 像素 AVX2 定点内核；未标记矩阵/范围沿用 swscale 的 BT.601 limited 默认，检查 CPU/OS 能力后分派，非匹配色彩矩阵/范围/像素格式保留 swscale 回退。标量尾部支持奇数尺寸与独立步长。`OsdCompositor::render_into` 在尺寸预热后复用输出、裁剪和扫描缓冲；旧 `render` 仍返回独立所有权图像。零分配范围是预热的 OSD 渲染，不包含解码、编码和媒体任务快照。
+
+`--aux-video <path|url>` 打开独立 FFmpeg 辅助源，按主源 PTS 采样、有限文件循环，左侧安全区显示 AUX FEED，和右侧病灶放大窗口错开；不是硬件 genlock 或跨设备同步保证。`--log-file <path>` 开启 1024 槽无锁 MPSC JSONL 后台日志，满队列丢弃并暴露计数，热路径无文件 I/O。Windows CLI 注册异常过滤器，致命 SEH 边界先尝试 MiniDump 再终止，不恢复损坏状态；按需快照接口供非崩溃测试。`.dmp` 含进程内存，须本地受控保存，禁止提交或随报告上传。
+
+新增 1176 B `RtTelemetryP14`、`rt_engine_configure_p14` 和 `rt_engine_poll_latest_view_p14`，旧 ABI 尺寸不变。两套健康接口、详情面板、离线 HTML 和研究 SR JSON 同步 RTSP、双流、色彩分派与日志水位；未知值不伪造为零。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --video data/test_videos/102.mp4 --rtsp-port 8554 --aux-video data/test_videos/102.mp4 --burn-osd --yuv-simd on --log-file runtime.log
+third_party/ffmpeg/bin/ffplay.exe -rtsp_transport udp rtsp://127.0.0.1:8554/live
+.venv/Scripts/python.exe experiments/benchmark_av7.py --publish
+```
+
+实测归档：[{archive_path.name}]({source})；`102.mp4` 全 242 帧，OSD 预热后复用输出，合成诊断图层不是检测准确性评估。
+
+{table}
+
+均值/P95 <1 ms：**{status['osd_mean_below_1ms']} / {status['osd_p95_below_1ms']}**。较 AV6 历史 P95 1.111 ms 降低：**{status['p95_below_historical_av6_1_111ms']}**；历史 AV6 含首次缓存及独立输出分配，不作为配对加速比。swscale 是优化过的对照，不假设手写内核必然更快。真实本地 FFmpeg 拉流、ffprobe 解码、逐帧 UUID SEI 与辅助流闭环均单独校验，临时文件/进程自动清理。保留全部 179 条历史 CSV，每个新正式归档追加 6 条；详见实验报告第 19 节。
+
+"""
+    readme_path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
+    print(f"Published AV7 observations from {source}", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1302,6 +1402,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av7-archive":
+        refresh_av7(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av6-archive":

@@ -70,4 +70,17 @@ inline std::string health_json(const RtTelemetryP13& p, std::string_view state) 
         p.encode_queue_depth, p.encode_dropped_frames, p.async_encode_ms);
     return json;
 }
+inline std::string health_json(const RtTelemetryP14& p, std::string_view state) {
+    auto json = health_json(p.p13, state);
+    json.replace(json.find("\"schema_version\":13"), 19, "\"schema_version\":14");
+    json.pop_back();
+    std::format_to(std::back_inserter(json),
+        R"(,"rtsp_port":{},"rtsp_active_sessions":{},"yuv_simd_active":{},)"
+        R"("aux_stream_active":{},"log_dropped_entries":{},"log_queue_depth":{},)"
+        R"("log_queue_high_water":{},"async_log":{{"current":{},"high_water":{},"dropped":{}}}}})",
+        p.rtsp_port, p.rtsp_active_sessions, p.yuv_simd_active != 0,
+        p.aux_stream_active != 0, p.log_dropped_entries, p.log_queue_depth,
+        p.log_queue_high_water, p.log_queue_depth, p.log_queue_high_water, p.log_dropped_entries);
+    return json;
+}
 } // namespace rt

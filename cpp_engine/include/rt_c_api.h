@@ -501,6 +501,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p13(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p13(
     void* engine, int32_t simd_enabled, int32_t async_media, int32_t rtcp_port);
 
+/* P14 is append-only. All preceding caller-owned buffers stay unchanged. */
+typedef struct RtTelemetryP14 {
+    RtTelemetryP13 p13;
+    int32_t rtsp_active_sessions;
+    int32_t rtsp_port;
+    int32_t yuv_simd_active;
+    int32_t aux_stream_active;
+    uint64_t log_dropped_entries;
+    uint64_t log_queue_depth;
+    uint64_t log_queue_high_water;
+} RtTelemetryP14;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p14(
+    void* engine, RtTelemetryP14* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. rtsp_port=0 disables; yuv_simd is 0 or 1. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p14(
+    void* engine, int32_t rtsp_port, int32_t yuv_simd,
+    const char* aux_video, const char* log_file);
+
 #ifdef __cplusplus
 }
 #endif

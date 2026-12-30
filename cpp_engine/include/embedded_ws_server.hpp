@@ -44,6 +44,10 @@ struct EmbeddedWsServerConfig {
     bool async_media = true;
     int pip_zoom = -1;
     int rtcp_port = 0;
+    int rtsp_port = 0;
+    bool yuv_simd = true;
+    std::string aux_video;
+    std::string log_file;
     std::string rtp_dst;
     std::string sdp_out;
     bool live_loop = false;

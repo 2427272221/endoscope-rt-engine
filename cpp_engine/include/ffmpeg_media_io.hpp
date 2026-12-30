@@ -20,6 +20,7 @@ struct MediaFrame {
     double decode_ms = 0;
     double sws_ms = 0;
     bool hw_decode_active = false;
+    bool yuv_simd_active = false;
 };
 
 enum class MediaInputErrorKind { Timeout, Disconnected, Cancelled, Other };
@@ -46,6 +47,8 @@ public:
 
     // Each open/probe/demux operation has its own deadline (1..60000 ms).
     void open(const std::string& path, bool prefer_hardware = true, int timeout_ms = 2000);
+    // Configure before open(); preserved across close/open and reconnects.
+    void set_yuv_simd_enabled(bool enabled) noexcept { yuv_simd_enabled_ = enabled; }
     bool read(MediaFrame& frame);
     // Permanently cancel this session without joining; read then returns false.
     // Resume/reconnect requires open(), never clearing an interrupted demuxer.
@@ -58,6 +61,7 @@ public:
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
+    bool yuv_simd_enabled_ = true;
 };
 
 struct EncodedAccessUnit {

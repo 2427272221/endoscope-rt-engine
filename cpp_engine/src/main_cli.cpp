@@ -59,6 +59,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--clock-domain auto|file|live] [--live] [--live-loop] [--io-timeout-ms 2000]\n"
                 << "  [--burn-osd [on|off]] [--pip-zoom [on|off]] [--osd-simd on|off]\n"
                 << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
+                << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -132,6 +133,18 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         if (flag == "--clock-domain") {
             rt::AvSyncController::resolve(value, false);
             config.clock_domain = value;
+        } else if (flag == "--aux-video") {
+            config.aux_video = value;
+        } else if (flag == "--log-file") {
+            config.log_file = value;
+        } else if (flag == "--rtsp-port") {
+            config.rtsp_port = to_int(value, "--rtsp-port");
+            if (config.rtsp_port < 0 || config.rtsp_port > 65535)
+                throw std::invalid_argument("--rtsp-port must be in [0, 65535]");
+        } else if (flag == "--yuv-simd") {
+            if (value != "on" && value != "off")
+                throw std::invalid_argument("--yuv-simd must be on or off");
+            config.yuv_simd = value == "on";
         } else if (flag == "--osd-simd" || flag == "--async-media") {
             if (value != "on" && value != "off")
                 throw std::invalid_argument(flag + " must be on or off");
@@ -262,6 +275,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
 
 int main_impl(int argc, char** argv);
 int main(int argc, char** argv) {
+    rt::CrashDumpGuard crash_guard;
     int result = 1;
     rt::guard_native_faults([&] { result = main_impl(argc, argv); });
     return result;
@@ -288,6 +302,10 @@ int main_impl(int argc, char** argv) {
             server_config.osd_simd = config.osd_simd;
             server_config.async_media = config.async_media;
             server_config.rtcp_port = config.rtcp_port;
+            server_config.rtsp_port = config.rtsp_port;
+            server_config.yuv_simd = config.yuv_simd;
+            server_config.aux_video = config.aux_video;
+            server_config.log_file = config.log_file;
             server_config.pip_zoom = config.pip_zoom;
             server_config.rtp_dst = config.rtp_dst;
             server_config.sdp_out = config.sdp_out;

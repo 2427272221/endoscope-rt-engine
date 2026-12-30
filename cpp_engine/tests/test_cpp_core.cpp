@@ -1761,6 +1761,10 @@ void run_av5_health_tests();
 void test_av6_osd();
 void run_av6_rtcp_tests();
 void test_av6_media_worker();
+void test_av7_rtsp();
+void test_av7_imaging();
+void test_av7_aux_video();
+void test_av7_diag();
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--av5-native-fault") {
@@ -1780,6 +1784,10 @@ int main(int argc, char** argv) {
         {"av6_simd_osd", test_av6_osd},
         {"av6_rtcp_abr", run_av6_rtcp_tests},
         {"av6_async_media_worker", test_av6_media_worker},
+        {"av7_rtsp_sessions_and_rtp", test_av7_rtsp},
+        {"av7_zero_heap_osd_yuv_and_aux", test_av7_imaging},
+        {"av7_auxiliary_pts_and_eof_loop", test_av7_aux_video},
+        {"av7_ring_logger_minidump_and_abi", test_av7_diag},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

@@ -238,6 +238,36 @@ OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插
 
 默认全 242 帧只在构建与测试结束后运行；`--frames` 用于短检查。实验自动清理临时 JSON/SDP、UDP socket 与接收线程，沿用 `experiments/av6_<UTC>.json` 独占归档约定。已有 `experiments/results/` 时归档到该目录。`--publish` 仅在正式观测全部通过时追加六条 CSV 并刷新本节和报告，原 173 条历史记录及原始精度保留；也可用 `run_ablation.py --av6-archive PATH` 从既有成功归档发布而不重跑。
 
+### 2.12 AV-7 / P14 RTSP 拉流、零分配 OSD、AVX2 色彩与双路 PiP
+
+`--rtsp-port 8554` 开启默认关闭的 `/live` RTSP/1.0 服务，支持 OPTIONS、DESCRIBE、SETUP、PLAY、TEARDOWN；SDP 使用最新真实 SPS/PPS。每个客户端协商独立 RTP/RTCP UDP 端口，首帧等待新 IDR；断连释放会话。最多 16 个客户端、有界请求/响应和非阻塞发送。仅 IPv4 单播 UDP 媒体，不实现 RTP-over-RTSP/TCP、认证、TLS、音频或公网防护；仅在可信网络/本机使用。没有播放器按需鉴权，不能直接暴露至公网。
+
+`--yuv-simd on|off` 控制 BT.601 limited-range YUV420P 的 16 像素 AVX2 定点内核；未标记矩阵/范围沿用 swscale 的 BT.601 limited 默认，检查 CPU/OS 能力后分派，非匹配色彩矩阵/范围/像素格式保留 swscale 回退。标量尾部支持奇数尺寸与独立步长。`OsdCompositor::render_into` 在尺寸预热后复用输出、裁剪和扫描缓冲；旧 `render` 仍返回独立所有权图像。零分配范围是预热的 OSD 渲染，不包含解码、编码和媒体任务快照。
+
+`--aux-video <path|url>` 打开独立 FFmpeg 辅助源，按主源 PTS 采样、有限文件循环，左侧安全区显示 AUX FEED，和右侧病灶放大窗口错开；不是硬件 genlock 或跨设备同步保证。`--log-file <path>` 开启 1024 槽无锁 MPSC JSONL 后台日志，满队列丢弃并暴露计数，热路径无文件 I/O。Windows CLI 注册异常过滤器，致命 SEH 边界先尝试 MiniDump 再终止，不恢复损坏状态；按需快照接口供非崩溃测试。`.dmp` 含进程内存，须本地受控保存，禁止提交或随报告上传。
+
+新增 1176 B `RtTelemetryP14`、`rt_engine_configure_p14` 和 `rt_engine_poll_latest_view_p14`，旧 ABI 尺寸不变。两套健康接口、详情面板、离线 HTML 和研究 SR JSON 同步 RTSP、双流、色彩分派与日志水位；未知值不伪造为零。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --video data/test_videos/102.mp4 --rtsp-port 8554 --aux-video data/test_videos/102.mp4 --burn-osd --yuv-simd on --log-file runtime.log
+third_party/ffmpeg/bin/ffplay.exe -rtsp_transport udp rtsp://127.0.0.1:8554/live
+.venv/Scripts/python.exe experiments/benchmark_av7.py --publish
+```
+
+实测归档：[av7_20261230T071215263063Z.json](experiments/av7_20261230T071215263063Z.json)；`102.mp4` 全 242 帧，OSD 预热后复用输出，合成诊断图层不是检测准确性评估。
+
+| Measurement | AV7 observed |
+| --- | --- |
+| Warmed HUD + lesion PiP mean / P95, ms | 0.427643 / 0.599245 |
+| Warmed HUD + dual PiP mean / P95, ms | 0.557528 / 0.809080 |
+| YUV420P scalar / swscale / AVX2 mean, ms | 1.848964 / 0.180386 / 0.319807 |
+| Scalar / AVX2 and swscale / AVX2 time ratio | 5.781492 / 0.564044 |
+| Scalar / AVX2 max channel error, LSB | 0 |
+| RTSP client decoded H264 / UUID SEI frames | 239 / 239 |
+| Async log records / dropped / high-water | 244 / 0 / 1 |
+
+均值/P95 <1 ms：**True / True**。较 AV6 历史 P95 1.111 ms 降低：**True**；历史 AV6 含首次缓存及独立输出分配，不作为配对加速比。swscale 是优化过的对照，不假设手写内核必然更快。真实本地 FFmpeg 拉流、ffprobe 解码、逐帧 UUID SEI 与辅助流闭环均单独校验，临时文件/进程自动清理。保留全部 179 条历史 CSV，每个新正式归档追加 6 条；详见实验报告第 19 节。
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

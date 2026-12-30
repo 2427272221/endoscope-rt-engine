@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime_diag.hpp"
 #include <exception>
 #include <memory>
 #include <type_traits>
@@ -18,14 +19,15 @@ namespace rt {
 #if defined(_WIN32) && defined(_MSC_VER)
 // C++ exceptions retain normal unwinding. Native faults terminate immediately;
 // continuing after an access violation would expose corrupted engine state.
-inline int native_fault_filter(unsigned long code) noexcept {
+inline int native_fault_filter(unsigned long code, EXCEPTION_POINTERS* exception) noexcept {
     if (code == 0xe06d7363UL) return EXCEPTION_CONTINUE_SEARCH;
+    capture_native_fault(exception);
     TerminateProcess(GetCurrentProcess(), code);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 inline void native_fault_boundary(void (*entry)(void*), void* context) {
     __try { entry(context); }
-    __except(native_fault_filter(GetExceptionCode())) { std::terminate(); }
+    __except(native_fault_filter(GetExceptionCode(), GetExceptionInformation())) { std::terminate(); }
 }
 #endif
 

@@ -4,6 +4,7 @@
 
 #include <opencv2/core.hpp>
 #include <array>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -15,6 +16,13 @@ struct OsdPipDiagnostics {
     cv::Point2d smoothed_center;
     cv::Rect source_roi;
     cv::Rect destination_roi;  // The 144x144 image, excluding its border.
+};
+
+struct OsdAuxDiagnostics {
+    bool visible = false;
+    cv::Size source_size;
+    cv::Rect destination_roi;  // Image only; label and border are separate.
+    cv::Rect label_roi;
 };
 
 class OsdCompositor {
@@ -31,6 +39,14 @@ public:
                            std::span<const RtTrackInfo> tracks);
     cv::Mat render(const cv::Mat& bgr, const RtTelemetryP10& telemetry,
                    std::span<const RtTrackInfo> tracks, bool hud = true, bool pip = true);
+    // Reuses caller-owned storage. After a size/layout warm-up this performs no
+    // heap allocation. Source and destination must not share storage.
+    void render_into(const cv::Mat& bgr, cv::Mat& output, const RtTelemetryP10& telemetry,
+                     std::span<const RtTrackInfo> tracks, bool hud = true, bool pip = true);
+    // Copies the latest asynchronous source snapshot; empty clears the feed.
+    // Serialized with render/render_into, like all compositor configuration.
+    void set_aux_frame(const cv::Mat& bgr);
+    const OsdAuxDiagnostics& aux_diagnostics() const noexcept { return aux_; }
     void reset();
 
     // Actual crop/filter state from the last render; empty when PiP is hidden.
@@ -55,6 +71,18 @@ private:
                              const cv::Scalar& color);
     void render_pip(const cv::Mat& source, cv::Mat& output,
                     std::span<const RtTrackInfo> tracks, bool hud);
+    void render_aux(cv::Mat& output, bool hud);
+    void cache_aux_maps(cv::Size destination);
+    PipAxis aux_x_, aux_y_;
+    cv::Size aux_map_source_, aux_map_destination_;
+    struct PolygonEdge {
+        int top, bottom;
+        std::int64_t x, dx;
+    };
+    std::array<PolygonEdge, RT_MAX_CONTOUR_POINTS> polygon_edges_;
+    std::array<PolygonEdge*, RT_MAX_CONTOUR_POINTS> active_edges_;
+    cv::Mat aux_frame_;
+    OsdAuxDiagnostics aux_;
 
     bool simd_enabled_ = true;
     bool simd_active_ = false;

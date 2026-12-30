@@ -456,6 +456,9 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .privacy-readout strong { font-variant-numeric: tabular-nums; }
 #dicomSrBtn, #dicomExportBtn { white-space: nowrap; }
 #browserAudioState { font-size: 10px; }
+#rtspState, #auxStream, #yuvSimd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#logDropped[data-level="warn"] { color: var(--amber); }
+#logDropped[data-level="unavailable"] { color: var(--muted); }
 .research-note { margin-top: 8px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
 .qc-readout .scan-qc { min-width: 0; font-variant-numeric: tabular-nums; }
 .scan-qc .depth-factor { color: var(--text); overflow-wrap: anywhere; }

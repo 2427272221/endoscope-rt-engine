@@ -83,7 +83,9 @@ endforeach()
 
 add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/dicom_writer.cpp
-    src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp)
+    src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp
+    src/rtsp_server.cpp src/runtime_diag.cpp src/simd_color.cpp src/simd_color_avx2.cpp
+    src/aux_video_source.cpp)
 set_target_properties(rt_media PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS}
     PRIVATE "${FFmpeg_INCLUDE_DIR}")
@@ -104,6 +106,10 @@ target_link_libraries(av5_probe PRIVATE rt_media)
 
 add_executable(av6_probe src/av6_probe.cpp)
 target_link_libraries(av6_probe PRIVATE rt_media)
+
+add_executable(av7_probe src/av7_probe.cpp)
+target_include_directories(av7_probe PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_link_libraries(av7_probe PRIVATE rt_media ${FFmpeg_LIBRARIES})
 
 add_executable(av3_probe src/av3_probe.cpp)
 target_include_directories(av3_probe PRIVATE "${FFmpeg_INCLUDE_DIR}")
@@ -150,6 +156,9 @@ add_executable(test_cpp_core
     tests/test_av6_osd.cpp
     tests/test_av6_rtcp.cpp
     tests/test_av6_media_worker.cpp
+    tests/test_av7_rtsp.cpp
+    tests/test_av7_imaging.cpp
+    tests/test_av7_diag.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
@@ -194,7 +203,7 @@ foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
     target_sources(${target} PRIVATE src/phi_masker.cpp src/hard_example_miner.cpp)
 endforeach()
 if(WIN32)
-    target_link_libraries(rt_media PRIVATE ole32 winmm uuid ws2_32)
+    target_link_libraries(rt_media PRIVATE ole32 winmm uuid ws2_32 dbghelp)
     foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
         target_link_libraries(${target} PRIVATE windowscodecs ole32 psapi)
     endforeach()
@@ -221,12 +230,13 @@ endforeach()
 
 if(MSVC)
     target_compile_options(rt_media PRIVATE /W4 /permissive-)
-    set_source_files_properties(src/osd_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av2_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av3_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av5_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av6_probe PRIVATE /W4 /permissive-)
+    target_compile_options(av7_probe PRIVATE /W4 /permissive-)
     target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
@@ -236,10 +246,10 @@ if(MSVC)
 endif()
 
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-    set_source_files_properties(src/osd_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"
