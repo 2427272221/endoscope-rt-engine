@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import tempfile
 from ctypes import (
     POINTER,
     Structure,
@@ -298,6 +299,20 @@ class RtTelemetryP10(RtTelemetryP9):
         }
 
 
+class RtTelemetryP11(RtTelemetryP10):
+    _fields_ = [
+        ("clock_domain", c_int32), ("osd_enabled", c_int32),
+        ("osd_compose_ms", c_double),
+    ]
+
+    def av4_dict(self):
+        return {
+            "clock_domain": {0: "FILE_PTS", 1: "LIVE_MASTER"}.get(self.clock_domain, "UNKNOWN"),
+            "osd_enabled": bool(self.osd_enabled),
+            "osd_compose_ms": float(self.osd_compose_ms),
+        }
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -396,6 +411,15 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p11"):
+            lib.rt_engine_poll_latest_view_p11.argtypes = [
+                c_void_p, POINTER(RtTelemetryP11), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p11.restype = c_int32
+            lib.rt_engine_configure_p11.argtypes = [c_void_p, c_char_p, c_int32, c_int32, c_int32]
+            lib.rt_engine_configure_p11.restype = c_int32
+            lib.rt_engine_export_dicom_sc.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_export_dicom_sc.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p10"):
             lib.rt_engine_poll_latest_view_p10.argtypes = [
                 c_void_p, POINTER(RtTelemetryP10), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -542,12 +566,16 @@ class CppCoreEngine:
         stream_codec=None,
         audio_source="auto",
         audio_mute=False,
+        clock_domain="auto",
+        burn_osd=False,
+        live_loop=False,
+        io_timeout_ms=2000,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
+        for suffix, telemetry in (("_p11", RtTelemetryP11), ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
@@ -589,6 +617,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP11):
+                self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
+            elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
+                raise CppCoreError("AV4 configuration requires the P11 DLL")
             if isinstance(self._telemetry, RtTelemetryP10):
                 self.configure_audio(audio_source, audio_mute)
             elif audio_source != "auto" or audio_mute:
@@ -643,14 +675,45 @@ class CppCoreEngine:
         stream_codec=None,
         audio_source="auto",
         audio_mute=False,
+        clock_domain="auto",
+        burn_osd=False,
+        live_loop=False,
+        io_timeout_ms=2000,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
-                   demuxer, record_mp4_path, stream_codec, audio_source, audio_mute)
+                   demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
+                   clock_domain, burn_osd, live_loop, io_timeout_ms)
+
+    def configure_p11(self, clock_domain="auto", burn_osd=False, live_loop=False, io_timeout_ms=2000):
+        """Configure output-only OSD and the media clock while stopped."""
+        if clock_domain not in {"auto", "file", "live"}:
+            raise ValueError("clock_domain must be auto, file or live")
+        if not isinstance(burn_osd, bool) or not isinstance(live_loop, bool):
+            raise ValueError("burn_osd and live_loop must be booleans")
+        if isinstance(io_timeout_ms, bool) or not isinstance(io_timeout_ms, int) or not 1 <= io_timeout_ms <= 60000:
+            raise ValueError("io_timeout_ms must be an integer in 1..60000")
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP11):
+                raise CppCoreError("AV4 configuration requires the P11 DLL")
+            return self._check(self._lib.rt_engine_configure_p11(
+                self._require_handle(), clock_domain.encode("ascii"), int(burn_osd), int(live_loop),
+                io_timeout_ms), "rt_engine_configure_p11")
+
+    def export_dicom_sc(self):
+        """Return the cached, OSD-composited research Secondary Capture dataset."""
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_export_dicom_sc", None)
+            if function is None:
+                raise CppCoreError("DICOM Secondary Capture requires the P11 DLL")
+            with tempfile.TemporaryDirectory(prefix="endoscope_sc_") as directory:
+                path = Path(directory) / "keyframe.dcm"
+                self._check(function(self._require_handle(), os.fsencode(path)), "rt_engine_export_dicom_sc")
+                return path.read_bytes()
 
     def configure_audio(self, audio_source="auto", audio_mute=False):
-        """Configure native server-local capture/cues while stopped, not browser audio."""
+        """Configure capture and cues; RTAV transports synthesized cues only."""
         if audio_source not in {"auto", "wasapi", "synthetic", "off"}:
             raise ValueError("audio_source must be auto, wasapi, synthetic or off")
         if not isinstance(audio_mute, bool):

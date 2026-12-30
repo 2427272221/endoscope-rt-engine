@@ -29,6 +29,10 @@ struct PipelineConfig {
     std::string stream_codec = "h264";
     std::string audio_source = "auto";
     bool audio_mute = false;
+    std::string clock_domain = "auto";
+    bool burn_osd = false;
+    bool live_loop = false;
+    int io_timeout_ms = 2000;
     std::string record_mp4_path;
     std::string mode = "ring";
     std::string metrics_path;
@@ -102,6 +106,9 @@ struct PipelineSummary {
     std::uint64_t video_record_encoded = 0;
     double video_encode_ms = 0;
     std::string audio_backend_label;
+    std::string clock_domain;
+    bool osd_enabled = false;
+    double osd_compose_ms = 0;
     double av_sync_offset_ms = 0;
     int av_sync_state = 0;
     float audio_rms_dbfs = -120;

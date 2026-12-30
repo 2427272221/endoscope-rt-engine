@@ -14,6 +14,7 @@
 
 #include "rt_c_api.h"
 #include "ffmpeg_media_io.hpp"
+#include "av_sync_controller.hpp"
 
 #include <opencv2/videoio.hpp>
 
@@ -478,7 +479,8 @@ struct EmbeddedWsServer::Impl {
     bool send_http(SOCKET socket, int status, std::string_view type,
                    const std::string& body, std::string_view extra = {}) {
         const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" :
-                             status == 409 ? "Conflict" : status == 501 ? "Not Implemented" : "Bad Request";
+                             status == 409 ? "Conflict" : status == 500 ? "Internal Server Error" :
+                             status == 501 ? "Not Implemented" : "Bad Request";
         std::ostringstream headers;
         headers << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
                 << "Content-Type: " << type << "\r\n"
@@ -523,6 +525,29 @@ struct EmbeddedWsServer::Impl {
                 R"({"available":false,"webrtc":false,"transport":"websocket","protocols":["RTAV","RTFR"],"rtp_transport":false,"reason":"No local libdatachannel WebRTC transport is installed; use RTAV H264 over WebSocket or MJPEG fallback."})");
         }
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
+        if (path == "/api/export/dicom") {
+            if (!engine) return send_http(socket, 409, "text/plain", "DICOM export requires a frame\n");
+            std::array<wchar_t, MAX_PATH + 1> directory{}, filename{};
+            const auto length = GetTempPathW(static_cast<DWORD>(directory.size()), directory.data());
+            if (!length || length >= directory.size() ||
+                !GetTempFileNameW(directory.data(), L"rts", 0, filename.data()))
+                return send_http(socket, 500, "text/plain", "Cannot create DICOM export file\n");
+            struct TempFile {
+                const wchar_t* path;
+                ~TempFile() { DeleteFileW(path); }
+            } cleanup{filename.data()};
+            const std::filesystem::path temporary(filename.data());
+            const auto utf8 = temporary.u8string();
+            const std::string export_path(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+            const auto result = rt_engine_export_dicom_sc(engine, export_path.c_str());
+            if (result < 0) return send_http(socket, result == RT_RC_ERR_STATE ? 409 : 500,
+                "text/plain; charset=utf-8", rt_engine_last_error(engine));
+            std::ifstream input(temporary, std::ios::binary);
+            const std::string body((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (!input || body.empty()) return send_http(socket, 500, "text/plain", "Cannot read DICOM export\n");
+            return send_http(socket, 200, "application/dicom", body,
+                "Content-Disposition: attachment; filename=\"endoscope_keyframe_sc.dcm\"\r\n");
+        }
         if (path == "/api/trace/perfetto") {
             return send_http(socket, 200, "application/json; charset=utf-8", trace_json(),
                              "Content-Disposition: attachment; filename=\"endoscope_perfetto_trace.json\"\r\n");
@@ -569,18 +594,25 @@ struct EmbeddedWsServer::Impl {
     bool start_engine(const std::string& video, const std::string& precision,
                       const std::string& mode, std::string& error) {
         if (!destroy_engine(&error)) return false;
-        const auto path = video_path(video);
-        if (path.empty() || !std::filesystem::is_regular_file(path)) {
+        const bool network = AvSyncController::is_live_input(video);
+        const auto local_path = network ? std::filesystem::path{} : video_path(video);
+        if (!network && (local_path.empty() || !std::filesystem::is_regular_file(local_path))) {
             error = "video is not an available MP4";
             return false;
         }
-        cv::VideoCapture probe(path.string());
+        if (network && config.demuxer != "ffmpeg") {
+            error = "live network input requires ffmpeg";
+            return false;
+        }
+        const std::string path = network ? video : local_path.string();
+        cv::VideoCapture probe;
+        if (!network) probe.open(path);
         total_frames = probe.isOpened() ?
             static_cast<int>(std::max(0.0, probe.get(cv::CAP_PROP_FRAME_COUNT))) : 0;
         if (config.demuxer == "ffmpeg") {
             try {
                 FFmpegVideoReader reader;
-                reader.open(path.string());
+                reader.open(path, true, config.io_timeout_ms);
                 width = reader.width();
                 height = reader.height();
             } catch (const std::exception& e) {
@@ -612,6 +644,8 @@ struct EmbeddedWsServer::Impl {
         modality = mode;
         if (rt_engine_set_stream_codec(engine, config.stream_codec.c_str()) < 0 ||
             rt_engine_configure_audio(engine, config.audio_source.c_str(), config.audio_mute) < 0 ||
+            rt_engine_configure_p11(engine, config.clock_domain.c_str(), config.burn_osd,
+                                    config.live_loop, config.io_timeout_ms) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
@@ -621,7 +655,7 @@ struct EmbeddedWsServer::Impl {
             destroy_engine();
             return false;
         }
-        if (rt_engine_start(engine, path.string().c_str()) < 0) {
+        if (rt_engine_start(engine, path.c_str()) < 0) {
             error = rt_engine_last_error(engine);
             destroy_engine();
             return false;

@@ -1,0 +1,4428 @@
+{
+  "experiment": "av4",
+  "frames": 242,
+  "passes": [
+    {
+      "osd_enabled": false,
+      "frames": 242,
+      "clock_domain": "FILE_PTS",
+      "audio_backend": "synthetic",
+      "offset_mean_ms": 0.0,
+      "offset_p95_abs_ms": 0.0,
+      "offset_max_abs_ms": 0.0,
+      "osd_compose_mean_ms": 0.0,
+      "osd_compose_p95_ms": 0.0,
+      "audio_bytes": 929280,
+      "audio_overhead_pct": 11.319441940598265,
+      "record_bytes": 6526222,
+      "pipeline_wall_ms": 26715.026399993803,
+      "dicom": {
+        "bytes": 808030,
+        "width": 560,
+        "height": 480,
+        "pixel_bytes": 806400,
+        "pydicom_validated": false
+      },
+      "samples": [
+        {
+          "frame_index": 0,
+          "pts_us": 0,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24947,
+          "packet_bytes": 31596
+        },
+        {
+          "frame_index": 1,
+          "pts_us": 40000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26026,
+          "packet_bytes": 35300
+        },
+        {
+          "frame_index": 2,
+          "pts_us": 80000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28706,
+          "packet_bytes": 38980
+        },
+        {
+          "frame_index": 3,
+          "pts_us": 120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 33011,
+          "packet_bytes": 43436
+        },
+        {
+          "frame_index": 4,
+          "pts_us": 160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24668,
+          "packet_bytes": 35095
+        },
+        {
+          "frame_index": 5,
+          "pts_us": 200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23274,
+          "packet_bytes": 33506
+        },
+        {
+          "frame_index": 6,
+          "pts_us": 240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25068,
+          "packet_bytes": 34249
+        },
+        {
+          "frame_index": 7,
+          "pts_us": 280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 35524,
+          "packet_bytes": 45620
+        },
+        {
+          "frame_index": 8,
+          "pts_us": 320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29780,
+          "packet_bytes": 38768
+        },
+        {
+          "frame_index": 9,
+          "pts_us": 360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22131,
+          "packet_bytes": 32061
+        },
+        {
+          "frame_index": 10,
+          "pts_us": 400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22607,
+          "packet_bytes": 32502
+        },
+        {
+          "frame_index": 11,
+          "pts_us": 440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20409,
+          "packet_bytes": 30211
+        },
+        {
+          "frame_index": 12,
+          "pts_us": 480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29508,
+          "packet_bytes": 39624
+        },
+        {
+          "frame_index": 13,
+          "pts_us": 520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32305,
+          "packet_bytes": 42856
+        },
+        {
+          "frame_index": 14,
+          "pts_us": 560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25656,
+          "packet_bytes": 36369
+        },
+        {
+          "frame_index": 15,
+          "pts_us": 600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23172,
+          "packet_bytes": 34154
+        },
+        {
+          "frame_index": 16,
+          "pts_us": 640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23968,
+          "packet_bytes": 35228
+        },
+        {
+          "frame_index": 17,
+          "pts_us": 680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30138,
+          "packet_bytes": 41397
+        },
+        {
+          "frame_index": 18,
+          "pts_us": 720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28725,
+          "packet_bytes": 40098
+        },
+        {
+          "frame_index": 19,
+          "pts_us": 760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25377,
+          "packet_bytes": 36672
+        },
+        {
+          "frame_index": 20,
+          "pts_us": 800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21725,
+          "packet_bytes": 32394
+        },
+        {
+          "frame_index": 21,
+          "pts_us": 840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22769,
+          "packet_bytes": 34369
+        },
+        {
+          "frame_index": 22,
+          "pts_us": 880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31708,
+          "packet_bytes": 43098
+        },
+        {
+          "frame_index": 23,
+          "pts_us": 920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28692,
+          "packet_bytes": 40290
+        },
+        {
+          "frame_index": 24,
+          "pts_us": 960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27778,
+          "packet_bytes": 39341
+        },
+        {
+          "frame_index": 25,
+          "pts_us": 1000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 36814,
+          "packet_bytes": 48473
+        },
+        {
+          "frame_index": 26,
+          "pts_us": 1040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20122,
+          "packet_bytes": 31770
+        },
+        {
+          "frame_index": 27,
+          "pts_us": 1080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29204,
+          "packet_bytes": 40851
+        },
+        {
+          "frame_index": 28,
+          "pts_us": 1120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30237,
+          "packet_bytes": 41952
+        },
+        {
+          "frame_index": 29,
+          "pts_us": 1160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28486,
+          "packet_bytes": 40211
+        },
+        {
+          "frame_index": 30,
+          "pts_us": 1200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23272,
+          "packet_bytes": 34967
+        },
+        {
+          "frame_index": 31,
+          "pts_us": 1240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25817,
+          "packet_bytes": 37542
+        },
+        {
+          "frame_index": 32,
+          "pts_us": 1280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34640,
+          "packet_bytes": 46363
+        },
+        {
+          "frame_index": 33,
+          "pts_us": 1320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34089,
+          "packet_bytes": 45644
+        },
+        {
+          "frame_index": 34,
+          "pts_us": 1360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26570,
+          "packet_bytes": 37948
+        },
+        {
+          "frame_index": 35,
+          "pts_us": 1400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23044,
+          "packet_bytes": 34199
+        },
+        {
+          "frame_index": 36,
+          "pts_us": 1440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29163,
+          "packet_bytes": 40997
+        },
+        {
+          "frame_index": 37,
+          "pts_us": 1480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34379,
+          "packet_bytes": 46207
+        },
+        {
+          "frame_index": 38,
+          "pts_us": 1520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32913,
+          "packet_bytes": 44112
+        },
+        {
+          "frame_index": 39,
+          "pts_us": 1560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24970,
+          "packet_bytes": 36304
+        },
+        {
+          "frame_index": 40,
+          "pts_us": 1600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20079,
+          "packet_bytes": 31772
+        },
+        {
+          "frame_index": 41,
+          "pts_us": 1640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20148,
+          "packet_bytes": 31978
+        },
+        {
+          "frame_index": 42,
+          "pts_us": 1680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27128,
+          "packet_bytes": 39007
+        },
+        {
+          "frame_index": 43,
+          "pts_us": 1720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27515,
+          "packet_bytes": 39391
+        },
+        {
+          "frame_index": 44,
+          "pts_us": 1760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24297,
+          "packet_bytes": 36136
+        },
+        {
+          "frame_index": 45,
+          "pts_us": 1800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24043,
+          "packet_bytes": 35869
+        },
+        {
+          "frame_index": 46,
+          "pts_us": 1840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25548,
+          "packet_bytes": 37365
+        },
+        {
+          "frame_index": 47,
+          "pts_us": 1880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32820,
+          "packet_bytes": 44605
+        },
+        {
+          "frame_index": 48,
+          "pts_us": 1920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32044,
+          "packet_bytes": 43848
+        },
+        {
+          "frame_index": 49,
+          "pts_us": 1960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23479,
+          "packet_bytes": 35325
+        },
+        {
+          "frame_index": 50,
+          "pts_us": 2000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 33270,
+          "packet_bytes": 45109
+        },
+        {
+          "frame_index": 51,
+          "pts_us": 2040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22699,
+          "packet_bytes": 34462
+        },
+        {
+          "frame_index": 52,
+          "pts_us": 2080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25430,
+          "packet_bytes": 37300
+        },
+        {
+          "frame_index": 53,
+          "pts_us": 2120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27955,
+          "packet_bytes": 39810
+        },
+        {
+          "frame_index": 54,
+          "pts_us": 2160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24914,
+          "packet_bytes": 36768
+        },
+        {
+          "frame_index": 55,
+          "pts_us": 2200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23213,
+          "packet_bytes": 35065
+        },
+        {
+          "frame_index": 56,
+          "pts_us": 2240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25181,
+          "packet_bytes": 36536
+        },
+        {
+          "frame_index": 57,
+          "pts_us": 2280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29350,
+          "packet_bytes": 41179
+        },
+        {
+          "frame_index": 58,
+          "pts_us": 2320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31846,
+          "packet_bytes": 43677
+        },
+        {
+          "frame_index": 59,
+          "pts_us": 2360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27070,
+          "packet_bytes": 38895
+        },
+        {
+          "frame_index": 60,
+          "pts_us": 2400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26808,
+          "packet_bytes": 38634
+        },
+        {
+          "frame_index": 61,
+          "pts_us": 2440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23712,
+          "packet_bytes": 35493
+        },
+        {
+          "frame_index": 62,
+          "pts_us": 2480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28207,
+          "packet_bytes": 39986
+        },
+        {
+          "frame_index": 63,
+          "pts_us": 2520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30982,
+          "packet_bytes": 42743
+        },
+        {
+          "frame_index": 64,
+          "pts_us": 2560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27759,
+          "packet_bytes": 39558
+        },
+        {
+          "frame_index": 65,
+          "pts_us": 2600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25205,
+          "packet_bytes": 36979
+        },
+        {
+          "frame_index": 66,
+          "pts_us": 2640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25730,
+          "packet_bytes": 37524
+        },
+        {
+          "frame_index": 67,
+          "pts_us": 2680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29857,
+          "packet_bytes": 41672
+        },
+        {
+          "frame_index": 68,
+          "pts_us": 2720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32247,
+          "packet_bytes": 44047
+        },
+        {
+          "frame_index": 69,
+          "pts_us": 2760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27372,
+          "packet_bytes": 39157
+        },
+        {
+          "frame_index": 70,
+          "pts_us": 2800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25825,
+          "packet_bytes": 37283
+        },
+        {
+          "frame_index": 71,
+          "pts_us": 2840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25658,
+          "packet_bytes": 36487
+        },
+        {
+          "frame_index": 72,
+          "pts_us": 2880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 35131,
+          "packet_bytes": 45793
+        },
+        {
+          "frame_index": 73,
+          "pts_us": 2920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30620,
+          "packet_bytes": 41170
+        },
+        {
+          "frame_index": 74,
+          "pts_us": 2960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24861,
+          "packet_bytes": 35115
+        },
+        {
+          "frame_index": 75,
+          "pts_us": 3000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28705,
+          "packet_bytes": 39249
+        },
+        {
+          "frame_index": 76,
+          "pts_us": 3040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22151,
+          "packet_bytes": 32938
+        },
+        {
+          "frame_index": 77,
+          "pts_us": 3080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27496,
+          "packet_bytes": 38869
+        },
+        {
+          "frame_index": 78,
+          "pts_us": 3120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31429,
+          "packet_bytes": 43018
+        },
+        {
+          "frame_index": 79,
+          "pts_us": 3160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27931,
+          "packet_bytes": 39237
+        },
+        {
+          "frame_index": 80,
+          "pts_us": 3200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26990,
+          "packet_bytes": 38545
+        },
+        {
+          "frame_index": 81,
+          "pts_us": 3240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27387,
+          "packet_bytes": 38742
+        },
+        {
+          "frame_index": 82,
+          "pts_us": 3280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28125,
+          "packet_bytes": 39743
+        },
+        {
+          "frame_index": 83,
+          "pts_us": 3320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32752,
+          "packet_bytes": 44300
+        },
+        {
+          "frame_index": 84,
+          "pts_us": 3360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25229,
+          "packet_bytes": 36257
+        },
+        {
+          "frame_index": 85,
+          "pts_us": 3400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21630,
+          "packet_bytes": 32785
+        },
+        {
+          "frame_index": 86,
+          "pts_us": 3440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23074,
+          "packet_bytes": 34284
+        },
+        {
+          "frame_index": 87,
+          "pts_us": 3480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 35150,
+          "packet_bytes": 46113
+        },
+        {
+          "frame_index": 88,
+          "pts_us": 3520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31106,
+          "packet_bytes": 42779
+        },
+        {
+          "frame_index": 89,
+          "pts_us": 3560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25582,
+          "packet_bytes": 37473
+        },
+        {
+          "frame_index": 90,
+          "pts_us": 3600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21794,
+          "packet_bytes": 33651
+        },
+        {
+          "frame_index": 91,
+          "pts_us": 3640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23541,
+          "packet_bytes": 34721
+        },
+        {
+          "frame_index": 92,
+          "pts_us": 3680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30649,
+          "packet_bytes": 42200
+        },
+        {
+          "frame_index": 93,
+          "pts_us": 3720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32697,
+          "packet_bytes": 44461
+        },
+        {
+          "frame_index": 94,
+          "pts_us": 3760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26319,
+          "packet_bytes": 38140
+        },
+        {
+          "frame_index": 95,
+          "pts_us": 3800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27374,
+          "packet_bytes": 38532
+        },
+        {
+          "frame_index": 96,
+          "pts_us": 3840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32190,
+          "packet_bytes": 42438
+        },
+        {
+          "frame_index": 97,
+          "pts_us": 3880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30707,
+          "packet_bytes": 41573
+        },
+        {
+          "frame_index": 98,
+          "pts_us": 3920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30264,
+          "packet_bytes": 41339
+        },
+        {
+          "frame_index": 99,
+          "pts_us": 3960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25405,
+          "packet_bytes": 36428
+        },
+        {
+          "frame_index": 100,
+          "pts_us": 4000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 32804,
+          "packet_bytes": 44435
+        },
+        {
+          "frame_index": 101,
+          "pts_us": 4040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21108,
+          "packet_bytes": 32613
+        },
+        {
+          "frame_index": 102,
+          "pts_us": 4080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34976,
+          "packet_bytes": 46347
+        },
+        {
+          "frame_index": 103,
+          "pts_us": 4120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31750,
+          "packet_bytes": 42930
+        },
+        {
+          "frame_index": 104,
+          "pts_us": 4160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25209,
+          "packet_bytes": 35986
+        },
+        {
+          "frame_index": 105,
+          "pts_us": 4200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24030,
+          "packet_bytes": 35098
+        },
+        {
+          "frame_index": 106,
+          "pts_us": 4240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24162,
+          "packet_bytes": 35084
+        },
+        {
+          "frame_index": 107,
+          "pts_us": 4280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28249,
+          "packet_bytes": 38224
+        },
+        {
+          "frame_index": 108,
+          "pts_us": 4320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30977,
+          "packet_bytes": 41061
+        },
+        {
+          "frame_index": 109,
+          "pts_us": 4360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22859,
+          "packet_bytes": 32345
+        },
+        {
+          "frame_index": 110,
+          "pts_us": 4400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22183,
+          "packet_bytes": 32775
+        },
+        {
+          "frame_index": 111,
+          "pts_us": 4440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23515,
+          "packet_bytes": 34278
+        },
+        {
+          "frame_index": 112,
+          "pts_us": 4480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27280,
+          "packet_bytes": 36794
+        },
+        {
+          "frame_index": 113,
+          "pts_us": 4520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28803,
+          "packet_bytes": 38191
+        },
+        {
+          "frame_index": 114,
+          "pts_us": 4560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26661,
+          "packet_bytes": 37312
+        },
+        {
+          "frame_index": 115,
+          "pts_us": 4600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23687,
+          "packet_bytes": 32584
+        },
+        {
+          "frame_index": 116,
+          "pts_us": 4640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22884,
+          "packet_bytes": 32235
+        },
+        {
+          "frame_index": 117,
+          "pts_us": 4680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28520,
+          "packet_bytes": 38869
+        },
+        {
+          "frame_index": 118,
+          "pts_us": 4720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26597,
+          "packet_bytes": 35232
+        },
+        {
+          "frame_index": 119,
+          "pts_us": 4760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20644,
+          "packet_bytes": 30389
+        },
+        {
+          "frame_index": 120,
+          "pts_us": 4800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21084,
+          "packet_bytes": 29711
+        },
+        {
+          "frame_index": 121,
+          "pts_us": 4840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 19241,
+          "packet_bytes": 27795
+        },
+        {
+          "frame_index": 122,
+          "pts_us": 4880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24859,
+          "packet_bytes": 34223
+        },
+        {
+          "frame_index": 123,
+          "pts_us": 4920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26401,
+          "packet_bytes": 35979
+        },
+        {
+          "frame_index": 124,
+          "pts_us": 4960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22855,
+          "packet_bytes": 33861
+        },
+        {
+          "frame_index": 125,
+          "pts_us": 5000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26817,
+          "packet_bytes": 36757
+        },
+        {
+          "frame_index": 126,
+          "pts_us": 5040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22758,
+          "packet_bytes": 32324
+        },
+        {
+          "frame_index": 127,
+          "pts_us": 5080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27444,
+          "packet_bytes": 38123
+        },
+        {
+          "frame_index": 128,
+          "pts_us": 5120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30678,
+          "packet_bytes": 40893
+        },
+        {
+          "frame_index": 129,
+          "pts_us": 5160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24082,
+          "packet_bytes": 33502
+        },
+        {
+          "frame_index": 130,
+          "pts_us": 5200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21064,
+          "packet_bytes": 29729
+        },
+        {
+          "frame_index": 131,
+          "pts_us": 5240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22378,
+          "packet_bytes": 30897
+        },
+        {
+          "frame_index": 132,
+          "pts_us": 5280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28987,
+          "packet_bytes": 38630
+        },
+        {
+          "frame_index": 133,
+          "pts_us": 5320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26140,
+          "packet_bytes": 34670
+        },
+        {
+          "frame_index": 134,
+          "pts_us": 5360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22464,
+          "packet_bytes": 32195
+        },
+        {
+          "frame_index": 135,
+          "pts_us": 5400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21137,
+          "packet_bytes": 30295
+        },
+        {
+          "frame_index": 136,
+          "pts_us": 5440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20864,
+          "packet_bytes": 30194
+        },
+        {
+          "frame_index": 137,
+          "pts_us": 5480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26261,
+          "packet_bytes": 36519
+        },
+        {
+          "frame_index": 138,
+          "pts_us": 5520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25937,
+          "packet_bytes": 36665
+        },
+        {
+          "frame_index": 139,
+          "pts_us": 5560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23546,
+          "packet_bytes": 34800
+        },
+        {
+          "frame_index": 140,
+          "pts_us": 5600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24450,
+          "packet_bytes": 35323
+        },
+        {
+          "frame_index": 141,
+          "pts_us": 5640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23612,
+          "packet_bytes": 34823
+        },
+        {
+          "frame_index": 142,
+          "pts_us": 5680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22703,
+          "packet_bytes": 33149
+        },
+        {
+          "frame_index": 143,
+          "pts_us": 5720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23874,
+          "packet_bytes": 34107
+        },
+        {
+          "frame_index": 144,
+          "pts_us": 5760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22000,
+          "packet_bytes": 32256
+        },
+        {
+          "frame_index": 145,
+          "pts_us": 5800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 19903,
+          "packet_bytes": 29888
+        },
+        {
+          "frame_index": 146,
+          "pts_us": 5840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20285,
+          "packet_bytes": 30408
+        },
+        {
+          "frame_index": 147,
+          "pts_us": 5880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23572,
+          "packet_bytes": 33917
+        },
+        {
+          "frame_index": 148,
+          "pts_us": 5920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26182,
+          "packet_bytes": 36057
+        },
+        {
+          "frame_index": 149,
+          "pts_us": 5960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22425,
+          "packet_bytes": 32655
+        },
+        {
+          "frame_index": 150,
+          "pts_us": 6000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27108,
+          "packet_bytes": 37255
+        },
+        {
+          "frame_index": 151,
+          "pts_us": 6040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31934,
+          "packet_bytes": 42075
+        },
+        {
+          "frame_index": 152,
+          "pts_us": 6080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29037,
+          "packet_bytes": 39556
+        },
+        {
+          "frame_index": 153,
+          "pts_us": 6120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22291,
+          "packet_bytes": 31976
+        },
+        {
+          "frame_index": 154,
+          "pts_us": 6160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20890,
+          "packet_bytes": 31503
+        },
+        {
+          "frame_index": 155,
+          "pts_us": 6200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26377,
+          "packet_bytes": 36329
+        },
+        {
+          "frame_index": 156,
+          "pts_us": 6240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31693,
+          "packet_bytes": 41853
+        },
+        {
+          "frame_index": 157,
+          "pts_us": 6280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34176,
+          "packet_bytes": 45311
+        },
+        {
+          "frame_index": 158,
+          "pts_us": 6320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26223,
+          "packet_bytes": 37376
+        },
+        {
+          "frame_index": 159,
+          "pts_us": 6360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21008,
+          "packet_bytes": 31748
+        },
+        {
+          "frame_index": 160,
+          "pts_us": 6400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21396,
+          "packet_bytes": 32672
+        },
+        {
+          "frame_index": 161,
+          "pts_us": 6440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22956,
+          "packet_bytes": 34003
+        },
+        {
+          "frame_index": 162,
+          "pts_us": 6480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23055,
+          "packet_bytes": 34095
+        },
+        {
+          "frame_index": 163,
+          "pts_us": 6520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20291,
+          "packet_bytes": 31454
+        },
+        {
+          "frame_index": 164,
+          "pts_us": 6560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21360,
+          "packet_bytes": 32374
+        },
+        {
+          "frame_index": 165,
+          "pts_us": 6600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27445,
+          "packet_bytes": 38606
+        },
+        {
+          "frame_index": 166,
+          "pts_us": 6640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27438,
+          "packet_bytes": 38582
+        },
+        {
+          "frame_index": 167,
+          "pts_us": 6680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26974,
+          "packet_bytes": 38064
+        },
+        {
+          "frame_index": 168,
+          "pts_us": 6720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31032,
+          "packet_bytes": 41971
+        },
+        {
+          "frame_index": 169,
+          "pts_us": 6760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23240,
+          "packet_bytes": 34302
+        },
+        {
+          "frame_index": 170,
+          "pts_us": 6800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29465,
+          "packet_bytes": 40343
+        },
+        {
+          "frame_index": 171,
+          "pts_us": 6840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 33988,
+          "packet_bytes": 45558
+        },
+        {
+          "frame_index": 172,
+          "pts_us": 6880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26553,
+          "packet_bytes": 37752
+        },
+        {
+          "frame_index": 173,
+          "pts_us": 6920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21925,
+          "packet_bytes": 33047
+        },
+        {
+          "frame_index": 174,
+          "pts_us": 6960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22059,
+          "packet_bytes": 33658
+        },
+        {
+          "frame_index": 175,
+          "pts_us": 7000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30492,
+          "packet_bytes": 41769
+        },
+        {
+          "frame_index": 176,
+          "pts_us": 7040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26789,
+          "packet_bytes": 38143
+        },
+        {
+          "frame_index": 177,
+          "pts_us": 7080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30502,
+          "packet_bytes": 42094
+        },
+        {
+          "frame_index": 178,
+          "pts_us": 7120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29442,
+          "packet_bytes": 41143
+        },
+        {
+          "frame_index": 179,
+          "pts_us": 7160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28315,
+          "packet_bytes": 39927
+        },
+        {
+          "frame_index": 180,
+          "pts_us": 7200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29532,
+          "packet_bytes": 41208
+        },
+        {
+          "frame_index": 181,
+          "pts_us": 7240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26271,
+          "packet_bytes": 38007
+        },
+        {
+          "frame_index": 182,
+          "pts_us": 7280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28047,
+          "packet_bytes": 39691
+        },
+        {
+          "frame_index": 183,
+          "pts_us": 7320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26879,
+          "packet_bytes": 38593
+        },
+        {
+          "frame_index": 184,
+          "pts_us": 7360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27506,
+          "packet_bytes": 38400
+        },
+        {
+          "frame_index": 185,
+          "pts_us": 7400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28371,
+          "packet_bytes": 40017
+        },
+        {
+          "frame_index": 186,
+          "pts_us": 7440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31166,
+          "packet_bytes": 42650
+        },
+        {
+          "frame_index": 187,
+          "pts_us": 7480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30719,
+          "packet_bytes": 41048
+        },
+        {
+          "frame_index": 188,
+          "pts_us": 7520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25552,
+          "packet_bytes": 36326
+        },
+        {
+          "frame_index": 189,
+          "pts_us": 7560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24021,
+          "packet_bytes": 34849
+        },
+        {
+          "frame_index": 190,
+          "pts_us": 7600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24797,
+          "packet_bytes": 36214
+        },
+        {
+          "frame_index": 191,
+          "pts_us": 7640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28096,
+          "packet_bytes": 39670
+        },
+        {
+          "frame_index": 192,
+          "pts_us": 7680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 31612,
+          "packet_bytes": 43101
+        },
+        {
+          "frame_index": 193,
+          "pts_us": 7720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26192,
+          "packet_bytes": 37954
+        },
+        {
+          "frame_index": 194,
+          "pts_us": 7760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25199,
+          "packet_bytes": 36879
+        },
+        {
+          "frame_index": 195,
+          "pts_us": 7800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26586,
+          "packet_bytes": 38355
+        },
+        {
+          "frame_index": 196,
+          "pts_us": 7840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27051,
+          "packet_bytes": 38859
+        },
+        {
+          "frame_index": 197,
+          "pts_us": 7880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29282,
+          "packet_bytes": 40878
+        },
+        {
+          "frame_index": 198,
+          "pts_us": 7920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25529,
+          "packet_bytes": 37282
+        },
+        {
+          "frame_index": 199,
+          "pts_us": 7960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 21680,
+          "packet_bytes": 33383
+        },
+        {
+          "frame_index": 200,
+          "pts_us": 8000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 33449,
+          "packet_bytes": 44942
+        },
+        {
+          "frame_index": 201,
+          "pts_us": 8040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23267,
+          "packet_bytes": 35104
+        },
+        {
+          "frame_index": 202,
+          "pts_us": 8080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26875,
+          "packet_bytes": 38560
+        },
+        {
+          "frame_index": 203,
+          "pts_us": 8120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23662,
+          "packet_bytes": 34980
+        },
+        {
+          "frame_index": 204,
+          "pts_us": 8160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27580,
+          "packet_bytes": 39395
+        },
+        {
+          "frame_index": 205,
+          "pts_us": 8200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23251,
+          "packet_bytes": 35092
+        },
+        {
+          "frame_index": 206,
+          "pts_us": 8240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24950,
+          "packet_bytes": 36778
+        },
+        {
+          "frame_index": 207,
+          "pts_us": 8280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28782,
+          "packet_bytes": 40593
+        },
+        {
+          "frame_index": 208,
+          "pts_us": 8320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26527,
+          "packet_bytes": 38341
+        },
+        {
+          "frame_index": 209,
+          "pts_us": 8360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28611,
+          "packet_bytes": 40346
+        },
+        {
+          "frame_index": 210,
+          "pts_us": 8400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26685,
+          "packet_bytes": 38520
+        },
+        {
+          "frame_index": 211,
+          "pts_us": 8440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26702,
+          "packet_bytes": 38550
+        },
+        {
+          "frame_index": 212,
+          "pts_us": 8480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27513,
+          "packet_bytes": 39335
+        },
+        {
+          "frame_index": 213,
+          "pts_us": 8520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25336,
+          "packet_bytes": 37181
+        },
+        {
+          "frame_index": 214,
+          "pts_us": 8560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27339,
+          "packet_bytes": 38968
+        },
+        {
+          "frame_index": 215,
+          "pts_us": 8600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27469,
+          "packet_bytes": 39279
+        },
+        {
+          "frame_index": 216,
+          "pts_us": 8640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 36055,
+          "packet_bytes": 47852
+        },
+        {
+          "frame_index": 217,
+          "pts_us": 8680000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25855,
+          "packet_bytes": 37598
+        },
+        {
+          "frame_index": 218,
+          "pts_us": 8720000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 20729,
+          "packet_bytes": 32566
+        },
+        {
+          "frame_index": 219,
+          "pts_us": 8760000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 22056,
+          "packet_bytes": 32964
+        },
+        {
+          "frame_index": 220,
+          "pts_us": 8800000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25106,
+          "packet_bytes": 36534
+        },
+        {
+          "frame_index": 221,
+          "pts_us": 8840000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25005,
+          "packet_bytes": 36844
+        },
+        {
+          "frame_index": 222,
+          "pts_us": 8880000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28088,
+          "packet_bytes": 39916
+        },
+        {
+          "frame_index": 223,
+          "pts_us": 8920000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 25885,
+          "packet_bytes": 37727
+        },
+        {
+          "frame_index": 224,
+          "pts_us": 8960000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26039,
+          "packet_bytes": 37735
+        },
+        {
+          "frame_index": 225,
+          "pts_us": 9000000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 35408,
+          "packet_bytes": 47059
+        },
+        {
+          "frame_index": 226,
+          "pts_us": 9040000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 28614,
+          "packet_bytes": 40454
+        },
+        {
+          "frame_index": 227,
+          "pts_us": 9080000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 34382,
+          "packet_bytes": 46033
+        },
+        {
+          "frame_index": 228,
+          "pts_us": 9120000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30569,
+          "packet_bytes": 42372
+        },
+        {
+          "frame_index": 229,
+          "pts_us": 9160000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 23067,
+          "packet_bytes": 34896
+        },
+        {
+          "frame_index": 230,
+          "pts_us": 9200000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26054,
+          "packet_bytes": 37877
+        },
+        {
+          "frame_index": 231,
+          "pts_us": 9240000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26935,
+          "packet_bytes": 38770
+        },
+        {
+          "frame_index": 232,
+          "pts_us": 9280000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26741,
+          "packet_bytes": 38562
+        },
+        {
+          "frame_index": 233,
+          "pts_us": 9320000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24701,
+          "packet_bytes": 36533
+        },
+        {
+          "frame_index": 234,
+          "pts_us": 9360000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24477,
+          "packet_bytes": 36316
+        },
+        {
+          "frame_index": 235,
+          "pts_us": 9400000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 24913,
+          "packet_bytes": 36599
+        },
+        {
+          "frame_index": 236,
+          "pts_us": 9440000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27883,
+          "packet_bytes": 39665
+        },
+        {
+          "frame_index": 237,
+          "pts_us": 9480000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 29528,
+          "packet_bytes": 41352
+        },
+        {
+          "frame_index": 238,
+          "pts_us": 9520000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26015,
+          "packet_bytes": 37826
+        },
+        {
+          "frame_index": 239,
+          "pts_us": 9560000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 26141,
+          "packet_bytes": 37952
+        },
+        {
+          "frame_index": 240,
+          "pts_us": 9600000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 30727,
+          "packet_bytes": 42376
+        },
+        {
+          "frame_index": 241,
+          "pts_us": 9640000,
+          "offset_ms": 0.0,
+          "osd_ms": 0.0,
+          "audio_bytes": 3840,
+          "video_bytes": 27443,
+          "packet_bytes": 39193
+        }
+      ]
+    },
+    {
+      "osd_enabled": true,
+      "frames": 242,
+      "clock_domain": "FILE_PTS",
+      "audio_backend": "synthetic",
+      "offset_mean_ms": 0.0,
+      "offset_p95_abs_ms": 0.0,
+      "offset_max_abs_ms": 0.0,
+      "osd_compose_mean_ms": 7.364917768595041,
+      "osd_compose_p95_ms": 10.227379999999998,
+      "audio_bytes": 929280,
+      "audio_overhead_pct": 11.361599583329767,
+      "record_bytes": 6495365,
+      "pipeline_wall_ms": 25021.141699995496,
+      "dicom": {
+        "bytes": 808030,
+        "width": 560,
+        "height": 480,
+        "pixel_bytes": 806400,
+        "pydicom_validated": false
+      },
+      "samples": [
+        {
+          "frame_index": 0,
+          "pts_us": 0,
+          "offset_ms": 0.0,
+          "osd_ms": 3.8133,
+          "audio_bytes": 3840,
+          "video_bytes": 27760,
+          "packet_bytes": 34388
+        },
+        {
+          "frame_index": 1,
+          "pts_us": 40000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.8432,
+          "audio_bytes": 3840,
+          "video_bytes": 20959,
+          "packet_bytes": 30211
+        },
+        {
+          "frame_index": 2,
+          "pts_us": 80000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2313,
+          "audio_bytes": 3840,
+          "video_bytes": 22212,
+          "packet_bytes": 32517
+        },
+        {
+          "frame_index": 3,
+          "pts_us": 120000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.9428,
+          "audio_bytes": 3840,
+          "video_bytes": 28216,
+          "packet_bytes": 38627
+        },
+        {
+          "frame_index": 4,
+          "pts_us": 160000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.6501,
+          "audio_bytes": 3840,
+          "video_bytes": 24321,
+          "packet_bytes": 34764
+        },
+        {
+          "frame_index": 5,
+          "pts_us": 200000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.8496,
+          "audio_bytes": 3840,
+          "video_bytes": 23080,
+          "packet_bytes": 33315
+        },
+        {
+          "frame_index": 6,
+          "pts_us": 240000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2031,
+          "audio_bytes": 3840,
+          "video_bytes": 24357,
+          "packet_bytes": 33550
+        },
+        {
+          "frame_index": 7,
+          "pts_us": 280000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.7764,
+          "audio_bytes": 3840,
+          "video_bytes": 33379,
+          "packet_bytes": 43489
+        },
+        {
+          "frame_index": 8,
+          "pts_us": 320000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.1619,
+          "audio_bytes": 3840,
+          "video_bytes": 30696,
+          "packet_bytes": 39687
+        },
+        {
+          "frame_index": 9,
+          "pts_us": 360000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.5983,
+          "audio_bytes": 3840,
+          "video_bytes": 23193,
+          "packet_bytes": 33111
+        },
+        {
+          "frame_index": 10,
+          "pts_us": 400000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.4039,
+          "audio_bytes": 3840,
+          "video_bytes": 22129,
+          "packet_bytes": 32040
+        },
+        {
+          "frame_index": 11,
+          "pts_us": 440000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.6662,
+          "audio_bytes": 3840,
+          "video_bytes": 22063,
+          "packet_bytes": 31855
+        },
+        {
+          "frame_index": 12,
+          "pts_us": 480000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.3638,
+          "audio_bytes": 3840,
+          "video_bytes": 31188,
+          "packet_bytes": 41299
+        },
+        {
+          "frame_index": 13,
+          "pts_us": 520000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.7495,
+          "audio_bytes": 3840,
+          "video_bytes": 31872,
+          "packet_bytes": 42426
+        },
+        {
+          "frame_index": 14,
+          "pts_us": 560000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.503,
+          "audio_bytes": 3840,
+          "video_bytes": 25142,
+          "packet_bytes": 35834
+        },
+        {
+          "frame_index": 15,
+          "pts_us": 600000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.8776,
+          "audio_bytes": 3840,
+          "video_bytes": 23909,
+          "packet_bytes": 34884
+        },
+        {
+          "frame_index": 16,
+          "pts_us": 640000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.799,
+          "audio_bytes": 3840,
+          "video_bytes": 21812,
+          "packet_bytes": 33082
+        },
+        {
+          "frame_index": 17,
+          "pts_us": 680000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9441,
+          "audio_bytes": 3840,
+          "video_bytes": 30007,
+          "packet_bytes": 41287
+        },
+        {
+          "frame_index": 18,
+          "pts_us": 720000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.9882,
+          "audio_bytes": 3840,
+          "video_bytes": 28547,
+          "packet_bytes": 39940
+        },
+        {
+          "frame_index": 19,
+          "pts_us": 760000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2636,
+          "audio_bytes": 3840,
+          "video_bytes": 25614,
+          "packet_bytes": 36928
+        },
+        {
+          "frame_index": 20,
+          "pts_us": 800000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.462,
+          "audio_bytes": 3840,
+          "video_bytes": 21679,
+          "packet_bytes": 32355
+        },
+        {
+          "frame_index": 21,
+          "pts_us": 840000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.0284,
+          "audio_bytes": 3840,
+          "video_bytes": 22815,
+          "packet_bytes": 34405
+        },
+        {
+          "frame_index": 22,
+          "pts_us": 880000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.1586,
+          "audio_bytes": 3840,
+          "video_bytes": 31400,
+          "packet_bytes": 42795
+        },
+        {
+          "frame_index": 23,
+          "pts_us": 920000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7557,
+          "audio_bytes": 3840,
+          "video_bytes": 28530,
+          "packet_bytes": 40133
+        },
+        {
+          "frame_index": 24,
+          "pts_us": 960000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.0293,
+          "audio_bytes": 3840,
+          "video_bytes": 31422,
+          "packet_bytes": 42988
+        },
+        {
+          "frame_index": 25,
+          "pts_us": 1000000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.3572,
+          "audio_bytes": 3840,
+          "video_bytes": 36435,
+          "packet_bytes": 48098
+        },
+        {
+          "frame_index": 26,
+          "pts_us": 1040000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.0877,
+          "audio_bytes": 3840,
+          "video_bytes": 17279,
+          "packet_bytes": 28918
+        },
+        {
+          "frame_index": 27,
+          "pts_us": 1080000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5232,
+          "audio_bytes": 3840,
+          "video_bytes": 23337,
+          "packet_bytes": 35013
+        },
+        {
+          "frame_index": 28,
+          "pts_us": 1120000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.8043,
+          "audio_bytes": 3840,
+          "video_bytes": 26480,
+          "packet_bytes": 38185
+        },
+        {
+          "frame_index": 29,
+          "pts_us": 1160000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.09,
+          "audio_bytes": 3840,
+          "video_bytes": 24659,
+          "packet_bytes": 36361
+        },
+        {
+          "frame_index": 30,
+          "pts_us": 1200000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.5026,
+          "audio_bytes": 3840,
+          "video_bytes": 20378,
+          "packet_bytes": 32069
+        },
+        {
+          "frame_index": 31,
+          "pts_us": 1240000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3097,
+          "audio_bytes": 3840,
+          "video_bytes": 25218,
+          "packet_bytes": 36938
+        },
+        {
+          "frame_index": 32,
+          "pts_us": 1280000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.099,
+          "audio_bytes": 3840,
+          "video_bytes": 32015,
+          "packet_bytes": 43731
+        },
+        {
+          "frame_index": 33,
+          "pts_us": 1320000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9501,
+          "audio_bytes": 3840,
+          "video_bytes": 28374,
+          "packet_bytes": 39920
+        },
+        {
+          "frame_index": 34,
+          "pts_us": 1360000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.046,
+          "audio_bytes": 3840,
+          "video_bytes": 26438,
+          "packet_bytes": 37824
+        },
+        {
+          "frame_index": 35,
+          "pts_us": 1400000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.8352,
+          "audio_bytes": 3840,
+          "video_bytes": 23196,
+          "packet_bytes": 34355
+        },
+        {
+          "frame_index": 36,
+          "pts_us": 1440000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.8362,
+          "audio_bytes": 3840,
+          "video_bytes": 29050,
+          "packet_bytes": 40903
+        },
+        {
+          "frame_index": 37,
+          "pts_us": 1480000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3679,
+          "audio_bytes": 3840,
+          "video_bytes": 33870,
+          "packet_bytes": 45701
+        },
+        {
+          "frame_index": 38,
+          "pts_us": 1520000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.4287,
+          "audio_bytes": 3840,
+          "video_bytes": 31705,
+          "packet_bytes": 42909
+        },
+        {
+          "frame_index": 39,
+          "pts_us": 1560000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.8619,
+          "audio_bytes": 3840,
+          "video_bytes": 24350,
+          "packet_bytes": 35672
+        },
+        {
+          "frame_index": 40,
+          "pts_us": 1600000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2894,
+          "audio_bytes": 3840,
+          "video_bytes": 22369,
+          "packet_bytes": 34051
+        },
+        {
+          "frame_index": 41,
+          "pts_us": 1640000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.1486,
+          "audio_bytes": 3840,
+          "video_bytes": 22946,
+          "packet_bytes": 34771
+        },
+        {
+          "frame_index": 42,
+          "pts_us": 1680000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.4202,
+          "audio_bytes": 3840,
+          "video_bytes": 27545,
+          "packet_bytes": 39420
+        },
+        {
+          "frame_index": 43,
+          "pts_us": 1720000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.3214,
+          "audio_bytes": 3840,
+          "video_bytes": 27944,
+          "packet_bytes": 39829
+        },
+        {
+          "frame_index": 44,
+          "pts_us": 1760000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.2654,
+          "audio_bytes": 3840,
+          "video_bytes": 24505,
+          "packet_bytes": 36354
+        },
+        {
+          "frame_index": 45,
+          "pts_us": 1800000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.0642,
+          "audio_bytes": 3840,
+          "video_bytes": 24158,
+          "packet_bytes": 35966
+        },
+        {
+          "frame_index": 46,
+          "pts_us": 1840000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.309,
+          "audio_bytes": 3840,
+          "video_bytes": 25603,
+          "packet_bytes": 37401
+        },
+        {
+          "frame_index": 47,
+          "pts_us": 1880000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9834,
+          "audio_bytes": 3840,
+          "video_bytes": 32055,
+          "packet_bytes": 43819
+        },
+        {
+          "frame_index": 48,
+          "pts_us": 1920000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3511,
+          "audio_bytes": 3840,
+          "video_bytes": 31067,
+          "packet_bytes": 42863
+        },
+        {
+          "frame_index": 49,
+          "pts_us": 1960000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.7052,
+          "audio_bytes": 3840,
+          "video_bytes": 26575,
+          "packet_bytes": 38441
+        },
+        {
+          "frame_index": 50,
+          "pts_us": 2000000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.9019,
+          "audio_bytes": 3840,
+          "video_bytes": 33813,
+          "packet_bytes": 45658
+        },
+        {
+          "frame_index": 51,
+          "pts_us": 2040000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.4543,
+          "audio_bytes": 3840,
+          "video_bytes": 19307,
+          "packet_bytes": 31073
+        },
+        {
+          "frame_index": 52,
+          "pts_us": 2080000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.707,
+          "audio_bytes": 3840,
+          "video_bytes": 24659,
+          "packet_bytes": 36522
+        },
+        {
+          "frame_index": 53,
+          "pts_us": 2120000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.3568,
+          "audio_bytes": 3840,
+          "video_bytes": 28123,
+          "packet_bytes": 39980
+        },
+        {
+          "frame_index": 54,
+          "pts_us": 2160000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.4614,
+          "audio_bytes": 3840,
+          "video_bytes": 27906,
+          "packet_bytes": 39764
+        },
+        {
+          "frame_index": 55,
+          "pts_us": 2200000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.5054,
+          "audio_bytes": 3840,
+          "video_bytes": 24993,
+          "packet_bytes": 36840
+        },
+        {
+          "frame_index": 56,
+          "pts_us": 2240000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.7719,
+          "audio_bytes": 3840,
+          "video_bytes": 25105,
+          "packet_bytes": 36464
+        },
+        {
+          "frame_index": 57,
+          "pts_us": 2280000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.6939,
+          "audio_bytes": 3840,
+          "video_bytes": 28978,
+          "packet_bytes": 40812
+        },
+        {
+          "frame_index": 58,
+          "pts_us": 2320000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2356,
+          "audio_bytes": 3840,
+          "video_bytes": 31256,
+          "packet_bytes": 43079
+        },
+        {
+          "frame_index": 59,
+          "pts_us": 2360000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.9337,
+          "audio_bytes": 3840,
+          "video_bytes": 28664,
+          "packet_bytes": 40497
+        },
+        {
+          "frame_index": 60,
+          "pts_us": 2400000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.0329,
+          "audio_bytes": 3840,
+          "video_bytes": 28218,
+          "packet_bytes": 40027
+        },
+        {
+          "frame_index": 61,
+          "pts_us": 2440000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.9677,
+          "audio_bytes": 3840,
+          "video_bytes": 25223,
+          "packet_bytes": 36999
+        },
+        {
+          "frame_index": 62,
+          "pts_us": 2480000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.4005,
+          "audio_bytes": 3840,
+          "video_bytes": 27463,
+          "packet_bytes": 39237
+        },
+        {
+          "frame_index": 63,
+          "pts_us": 2520000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.6179,
+          "audio_bytes": 3840,
+          "video_bytes": 29216,
+          "packet_bytes": 40972
+        },
+        {
+          "frame_index": 64,
+          "pts_us": 2560000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.1049,
+          "audio_bytes": 3840,
+          "video_bytes": 26877,
+          "packet_bytes": 38670
+        },
+        {
+          "frame_index": 65,
+          "pts_us": 2600000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.6658,
+          "audio_bytes": 3840,
+          "video_bytes": 25030,
+          "packet_bytes": 36814
+        },
+        {
+          "frame_index": 66,
+          "pts_us": 2640000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.4202,
+          "audio_bytes": 3840,
+          "video_bytes": 25484,
+          "packet_bytes": 37292
+        },
+        {
+          "frame_index": 67,
+          "pts_us": 2680000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.6528,
+          "audio_bytes": 3840,
+          "video_bytes": 28962,
+          "packet_bytes": 40767
+        },
+        {
+          "frame_index": 68,
+          "pts_us": 2720000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.5416,
+          "audio_bytes": 3840,
+          "video_bytes": 31017,
+          "packet_bytes": 42835
+        },
+        {
+          "frame_index": 69,
+          "pts_us": 2760000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.5887,
+          "audio_bytes": 3840,
+          "video_bytes": 26032,
+          "packet_bytes": 37836
+        },
+        {
+          "frame_index": 70,
+          "pts_us": 2800000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.693,
+          "audio_bytes": 3840,
+          "video_bytes": 25493,
+          "packet_bytes": 36954
+        },
+        {
+          "frame_index": 71,
+          "pts_us": 2840000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.9204,
+          "audio_bytes": 3840,
+          "video_bytes": 27636,
+          "packet_bytes": 38469
+        },
+        {
+          "frame_index": 72,
+          "pts_us": 2880000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.8,
+          "audio_bytes": 3840,
+          "video_bytes": 35081,
+          "packet_bytes": 45731
+        },
+        {
+          "frame_index": 73,
+          "pts_us": 2920000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.5658,
+          "audio_bytes": 3840,
+          "video_bytes": 29469,
+          "packet_bytes": 40036
+        },
+        {
+          "frame_index": 74,
+          "pts_us": 2960000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9188,
+          "audio_bytes": 3840,
+          "video_bytes": 26081,
+          "packet_bytes": 36317
+        },
+        {
+          "frame_index": 75,
+          "pts_us": 3000000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7085,
+          "audio_bytes": 3840,
+          "video_bytes": 34908,
+          "packet_bytes": 45431
+        },
+        {
+          "frame_index": 76,
+          "pts_us": 3040000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.7359,
+          "audio_bytes": 3840,
+          "video_bytes": 22368,
+          "packet_bytes": 33159
+        },
+        {
+          "frame_index": 77,
+          "pts_us": 3080000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5891,
+          "audio_bytes": 3840,
+          "video_bytes": 27542,
+          "packet_bytes": 38923
+        },
+        {
+          "frame_index": 78,
+          "pts_us": 3120000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.4513,
+          "audio_bytes": 3840,
+          "video_bytes": 30892,
+          "packet_bytes": 42475
+        },
+        {
+          "frame_index": 79,
+          "pts_us": 3160000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.4836,
+          "audio_bytes": 3840,
+          "video_bytes": 29068,
+          "packet_bytes": 40392
+        },
+        {
+          "frame_index": 80,
+          "pts_us": 3200000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7168,
+          "audio_bytes": 3840,
+          "video_bytes": 27594,
+          "packet_bytes": 39141
+        },
+        {
+          "frame_index": 81,
+          "pts_us": 3240000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.8743,
+          "audio_bytes": 3840,
+          "video_bytes": 27622,
+          "packet_bytes": 38956
+        },
+        {
+          "frame_index": 82,
+          "pts_us": 3280000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.8974,
+          "audio_bytes": 3840,
+          "video_bytes": 27797,
+          "packet_bytes": 39412
+        },
+        {
+          "frame_index": 83,
+          "pts_us": 3320000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.1512,
+          "audio_bytes": 3840,
+          "video_bytes": 32704,
+          "packet_bytes": 44256
+        },
+        {
+          "frame_index": 84,
+          "pts_us": 3360000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.5958,
+          "audio_bytes": 3840,
+          "video_bytes": 24905,
+          "packet_bytes": 35929
+        },
+        {
+          "frame_index": 85,
+          "pts_us": 3400000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.207,
+          "audio_bytes": 3840,
+          "video_bytes": 21892,
+          "packet_bytes": 33026
+        },
+        {
+          "frame_index": 86,
+          "pts_us": 3440000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.4678,
+          "audio_bytes": 3840,
+          "video_bytes": 23039,
+          "packet_bytes": 34252
+        },
+        {
+          "frame_index": 87,
+          "pts_us": 3480000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2742,
+          "audio_bytes": 3840,
+          "video_bytes": 34193,
+          "packet_bytes": 45145
+        },
+        {
+          "frame_index": 88,
+          "pts_us": 3520000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.8859,
+          "audio_bytes": 3840,
+          "video_bytes": 29683,
+          "packet_bytes": 41347
+        },
+        {
+          "frame_index": 89,
+          "pts_us": 3560000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.1388,
+          "audio_bytes": 3840,
+          "video_bytes": 25192,
+          "packet_bytes": 37090
+        },
+        {
+          "frame_index": 90,
+          "pts_us": 3600000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.0689,
+          "audio_bytes": 3840,
+          "video_bytes": 21945,
+          "packet_bytes": 33808
+        },
+        {
+          "frame_index": 91,
+          "pts_us": 3640000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.7908,
+          "audio_bytes": 3840,
+          "video_bytes": 24197,
+          "packet_bytes": 35381
+        },
+        {
+          "frame_index": 92,
+          "pts_us": 3680000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.4964,
+          "audio_bytes": 3840,
+          "video_bytes": 28194,
+          "packet_bytes": 39736
+        },
+        {
+          "frame_index": 93,
+          "pts_us": 3720000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.7746,
+          "audio_bytes": 3840,
+          "video_bytes": 29627,
+          "packet_bytes": 41396
+        },
+        {
+          "frame_index": 94,
+          "pts_us": 3760000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.1442,
+          "audio_bytes": 3840,
+          "video_bytes": 25728,
+          "packet_bytes": 37570
+        },
+        {
+          "frame_index": 95,
+          "pts_us": 3800000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2579,
+          "audio_bytes": 3840,
+          "video_bytes": 26997,
+          "packet_bytes": 38160
+        },
+        {
+          "frame_index": 96,
+          "pts_us": 3840000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.0139,
+          "audio_bytes": 3840,
+          "video_bytes": 31791,
+          "packet_bytes": 42044
+        },
+        {
+          "frame_index": 97,
+          "pts_us": 3880000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.3012,
+          "audio_bytes": 3840,
+          "video_bytes": 29962,
+          "packet_bytes": 40816
+        },
+        {
+          "frame_index": 98,
+          "pts_us": 3920000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.4795,
+          "audio_bytes": 3840,
+          "video_bytes": 29853,
+          "packet_bytes": 40918
+        },
+        {
+          "frame_index": 99,
+          "pts_us": 3960000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.3187,
+          "audio_bytes": 3840,
+          "video_bytes": 25254,
+          "packet_bytes": 36281
+        },
+        {
+          "frame_index": 100,
+          "pts_us": 4000000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2722,
+          "audio_bytes": 3840,
+          "video_bytes": 31226,
+          "packet_bytes": 42851
+        },
+        {
+          "frame_index": 101,
+          "pts_us": 4040000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.9507,
+          "audio_bytes": 3840,
+          "video_bytes": 20624,
+          "packet_bytes": 32109
+        },
+        {
+          "frame_index": 102,
+          "pts_us": 4080000,
+          "offset_ms": 0.0,
+          "osd_ms": 11.8112,
+          "audio_bytes": 3840,
+          "video_bytes": 28034,
+          "packet_bytes": 39401
+        },
+        {
+          "frame_index": 103,
+          "pts_us": 4120000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.5584,
+          "audio_bytes": 3840,
+          "video_bytes": 28907,
+          "packet_bytes": 40090
+        },
+        {
+          "frame_index": 104,
+          "pts_us": 4160000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2274,
+          "audio_bytes": 3840,
+          "video_bytes": 24560,
+          "packet_bytes": 35332
+        },
+        {
+          "frame_index": 105,
+          "pts_us": 4200000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7174,
+          "audio_bytes": 3840,
+          "video_bytes": 25177,
+          "packet_bytes": 36249
+        },
+        {
+          "frame_index": 106,
+          "pts_us": 4240000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.0777,
+          "audio_bytes": 3840,
+          "video_bytes": 24548,
+          "packet_bytes": 35487
+        },
+        {
+          "frame_index": 107,
+          "pts_us": 4280000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2406,
+          "audio_bytes": 3840,
+          "video_bytes": 27618,
+          "packet_bytes": 37596
+        },
+        {
+          "frame_index": 108,
+          "pts_us": 4320000,
+          "offset_ms": 0.0,
+          "osd_ms": 11.4599,
+          "audio_bytes": 3840,
+          "video_bytes": 30208,
+          "packet_bytes": 40284
+        },
+        {
+          "frame_index": 109,
+          "pts_us": 4360000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.298,
+          "audio_bytes": 3840,
+          "video_bytes": 23469,
+          "packet_bytes": 32957
+        },
+        {
+          "frame_index": 110,
+          "pts_us": 4400000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.1278,
+          "audio_bytes": 3840,
+          "video_bytes": 22219,
+          "packet_bytes": 32838
+        },
+        {
+          "frame_index": 111,
+          "pts_us": 4440000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2467,
+          "audio_bytes": 3840,
+          "video_bytes": 23405,
+          "packet_bytes": 34157
+        },
+        {
+          "frame_index": 112,
+          "pts_us": 4480000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9861,
+          "audio_bytes": 3840,
+          "video_bytes": 26346,
+          "packet_bytes": 35862
+        },
+        {
+          "frame_index": 113,
+          "pts_us": 4520000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.007,
+          "audio_bytes": 3840,
+          "video_bytes": 28625,
+          "packet_bytes": 38000
+        },
+        {
+          "frame_index": 114,
+          "pts_us": 4560000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.8493,
+          "audio_bytes": 3840,
+          "video_bytes": 26128,
+          "packet_bytes": 36770
+        },
+        {
+          "frame_index": 115,
+          "pts_us": 4600000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.8769,
+          "audio_bytes": 3840,
+          "video_bytes": 24276,
+          "packet_bytes": 33161
+        },
+        {
+          "frame_index": 116,
+          "pts_us": 4640000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2753,
+          "audio_bytes": 3840,
+          "video_bytes": 23021,
+          "packet_bytes": 32378
+        },
+        {
+          "frame_index": 117,
+          "pts_us": 4680000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.3471,
+          "audio_bytes": 3840,
+          "video_bytes": 28787,
+          "packet_bytes": 39141
+        },
+        {
+          "frame_index": 118,
+          "pts_us": 4720000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.2753,
+          "audio_bytes": 3840,
+          "video_bytes": 27054,
+          "packet_bytes": 35680
+        },
+        {
+          "frame_index": 119,
+          "pts_us": 4760000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3248,
+          "audio_bytes": 3840,
+          "video_bytes": 20322,
+          "packet_bytes": 30072
+        },
+        {
+          "frame_index": 120,
+          "pts_us": 4800000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.0209,
+          "audio_bytes": 3840,
+          "video_bytes": 22718,
+          "packet_bytes": 31350
+        },
+        {
+          "frame_index": 121,
+          "pts_us": 4840000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9178,
+          "audio_bytes": 3840,
+          "video_bytes": 20427,
+          "packet_bytes": 28973
+        },
+        {
+          "frame_index": 122,
+          "pts_us": 4880000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.7678,
+          "audio_bytes": 3840,
+          "video_bytes": 24813,
+          "packet_bytes": 34182
+        },
+        {
+          "frame_index": 123,
+          "pts_us": 4920000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.003,
+          "audio_bytes": 3840,
+          "video_bytes": 27161,
+          "packet_bytes": 36757
+        },
+        {
+          "frame_index": 124,
+          "pts_us": 4960000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.7002,
+          "audio_bytes": 3840,
+          "video_bytes": 23866,
+          "packet_bytes": 34876
+        },
+        {
+          "frame_index": 125,
+          "pts_us": 5000000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.9586,
+          "audio_bytes": 3840,
+          "video_bytes": 34610,
+          "packet_bytes": 44554
+        },
+        {
+          "frame_index": 126,
+          "pts_us": 5040000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9296,
+          "audio_bytes": 3840,
+          "video_bytes": 21773,
+          "packet_bytes": 31334
+        },
+        {
+          "frame_index": 127,
+          "pts_us": 5080000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.3095,
+          "audio_bytes": 3840,
+          "video_bytes": 25041,
+          "packet_bytes": 35726
+        },
+        {
+          "frame_index": 128,
+          "pts_us": 5120000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5389,
+          "audio_bytes": 3840,
+          "video_bytes": 29105,
+          "packet_bytes": 39312
+        },
+        {
+          "frame_index": 129,
+          "pts_us": 5160000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.9987,
+          "audio_bytes": 3840,
+          "video_bytes": 23790,
+          "packet_bytes": 33205
+        },
+        {
+          "frame_index": 130,
+          "pts_us": 5200000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.7844,
+          "audio_bytes": 3840,
+          "video_bytes": 23307,
+          "packet_bytes": 31968
+        },
+        {
+          "frame_index": 131,
+          "pts_us": 5240000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.8827,
+          "audio_bytes": 3840,
+          "video_bytes": 21914,
+          "packet_bytes": 30436
+        },
+        {
+          "frame_index": 132,
+          "pts_us": 5280000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.4173,
+          "audio_bytes": 3840,
+          "video_bytes": 27663,
+          "packet_bytes": 37311
+        },
+        {
+          "frame_index": 133,
+          "pts_us": 5320000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.8697,
+          "audio_bytes": 3840,
+          "video_bytes": 25292,
+          "packet_bytes": 33826
+        },
+        {
+          "frame_index": 134,
+          "pts_us": 5360000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.8949,
+          "audio_bytes": 3840,
+          "video_bytes": 21834,
+          "packet_bytes": 31570
+        },
+        {
+          "frame_index": 135,
+          "pts_us": 5400000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.5776,
+          "audio_bytes": 3840,
+          "video_bytes": 22353,
+          "packet_bytes": 31517
+        },
+        {
+          "frame_index": 136,
+          "pts_us": 5440000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.7211,
+          "audio_bytes": 3840,
+          "video_bytes": 19190,
+          "packet_bytes": 28527
+        },
+        {
+          "frame_index": 137,
+          "pts_us": 5480000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.6728,
+          "audio_bytes": 3840,
+          "video_bytes": 23593,
+          "packet_bytes": 33856
+        },
+        {
+          "frame_index": 138,
+          "pts_us": 5520000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.4155,
+          "audio_bytes": 3840,
+          "video_bytes": 25064,
+          "packet_bytes": 35810
+        },
+        {
+          "frame_index": 139,
+          "pts_us": 5560000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.5452,
+          "audio_bytes": 3840,
+          "video_bytes": 21085,
+          "packet_bytes": 32359
+        },
+        {
+          "frame_index": 140,
+          "pts_us": 5600000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.7557,
+          "audio_bytes": 3840,
+          "video_bytes": 23958,
+          "packet_bytes": 34825
+        },
+        {
+          "frame_index": 141,
+          "pts_us": 5640000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.9643,
+          "audio_bytes": 3840,
+          "video_bytes": 22173,
+          "packet_bytes": 33387
+        },
+        {
+          "frame_index": 142,
+          "pts_us": 5680000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3839,
+          "audio_bytes": 3840,
+          "video_bytes": 23576,
+          "packet_bytes": 34028
+        },
+        {
+          "frame_index": 143,
+          "pts_us": 5720000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.3841,
+          "audio_bytes": 3840,
+          "video_bytes": 24477,
+          "packet_bytes": 34714
+        },
+        {
+          "frame_index": 144,
+          "pts_us": 5760000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.834,
+          "audio_bytes": 3840,
+          "video_bytes": 22599,
+          "packet_bytes": 32860
+        },
+        {
+          "frame_index": 145,
+          "pts_us": 5800000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.1536,
+          "audio_bytes": 3840,
+          "video_bytes": 22509,
+          "packet_bytes": 32498
+        },
+        {
+          "frame_index": 146,
+          "pts_us": 5840000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.1473,
+          "audio_bytes": 3840,
+          "video_bytes": 21534,
+          "packet_bytes": 31674
+        },
+        {
+          "frame_index": 147,
+          "pts_us": 5880000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9682,
+          "audio_bytes": 3840,
+          "video_bytes": 23730,
+          "packet_bytes": 34078
+        },
+        {
+          "frame_index": 148,
+          "pts_us": 5920000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.0462,
+          "audio_bytes": 3840,
+          "video_bytes": 27604,
+          "packet_bytes": 37484
+        },
+        {
+          "frame_index": 149,
+          "pts_us": 5960000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2697,
+          "audio_bytes": 3840,
+          "video_bytes": 24258,
+          "packet_bytes": 34494
+        },
+        {
+          "frame_index": 150,
+          "pts_us": 6000000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.2683,
+          "audio_bytes": 3840,
+          "video_bytes": 32553,
+          "packet_bytes": 42705
+        },
+        {
+          "frame_index": 151,
+          "pts_us": 6040000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.038,
+          "audio_bytes": 3840,
+          "video_bytes": 30146,
+          "packet_bytes": 40304
+        },
+        {
+          "frame_index": 152,
+          "pts_us": 6080000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.1693,
+          "audio_bytes": 3840,
+          "video_bytes": 27713,
+          "packet_bytes": 38236
+        },
+        {
+          "frame_index": 153,
+          "pts_us": 6120000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.3609,
+          "audio_bytes": 3840,
+          "video_bytes": 25574,
+          "packet_bytes": 35278
+        },
+        {
+          "frame_index": 154,
+          "pts_us": 6160000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7842,
+          "audio_bytes": 3840,
+          "video_bytes": 23299,
+          "packet_bytes": 33916
+        },
+        {
+          "frame_index": 155,
+          "pts_us": 6200000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.1947,
+          "audio_bytes": 3840,
+          "video_bytes": 24934,
+          "packet_bytes": 34890
+        },
+        {
+          "frame_index": 156,
+          "pts_us": 6240000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.9395,
+          "audio_bytes": 3840,
+          "video_bytes": 31853,
+          "packet_bytes": 42002
+        },
+        {
+          "frame_index": 157,
+          "pts_us": 6280000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.492,
+          "audio_bytes": 3840,
+          "video_bytes": 33082,
+          "packet_bytes": 44236
+        },
+        {
+          "frame_index": 158,
+          "pts_us": 6320000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.027,
+          "audio_bytes": 3840,
+          "video_bytes": 27199,
+          "packet_bytes": 38367
+        },
+        {
+          "frame_index": 159,
+          "pts_us": 6360000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.325,
+          "audio_bytes": 3840,
+          "video_bytes": 24279,
+          "packet_bytes": 35023
+        },
+        {
+          "frame_index": 160,
+          "pts_us": 6400000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.0954,
+          "audio_bytes": 3840,
+          "video_bytes": 21645,
+          "packet_bytes": 32938
+        },
+        {
+          "frame_index": 161,
+          "pts_us": 6440000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7805,
+          "audio_bytes": 3840,
+          "video_bytes": 23738,
+          "packet_bytes": 34787
+        },
+        {
+          "frame_index": 162,
+          "pts_us": 6480000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.6119,
+          "audio_bytes": 3840,
+          "video_bytes": 23196,
+          "packet_bytes": 34257
+        },
+        {
+          "frame_index": 163,
+          "pts_us": 6520000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.2955,
+          "audio_bytes": 3840,
+          "video_bytes": 23371,
+          "packet_bytes": 34539
+        },
+        {
+          "frame_index": 164,
+          "pts_us": 6560000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.7493,
+          "audio_bytes": 3840,
+          "video_bytes": 25100,
+          "packet_bytes": 36133
+        },
+        {
+          "frame_index": 165,
+          "pts_us": 6600000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.6593,
+          "audio_bytes": 3840,
+          "video_bytes": 27994,
+          "packet_bytes": 39160
+        },
+        {
+          "frame_index": 166,
+          "pts_us": 6640000,
+          "offset_ms": 0.0,
+          "osd_ms": 11.9411,
+          "audio_bytes": 3840,
+          "video_bytes": 27650,
+          "packet_bytes": 38788
+        },
+        {
+          "frame_index": 167,
+          "pts_us": 6680000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.8789,
+          "audio_bytes": 3840,
+          "video_bytes": 27142,
+          "packet_bytes": 38221
+        },
+        {
+          "frame_index": 168,
+          "pts_us": 6720000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7695,
+          "audio_bytes": 3840,
+          "video_bytes": 29773,
+          "packet_bytes": 40716
+        },
+        {
+          "frame_index": 169,
+          "pts_us": 6760000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.1769,
+          "audio_bytes": 3840,
+          "video_bytes": 26075,
+          "packet_bytes": 37139
+        },
+        {
+          "frame_index": 170,
+          "pts_us": 6800000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2965,
+          "audio_bytes": 3840,
+          "video_bytes": 29229,
+          "packet_bytes": 40108
+        },
+        {
+          "frame_index": 171,
+          "pts_us": 6840000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.6367,
+          "audio_bytes": 3840,
+          "video_bytes": 33905,
+          "packet_bytes": 45477
+        },
+        {
+          "frame_index": 172,
+          "pts_us": 6880000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.0261,
+          "audio_bytes": 3840,
+          "video_bytes": 28477,
+          "packet_bytes": 39662
+        },
+        {
+          "frame_index": 173,
+          "pts_us": 6920000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.6393,
+          "audio_bytes": 3840,
+          "video_bytes": 27693,
+          "packet_bytes": 38831
+        },
+        {
+          "frame_index": 174,
+          "pts_us": 6960000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.1423,
+          "audio_bytes": 3840,
+          "video_bytes": 25943,
+          "packet_bytes": 37544
+        },
+        {
+          "frame_index": 175,
+          "pts_us": 7000000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.1168,
+          "audio_bytes": 3840,
+          "video_bytes": 26879,
+          "packet_bytes": 38159
+        },
+        {
+          "frame_index": 176,
+          "pts_us": 7040000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.2337,
+          "audio_bytes": 3840,
+          "video_bytes": 17426,
+          "packet_bytes": 28785
+        },
+        {
+          "frame_index": 177,
+          "pts_us": 7080000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.9298,
+          "audio_bytes": 3840,
+          "video_bytes": 19863,
+          "packet_bytes": 31456
+        },
+        {
+          "frame_index": 178,
+          "pts_us": 7120000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5929,
+          "audio_bytes": 3840,
+          "video_bytes": 21709,
+          "packet_bytes": 33428
+        },
+        {
+          "frame_index": 179,
+          "pts_us": 7160000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.4602,
+          "audio_bytes": 3840,
+          "video_bytes": 22178,
+          "packet_bytes": 33794
+        },
+        {
+          "frame_index": 180,
+          "pts_us": 7200000,
+          "offset_ms": 0.0,
+          "osd_ms": 14.05,
+          "audio_bytes": 3840,
+          "video_bytes": 27120,
+          "packet_bytes": 38797
+        },
+        {
+          "frame_index": 181,
+          "pts_us": 7240000,
+          "offset_ms": 0.0,
+          "osd_ms": 11.1172,
+          "audio_bytes": 3840,
+          "video_bytes": 26119,
+          "packet_bytes": 37861
+        },
+        {
+          "frame_index": 182,
+          "pts_us": 7280000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5759,
+          "audio_bytes": 3840,
+          "video_bytes": 27255,
+          "packet_bytes": 38916
+        },
+        {
+          "frame_index": 183,
+          "pts_us": 7320000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.0865,
+          "audio_bytes": 3840,
+          "video_bytes": 25590,
+          "packet_bytes": 37311
+        },
+        {
+          "frame_index": 184,
+          "pts_us": 7360000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.596,
+          "audio_bytes": 3840,
+          "video_bytes": 25592,
+          "packet_bytes": 36487
+        },
+        {
+          "frame_index": 185,
+          "pts_us": 7400000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.1453,
+          "audio_bytes": 3840,
+          "video_bytes": 26076,
+          "packet_bytes": 37725
+        },
+        {
+          "frame_index": 186,
+          "pts_us": 7440000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.808,
+          "audio_bytes": 3840,
+          "video_bytes": 28789,
+          "packet_bytes": 40262
+        },
+        {
+          "frame_index": 187,
+          "pts_us": 7480000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9072,
+          "audio_bytes": 3840,
+          "video_bytes": 31359,
+          "packet_bytes": 41676
+        },
+        {
+          "frame_index": 188,
+          "pts_us": 7520000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.1816,
+          "audio_bytes": 3840,
+          "video_bytes": 25273,
+          "packet_bytes": 36051
+        },
+        {
+          "frame_index": 189,
+          "pts_us": 7560000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.4698,
+          "audio_bytes": 3840,
+          "video_bytes": 27925,
+          "packet_bytes": 38758
+        },
+        {
+          "frame_index": 190,
+          "pts_us": 7600000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.1223,
+          "audio_bytes": 3840,
+          "video_bytes": 29435,
+          "packet_bytes": 40843
+        },
+        {
+          "frame_index": 191,
+          "pts_us": 7640000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2728,
+          "audio_bytes": 3840,
+          "video_bytes": 32206,
+          "packet_bytes": 43783
+        },
+        {
+          "frame_index": 192,
+          "pts_us": 7680000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.435,
+          "audio_bytes": 3840,
+          "video_bytes": 32319,
+          "packet_bytes": 43797
+        },
+        {
+          "frame_index": 193,
+          "pts_us": 7720000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.8614,
+          "audio_bytes": 3840,
+          "video_bytes": 28934,
+          "packet_bytes": 40684
+        },
+        {
+          "frame_index": 194,
+          "pts_us": 7760000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.963,
+          "audio_bytes": 3840,
+          "video_bytes": 31974,
+          "packet_bytes": 43670
+        },
+        {
+          "frame_index": 195,
+          "pts_us": 7800000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.3163,
+          "audio_bytes": 3840,
+          "video_bytes": 29963,
+          "packet_bytes": 41734
+        },
+        {
+          "frame_index": 196,
+          "pts_us": 7840000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.8335,
+          "audio_bytes": 3840,
+          "video_bytes": 32236,
+          "packet_bytes": 44048
+        },
+        {
+          "frame_index": 197,
+          "pts_us": 7880000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2236,
+          "audio_bytes": 3840,
+          "video_bytes": 33018,
+          "packet_bytes": 44632
+        },
+        {
+          "frame_index": 198,
+          "pts_us": 7920000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.8379,
+          "audio_bytes": 3840,
+          "video_bytes": 26955,
+          "packet_bytes": 38698
+        },
+        {
+          "frame_index": 199,
+          "pts_us": 7960000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.3856,
+          "audio_bytes": 3840,
+          "video_bytes": 27652,
+          "packet_bytes": 39357
+        },
+        {
+          "frame_index": 200,
+          "pts_us": 8000000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.262,
+          "audio_bytes": 3840,
+          "video_bytes": 36127,
+          "packet_bytes": 47623
+        },
+        {
+          "frame_index": 201,
+          "pts_us": 8040000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.2858,
+          "audio_bytes": 3840,
+          "video_bytes": 18761,
+          "packet_bytes": 30587
+        },
+        {
+          "frame_index": 202,
+          "pts_us": 8080000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.002,
+          "audio_bytes": 3840,
+          "video_bytes": 23133,
+          "packet_bytes": 34819
+        },
+        {
+          "frame_index": 203,
+          "pts_us": 8120000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2838,
+          "audio_bytes": 3840,
+          "video_bytes": 22646,
+          "packet_bytes": 33980
+        },
+        {
+          "frame_index": 204,
+          "pts_us": 8160000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.3911,
+          "audio_bytes": 3840,
+          "video_bytes": 28241,
+          "packet_bytes": 40081
+        },
+        {
+          "frame_index": 205,
+          "pts_us": 8200000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.1073,
+          "audio_bytes": 3840,
+          "video_bytes": 27625,
+          "packet_bytes": 39471
+        },
+        {
+          "frame_index": 206,
+          "pts_us": 8240000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.4522,
+          "audio_bytes": 3840,
+          "video_bytes": 30971,
+          "packet_bytes": 42789
+        },
+        {
+          "frame_index": 207,
+          "pts_us": 8280000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.9182,
+          "audio_bytes": 3840,
+          "video_bytes": 28229,
+          "packet_bytes": 40033
+        },
+        {
+          "frame_index": 208,
+          "pts_us": 8320000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.7323,
+          "audio_bytes": 3840,
+          "video_bytes": 26601,
+          "packet_bytes": 38409
+        },
+        {
+          "frame_index": 209,
+          "pts_us": 8360000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.7891,
+          "audio_bytes": 3840,
+          "video_bytes": 29873,
+          "packet_bytes": 41600
+        },
+        {
+          "frame_index": 210,
+          "pts_us": 8400000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.9605,
+          "audio_bytes": 3840,
+          "video_bytes": 26900,
+          "packet_bytes": 38728
+        },
+        {
+          "frame_index": 211,
+          "pts_us": 8440000,
+          "offset_ms": 0.0,
+          "osd_ms": 13.0837,
+          "audio_bytes": 3840,
+          "video_bytes": 26904,
+          "packet_bytes": 38742
+        },
+        {
+          "frame_index": 212,
+          "pts_us": 8480000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7618,
+          "audio_bytes": 3840,
+          "video_bytes": 26776,
+          "packet_bytes": 38603
+        },
+        {
+          "frame_index": 213,
+          "pts_us": 8520000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.3198,
+          "audio_bytes": 3840,
+          "video_bytes": 25032,
+          "packet_bytes": 36882
+        },
+        {
+          "frame_index": 214,
+          "pts_us": 8560000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.803,
+          "audio_bytes": 3840,
+          "video_bytes": 27324,
+          "packet_bytes": 38955
+        },
+        {
+          "frame_index": 215,
+          "pts_us": 8600000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.2282,
+          "audio_bytes": 3840,
+          "video_bytes": 28141,
+          "packet_bytes": 39955
+        },
+        {
+          "frame_index": 216,
+          "pts_us": 8640000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.2831,
+          "audio_bytes": 3840,
+          "video_bytes": 35085,
+          "packet_bytes": 46886
+        },
+        {
+          "frame_index": 217,
+          "pts_us": 8680000,
+          "offset_ms": 0.0,
+          "osd_ms": 9.3501,
+          "audio_bytes": 3840,
+          "video_bytes": 28611,
+          "packet_bytes": 40357
+        },
+        {
+          "frame_index": 218,
+          "pts_us": 8720000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.2547,
+          "audio_bytes": 3840,
+          "video_bytes": 24797,
+          "packet_bytes": 36638
+        },
+        {
+          "frame_index": 219,
+          "pts_us": 8760000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.5042,
+          "audio_bytes": 3840,
+          "video_bytes": 24604,
+          "packet_bytes": 35531
+        },
+        {
+          "frame_index": 220,
+          "pts_us": 8800000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.9,
+          "audio_bytes": 3840,
+          "video_bytes": 25409,
+          "packet_bytes": 36824
+        },
+        {
+          "frame_index": 221,
+          "pts_us": 8840000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.2362,
+          "audio_bytes": 3840,
+          "video_bytes": 22398,
+          "packet_bytes": 34238
+        },
+        {
+          "frame_index": 222,
+          "pts_us": 8880000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.6445,
+          "audio_bytes": 3840,
+          "video_bytes": 28623,
+          "packet_bytes": 40456
+        },
+        {
+          "frame_index": 223,
+          "pts_us": 8920000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.6899,
+          "audio_bytes": 3840,
+          "video_bytes": 26272,
+          "packet_bytes": 38118
+        },
+        {
+          "frame_index": 224,
+          "pts_us": 8960000,
+          "offset_ms": 0.0,
+          "osd_ms": 4.8597,
+          "audio_bytes": 3840,
+          "video_bytes": 26783,
+          "packet_bytes": 38496
+        },
+        {
+          "frame_index": 225,
+          "pts_us": 9000000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.5581,
+          "audio_bytes": 3840,
+          "video_bytes": 33717,
+          "packet_bytes": 45358
+        },
+        {
+          "frame_index": 226,
+          "pts_us": 9040000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.5516,
+          "audio_bytes": 3840,
+          "video_bytes": 21111,
+          "packet_bytes": 32953
+        },
+        {
+          "frame_index": 227,
+          "pts_us": 9080000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.5327,
+          "audio_bytes": 3840,
+          "video_bytes": 25824,
+          "packet_bytes": 37480
+        },
+        {
+          "frame_index": 228,
+          "pts_us": 9120000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.681,
+          "audio_bytes": 3840,
+          "video_bytes": 27203,
+          "packet_bytes": 38997
+        },
+        {
+          "frame_index": 229,
+          "pts_us": 9160000,
+          "offset_ms": 0.0,
+          "osd_ms": 6.1931,
+          "audio_bytes": 3840,
+          "video_bytes": 21222,
+          "packet_bytes": 33068
+        },
+        {
+          "frame_index": 230,
+          "pts_us": 9200000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.93,
+          "audio_bytes": 3840,
+          "video_bytes": 26222,
+          "packet_bytes": 38047
+        },
+        {
+          "frame_index": 231,
+          "pts_us": 9240000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.1,
+          "audio_bytes": 3840,
+          "video_bytes": 25128,
+          "packet_bytes": 36978
+        },
+        {
+          "frame_index": 232,
+          "pts_us": 9280000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7516,
+          "audio_bytes": 3840,
+          "video_bytes": 24983,
+          "packet_bytes": 36816
+        },
+        {
+          "frame_index": 233,
+          "pts_us": 9320000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9602,
+          "audio_bytes": 3840,
+          "video_bytes": 23337,
+          "packet_bytes": 35174
+        },
+        {
+          "frame_index": 234,
+          "pts_us": 9360000,
+          "offset_ms": 0.0,
+          "osd_ms": 5.0244,
+          "audio_bytes": 3840,
+          "video_bytes": 24525,
+          "packet_bytes": 36353
+        },
+        {
+          "frame_index": 235,
+          "pts_us": 9400000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.5136,
+          "audio_bytes": 3840,
+          "video_bytes": 25486,
+          "packet_bytes": 37173
+        },
+        {
+          "frame_index": 236,
+          "pts_us": 9440000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.7634,
+          "audio_bytes": 3840,
+          "video_bytes": 28379,
+          "packet_bytes": 40168
+        },
+        {
+          "frame_index": 237,
+          "pts_us": 9480000,
+          "offset_ms": 0.0,
+          "osd_ms": 10.8273,
+          "audio_bytes": 3840,
+          "video_bytes": 29031,
+          "packet_bytes": 40858
+        },
+        {
+          "frame_index": 238,
+          "pts_us": 9520000,
+          "offset_ms": 0.0,
+          "osd_ms": 8.19,
+          "audio_bytes": 3840,
+          "video_bytes": 26466,
+          "packet_bytes": 38276
+        },
+        {
+          "frame_index": 239,
+          "pts_us": 9560000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.9728,
+          "audio_bytes": 3840,
+          "video_bytes": 27596,
+          "packet_bytes": 39409
+        },
+        {
+          "frame_index": 240,
+          "pts_us": 9600000,
+          "offset_ms": 0.0,
+          "osd_ms": 7.8727,
+          "audio_bytes": 3840,
+          "video_bytes": 31398,
+          "packet_bytes": 43050
+        },
+        {
+          "frame_index": 241,
+          "pts_us": 9640000,
+          "offset_ms": 0.0,
+          "osd_ms": 12.4439,
+          "audio_bytes": 3840,
+          "video_bytes": 25713,
+          "packet_bytes": 37465
+        }
+      ]
+    }
+  ],
+  "detection_identical": true,
+  "recorded_pixels_differ": true,
+  "browser": {
+    "audio_initialized": true,
+    "scheduled_samples": 1920,
+    "muted_queue_empty": true,
+    "dicom_download": true,
+    "dicom": {
+      "bytes": 808030,
+      "width": 560,
+      "height": 480,
+      "pixel_bytes": 806400,
+      "pydicom_validated": false
+    },
+    "external_requests": 0,
+    "console_errors": 0
+  },
+  "limitations": "Research SC and source-PTS alignment; not PACS conformance certification, hardware drift or speaker latency."
+}

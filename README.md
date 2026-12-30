@@ -23,7 +23,7 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 
 右路模型优先使用 `models/polyp_best_int8_qdq.onnx`，缺失时使用 `models/polyp_best.onnx`。`start` 和 `config` 接受 `model_precision`，取值为 `int8_qdq` 或 `fp32`。运行中切换时先暂停原生工作线程，替换推理会话后恢复；已暂停时保持暂停。视频位置和追踪器不重置。
 
-原生实时流默认优先 `RTAV`：四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头和一个 Annex-B H.264 Access Unit。编码器按实际打开与低延迟输出情况选择 QSV 或 libx264，失败自动回退 `RTFR` MJPEG。`--stream-codec mjpeg` 可显式使用旧协议；其布局仍为 `RTFR | uint32_le json_len | UTF-8 JSON | JPEG`。两种协议共享帧号、执行提供方、阶段耗时、跟踪框、轨迹、光流和 `payload_bytes`，浏览器校验长度后分别走 WebCodecs 或 `createImageBitmap`，不是 Base64 图传。
+原生实时流默认优先 `RTAV`：四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头、一个 Annex-B H.264 Access Unit，随后为可选的单声道 PCM16LE 合成提示音。编码器按实际打开与低延迟输出情况选择 QSV 或 libx264，失败自动回退 `RTFR` MJPEG。`--stream-codec mjpeg` 可显式使用旧协议；其布局仍为 `RTFR | uint32_le json_len | UTF-8 JSON | JPEG`。两种协议共享帧号、执行提供方、阶段耗时、跟踪框、轨迹、光流和 `payload_bytes`，浏览器校验长度后分别走 WebCodecs 或 `createImageBitmap`，不是 Base64 图传。
 
 `rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
@@ -116,13 +116,13 @@ SEI 绑定的是保留下来的 H.264 Access Unit。转封装通常可保留，�
 
 ### 2.8 AV-3 音频、声学提示与同步
 
-`--audio-source auto|wasapi|synthetic|off` 默认 `auto`，在 Windows 实际打开 WASAPI 采集/播放设备；无法打开时回退确定性 `synthetic`，遥测发布实际后端而非请求值。显式 `wasapi` 失败会报错，`off` 保留纯视频。`--audio-mute` 或顶部 `Audio Cue` 控制只静音声学提示，不关闭麦克风采集、环境音轨或语音能量打点。提示为首次 CONFIRMED 的 880/1174.66 Hz 双音和按图像退镜速度调制节拍的低频脉冲；不是经临床验证的诊断或防漏诊报警。
+`--audio-source auto|wasapi|synthetic|off` 默认 `auto`。AV-4 中本地文件的 `FILE_PTS` 域使用源 PTS 驱动的合成音频；`LIVE_MASTER` 域在 Windows 实际打开 WASAPI 采集/播放设备，无法打开时回退 `synthetic`。遥测发布实际后端而非请求值。显式 `wasapi` 失败会报错，`off` 保留纯视频。`--audio-mute` 或顶部 `Audio Cue` 控制只静音声学提示，不关闭麦克风采集、环境音轨或语音能量打点。提示为首次 CONFIRMED 的 880/1174.66 Hz 双音和按图像退镜速度调制节拍的低频脉冲；不是经临床验证的诊断或防漏诊报警。
 
 `AvSyncController` 共享 `steady_clock` 检查起点并校验两轨 PTS/DTS。偏移为视频 PTS 减音频 PTS，绝对值不大于 20 ms 标记 `IN_SYNC`；负超限为 `AUDIO_LEAD`，正超限为 `AUDIO_LAG`，禁用音频为 `VIDEO_ONLY`。时间戳校正计数不等于设备采样率补偿次数。文件回放按源 PTS 驱动，合成源由连续样本计数生成；这种对齐不能证明长时硬件漂移、声卡输出时延或浏览器扬声器同步。VAD 是自适应短时能量门控，不是语音识别；`voice_activity` 事件带 PCM PTS，不保存转写文本。
 
 启用音频时，`--record-mp4` 写入 H.264 + UUID SEI 与单声道 AAC 48 kHz 双轨，独立样本时间基经 DTS 交织。默认录制队列仍然有界，不能保证所有负载下零丢帧。AAC 的尾部补齐与编码延迟单独计数；截尾验证只针对保留的完整片段，不是抗断电保证。原始麦克风音频可能包含个人信息，只应使用公开样本或本地合成数据；不要提交录制文件。
 
-`RtTelemetryP10` 为独立 936 B 扩展，新增 `rt_engine_poll_latest_view_p10`、停止态 `rt_engine_configure_audio` 与线程安全 `rt_engine_set_audio_muted`。RTAV/RTFR JSON、Python 网关、右侧 `A/V Sync & Audio` 卡片和离线 HTML / research DICOM-SR JSON 同步发布后端、偏移、RMS、静音及计数；语义 JSON 仍非合规 DICOM-SR。实时 RTAV/RTFR 目前只运送视频及遥测，声学提示在原生运行主机播放，AAC 音轨在录制文件中；不声称浏览器已收到音频媒体。
+`RtTelemetryP10` 为独立 936 B 扩展，新增 `rt_engine_poll_latest_view_p10`、停止态 `rt_engine_configure_audio` 与线程安全 `rt_engine_set_audio_muted`。RTAV/RTFR JSON、Python 网关、右侧 `A/V Sync & Audio` 卡片和离线 HTML / research DICOM-SR JSON 同步发布后端、偏移、RMS、静音及计数；语义 JSON 仍非合规 DICOM-SR。AV-3 当时的 RTAV/RTFR 仅运送视频及遥测；AV-4 的 RTAV 提示音传输和浏览器播放见下一节，RTFR 仍不携带音频。
 
 ```bash
 cpp_engine/build/rt_engine_cli.exe --serve --audio-source auto
@@ -145,6 +145,43 @@ AV-3 实测归档：[av3_20261230T024230853510Z.json](experiments/av3_20261230T0
 双轨体积增加 **78376 B（1.648855%）**，总录制耗时增加 **309.0335 ms（8.164691%）**；一次顺序运行，非重复控制实验。合成源 242 次观测的偏移均值、P95 绝对值和最大绝对值均为 **0 ms**，20 次提示的首个非零 PCM 响应为 **0.021 ms**；AAC 解码提示阈值起点为 **1.291667 ms**，均非真实扬声器时延。共 5 个合成能量上升沿语音标记。截入最后媒体负载后仍解出 242 个视频帧与 463872 个音频样本，不等于任意断电恢复。
 
 **硬件边界：**真实浏览器的 `auto` 路径激活了 `wasapi`，文件源视频 PTS 与实时麦克风检查时钟的单次观测为 **-460.766 ms / AUDIO_LEAD**，未满足 ±20 ms。界面及导出如实保留此状态；合成回放通过不代表实时硬件漂移校正或扬声器同步已经达标。当前无采样率漂移补偿/外设校准的长期临床验证。最终 Release 构建、51 项 C++ 和 145 项 Python 测试全部通过（**196/196，无跳过**）；真实 Chromium 静音控制、两种报告下载、离线 HTML、1440/1280/390 宽度无横向溢出及零外部页面请求均已检查。
+
+### 2.9 AV-4 / P11 双时钟、浏览器提示音、原生 OSD 与 DICOM
+
+`--clock-domain auto|file|live` 默认 `auto`：本地有限文件选择 `FILE_PTS`，合成音频按源 PTS 的绝对样本边界步进，不再将文件分析速度与 WASAPI 墙钟直接相减；`rtsp://`、`udp://`、`--live` 或 `--live-loop` 选择 `LIVE_MASTER`，以音频/单调时钟调度视频并丢弃落后帧。`--live-loop` 以源帧率循环文件，暂停与停止可中断等待。`--io-timeout-ms 2000` 限制 FFmpeg 打开、探测及读取操作，网络输入使用 TCP RTSP、低延迟选项和中断回调；网络恢复有界，不无限重试。网络源需显式使用 FFmpeg demuxer。
+
+RTAV 保持 `RTAV | uint32_le json_len | UTF-8 JSON | Annex-B H.264 | PCM16LE`。`payload_bytes` 为视频与音频总长度，新增 `video_bytes`、`audio_bytes`、`audio_sample_rate` 和提示音起点 `audio_pts_us`。旧的 JSON/长度解析仍可读取，但旧 H.264 消费者若把整个载荷当视频，必须按新边界截取视频。RTFR 布局不变。仅合成提示音进入网络，麦克风数据不经 RTAV 发送；录制音轨与网络提示音的隐私边界不同。
+
+浏览器初始静音，点击 `Audio Cue` 后在用户手势内激活本地 Web Audio。PCM 队列有界并按音频 PTS 调度；静音、断线、重置和暂停清理排队播放，禁用或受限的 AudioContext 安全静默。该控制不能证明声卡到扬声器的物理延迟，后台节流、丢包与离线快于实时的分析仍可导致浏览器重缓冲。
+
+`--burn-osd` 或 `--burn-osd on` 开启原生四角框、半透明轮廓、WLI/NBI、设备标签、扫查速率条、四象限覆盖及物理尺寸 HUD，默认 `off`。仅在检测/追踪后渲染独立副本，再交给流编码器和 fMP4 录像；ONNX 与光流原图不被污染。物理尺寸只有有效标定时才标注 `CALIBRATED`，不表示临床测量准确。
+
+`Export .DCM` 从两套服务的 `GET /api/export/dicom` 下载 `application/dicom` 附件 `endoscope_keyframe_sc.dcm`。纯 C++20 写出 DICOM Part 10、Explicit VR Little Endian、Secondary Capture SOP Class、匿名检查元数据、质控摘要及带 OSD 的 RGB 像素，未处理帧时返回 HTTP 409。无论录像是否烧录 OSD，SC 都使用独立叠加副本。`RtTelemetryP11` 为 952 B，保留原 936 B P10 前缀，增加时钟域、OSD 状态和单帧合成耗时；`rt_engine_configure_p11` 仅停止态可调用，`rt_engine_export_dicom_sc` 导出缓存关键帧。
+
+SC 是研究演示影像，不是 DICOM-SR、PACS 互操作认证或医疗器械合规输出。边角遮挡不能保证图像完全去标识化；仅使用公开数据或合成样本，不提交真实患者图像、录音或临时导出文件。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --serve --burn-osd --clock-domain auto
+cpp_engine/build/rt_engine_cli.exe --video rtsp://127.0.0.1:8554/demo --live --io-timeout-ms 2000 --burn-osd
+cpp_engine/build/rt_engine_cli.exe --serve --live-loop --audio-source synthetic
+.venv/Scripts/python.exe -m engine.web_server --right-only --burn-osd --clock-domain file
+.venv/Scripts/python.exe experiments/benchmark_av4.py
+```
+
+AV-4 实测归档：[av4_20261230T033358828781Z.json](experiments/av4_20261230T033358828781Z.json)。两次均使用实际 QDQ 检测器、CPU 2 线程、`102.mp4` 全 242 帧及 560 × 480 原图；逐帧单步确保观测完整，负载目标放宽以固定光流预算。该设置不是持续实时吞吐试验。
+
+| AV-4 实测项 | burn-osd off | burn-osd on |
+|---|---:|---:|
+| FILE_PTS 偏移均值 / P95 绝对值 / 最大绝对值，ms | 0 / 0 / 0 | 0 / 0 / 0 |
+| OSD 单帧均值 / P95，ms | 0 / 0 | 7.364918 / 10.227380 |
+| PCM16 网络载荷总量，B | 929280 | 929280 |
+| PCM 相对不含 PCM 的 RTAV 字节开销 | 11.319442% | 11.361600% |
+| fMP4 文件体积，B | 6526222 | 6495365 |
+| SC 文件体积 / RGB 像素字节数，B | 808030 / 806400 | 808030 / 806400 |
+
+242 对上游原始 BGR SHA-256 与检测/追踪框、置信度、ID 全部一致；标准播放器解码路径读出的录像首帧像素存在差异，证明 OSD 已写入视频。异步精修轮廓不属于确定性比较项。OSD 计时包含副本和绘制，不含编码；两次整管线耗时的波动不能作为 OSD 加速或减速结论。PCM 每帧 3840 B，48 kHz 单声道 16-bit，开销百分比不含新增 JSON 字段的额外成本，也不是实测 TCP 吞吐。
+
+真实 Chromium 通过用户手势创建并运行 AudioContext，已调度 1920 个非零提示音样本，静音后队列清空，并实际下载、解析 `.dcm`；页面外部请求与控制台错误均为 0。该观测证明浏览器音频调度，不是扬声器声压或临床听觉验证。DICOM 用内置二进制解析核对魔数、Explicit VR、元信息长度、SOP UID 配对与完整 RGB 矩阵；本机未安装 pydicom，不宣称其解析通过。最终 Release 构建成功，C++ **54/54**、Python **157/157**，合计 **211/211，无跳过**；最后的浏览器观测字段调整后，AV-3/AV-4 Web 定向 **11/11** 及真实浏览器实验再次通过。
 
 ## 3. 消融实验与传输实测
 
@@ -550,7 +587,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR、P4-P7、AV-1/AV-2/AV-3 数据与架构汇总，不会重新执行这些专项评测。`--tracking-only` 和 `--p2-only` 同样保留归档及原始精度。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR、P4-P7、AV-1/AV-2/AV-3/AV-4 数据与架构汇总，不会重新执行这些专项评测。`--tracking-only` 和 `--p2-only` 同样保留归档及原始精度。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

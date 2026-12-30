@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,8 +22,21 @@ struct MediaFrame {
     bool hw_decode_active = false;
 };
 
+enum class MediaInputErrorKind { Timeout, Disconnected, Cancelled, Other };
+
+class MediaInputError : public std::runtime_error {
+public:
+    MediaInputError(MediaInputErrorKind kind, const std::string& message)
+        : std::runtime_error(message), kind_(kind) {}
+    MediaInputErrorKind kind() const noexcept { return kind_; }
+private:
+    MediaInputErrorKind kind_;
+};
+
 // One bounded producer performs demux/decode off the caller thread. Backpressure
-// never drops video frames; close interrupts demux and unblocks queue operations.
+// never drops video frames. close/request_interrupt may run concurrently with
+// open/read; all other operations require external serialization. Destruction
+// requires callers to have returned. Local EOF is false; live EOF is Disconnected.
 class FFmpegVideoReader {
 public:
     FFmpegVideoReader();
@@ -30,8 +44,12 @@ public:
     FFmpegVideoReader(const FFmpegVideoReader&) = delete;
     FFmpegVideoReader& operator=(const FFmpegVideoReader&) = delete;
 
-    void open(const std::string& path, bool prefer_hardware = true);
+    // Each open/probe/demux operation has its own deadline (1..60000 ms).
+    void open(const std::string& path, bool prefer_hardware = true, int timeout_ms = 2000);
     bool read(MediaFrame& frame);
+    // Permanently cancel this session without joining; read then returns false.
+    // Resume/reconnect requires open(), never clearing an interrupted demuxer.
+    void request_interrupt() noexcept;
     void close() noexcept;
     int width() const;
     int height() const;
@@ -39,7 +57,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 struct EncodedAccessUnit {

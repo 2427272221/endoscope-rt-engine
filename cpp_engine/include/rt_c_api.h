@@ -305,6 +305,25 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p10(
     void* engine, RtTelemetryP10* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P11 is append-only: no earlier caller-owned structure changes size. */
+typedef struct RtTelemetryP11 {
+    RtTelemetryP10 p10;
+    int32_t clock_domain; /* 0 FILE_PTS, 1 LIVE_MASTER */
+    int32_t osd_enabled;
+    double osd_compose_ms;
+} RtTelemetryP11;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p11(
+    void* engine, RtTelemetryP11* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. clock_domain: auto|file|live. Flags: 0 or 1; timeout > 0. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p11(
+    void* engine, const char* clock_domain, int32_t burn_osd,
+    int32_t live_loop, int32_t io_timeout_ms);
+/* Snapshot export is safe concurrently with frame publication. Requires a frame. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_dicom_sc(void* engine, const char* path);
+
 /* Stopped only; auto falls back to synthetic, explicit wasapi reports failure. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_audio(
     void* engine, const char* source, int32_t muted);
@@ -369,8 +388,11 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_jpeg_quality(void* engine, int32_
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_optical_modality_mode(
     void* engine, const char* mode);
 
-/* RTFR | uint32 LE JSON byte count | UTF-8 JSON | JPEG. The packet has its
- * own cursor. NEW_FRAME borrows data until the next successful packet poll,
+/* RTAV | uint32 LE JSON byte count | UTF-8 JSON | Annex-B H264 | cue PCM16LE.
+ * RTFR uses JPEG instead of H264. JSON video_bytes/audio_bytes split the payload;
+ * payload_bytes always includes both video and audio. PCM is mono 48 kHz and
+ * never contains microphone capture. The packet has its own cursor.
+ * NEW_FRAME borrows data until the next successful packet poll,
  * restart or destroy. OK means no update; ENDED means drained at EOF.
  * Serialize packet consumers; never free the returned buffer. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_packet(

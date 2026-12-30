@@ -1,11 +1,47 @@
 #include "av_sync_controller.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
 namespace rt {
 
-void AvSyncController::reset() noexcept {
+ClockDomain AvSyncController::resolve(std::string_view mode, bool live_input) {
+    if (mode == "auto") return live_input ? ClockDomain::LIVE_MASTER : ClockDomain::FILE_PTS;
+    if (mode == "file") return ClockDomain::FILE_PTS;
+    if (mode == "live") return ClockDomain::LIVE_MASTER;
+    throw std::invalid_argument("clock domain must be auto, file or live");
+}
+
+VideoSchedule AvSyncController::schedule(std::int64_t source, std::int64_t master,
+                                         std::int64_t period, bool rebase) noexcept {
+    if (domain_ == ClockDomain::FILE_PTS) {
+        // A deliberately looped file retains a sample-clock timeline even when
+        // FILE_PTS is explicitly requested. Ordinary file PTS pass unchanged.
+        if (last_source_ >= 0 && (rebase || source < last_source_))
+            master_origin_ = last_target_ + std::max<std::int64_t>(1, period) - source;
+        last_source_ = source;
+        last_target_ = source + master_origin_;
+        return {last_target_, 0, false};
+    }
+    // Translate the source epoch once. A paused inspection or a sender timebase
+    // discontinuity must not lead to a long sleep or unbounded catch-up loop.
+    if (source_origin_ < 0 || rebase || source < last_source_ ||
+        source - source_origin_ > master - master_origin_ + 2'000'000) {
+        source_origin_ = source;
+        master_origin_ = std::max(master, last_target_ + 1);
+    }
+    last_source_ = source;
+    const auto target = master_origin_ + (source - source_origin_);
+    const bool late = master - target > std::max<std::int64_t>(20'000, period / 2);
+    if (!late) last_target_ = target;
+    return {target, std::max<std::int64_t>(0, target - master), late};
+}
+
+void AvSyncController::reset(ClockDomain domain) noexcept {
+    domain_ = domain;
+    source_origin_ = last_target_ = last_source_ = -1;
+    master_origin_ = 0;
     t0_ = Clock::now();
     video_ = {};
     audio_ = {};

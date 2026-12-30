@@ -15,6 +15,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <exception>
@@ -65,7 +66,11 @@ PacketPtr make_packet() {
     return packet;
 }
 
+struct InputIo;
+
 struct Input {
+    InputIo* io = nullptr;
+    std::atomic<bool> closing{false};
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
     AVBufferRef* device = nullptr;
@@ -77,6 +82,10 @@ struct Input {
     bool hardware_attempt = false;
 
     ~Input() {
+        // URL contexts retain a copy of our interrupt callback. Cancel cleanup
+        // too (for example RTSP TEARDOWN after a failed probe), without cancelling
+        // the next local-file software-decoder fallback session.
+        closing.store(true, std::memory_order_relaxed);
         sws_freeContext(sws);
         avcodec_free_context(&codec);
         av_buffer_unref(&device);
@@ -92,28 +101,88 @@ AVPixelFormat choose_d3d11(AVCodecContext*, const AVPixelFormat* formats) {
     return AV_PIX_FMT_NONE;
 }
 
-std::unique_ptr<Input> open_input(const std::string& path, bool hardware,
-                                  std::atomic<bool>& stopped) {
-    auto input = std::make_unique<Input>();
-    input->format = avformat_alloc_context();
-    if (!input->format) throw std::bad_alloc();
-    input->format->interrupt_callback.callback = [](void* opaque) -> int {
-        return static_cast<std::atomic<bool>*>(opaque)->load() ? 1 : 0;
+bool is_live_input(std::string_view path) {
+    const auto starts_with = [path](std::string_view prefix) {
+        if (path.size() < prefix.size()) return false;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(path[i]);
+            const char lower = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A'))
+                                                     : static_cast<char>(ch);
+            if (lower != prefix[i]) return false;
+        }
+        return true;
     };
-    input->format->interrupt_callback.opaque = &stopped;
-    check_av(avformat_open_input(&input->format, path.c_str(), nullptr, nullptr),
-             "open input");
-    check_av(avformat_find_stream_info(input->format, nullptr), "read stream info");
-    const AVCodec* decoder = nullptr;
-    input->stream = av_find_best_stream(input->format, AVMEDIA_TYPE_VIDEO, -1, -1,
-                                       &decoder, 0);
-    check_av(input->stream, "find video stream");
-    input->codec = avcodec_alloc_context3(decoder);
-    if (!input->codec) throw std::bad_alloc();
-    check_av(avcodec_parameters_to_context(input->codec,
-             input->format->streams[input->stream]->codecpar), "copy video parameters");
-    input->codec->pkt_timebase = input->format->streams[input->stream]->time_base;
-    input->hardware_attempt = hardware;
+    return starts_with("rtsp://") || starts_with("udp://");
+}
+
+struct InputIo {
+    std::atomic<bool> stopped{false};
+    std::atomic<std::int64_t> deadline_us{0};
+    int timeout_ms = 2000;
+    bool live = false;
+
+    static std::int64_t now_us() noexcept {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now().time_since_epoch()).count();
+    }
+    static int interrupt(void* opaque) noexcept {
+        const auto& io = *static_cast<InputIo*>(opaque);
+        const auto deadline = io.deadline_us.load(std::memory_order_relaxed);
+        return io.stopped.load(std::memory_order_relaxed) ||
+            (deadline != 0 && now_us() >= deadline);
+    }
+};
+
+// Only the thread performing FFmpeg I/O changes deadlines; cancellation is
+// independently atomic, including while open/probe is still on the caller.
+struct InputOperation {
+    InputIo& io;
+    explicit InputOperation(InputIo& control) : io(control) {
+        io.deadline_us.store(InputIo::now_us() + static_cast<std::int64_t>(io.timeout_ms) * 1000,
+                             std::memory_order_relaxed);
+    }
+    ~InputOperation() { io.deadline_us.store(0, std::memory_order_relaxed); }
+
+    void check(int result, const char* operation) const {
+        if (io.stopped.load(std::memory_order_relaxed)) {
+            throw MediaInputError(MediaInputErrorKind::Cancelled,
+                                  std::string(operation) + ": input cancelled");
+        }
+        const auto deadline = io.deadline_us.load(std::memory_order_relaxed);
+        if (result == AVERROR(ETIMEDOUT) || (deadline != 0 && InputIo::now_us() >= deadline)) {
+            // Stream probing can return success after an interrupted underlying
+            // read if it found partial parameters. Do not reuse that demux state.
+            throw MediaInputError(MediaInputErrorKind::Timeout,
+                                  std::string(operation) + ": input timeout");
+        }
+        if (result >= 0) return;
+        // The FFmpeg DLL may use MinGW errno values, not the caller's MSVC
+        // socket errno values. Exclude configuration/format errors instead of
+        // comparing cross-CRT ECONN* integers for a network I/O failure.
+        const bool disconnected = io.live && result != AVERROR(EINVAL) &&
+            result != AVERROR(ENOMEM) && result != AVERROR_INVALIDDATA &&
+            result != AVERROR_DEMUXER_NOT_FOUND && result != AVERROR_PROTOCOL_NOT_FOUND &&
+            result != AVERROR_OPTION_NOT_FOUND;
+        char text[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(result, text, sizeof(text));
+        throw MediaInputError(disconnected ? MediaInputErrorKind::Disconnected : MediaInputErrorKind::Other,
+            std::string(operation) + (disconnected ? ": input disconnected: " : ": ") + text);
+    }
+};
+
+struct InputOptions {
+    AVDictionary* value = nullptr;
+    ~InputOptions() { av_dict_free(&value); }
+};
+
+void open_video_decoder(Input& input, const AVCodec* decoder, bool hardware, bool low_delay) {
+    input.codec = avcodec_alloc_context3(decoder);
+    if (!input.codec) throw std::bad_alloc();
+    check_av(avcodec_parameters_to_context(input.codec,
+             input.format->streams[input.stream]->codecpar), "copy video parameters");
+    input.codec->pkt_timebase = input.format->streams[input.stream]->time_base;
+    if (low_delay) input.codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    input.hardware_attempt = hardware;
     if (hardware) {
         bool compatible = false;
         for (int index = 0; const auto* config = avcodec_get_hw_config(decoder, index); ++index) {
@@ -125,17 +194,70 @@ std::unique_ptr<Input> open_input(const std::string& path, bool hardware,
             }
         }
         if (!compatible) throw std::runtime_error("decoder has no D3D11VA device path");
-        check_av(av_hwdevice_ctx_create(&input->device, AV_HWDEVICE_TYPE_D3D11VA,
+        check_av(av_hwdevice_ctx_create(&input.device, AV_HWDEVICE_TYPE_D3D11VA,
                                        nullptr, nullptr, 0), "create D3D11VA device");
-        input->codec->hw_device_ctx = av_buffer_ref(input->device);
-        if (!input->codec->hw_device_ctx) throw std::bad_alloc();
-        input->codec->get_format = choose_d3d11;
-        input->codec->thread_count = 1;
+        input.codec->hw_device_ctx = av_buffer_ref(input.device);
+        if (!input.codec->hw_device_ctx) throw std::bad_alloc();
+        input.codec->get_format = choose_d3d11;
+        input.codec->thread_count = 1;
     } else {
-        input->codec->thread_count = 0;
-        input->codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        input.codec->thread_count = low_delay ? 1 : 0;
+        input.codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     }
-    check_av(avcodec_open2(input->codec, decoder, nullptr), "open video decoder");
+    check_av(avcodec_open2(input.codec, decoder, nullptr), "open video decoder");
+}
+
+std::unique_ptr<Input> open_input(const std::string& path, bool hardware, InputIo& io) {
+    auto input = std::make_unique<Input>();
+    input->io = &io;
+    input->format = avformat_alloc_context();
+    if (!input->format) throw std::bad_alloc();
+    input->format->interrupt_callback.callback = [](void* opaque) noexcept -> int {
+        const auto& source = *static_cast<Input*>(opaque);
+        return source.closing.load(std::memory_order_relaxed) || InputIo::interrupt(source.io);
+    };
+    input->format->interrupt_callback.opaque = input.get();
+    InputOptions options;
+    if (io.live) {
+        // Leave local-file probing defaults untouched. Protocol-specific options
+        // not consumed by UDP are harmless and released with the dictionary.
+        av_dict_set(&options.value, "rtsp_transport", "tcp", 0);
+        av_dict_set(&options.value, "fflags", "nobuffer", 0);
+        av_dict_set(&options.value, "flags", "low_delay", 0);
+        // Live probing must finish before its wall deadline even for a source
+        // paced in real time. Local inputs keep FFmpeg's original probe defaults.
+        av_dict_set_int(&options.value, "analyzeduration",
+            std::min<std::int64_t>(500000, static_cast<std::int64_t>(io.timeout_ms) * 500), 0);
+        const auto timeout = std::to_string(static_cast<std::int64_t>(io.timeout_ms) * 1000);
+        av_dict_set(&options.value, "rw_timeout", timeout.c_str(), 0);
+    }
+    {
+        InputOperation operation(io);
+        operation.check(avformat_open_input(&input->format, path.c_str(), nullptr, &options.value),
+                        "open input");
+    }
+    {
+        InputOperation operation(io);
+        operation.check(avformat_find_stream_info(input->format, nullptr), "read stream info");
+    }
+    const AVCodec* decoder = nullptr;
+    input->stream = av_find_best_stream(input->format, AVMEDIA_TYPE_VIDEO, -1, -1,
+                                       &decoder, 0);
+    check_av(input->stream, "find video stream");
+    if (hardware) {
+        try {
+            open_video_decoder(*input, decoder, true, io.live);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            // Device initialization is not a reason to reconnect a live input.
+            avcodec_free_context(&input->codec);
+            av_buffer_unref(&input->device);
+            open_video_decoder(*input, decoder, false, io.live);
+        }
+    } else {
+        open_video_decoder(*input, decoder, false, io.live);
+    }
     return input;
 }
 
@@ -456,7 +578,9 @@ void cache_extradata(const AVCodecContext& codec, std::vector<std::uint8_t>& sps
 
 struct FFmpegVideoReader::Impl {
     BoundedBlockingQueue<MediaFrame> frames{8};
-    std::atomic<bool> stopped{false};
+    InputIo io;
+    std::atomic<bool>& stopped = io.stopped;
+    std::mutex lifecycle_mutex;
     std::unique_ptr<Input> input;
     std::thread worker;
     std::exception_ptr failure;
@@ -473,9 +597,15 @@ struct FFmpegVideoReader::Impl {
 
     ~Impl() { close(); }
 
-    void close() noexcept {
-        stopped = true;
+    void request_interrupt() noexcept {
+        stopped.store(true, std::memory_order_relaxed);
         frames.close();
+    }
+
+    void close() noexcept {
+        request_interrupt();
+        // open holds this lock until initialization and worker publication end.
+        std::lock_guard lock(lifecycle_mutex);
         if (worker.joinable()) worker.join();
         input.reset();
     }
@@ -572,7 +702,13 @@ struct FFmpegVideoReader::Impl {
         std::uint64_t decoded = 0;
         while (!stopped) {
             const auto start = Clock::now();
-            const int status = av_read_frame(input->format, input->packet.get());
+            int status;
+            {
+                InputOperation operation(io);
+                status = av_read_frame(input->format, input->packet.get());
+                if (stopped) return;
+                if (status != AVERROR_EOF || io.live) operation.check(status, "demux video packet");
+            }
             demux_pending_ms += elapsed_ms(start);
             if (status == AVERROR_EOF) {
                 send(nullptr, decoded, skip);
@@ -594,14 +730,17 @@ struct FFmpegVideoReader::Impl {
         try {
             try {
                 decode(0);
+            } catch (const MediaInputError&) {
+                // A timeout/disconnect is not a hardware-decoder failure.
+                throw;
             } catch (...) {
                 if (stopped) return;
-                if (!input->hardware_attempt) throw;
+                if (!input->hardware_attempt || io.live) throw;
                 // Reopen from the beginning and discard exactly the already-published
                 // display-order frames, including those still in the bounded queue.
                 // Unlike a timestamp seek this also works for missing/duplicate PTS.
                 input.reset();
-                input = open_input(path, false, stopped);
+                input = open_input(path, false, io);
                 decode(published);
             }
         } catch (...) {
@@ -617,47 +756,68 @@ struct FFmpegVideoReader::Impl {
 FFmpegVideoReader::FFmpegVideoReader() = default;
 FFmpegVideoReader::~FFmpegVideoReader() { close(); }
 
-void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware) {
-    close();
+void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int timeout_ms) {
     if (path.empty()) throw std::invalid_argument("empty video input path");
-    auto next = std::make_unique<Impl>();
-    next->path = path;
-    if (prefer_hardware) {
-        try {
-            next->input = open_input(path, true, next->stopped);
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (const std::exception&) {
-            next->input = open_input(path, false, next->stopped);
-        }
-    } else {
-        next->input = open_input(path, false, next->stopped);
+    if (timeout_ms <= 0 || timeout_ms > 60000) {
+        throw std::invalid_argument("video input timeout must be between 1 and 60000 ms");
     }
-    next->width = next->input->codec->width;
-    next->height = next->input->codec->height;
-    if (next->width <= 0 || next->height <= 0) throw std::runtime_error("invalid video dimensions");
-    const auto rate = av_guess_frame_rate(next->input->format,
-        next->input->format->streams[next->input->stream], nullptr);
-    next->fps = av_q2d(rate);
-    if (!std::isfinite(next->fps) || next->fps <= 0) next->fps = 30;
-    next->pts_step = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / next->fps)));
-    next->worker = std::thread(&Impl::run, next.get());
-    impl_ = std::move(next);
+    close();
+    auto next = std::make_shared<Impl>();
+    next->path = path;
+    next->io.timeout_ms = timeout_ms;
+    next->io.live = is_live_input(path);
+    std::unique_lock lock(next->lifecycle_mutex);
+    // Publish cancellation before the first blocking open/probe operation.
+    std::atomic_store(&impl_, next);
+    try {
+        next->input = open_input(path, prefer_hardware, next->io);
+        if (next->stopped) {
+            throw MediaInputError(MediaInputErrorKind::Cancelled, "open input: input cancelled");
+        }
+        next->width = next->input->codec->width;
+        next->height = next->input->codec->height;
+        if (next->width <= 0 || next->height <= 0) throw std::runtime_error("invalid video dimensions");
+        const auto rate = av_guess_frame_rate(next->input->format,
+            next->input->format->streams[next->input->stream], nullptr);
+        next->fps = av_q2d(rate);
+        if (!std::isfinite(next->fps) || next->fps <= 0) next->fps = 30;
+        next->pts_step = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / next->fps)));
+        next->worker = std::thread(&Impl::run, next.get());
+    } catch (...) {
+        next->request_interrupt();
+        next->input.reset();
+        throw;
+    }
 }
 
 bool FFmpegVideoReader::read(MediaFrame& frame) {
-    if (!impl_) throw std::logic_error("video reader is not open");
-    if (impl_->frames.pop(frame)) return true;
-    std::lock_guard lock(impl_->failure_mutex);
-    if (impl_->failure) std::rethrow_exception(impl_->failure);
+    const auto state = std::atomic_load(&impl_);
+    if (!state) throw std::logic_error("video reader is not open");
+    if (state->stopped) return false;
+    if (state->frames.pop(frame) && !state->stopped) return true;
+    if (state->stopped) return false;
+    std::lock_guard lock(state->failure_mutex);
+    if (state->failure) std::rethrow_exception(state->failure);
     return false;
 }
-void FFmpegVideoReader::close() noexcept {
-    if (impl_) impl_->close();
+void FFmpegVideoReader::request_interrupt() noexcept {
+    if (const auto state = std::atomic_load(&impl_)) state->request_interrupt();
 }
-int FFmpegVideoReader::width() const { return impl_ ? impl_->width : 0; }
-int FFmpegVideoReader::height() const { return impl_ ? impl_->height : 0; }
-double FFmpegVideoReader::fps() const { return impl_ ? impl_->fps : 0; }
+void FFmpegVideoReader::close() noexcept {
+    if (const auto state = std::atomic_load(&impl_)) state->close();
+}
+int FFmpegVideoReader::width() const {
+    const auto state = std::atomic_load(&impl_);
+    return state ? state->width : 0;
+}
+int FFmpegVideoReader::height() const {
+    const auto state = std::atomic_load(&impl_);
+    return state ? state->height : 0;
+}
+double FFmpegVideoReader::fps() const {
+    const auto state = std::atomic_load(&impl_);
+    return state ? state->fps : 0;
+}
 
 struct H264StreamEncoder::Impl {
     std::unique_ptr<Output> output = std::make_unique<Output>();

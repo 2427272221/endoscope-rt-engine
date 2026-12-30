@@ -2,8 +2,17 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 
 namespace rt {
+
+enum class ClockDomain { FILE_PTS, LIVE_MASTER };
+
+struct VideoSchedule {
+    std::int64_t pts_us;
+    std::int64_t wait_us;
+    bool drop;
+};
 
 struct AvSyncSnapshot {
     std::int64_t video_pts_us = 0;
@@ -13,13 +22,21 @@ struct AvSyncSnapshot {
     std::uint64_t sync_corrections = 0;
 };
 
-// Single inspection-thread clock. File replay uses source-media PTS, not elapsed
-// wall time; monotonic corrections measure timestamp validity, not device drift.
+// Schedule on the capture thread; observe both tracks on the inspection thread.
 class AvSyncController {
 public:
     using Clock = std::chrono::steady_clock;
     AvSyncController() noexcept { reset(); }
-    void reset() noexcept;
+    static ClockDomain resolve(std::string_view mode, bool live_input);
+    static bool is_live_input(std::string_view path) noexcept {
+        return path.starts_with("rtsp://") || path.starts_with("rtsps://") ||
+               path.starts_with("udp://") || path.starts_with("rtp://") ||
+               path.starts_with("srt://");
+    }
+    void reset(ClockDomain domain = ClockDomain::FILE_PTS) noexcept;
+    ClockDomain domain() const noexcept { return domain_; }
+    VideoSchedule schedule(std::int64_t source_us, std::int64_t master_us,
+                           std::int64_t period_us, bool rebase = false) noexcept;
     std::int64_t now_us() const noexcept;
     Clock::time_point time_origin() const noexcept { return t0_; }
     void set_audio_enabled(bool enabled) noexcept;
@@ -32,6 +49,8 @@ private:
     struct Track { std::int64_t pts = 0, dts = 0; bool seen = false; };
     std::int64_t observe(Track&, std::int64_t, std::int64_t);
     Clock::time_point t0_;
+    ClockDomain domain_ = ClockDomain::FILE_PTS;
+    std::int64_t source_origin_ = -1, master_origin_ = 0, last_target_ = -1, last_source_ = -1;
     Track video_, audio_;
     bool audio_enabled_ = true;
     std::uint64_t corrections_ = 0;

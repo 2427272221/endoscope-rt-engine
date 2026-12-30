@@ -1,6 +1,7 @@
 #include "pipeline_engine.hpp"
 #include "phi_masker.hpp"
 #include "embedded_ws_server.hpp"
+#include "av_sync_controller.hpp"
 
 #include <onnxruntime_cxx_api.h>
 #include <cstdlib>
@@ -54,6 +55,8 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
                 << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4] [--stream-codec h264|mjpeg]\n"
                 << "  [--audio-source auto|wasapi|synthetic|off] [--audio-mute]\n"
+                << "  [--clock-domain auto|file|live] [--live] [--live-loop] [--io-timeout-ms 2000]\n"
+                << "  [--burn-osd [on|off]]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -66,6 +69,24 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         }
         if (flag == "--pin-cores") {
             config.pin_cores = true;
+            continue;
+        }
+        if (flag == "--live") {
+            config.clock_domain = "live";
+            continue;
+        }
+        if (flag == "--live-loop") {
+            config.live_loop = true;
+            continue;
+        }
+        if (flag == "--burn-osd") {
+            config.burn_osd = true;
+            if (i + 1 < argc && std::string(argv[i + 1]).starts_with("--") == false) {
+                const std::string value = argv[++i];
+                if (value != "on" && value != "off")
+                    throw std::invalid_argument("--burn-osd must be on or off");
+                config.burn_osd = value == "on";
+            }
             continue;
         }
         if (flag == "--audio-mute") {
@@ -96,7 +117,14 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             throw std::invalid_argument("Missing value for " + flag);
         }
         const std::string value = argv[++i];
-        if (flag == "--model") {
+        if (flag == "--clock-domain") {
+            rt::AvSyncController::resolve(value, false);
+            config.clock_domain = value;
+        } else if (flag == "--io-timeout-ms") {
+            config.io_timeout_ms = to_int(value, "--io-timeout-ms");
+            if (config.io_timeout_ms < 1 || config.io_timeout_ms > 60000)
+                throw std::invalid_argument("--io-timeout-ms must be in [1, 60000]");
+        } else if (flag == "--model") {
             config.model = value;
         } else if (flag == "--phi-mask") {
             rt::parse_phi_mode(value);
@@ -223,6 +251,10 @@ int main(int argc, char** argv) {
             server_config.stream_codec = config.stream_codec;
             server_config.audio_source = config.audio_source;
             server_config.audio_mute = config.audio_mute;
+            server_config.clock_domain = config.clock_domain;
+            server_config.burn_osd = config.burn_osd;
+            server_config.live_loop = config.live_loop;
+            server_config.io_timeout_ms = config.io_timeout_ms;
             server_config.record_mp4_path = config.record_mp4_path;
             server_config.ep = rt::execution_provider_preference_name(config.execution_provider);
             server_config.gpu_id = config.gpu_id;
@@ -266,6 +298,9 @@ int main(int argc, char** argv) {
                   << " video_record_encoded=" << summary.video_record_encoded
                   << " video_record_dropped=" << summary.video_record_dropped
                   << " video_encode_ms=" << summary.video_encode_ms << '\n';
+        std::cout << "clock_domain=" << summary.clock_domain
+                  << " osd_enabled=" << summary.osd_enabled
+                  << " osd_compose_ms=" << summary.osd_compose_ms << '\n';
         std::cout << "audio_backend_label=" << summary.audio_backend_label
                   << " av_sync_offset_ms=" << summary.av_sync_offset_ms
                   << " av_sync_state=" << summary.av_sync_state

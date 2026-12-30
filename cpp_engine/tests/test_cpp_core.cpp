@@ -1750,9 +1750,16 @@ void test_mucosal_coverage_radar() {
 
 }  // namespace
 
+void run_av4_core_tests();
+void run_av4_imaging_tests();
+void run_av4_network_tests();
+
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
         {"av3_audio_and_clock", run_av3_audio_tests},
+        {"av4_clock_and_transport", run_av4_core_tests},
+        {"av4_osd_and_dicom", run_av4_imaging_tests},
+        {"av4_network_timeouts", run_av4_network_tests},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

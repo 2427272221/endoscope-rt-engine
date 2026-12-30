@@ -108,7 +108,7 @@ struct AudioEngine::Impl {
     AudioSpscRing<CaptureSample, 96000> capture;
     AudioSpscRing<PlaybackSample, 96000> playback;
     std::atomic<bool> on{false}, muted{false}, quit{false};
-    std::atomic<std::int64_t> capture_origin{no_pts}, published_pts{0};
+    std::atomic<std::int64_t> capture_origin{no_pts}, capture_head{no_pts}, published_pts{0};
     std::atomic<float> rms{-120};
     std::atomic<bool> voice{false};
     std::atomic<std::uint64_t> alerts{0}, marker_count{0};
@@ -130,7 +130,7 @@ struct AudioEngine::Impl {
 
     void reset() noexcept {
         cues.clear(); markers.clear(); capture.clear(); playback.clear();
-        capture_origin.store(no_pts); published_pts.store(0); rms.store(-120);
+        capture_origin.store(no_pts); capture_head.store(no_pts); published_pts.store(0); rms.store(-120);
         voice.store(false); alerts.store(0); marker_count.store(0); latency.store(0);
         sample_count = 0; origin = no_pts; has_pending = has_active = false;
         cue_sample = 0; cue_phase = power = 0; noise_power = 0.000004;
@@ -307,6 +307,8 @@ struct AudioEngine::Impl {
                                 }
                                 previous_input = mono; ++input_position;
                             }
+                            capture_head.store(sample_time(capture_origin.load(std::memory_order_relaxed), captured_samples),
+                                               std::memory_order_release);
                             if (FAILED(recorder->ReleaseBuffer(frames)) || FAILED(recorder->GetNextPacketSize(&packet))) {
                                 on.store(false, std::memory_order_release);
                                 break;
@@ -416,8 +418,13 @@ bool AudioEngine::enqueue_cue(AudioCue cue, std::int64_t pts, float speed) noexc
     const auto enqueued_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - impl_->t0).count();
     return impl_->cues.push({cue, pts, speed, enqueued_us});
 }
-void AudioEngine::render(std::span<float> mono, std::int64_t pts) noexcept {
+std::int64_t AudioEngine::capture_head_us() const noexcept {
+    return impl_->capture_head.load(std::memory_order_acquire);
+}
+void AudioEngine::render(std::span<float> mono, std::int64_t pts,
+                         std::span<std::int16_t> cues, bool align_to_pts) noexcept {
     auto& s = *impl_;
+    if (!cues.empty()) std::fill(cues.begin(), cues.end(), 0);
     if (!enabled()) { std::fill(mono.begin(), mono.end(), 0); return; }
     if (mono.empty()) return;
     if (s.origin == no_pts) {
@@ -425,7 +432,23 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts) noexcept {
         if (s.origin == no_pts) { std::fill(mono.begin(), mono.end(), 0); return; }
     }
     const bool native = s.backend == "wasapi";
-    if (!native) s.published_pts.store(sample_time(s.origin, s.sample_count), std::memory_order_release);
+    if (!native) {
+        if (align_to_pts) {
+            // Index into the media timeline, not the number of rendered video
+            // frames. Round absolute boundaries so fractional FPS cannot drift.
+            const auto index = static_cast<std::uint64_t>(std::llround(
+                std::max<std::int64_t>(0, pts - s.origin) * (rate / 1e6)));
+            if (index > s.sample_count) {
+                // Advance an active envelope through dropped video, not the entire gap.
+                while (s.has_active && s.sample_count < index)
+                    s.cue(sample_time(s.origin, s.sample_count++));
+                s.rise_samples = s.quiet_samples = 0;
+                s.vad_active = false;
+            }
+            s.sample_count = index;
+        }
+        s.published_pts.store(sample_time(s.origin, s.sample_count), std::memory_order_release);
+    }
     const auto render_pts = native ? std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - s.t0).count() : 0;
     bool observed_capture = false;
     std::uint64_t output_index = 0;
@@ -435,7 +458,8 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts) noexcept {
         std::int64_t sample_pts = sample_time(s.origin, s.sample_count);
         if (native) {
             CaptureSample captured;
-            if (s.capture.pop(captured)) {
+            while (s.capture.pop(captured)) {
+                if (align_to_pts && !observed_capture && sample_time(s.origin, captured.index) < pts) continue;
                 s.sample_count = captured.index + 1;
                 sample_pts = sample_time(s.origin, captured.index);
                 if (!observed_capture) {
@@ -444,6 +468,7 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts) noexcept {
                 }
                 mic = captured.value;
                 s.detect_voice(mic, sample_pts);
+                break;
             }
         } else {
             mic = s.microphone(s.sample_count++);
@@ -453,6 +478,7 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts) noexcept {
         // playback still follows its own actual wall-clock render scheduling.
         const float cue = s.cue(native ? sample_time(render_pts, output_index) : sample_pts);
         sample = std::clamp(mic + cue, -1.0f, 1.0f);
+        if (output_index < cues.size()) cues[output_index] = static_cast<std::int16_t>(std::lround(cue * 32767));
         if (native) {
             s.playback.push({cue, s.cue_onset_enqueued_us});
             s.cue_onset_enqueued_us = no_pts;

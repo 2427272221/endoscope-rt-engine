@@ -128,6 +128,8 @@ int main(int argc, char** argv) try {
     auto* e = engine.get();
     require(rt_engine_configure_media(e, "ffmpeg", args.recording.c_str()), e, "configure media");
     require(rt_engine_set_stream_codec(e, "h264"), e, "configure stream");
+    // This paired AV-2 benchmark measures video transport, not AV-4 cue audio.
+    require(rt_engine_configure_audio(e, "off", 0), e, "disable probe audio");
     require(rt_engine_start(e, args.video.c_str()), e, "start");
     rt::FastJpegEncoder jpeg_encoder;
     std::vector<std::uint8_t> jpeg;

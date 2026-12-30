@@ -98,6 +98,17 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP11& p11,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        pack(p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p11.p10, markers, cues, &p11);
+    }
+
     void pack(const RtTelemetryP10& p10,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
@@ -114,7 +125,8 @@ struct FramePacket {
               int dropped, std::span<const uint8_t> jpeg, double encode_ms,
               std::uint64_t capture_ns = 0, std::string_view codec = {},
               bool h264 = false, const RtTelemetryP10* audio = nullptr,
-              std::span<const std::int64_t> markers = {}) {
+              std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -125,12 +137,18 @@ struct FramePacket {
         const auto& radar = snapshot.p5.p4.radar;
         const auto& t = qc.base;
         const auto& coverage = radar.quadrant_coverage;
+        // RTFR must remain JPEG-only for legacy consumers validating its EOI.
+        if (!h264) cues = {};
         const auto start = std::chrono::steady_clock::now();
         data.resize(8);
         auto out = std::back_inserter(data);
+        const auto audio_bytes = cues.size_bytes();
         std::format_to(out,
             R"({{"pts_us":{},"keyframe":{},"codec":"{}","stream_encode_ms":{:.6f},)",
             p8.pts_us, p9.stream_keyframe != 0, codec, encode_ms);
+        std::format_to(out,
+            R"("video_bytes":{},"audio_bytes":{},"audio_sample_rate":{},"audio_channels":1,"audio_format":"pcm_s16le","audio_pts_us":{},)",
+            jpeg.size(), audio_bytes, audio_bytes ? 48000 : 0, p8.pts_us);
         std::format_to(out,
             R"("frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
             R"("ep_device_label":"{}","ep_fallback":{},"io_binding_fallback":{},)"
@@ -141,7 +159,7 @@ struct FramePacket {
             R"("optical_modality":{},"nice_type":{},"nice_confidence":{},)"
             R"("tentative_tracks":{},"active_tracks":{},"confirmed_tracks":{},"coasting_tracks":{},)"
             R"("id_switches":{},"filtered_noise":{},"primary_track_measured":{},"primary_low_conf":{},)",
-            t.frame_index, capture_ns, ep, binding, jpeg.size(), snapshot.ep_device_label,
+            t.frame_index, capture_ns, ep, binding, jpeg.size() + audio_bytes, snapshot.ep_device_label,
             snapshot.ep_fallback != 0, snapshot.io_binding_fallback != 0,
             t.frame_gap, dropped, t.last_total_ms,
             t.last_decode_ms, t.last_quality_ms, t.last_preprocess_ms, t.last_infer_ms,
@@ -181,6 +199,12 @@ struct FramePacket {
         std::format_to(out,
             R"(,"sei_packets_injected":{},"rtp_packets_sent":{},"stream_keyframe":{},)",
             p9.sei_packets_injected, p9.rtp_packets_sent, p9.stream_keyframe != 0);
+        if (p11) {
+            std::format_to(out,
+                R"("clock_domain":"{}","osd_enabled":{},"osd_compose_ms":{},)",
+                p11->clock_domain ? "LIVE_MASTER" : "FILE_PTS",
+                p11->osd_enabled != 0, p11->osd_compose_ms);
+        }
         if (audio) {
             std::format_to(out,
                 R"("audio_backend_label":"{}","av_sync_offset_ms":{},"av_sync_state":{},)"
@@ -271,7 +295,7 @@ struct FramePacket {
         std::format_to(out, R"(],"pack_ms":)");
         const auto timing_offset = data.size();
         std::format_to(out, "{:.6e}}}", 0.0);
-        if (data.size() + jpeg.size() > INT32_MAX) {
+        if (data.size() + jpeg.size() + audio_bytes > INT32_MAX) {
             throw std::length_error("frame packet exceeds the ABI size limit");
         }
         header_bytes = static_cast<int32_t>(data.size() - 8);
@@ -279,7 +303,15 @@ struct FramePacket {
         for (int i = 0; i < 4; ++i) {
             data[4 + i] = static_cast<uint8_t>(header_bytes >> (8 * i));
         }
+        data.reserve(data.size() + jpeg.size() + audio_bytes);
         data.insert(data.end(), jpeg.begin(), jpeg.end());
+        // Encode explicitly rather than depending on host endianness. Only the
+        // separate cue bus is accepted here; microphone PCM stays native.
+        for (const auto sample : cues) {
+            const auto bits = static_cast<std::uint16_t>(sample);
+            data.push_back(static_cast<std::uint8_t>(bits));
+            data.push_back(static_cast<std::uint8_t>(bits >> 8));
+        }
         // Include encoding/SEI work and the final encoded payload copy.
         const auto elapsed = std::chrono::steady_clock::now() - start;
         const double pack_ms = encode_ms + std::chrono::duration<double, std::milli>(elapsed).count();

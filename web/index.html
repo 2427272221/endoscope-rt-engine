@@ -61,8 +61,8 @@
         </div>
       </div>
       <div class="control-actions" role="group" aria-label="Playback controls">
-        <div class="audio-cue-control" title="Native server-local cues only; RTAV/RTFR do not transport browser audio">
-          <button id="audioMuteBtn" class="btn audio-capsule" type="button" aria-pressed="false" aria-label="Mute server-local audio cues" disabled>Audio Cue: <span id="audioCueState">On</span></button>
+        <div class="audio-cue-control" title="RTAV cue-only browser PCM; click to enable playback and native cues">
+          <button id="audioMuteBtn" class="btn audio-capsule" type="button" aria-pressed="true" aria-label="Enable browser and native audio cues">Audio Cue: <span id="audioCueState">Mute</span></button>
           <meter id="audioRmsMeter" min="-96" max="0" value="-96" aria-label="Native audio input RMS in dBFS"></meter>
           <span id="audioRmsValue" class="mono">-- dBFS</span>
         </div>
@@ -77,6 +77,7 @@
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
         </button>
+        <button id="dicomExportBtn" class="btn btn-quiet" type="button" title="Download research DICOM secondary capture (.dcm), not DICOM-SR" aria-describedby="srExportDisclaimer" disabled>Export .DCM</button>
         <button id="dicomSrBtn" class="btn btn-quiet" type="button" title="Local TID 1500-inspired semantic research JSON; not a conformant DICOM dataset or binary SR" aria-describedby="srExportDisclaimer" disabled>Export DICOM-SR JSON</button>
         <button id="traceExportBtn" class="btn btn-quiet" type="button" title="Export Perfetto trace JSON" aria-label="Export Perfetto trace" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h4"/></svg>
@@ -216,17 +217,18 @@
           <p class="research-note">H.264 Annex-B over WebSocket, not RTP/WebRTC. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
         </section>
 
-        <section class="audio-card panel" aria-label="A/V synchronization and native audio">
+        <section class="audio-card panel" aria-label="A/V synchronization and browser audio cues">
           <header class="chart-head"><h2>A/V Sync &amp; Audio</h2><b id="avSyncState" class="mono">UNAVAILABLE</b></header>
           <div class="qc-readout stream-readout">
             <div title="Video PTS minus audio PTS; ±20 ms is IN_SYNC">A/V offset <strong id="avSyncOffset">-- ms</strong></div>
             <div>Actual backend <strong id="audioBackend">--</strong></div>
+            <div>Browser cue playback <strong id="browserAudioState">MUTED · CLICK TO ENABLE</strong></div>
             <div>Capture / recording <strong id="audioFormat">--</strong></div>
             <div>Acoustic cues played <strong id="audioAlerts">--</strong></div>
             <div>Voice markers / VAD <strong id="audioMarkers">--</strong></div>
             <div>Corrections / cue response <strong id="audioCorrections">--</strong></div>
           </div>
-          <p class="research-note">Cues play on the native server, not in this browser. RTAV/RTFR carry video + telemetry only. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift.</p>
+          <p class="research-note">RTAV transports cue-only PCM16LE mono, not microphone or source-media audio. Browser playback starts muted and requires an Audio Cue click; Mute stops queued cues immediately. RTFR is video-only. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Native A/V offset is not a browser synchronization measurement; synthetic replay does not establish hardware drift. Research only, not for clinical assessment.</p>
         </section>
 
         <section class="pipeline-card panel">
@@ -258,11 +260,15 @@
             </div>
             <div>Load Governor <strong id="governorLevel">--</strong><span>Stage 2 runs <b class="mono" id="stage2Runs">--</b></span></div>
           </div>
+          <div class="qc-readout stream-readout">
+            <div>Clock domain <strong id="clockDomain">--</strong></div>
+            <div>Native OSD / compose <strong id="nativeOsd">--</strong></div>
+          </div>
           <div class="qc-readout refinement privacy-readout">
             <div>PHI masked / frame <strong class="mono" id="phiMaskedRegions">--</strong></div>
             <div>Hard cases saved / session <strong class="mono" id="hardCasesMined">--</strong></div>
           </div>
-          <p class="research-note" id="srExportDisclaimer">Local TID 1500-inspired semantic research JSON only. Not a conformant DICOM dataset or binary SR; not for clinical assessment. PHI masking is a corner heuristic, not guaranteed de-identification.</p>
+          <p class="research-note" id="srExportDisclaimer">Export .DCM downloads a research DICOM secondary capture, not a clinical assessment or DICOM-SR. The separate DICOM-SR JSON is local TID 1500-inspired semantic research JSON, not a conformant DICOM dataset or binary SR. PHI masking is a corner heuristic, not guaranteed de-identification; inspect exported images and metadata before sharing.</p>
           <div class="qc-readout refinement physical-readout">
             <div title="Estimated equivalent diameter and area. Requires an open forceps reference in the lesion plane.">
               Physical Size (mm)

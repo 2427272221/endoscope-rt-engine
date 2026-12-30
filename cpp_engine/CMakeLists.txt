@@ -82,7 +82,7 @@ foreach(dll IN LISTS RUNTIME_DLLS)
 endforeach()
 
 add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
-    src/av_sync_controller.cpp src/audio_engine.cpp)
+    src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/dicom_writer.cpp)
 set_target_properties(rt_media PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS}
     PRIVATE "${FFmpeg_INCLUDE_DIR}")
@@ -133,6 +133,9 @@ target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRAR
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
     tests/test_av3_audio.cpp
+    tests/test_av4_core.cpp
+    tests/test_av4_imaging.cpp
+    tests/test_av4_network.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp

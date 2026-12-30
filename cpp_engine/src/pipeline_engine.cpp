@@ -1,5 +1,6 @@
 #include "pipeline_engine.hpp"
 #include "clinical_audio.hpp"
+#include "osd_compositor.hpp"
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
@@ -27,6 +28,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +62,31 @@
 namespace rt {
 
 namespace {
+
+volatile std::sig_atomic_t pipeline_stop = 0;
+void request_pipeline_stop(int) { pipeline_stop = 1; }
+struct PipelineSignals {
+    using Handler = void (*)(int);
+    Handler old_int, old_term;
+#ifdef SIGBREAK
+    Handler old_break;
+#endif
+    PipelineSignals() {
+        pipeline_stop = 0;
+        old_int = std::signal(SIGINT, request_pipeline_stop);
+        old_term = std::signal(SIGTERM, request_pipeline_stop);
+#ifdef SIGBREAK
+        old_break = std::signal(SIGBREAK, request_pipeline_stop);
+#endif
+    }
+    ~PipelineSignals() {
+        std::signal(SIGINT, old_int);
+        std::signal(SIGTERM, old_term);
+#ifdef SIGBREAK
+        std::signal(SIGBREAK, old_break);
+#endif
+    }
+};
 
 constexpr int kRingCapacity = 4;
 constexpr int kCores = 8;
@@ -124,6 +152,9 @@ struct SharedState {
 struct FrameRow {
     std::int64_t pts_us = 0;
     RtTelemetryP10 audio{};
+    int clock_domain = 0;
+    bool osd_enabled = false;
+    double osd_compose_ms = 0;
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
     int phi_masked_regions = 0, gallery_recoveries = 0;
@@ -263,7 +294,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "video_encoder_backend,video_record_dropped,video_record_encoded,video_encode_ms,"
               "audio_backend_label,av_sync_offset_ms,av_sync_state,audio_rms_dbfs,"
               "acoustic_alerts_played,voice_markers_count,audio_sample_rate,audio_muted,"
-              "voice_activity_active,audio_pts_us,av_sync_corrections,cue_response_latency_ms\n";
+              "voice_activity_active,audio_pts_us,av_sync_corrections,cue_response_latency_ms,"
+              "clock_domain,osd_enabled,osd_compose_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -330,7 +362,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.audio.acoustic_alerts_played << ',' << row.audio.voice_markers_count
                << ',' << row.audio.audio_sample_rate << ',' << row.audio.audio_muted
                << ',' << row.audio.voice_activity_active << ',' << row.audio.audio_pts_us
-               << ',' << row.audio.av_sync_corrections << ',' << row.audio.cue_response_latency_ms << '\n';
+               << ',' << row.audio.av_sync_corrections << ',' << row.audio.cue_response_latency_ms
+               << ',' << (row.clock_domain ? "LIVE_MASTER" : "FILE_PTS")
+               << ',' << row.osd_enabled << ',' << row.osd_compose_ms << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -359,7 +393,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
     for (const auto& output : {config.record_path, config.record_mp4_path}) {
-        if (!output.empty() && std::filesystem::exists(output) &&
+        if (!AvSyncController::is_live_input(source) && !output.empty() && std::filesystem::exists(output) &&
             std::filesystem::equivalent(source, output)) {
             throw std::invalid_argument("recording must not overwrite its source");
         }
@@ -514,10 +548,32 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     const std::uint64_t pipeline_start_ns = steady_now_ns();
 
+    PipelineSignals signals;
+    if (config.io_timeout_ms < 1 || config.io_timeout_ms > 60000)
+        throw std::invalid_argument("I/O timeout must be in [1, 60000]");
+    const bool network_input = AvSyncController::is_live_input(config.video);
+    const auto clock_domain = AvSyncController::resolve(config.clock_domain, network_input || config.live_loop);
+    if (network_input && config.demuxer != "ffmpeg")
+        throw std::invalid_argument("live network input requires the interruptible ffmpeg demuxer");
     double video_fps = 25.0;
     std::unique_ptr<FlightReplay> replay;
     FFmpegVideoReader media_reader;
     cv::VideoCapture capture;
+    // Observe console cancellation even while a reader blocks in demux/open.
+    // request_interrupt only signals cancellation; reader ownership stays here.
+    std::jthread io_cancel([&](std::stop_token stop) {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            if (wake.wait_for(lock, stop, std::chrono::milliseconds(20), [&] {
+                return pipeline_stop || state.failed.load(std::memory_order_acquire);
+            })) {
+                media_reader.request_interrupt();
+                return;
+            }
+        }
+    });
     if (!config.replay_path.empty()) {
         replay = std::make_unique<FlightReplay>();
         replay->open(config.replay_path);
@@ -528,7 +584,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         video_fps = replay->fps();
         if (!(video_fps > 0.0)) video_fps = 25.0;
     } else if (config.demuxer == "ffmpeg") {
-        media_reader.open(config.video);
+        media_reader.open(config.video, true, config.io_timeout_ms);
         video_fps = media_reader.fps();
     } else {
         if (!capture.open(config.video)) {
@@ -554,7 +610,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
 
     ClinicalAudio audio;
-    audio.start(config.audio_source, config.audio_mute, video_fps);
+    audio.start(config.audio_source, config.audio_mute, video_fps, clock_domain);
     std::unique_ptr<FMP4VideoRecorder> mp4_recorder;
     if (!config.record_mp4_path.empty()) {
         mp4_recorder = std::make_unique<FMP4VideoRecorder>();
@@ -605,7 +661,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         replay_thread = std::thread([&] {
             try {
                 std::uint64_t first_us = 0, start_ns = 0;
-                while (!state.failed.load()) {
+                while (!pipeline_stop && !state.failed.load()) {
                     ReplaySample sample{};
                     sample.read_start_ns = steady_now_ns();
                     if (!replay->next(sample.frame)) break;
@@ -619,7 +675,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         throw std::runtime_error(".rtrec replay timestamp out of range");
                     }
                     const auto deadline = start_ns + static_cast<std::uint64_t>(offset_ns);
-                    while (!state.failed.load() && steady_now_ns() < deadline) {
+                    while (!pipeline_stop && !state.failed.load() && steady_now_ns() < deadline) {
                         sleep_until_ns(std::min(deadline, steady_now_ns() + 100'000'000));
                     }
                     sample.capture_ns = steady_now_ns();
@@ -645,8 +701,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             std::uint64_t frame_index = 0;
             cv::Mat frame;
             ReplaySample sample{};
-            std::int64_t last_pts_us = -1;
-            while (!state.failed.load(std::memory_order_acquire)) {
+            bool rebase = true, reopen = false, looped_without_frame = false;
+            std::int64_t last_opencv_pts = -1;
+            int reconnects = 0;
+            while (!pipeline_stop && !state.failed.load(std::memory_order_acquire)) {
                 MediaFrame media;
                 std::uint64_t source_ts_us, capture_ns, read_start_ns, read_end_ns;
                 if (replay) {
@@ -656,26 +714,74 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     read_start_ns = sample.read_start_ns;
                     read_end_ns = sample.read_end_ns;
                     capture_ns = sample.capture_ns;
-                } else {
-                    if (next_deadline_ns > steady_now_ns()) sleep_until_ns(next_deadline_ns);
-                    if (state.failed.load(std::memory_order_acquire)) break;
-                    read_start_ns = steady_now_ns();
-                    if (config.demuxer == "ffmpeg") {
-                        if (!media_reader.read(media)) break;
-                        frame = std::move(media.bgr);
-                    } else {
-                        if (!capture.read(frame)) break;
-                        media.decode_ms = static_cast<double>(steady_now_ns() - read_start_ns) / 1e6;
-                        const double timestamp = capture.get(cv::CAP_PROP_POS_MSEC) * 1000.0;
-                        const auto fallback = static_cast<std::int64_t>(std::llround(frame_index * 1e6 / fps));
-                        media.pts_us = std::isfinite(timestamp) && timestamp >= 0 && timestamp < static_cast<double>(INT64_MAX)
-                            ? static_cast<std::int64_t>(std::llround(timestamp)) : fallback;
-                        if (media.pts_us <= last_pts_us) {
-                            media.pts_us = std::max(fallback, last_pts_us +
-                                std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / fps))));
-                        }
+                    if (clock_domain == ClockDomain::LIVE_MASTER) {
+                        const auto schedule = audio.schedule(static_cast<std::int64_t>(source_ts_us), rebase);
+                        rebase = false;
+                        if (schedule.drop) { ++frame_index; continue; }
+                        const auto deadline = steady_now_ns() + static_cast<std::uint64_t>(schedule.wait_us) * 1000;
+                        while (!pipeline_stop && !state.failed.load() && steady_now_ns() < deadline)
+                            sleep_until_ns(std::min(deadline, steady_now_ns() + 10'000'000));
+                        if (pipeline_stop || state.failed.load()) break;
+                        source_ts_us = static_cast<std::uint64_t>(schedule.pts_us);
                     }
-                    last_pts_us = media.pts_us;
+                } else {
+                    const auto wait_until = [&](std::uint64_t deadline) {
+                        while (!pipeline_stop && !state.failed.load(std::memory_order_acquire) && steady_now_ns() < deadline)
+                            sleep_until_ns(std::min(deadline, steady_now_ns() + 10'000'000));
+                        return !pipeline_stop && !state.failed.load(std::memory_order_acquire);
+                    };
+                    if (clock_domain == ClockDomain::FILE_PTS && !wait_until(next_deadline_ns)) break;
+                    read_start_ns = steady_now_ns();
+                    bool ok = false;
+                    try {
+                        if (config.demuxer == "ffmpeg") {
+                            if (reopen) {
+                                media_reader.open(config.video, true, config.io_timeout_ms);
+                                reopen = false;
+                                rebase = true;
+                            }
+                            ok = media_reader.read(media);
+                            if (ok) frame = std::move(media.bgr);
+                        } else {
+                            if (reopen) {
+                                if (!capture.open(config.video)) throw std::runtime_error("cannot reopen live-loop source");
+                                reopen = false;
+                            }
+                            ok = capture.read(frame);
+                            media.decode_ms = static_cast<double>(steady_now_ns() - read_start_ns) / 1e6;
+                            const double timestamp = capture.get(cv::CAP_PROP_POS_MSEC) * 1000.0;
+                            const auto fallback = static_cast<std::int64_t>(std::llround(frame_index * 1e6 / fps));
+                            media.pts_us = std::isfinite(timestamp) && timestamp >= 0 && timestamp < static_cast<double>(INT64_MAX)
+                                ? static_cast<std::int64_t>(std::llround(timestamp)) : fallback;
+                            if (!rebase && media.pts_us <= last_opencv_pts)
+                                media.pts_us = std::max(fallback, last_opencv_pts +
+                                    std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / fps))));
+                            last_opencv_pts = media.pts_us;
+                        }
+                    } catch (const MediaInputError& error) {
+                        if (pipeline_stop || state.failed.load()) break;
+                        if (!network_input || reconnects >= 2 ||
+                            (error.kind() != MediaInputErrorKind::Timeout && error.kind() != MediaInputErrorKind::Disconnected)) throw;
+                        ++reconnects;
+                        if (!wait_until(steady_now_ns() + 100'000'000)) break;
+                        reopen = rebase = true;
+                        continue;
+                    }
+                    if (!ok || frame.empty()) {
+                        if (pipeline_stop || state.failed.load() || !config.live_loop) break;
+                        if (looped_without_frame) throw std::runtime_error("live-loop source has no decodable frames");
+                        looped_without_frame = true;
+                        if (!wait_until(steady_now_ns() + 100'000'000)) break;
+                        reopen = rebase = true;
+                        continue;
+                    }
+                    reconnects = 0;
+                    looped_without_frame = false;
+                    const auto schedule = audio.schedule(media.pts_us, rebase);
+                    rebase = false;
+                    if (schedule.drop) { ++frame_index; continue; }
+                    if (!wait_until(steady_now_ns() + static_cast<std::uint64_t>(schedule.wait_us) * 1000)) break;
+                    media.pts_us = schedule.pts_us;
                     capture_ns = read_end_ns = steady_now_ns();
                     source_ts_us = static_cast<std::uint64_t>(media.pts_us);
                 }
@@ -695,7 +801,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
 
                 FrameSlot* slot = nullptr;
-                while (!state.failed.load(std::memory_order_acquire)) {
+                while (!pipeline_stop && !state.failed.load(std::memory_order_acquire)) {
                     slot = arena.try_acquire();
                     if (slot != nullptr) {
                         break;
@@ -1011,8 +1117,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.reid_recoveries = tracked.reid_recoveries;
                     audio.process(tracked, slot->pts_us);
                     audio.fill(row.audio);
-                    if (mp4_recorder) {
-                        auto& p10 = row.audio;
+                    row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
+                    row.osd_enabled = config.burn_osd;
+                    if (mp4_recorder || config.burn_osd) {
+                        RtTelemetryP11 p11{};
+                        p11.p10 = row.audio;
+                        p11.clock_domain = row.clock_domain;
+                        p11.osd_enabled = row.osd_enabled;
+                        auto& p10 = p11.p10;
                         auto& p9 = p10.p9;
                         auto& p8 = p9.p8;
                         auto& p7 = p8.p7;
@@ -1096,23 +1208,34 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         p8.demux_ms = slot->demux_ms;
                         p8.media_decode_ms = slot->media_decode_ms;
                         p8.sws_ms = slot->sws_ms;
-                        const auto backend = mp4_recorder->backend();
-                        std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
-                                    p8.video_encoder_backend);
-                        p8.video_record_dropped = mp4_recorder->dropped();
-                        p8.video_record_encoded = mp4_recorder->encoded();
-                        p8.video_encode_ms = mp4_recorder->encode_ms();
+                        if (mp4_recorder) {
+                            const auto backend = mp4_recorder->backend();
+                            std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
+                                        p8.video_encoder_backend);
+                            p8.video_record_dropped = mp4_recorder->dropped();
+                            p8.video_record_encoded = mp4_recorder->encoded();
+                            p8.video_encode_ms = mp4_recorder->encode_ms();
+                        }
                         const auto tracks = snapshot_tracks(tracked);
                         const auto flows = snapshot_flows(tracked);
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
-                        recording_metadata.pack(p10, tracks, flows, session_bundle.active_ep,
-                            io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
-                            {}, 0, slot->capture_ns, {}, false, audio.markers());
-                        mp4_recorder->append(bgr, slot->pts_us, recording_metadata.metadata_json(), audio.pcm(),
-                                             p10.audio_pts_us);
-                        const auto error = mp4_recorder->error();
-                        if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+                        cv::Mat rendered;
+                        if (config.burn_osd) {
+                            const auto compose_start = steady_now_ns();
+                            rendered = OsdCompositor::compose(bgr, p10, tracks);
+                            p11.osd_compose_ms = row.osd_compose_ms =
+                                static_cast<double>(steady_now_ns() - compose_start) / 1e6;
+                        }
+                        if (mp4_recorder) {
+                            recording_metadata.pack(p11, tracks, flows, session_bundle.active_ep,
+                                io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
+                                {}, 0, slot->capture_ns, {}, false, audio.markers());
+                            mp4_recorder->append(config.burn_osd ? rendered : bgr, slot->pts_us,
+                                recording_metadata.metadata_json(), audio.pcm(), p10.audio_pts_us);
+                            const auto error = mp4_recorder->error();
+                            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+                        }
                     }
                     rows.push_back(row);
                 } catch (...) {
@@ -1176,6 +1299,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     PipelineSummary summary;
     audio.stop();
+    summary.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? "LIVE_MASTER" : "FILE_PTS";
+    summary.osd_enabled = config.burn_osd;
+    for (const auto& row : rows) summary.osd_compose_ms += row.osd_compose_ms;
+    summary.osd_compose_ms /= rows.size();
     summary.audio_backend_label = rows.back().audio.audio_backend_label;
     summary.av_sync_offset_ms = rows.back().audio.av_sync_offset_ms;
     summary.av_sync_state = rows.back().audio.av_sync_state;

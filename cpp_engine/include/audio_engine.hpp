@@ -79,7 +79,12 @@ public:
     bool enabled() const noexcept;
     // Rapid sweep_speed is normalized [0,1], mapped to 4..16 Hz pulse cadence.
     bool enqueue_cue(AudioCue cue, std::int64_t pts_us, float sweep_speed = 0) noexcept;
-    void render(std::span<float> mono, std::int64_t pts_us) noexcept;
+    // Only cue samples are eligible for network output. Native capture remains local.
+    // align_to_pts jumps to absolute source sample boundaries after frame drops;
+    // false preserves the continuous render counter for audio-only consumers.
+    void render(std::span<float> mono, std::int64_t pts_us,
+                std::span<std::int16_t> cues = {}, bool align_to_pts = false) noexcept;
+    std::int64_t capture_head_us() const noexcept;
     AudioStats stats() const noexcept;
     bool pop_voice_marker(std::int64_t& pts_us) noexcept;
 private:

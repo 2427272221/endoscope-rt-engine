@@ -38,6 +38,10 @@ struct EmbeddedWsServerConfig {
     std::string stream_codec = "h264";
     std::string audio_source = "auto";
     bool audio_mute = false;
+    std::string clock_domain = "auto";
+    bool burn_osd = false;
+    bool live_loop = false;
+    int io_timeout_ms = 2000;
     std::string record_mp4_path;
     std::string phi_mask = "auto";
     std::string mine_dir;

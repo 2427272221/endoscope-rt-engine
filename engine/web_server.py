@@ -32,7 +32,7 @@ from engine.pipeline import (
     prepare_frame,
     probe_video,
 )
-from engine.cpp_bridge import CppCoreEngine, cpp_core_available
+from engine.cpp_bridge import CppCoreEngine, CppCoreError, cpp_core_available
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
 
@@ -270,6 +270,7 @@ class _RunContext:
         self.stream_codec = "h264"
         self.audio_muted = False
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
+        self.dicom_sc = None
 
 
 class CompareEngine:
@@ -296,6 +297,10 @@ class CompareEngine:
         stream_codec="h264",
         audio_source="auto",
         audio_mute=False,
+        clock_domain="auto",
+        burn_osd=False,
+        live_loop=False,
+        io_timeout_ms=2000,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -316,6 +321,10 @@ class CompareEngine:
             raise ValueError("audio_mute must be a boolean")
         self.audio_source = audio_source
         self.audio_muted = audio_mute
+        self.clock_domain = clock_domain
+        self.burn_osd = burn_osd
+        self.live_loop = live_loop
+        self.io_timeout_ms = io_timeout_ms
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -586,6 +595,10 @@ class CompareEngine:
             except Exception:
                 pass
             try:
+                ctx.dicom_sc = ctx.native_engine.export_dicom_sc()
+            except CppCoreError:
+                pass  # No frame was processed, or an older DLL has no SC exporter.
+            try:
                 ctx.native_engine.stop()
             except Exception as exc:
                 self._fail_context(ctx, exc)
@@ -652,6 +665,16 @@ class CompareEngine:
                 return ctx.native_engine.export_perfetto_trace()
             return ctx.perfetto_trace
 
+    def export_dicom_sc(self):
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.native_engine is not None:
+                return ctx.native_engine.export_dicom_sc()
+            if ctx.dicom_sc is None:
+                raise CppCoreError("No native keyframe is available for DICOM export")
+            return ctx.dicom_sc
+
     def _bootstrap(self, ctx):
         left_session = None
         native_engine = None
@@ -684,6 +707,8 @@ class CompareEngine:
                         demuxer=self.demuxer, record_mp4_path=self.record_mp4_path,
                         stream_codec=ctx.stream_codec,
                         audio_source=self.audio_source, audio_mute=configured_audio_muted,
+                        clock_domain=self.clock_domain, burn_osd=self.burn_osd,
+                        live_loop=self.live_loop, io_timeout_ms=self.io_timeout_ms,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -706,6 +731,8 @@ class CompareEngine:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
                     raise RuntimeError("MP4 recording requires the native P8 engine")
+                if self.burn_osd or self.live_loop or self.clock_domain != "auto":
+                    raise RuntimeError("Clock and OSD configuration require the native P11 engine")
                 roi_box = detect_roi_box(ctx.video_path, width, height)
                 ctx.right_session = self._python_model(ctx.model_precision)
             with ctx.condition:
@@ -1153,6 +1180,10 @@ def create_app(
     stream_codec="h264",
     audio_source="auto",
     audio_mute=False,
+    clock_domain="auto",
+    burn_osd=False,
+    live_loop=False,
+    io_timeout_ms=2000,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1172,6 +1203,8 @@ def create_app(
                 demuxer=demuxer, record_mp4_path=record_mp4_path,
                 stream_codec=stream_codec,
                 audio_source=audio_source, audio_mute=audio_mute,
+                clock_domain=clock_domain, burn_osd=burn_osd,
+                live_loop=live_loop, io_timeout_ms=io_timeout_ms,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1191,6 +1224,20 @@ def create_app(
     @app.get("/api/videos")
     def api_videos():
         return {"videos": list_test_videos(resolved_video_dir)}
+
+    @app.get("/api/export/dicom")
+    def api_export_dicom():
+        engine = app.state.active_engine
+        if engine is None:
+            return Response("No native keyframe is available", status_code=409, media_type="text/plain")
+        try:
+            dataset = engine.export_dicom_sc()
+        except CppCoreError:
+            return Response("No native keyframe is available", status_code=409, media_type="text/plain")
+        return Response(content=dataset, media_type="application/dicom", headers={
+            "Content-Disposition": 'attachment; filename="endoscope_keyframe_sc.dcm"',
+            "Cache-Control": "no-store",
+        })
 
     @app.get("/api/trace/perfetto")
     def api_perfetto_trace():
@@ -1331,7 +1378,12 @@ if __name__ == "__main__":
     parser.add_argument("--demuxer", choices=("ffmpeg", "opencv"), default="ffmpeg")
     parser.add_argument("--stream-codec", choices=("h264", "mjpeg"), default="h264")
     parser.add_argument("--audio-source", choices=("auto", "wasapi", "synthetic", "off"), default="auto")
-    parser.add_argument("--audio-mute", action="store_true", help="Mute native server-local acoustic cues (not browser audio)")
+    parser.add_argument("--audio-mute", action="store_true", help="Mute synthesized native and RTAV acoustic cues")
+    parser.add_argument("--clock-domain", choices=("auto", "file", "live"), default="auto")
+    parser.add_argument("--live", action="store_true", help="Use the live audio master clock")
+    parser.add_argument("--live-loop", action="store_true", help="Loop the native source at its real-time cadence")
+    parser.add_argument("--burn-osd", nargs="?", const="on", choices=("on", "off"), default="off")
+    parser.add_argument("--io-timeout-ms", type=int, default=2000)
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1348,7 +1400,9 @@ if __name__ == "__main__":
                      phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding,
                      demuxer=args.demuxer, record_mp4_path=args.record_mp4,
                      stream_codec=args.stream_codec, audio_source=args.audio_source,
-                     audio_mute=args.audio_mute)
+                     audio_mute=args.audio_mute, clock_domain="live" if args.live else args.clock_domain,
+                     burn_osd=args.burn_osd == "on", live_loop=args.live_loop,
+                     io_timeout_ms=args.io_timeout_ms)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

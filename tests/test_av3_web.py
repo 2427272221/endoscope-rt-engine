@@ -139,14 +139,14 @@ clearTelemetry(); bindEvents(); updateButtons();
 assert.equal(dom.avSyncState.textContent,'UNAVAILABLE');
 assert.equal(dom.avSyncOffset.textContent,'-- ms');
 dom.audioMuteBtn.click();
-assert.deepEqual(messages.at(-1),{action:'audio_mute',muted:true});
+assert.deepEqual(messages.at(-1),{action:'audio_mute',muted:false});
 assert.equal(audioMuted,false,'Unacknowledged commands must not fake native mute');
 handleAck({action:'audio_mute',audio_muted:true});
 assert.equal(dom.audioCueState.textContent,'Mute');
 assert.equal(dom.audioMuteBtn.attributes['aria-pressed'],'true');
 clearTelemetry(); assert.equal(audioMuted,true,'Reset keeps the server mute preference');
 handleStatus({type:'status',state:'idle',audio_muted:false,available_models:[]});
-assert.equal(dom.audioCueState.textContent,'On');
+assert.equal(dom.audioCueState.textContent,'Mute','Native status must not activate browser audio');
 const telemetry={audio_backend_label:'synthetic',av_sync_offset_ms:-24,av_sync_state:2,
   audio_rms_dbfs:-18,audio_sample_rate:48000,audio_muted:false,voice_activity_active:1,
   acoustic_alerts_played:7,voice_markers_count:3,av_sync_corrections:2,cue_response_latency_ms:8.5,
@@ -200,7 +200,7 @@ assert.equal(report.AudioSynchronization.voice_markers_count,2);
 assert.deepEqual(report.AudioSynchronization.bounds.in_sync_offset_ms,[-20,20]);
 for(const value of ['A/V Sync &amp; Audio','wasapi','IN_SYNC','-12.5 to 7.5 ms','48000 Hz',
  'AAC 48 kHz mono MP4','Muted: yes','VAD: quiet','Voice markers: 2','source-media PTS',
- 'inspection steady-clock t0','does not establish hardware drift','not browser audio'])assert.ok(html.includes(value),value);
+ 'inspection steady-clock t0','does not establish hardware drift','cue-only PCM16LE mono'])assert.ok(html.includes(value),value);
 const missing=buildDicomSr({},[]).AudioSynchronization;
 assert.equal(missing.state,'UNAVAILABLE');assert.equal(missing.offset_ms,null);
 assert.equal(missing.sample_rate_hz,null);assert.equal(missing.muted,null);

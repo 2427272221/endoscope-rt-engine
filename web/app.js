@@ -17,12 +17,25 @@
     if (length < 2 || offset > buffer.byteLength - 4) throw new Error("Invalid stream header length");
     const header = JSON.parse(AV2_TEXT.decode(new Uint8Array(buffer, 8, length)));
     const payload = new Uint8Array(buffer, offset);
-    if (!Number.isSafeInteger(header.frame_index) || !header.telemetry ||
+    if (!header || !Number.isSafeInteger(header.frame_index) || header.frame_index < 0 ||
+        !header.telemetry || typeof header.telemetry !== "object" || Array.isArray(header.telemetry) ||
         !Array.isArray(header.tracks) || !Array.isArray(header.flow_vectors) ||
         header.payload_bytes !== payload.byteLength) throw new Error("Invalid stream frame schema");
+    const extended = ["video_bytes", "audio_bytes", "audio_sample_rate"].some(key => key in header);
+    const videoBytes = extended ? header.video_bytes : payload.byteLength;
+    const audioBytes = extended ? header.audio_bytes : 0;
+    const rate = extended ? header.audio_sample_rate : 0;
+    if (!Number.isSafeInteger(videoBytes) || videoBytes < 4 ||
+        !Number.isSafeInteger(audioBytes) || audioBytes < 0 || audioBytes % 2 !== 0 ||
+        videoBytes + audioBytes !== payload.byteLength ||
+        (extended && (!Number.isSafeInteger(rate) || (audioBytes ? rate < 8000 || rate > 192000 : rate !== 0 && (rate < 8000 || rate > 192000)))) ||
+        (audioBytes > 0 && (!Number.isSafeInteger(header.audio_pts_us ?? header.pts_us) || (header.audio_pts_us ?? header.pts_us) < 0)) ||
+        (protocol === "RTFR" && audioBytes !== 0)) throw new Error("Invalid video/audio payload lengths or PCM format");
+    const video = payload.subarray(0, videoBytes);
+    const audio = payload.subarray(videoBytes);
     if (protocol === "RTFR" && (view.getUint16(offset) !== 0xffd8 ||
-        view.getUint16(buffer.byteLength - 2) !== 0xffd9)) throw new Error("Invalid RTFR JPEG");
-    return { protocol, header, payload, packetBytes: buffer.byteLength };
+        view.getUint16(offset + videoBytes - 2) !== 0xffd9)) throw new Error("Invalid RTFR JPEG");
+    return { protocol, header, payload, video, audio, packetBytes: buffer.byteLength };
   }
 
   function splitAnnexB(bytes) {
@@ -258,6 +271,159 @@
   Object.defineProperty(window, "av2", { value: Object.freeze({ parseStreamEnvelope, splitAnnexB,
     removeEmulationPrevention, extractAv2Sei, parseAv2AccessUnit, Av2StreamDecoder }) });
 
+  // RTAV carries cue-only PCM16LE mono, never microphone/source-media audio.
+  // Keep only bounded scheduled sources; never accumulate packets while muted or blocked.
+  class Av4CuePlayer {
+    constructor({ Context = window.AudioContext || window.webkitAudioContext,
+      maxSources = 12, maxAhead = 0.35, onChange = () => {} } = {}) {
+      Object.assign(this, { Context, maxSources, maxAhead, onChange });
+      this.sources = new Set();
+      this.muted = true;
+      this.paused = false;
+      this.pending = false;
+      this.generation = 0;
+      this.reason = "gesture-required";
+      this.stats = { scheduled: 0, scheduledSamples: 0, resets: 0, dropped: 0 };
+      this.nextTime = null;
+      this.lastPts = null;
+    }
+
+    snapshot() {
+      return Object.freeze({ ...this.stats, muted: this.muted, paused: this.paused,
+        enabled: !this.muted && !this.pending && this.context?.state === "running",
+        pending: this.pending, supported: Boolean(this.Context), reason: this.reason,
+        contextState: this.context?.state || "uninitialized", queued: this.sources.size, queuedSources: this.sources.size,
+        aheadSeconds: Math.max(0, (this.nextTime || 0) - (this.context?.currentTime || 0)) });
+    }
+
+    publish() { this.onChange(this.snapshot()); }
+
+    reset(reason = "reset") {
+      for (const entry of this.sources) {
+        entry.source.onended = null;
+        try { entry.source.stop(); } catch (_) { /* It may already have ended. */ }
+        entry.source.disconnect();
+      }
+      this.sources.clear();
+      this.clockPts = null;
+      this.clockTime = null;
+      this.nextTime = null;
+      this.lastPts = null;
+      this.stats.resets += 1;
+      this.reason = reason;
+      this.publish();
+    }
+
+    mute() {
+      this.generation += 1;
+      this.muted = true;
+      this.pending = false;
+      this.reset("muted");
+    }
+
+    async activate() {
+      const generation = ++this.generation;
+      this.reset("activating");
+      this.muted = false;
+      this.pending = true;
+      this.publish();
+      try {
+        if (!this.Context) throw new Error("unsupported");
+        if (!this.context || this.context.state === "closed") this.context = new this.Context();
+        // This call stays in the button's user-gesture stack, before any await.
+        if (this.context.state !== "running") await this.context.resume();
+        if (generation !== this.generation) return false;
+        if (this.context.state !== "running") throw new Error("blocked");
+        this.pending = false;
+        this.reason = "ready";
+        this.publish();
+        return true;
+      } catch (_) {
+        if (generation === this.generation) {
+          this.muted = true;
+          this.pending = false;
+          this.reset(this.Context ? "blocked" : "unsupported");
+        }
+        return false;
+      }
+    }
+
+    setPaused(paused) {
+      this.paused = paused;
+      this.reset(paused ? "paused" : "resumed");
+    }
+
+    accept(packet) {
+      if (this.muted || this.pending || this.paused || this.context?.state !== "running") return false;
+      const { header, audio } = packet;
+      const rate = header.audio_sample_rate;
+      const pts = header.audio_pts_us ?? header.pts_us;
+      if (!Number.isSafeInteger(pts) || pts < 0) { this.reset("invalid-timestamp"); return false; }
+      const now = this.context.currentTime;
+      for (const entry of this.sources) {
+        if (entry.end <= now) {
+          entry.source.onended = null;
+          entry.source.disconnect();
+          this.sources.delete(entry);
+        }
+      }
+      if (this.lastPts !== null && (pts <= this.lastPts || pts - this.lastPts > 250000)) this.reset("discontinuity");
+      this.lastPts = pts;
+      if (!audio.byteLength) return false;
+      const duration = audio.byteLength / 2 / rate;
+      if (!Number.isFinite(duration) || duration <= 0 || duration > this.maxAhead) {
+        this.stats.dropped += 1;
+        this.reset("overflow");
+        return false;
+      }
+      if (this.sources.size >= this.maxSources || (this.nextTime !== null && this.nextTime + duration - now > this.maxAhead)) {
+        this.stats.dropped += 1;
+        this.reset("overflow");
+        this.lastPts = pts;
+      }
+      if (this.clockPts == null) { this.clockPts = pts; this.clockTime = now + 0.04; }
+      let start = Math.max(now + 0.02, this.nextTime ?? now, this.clockTime + (pts - this.clockPts) / 1000000);
+      if (start + duration - now > this.maxAhead) {
+        this.stats.dropped += 1;
+        this.reset("overflow");
+        this.lastPts = this.clockPts = pts;
+        this.clockTime = start = now + 0.02;
+        if (start + duration - now > this.maxAhead) return false;
+      }
+      this.nextTime = start + duration;
+      const pcm = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
+      let nonzero = false;
+      for (let i = 0; i < pcm.byteLength; i += 2) {
+        if (pcm.getInt16(i, true) !== 0) { nonzero = true; break; }
+      }
+      if (!nonzero) { this.publish(); return false; }
+      try {
+        const buffer = this.context.createBuffer(1, audio.byteLength / 2, rate);
+        const samples = buffer.getChannelData(0);
+        for (let i = 0; i < samples.length; i += 1) samples[i] = pcm.getInt16(i * 2, true) / 32768;
+        const source = this.context.createBufferSource();
+        const entry = { source, end: this.nextTime };
+        source.buffer = buffer;
+        source.connect(this.context.destination);
+        source.onended = () => { source.disconnect(); this.sources.delete(entry); this.publish(); };
+        this.sources.add(entry);
+        source.start(start);
+        this.stats.scheduled += 1;
+        this.stats.scheduledSamples += samples.length;
+        this.reason = "playing";
+        this.publish();
+        return true;
+      } catch (_) {
+        this.mute();
+        this.reason = "blocked";
+        this.publish();
+        return false;
+      }
+    }
+  }
+
+  Object.defineProperty(window, "av4", { value: Object.freeze({ parseStreamEnvelope, Av4CuePlayer }) });
+
   const WINDOW_LIMIT = 120;
   const CHART_INTERVAL_MS = 200;
   const performanceStartedAt = performance.now();
@@ -328,6 +494,9 @@
     audioAlerts: document.getElementById("audioAlerts"),
     audioMarkers: document.getElementById("audioMarkers"),
     audioCorrections: document.getElementById("audioCorrections"),
+    browserAudioState: document.getElementById("browserAudioState"),
+    clockDomain: document.getElementById("clockDomain"),
+    nativeOsd: document.getElementById("nativeOsd"),
     streamCodecSelect: document.getElementById("streamCodecSelect"),
     streamProtocol: document.getElementById("streamProtocol"),
     streamBitrate: document.getElementById("streamBitrate"),
@@ -407,6 +576,7 @@
     eventStream: document.getElementById("eventStream"),
     engineReadout: document.getElementById("engineReadout"),
     dicomSrBtn: document.getElementById("dicomSrBtn"),
+    dicomExportBtn: document.getElementById("dicomExportBtn"),
     phiMaskedRegions: document.getElementById("phiMaskedRegions"),
     hardCasesMined: document.getElementById("hardCasesMined"),
     exportBtn: document.getElementById("exportBtn"),
@@ -457,6 +627,15 @@
   let modelPrecision = null;
   let opticalModalityMode = "auto";
   let audioMuted = false;
+  let dicomExportInProgress = false;
+  let browserInitialized = false;
+  const cuePlayer = new Av4CuePlayer({ onChange: updateBrowserAudioReadout });
+  const browserAudioSnapshot = () => Object.freeze({
+    ...cuePlayer.snapshot(), initialized: Boolean(cuePlayer.context), appInitialized: browserInitialized,
+    nativeMuted: audioMuted,
+  });
+  Object.defineProperty(window, "av4PlaybackState", { value: browserAudioSnapshot });
+  Object.defineProperty(window, "av4AudioState", { value: browserAudioSnapshot });
   let rightDone = false;
   const fpsWindow = { left: [], right: [] };
   let elapsedMs = 0;
@@ -465,7 +644,7 @@
     onFrame: (videoFrame, metadata, packet) => {
       const { telemetry, ...frame } = metadata;
       const right = { ...telemetry, ...frame, packet_bytes: packet.packetBytes,
-        payload_bytes: packet.payload.byteLength, protocol: "RTAV" };
+        payload_bytes: packet.header.payload_bytes, protocol: "RTAV" };
       if (rightOnly) latest.capturedFrames = right.frame_index + 1;
       handleFrame({ right }, videoFrame);
     },
@@ -498,12 +677,23 @@
     dom.streamProtocol.title = stats.protocol === "RTAV" ? "H.264 Annex-B over WebSocket, not RTP/WebRTC" : "MJPEG over WebSocket";
   }
 
+  function updateBrowserAudioReadout(state) {
+    const silent = state.muted;
+    dom.audioCueState.textContent = silent ? "Mute" : state.pending ? "Enabling" : "On";
+    dom.audioMuteBtn.setAttribute("aria-pressed", String(silent));
+    dom.audioMuteBtn.setAttribute("aria-label", `${silent ? "Enable" : "Mute"} browser and native audio cues`);
+    dom.browserAudioState.textContent = state.reason === "unsupported" ? "UNSUPPORTED" :
+      state.reason === "blocked" ? "BLOCKED · SILENT" : silent ? "MUTED · CLICK TO ENABLE" :
+      state.pending ? "ACTIVATING" : state.paused ? "PAUSED" : `${state.contextState.toUpperCase()} · ${state.queued} queued`;
+    dom.audioMuteBtn.title = `Browser cue-only PCM · native cues ${audioMuted ? "muted" : "enabled"}`;
+  }
+
   function setAudioMuted(muted) {
     if (typeof muted !== "boolean") return;
     audioMuted = muted;
-    dom.audioCueState.textContent = muted ? "Mute" : "On";
-    dom.audioMuteBtn.setAttribute("aria-pressed", String(muted));
-    dom.audioMuteBtn.setAttribute("aria-label", `${muted ? "Enable" : "Mute"} server-local audio cues`);
+    // Status/acks may silence playback, but can never grant browser activation.
+    if (muted) cuePlayer.mute();
+    else updateBrowserAudioReadout(cuePlayer.snapshot());
   }
 
   function updateAudioReadout(right) {
@@ -1029,7 +1219,9 @@
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
     dom.exportBtn.disabled = exportInProgress || sessionTelemetry.length === 0;
     dom.traceExportBtn.disabled = !connected;
-    dom.audioMuteBtn.disabled = !connected || commandPending;
+    dom.dicomExportBtn.disabled = dicomExportInProgress || !connected || !latest.right;
+    // Mute must remain immediate even while a native command is in flight.
+    dom.audioMuteBtn.disabled = false;
   }
 
   function applyState(state, errorText) {
@@ -1037,6 +1229,8 @@
       state = "idle";
     }
     if (state !== appState) {
+      if (state !== "running") cuePlayer.setPaused(true);
+      else cuePlayer.setPaused(false);
       elapsedMs = activeTime();
       runningSince = state === "running" ? performance.now() : null;
     }
@@ -1161,6 +1355,10 @@
   }
 
   function updateInspectorMetrics(right) {
+    dom.clockDomain.textContent = ["FILE_PTS", "LIVE_MASTER"].includes(right?.clock_domain) ? right.clock_domain : "--";
+    const osd = right?.osd_enabled;
+    dom.nativeOsd.textContent = typeof osd === "boolean" || osd === 0 || osd === 1
+      ? `${osd ? "ON" : "OFF"} / ${formatMs(right.osd_compose_ms)}` : "--";
     dom.phiMaskedRegions.textContent = right?.phi_mode === 2 ? "OFF" : formatInteger(right?.phi_masked_regions);
     dom.hardCasesMined.textContent = formatInteger(right?.hard_cases_mined);
     dom.e2eFreshnessVal.textContent = right ? formatMs(right.e2e_latency_ms) : "--";
@@ -1314,6 +1512,7 @@
   }
 
   function clearTelemetry() {
+    cuePlayer.reset("reset");
     av2Stream.reset();
     latencySamples = [];
     areaSamples = [];
@@ -1335,7 +1534,9 @@
     latestRightFrame = null;
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
     clearHud();
+    dom.dicomExportBtn.disabled = true;
     updateAudioReadout(null);
+    updateBrowserAudioReadout(cuePlayer.snapshot());
     updateLegends();
     dom.latencyTableBody.replaceChildren();
     dom.areaTableBody.replaceChildren();
@@ -1904,7 +2105,7 @@
       setNotice(`Optical modality set to ${mode.toUpperCase()}.`, "info");
       addEvent(`Optical modality routing changed to ${mode.toUpperCase()}.`);
     } else if (action === "audio_mute") {
-      setNotice(`Server-local audio cues ${audioMuted ? "muted" : "enabled"}. Browser audio is not transported.`, "info");
+      setNotice(`Native cues ${audioMuted ? "muted" : "enabled"}; browser cues ${cuePlayer.muted ? "silent (click Audio Cue to enable)" : "gesture-enabled"}. Cue-only audio; not for clinical assessment.`, "info");
       updateButtons();
     } else if (action === "stream_codec") {
       dom.streamCodecSelect.value = message.stream_codec;
@@ -1989,16 +2190,19 @@
   function handlePacket(buffer) {
     const packet = parseStreamEnvelope(buffer);
     if (packet.protocol === "RTAV") {
-      av2Stream.accept(packet);
+      cuePlayer.accept(packet);
+      av2Stream.accept({ protocol: packet.protocol, header: packet.header,
+        payload: packet.video, packetBytes: packet.packetBytes });
       return;
     }
+    cuePlayer.reset("video-only");
     av2Stream.close();
     Object.assign(av2Stream.stats, { protocol: "RTFR", codec: "mjpeg", keyframe: false,
       bitrateKbps: packet.header.telemetry.stream_bitrate_kbps ?? null });
     av2Stream.publish();
     const { telemetry, ...frame } = packet.header;
     const right = { ...telemetry, ...frame, packet_bytes: buffer.byteLength, protocol: "RTFR" };
-    const blob = new Blob([packet.payload], { type: "image/jpeg" });
+    const blob = new Blob([packet.video], { type: "image/jpeg" });
     if (rightOnly) latest.capturedFrames = right.frame_index + 1;
     handleFrame({ right }, blob);
   }
@@ -2112,6 +2316,7 @@
 
       dom.exportBtn.disabled = exportInProgress;
       dom.dicomSrBtn.disabled = false;
+      dom.dicomExportBtn.disabled = dicomExportInProgress || !socketConnected;
       const measurement = lesionMeasurement(right);
       if (measurement) {
         // Keep one paired observation per track; prefer a calibrated one over later unscaled masks.
@@ -2261,6 +2466,7 @@
       return;
     }
     if (appState === "running") {
+      cuePlayer.setPaused(true);
       if (sendControl({ type: "pause" })) {
         setNotice("Pause requested. Waiting for the in-flight frame to settle.", "info");
       }
@@ -2282,6 +2488,7 @@
     if (!socketConnected || commandPending || appState === "starting") {
       return;
     }
+    cuePlayer.reset("reset");
     if (sendControl({ type: "reset" })) {
       clearTelemetry();
       setNotice("Reset requested.", "info");
@@ -2394,7 +2601,7 @@
         cue_response_latency_ms: Number.isFinite(r.cue_response_latency_ms) && r.cue_response_latency_ms >= 0 ? r.cue_response_latency_ms : null,
         bounds: { in_sync_offset_ms: [-20, 20], rms_dbfs: [-120, 0], rms_meter_dbfs: [-96, 0] },
         timing_boundary: "Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift.",
-        transport: "Native server-local capture and cues; RTAV/RTFR carry video + telemetry only, not browser audio.",
+        transport: "RTAV carries video, telemetry and cue-only PCM16LE mono. Browser playback requires an explicit gesture; RTFR is video-only. Microphone/source-media audio is not transported.",
       },
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
@@ -2424,6 +2631,38 @@
         ], "DCM:126010"),
       ], "DCM:126000"),
     };
+  }
+
+  async function exportDicom() {
+    if (dicomExportInProgress || !socketConnected || !latest.right) return;
+    dicomExportInProgress = true;
+    updateButtons();
+    try {
+      const response = await fetch(`${API_ORIGIN}/api/export/dicom`, { method: "GET", cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/dicom") {
+        throw new Error("Expected application/dicom response");
+      }
+      const blob = await response.blob();
+      if (!blob.size) throw new Error("Empty DICOM response");
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "endoscope_keyframe_sc.dcm";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      addEvent("Research secondary-capture .DCM exported; masking does not guarantee de-identification.", "good");
+      setNotice("Research .DCM downloaded. Review for identifying information before sharing; not for clinical assessment.", "info");
+    } catch (error) {
+      const text = `Unable to export .DCM: ${error.message}`;
+      addEvent(text, "error");
+      setNotice(text, "error");
+    } finally {
+      dicomExportInProgress = false;
+      updateButtons();
+    }
   }
 
   function exportDicomSr() {
@@ -2456,7 +2695,7 @@
       <p>Backend: ${backend} · State: ${state} · Offset (video minus audio): ${fixed(audio.offset_ms)} ms · Observed offset bounds: ${fixed(min)} to ${fixed(max)} ms (received samples only).</p>
       <p>PCM sample rate: ${count(audio.sample_rate_hz)} Hz mono · Recording: ${audio.recording_format === "AAC 48 kHz mono MP4" ? audio.recording_format : "--"} · Muted: ${audio.muted === true ? "yes" : audio.muted === false ? "no" : "--"} · VAD: ${audio.voice_activity_active === true ? "active" : audio.voice_activity_active === false ? "quiet" : "--"} · RMS: ${fixed(audio.rms_dbfs)} dBFS.</p>
       <p>Acoustic cues played: ${count(audio.acoustic_alerts_played)} · Voice markers: ${count(audio.voice_markers_count)} · Sync corrections: ${count(audio.corrections)} · Cue response: ${fixed(audio.cue_response_latency_ms)} ms · Audio PTS: ${count(audio.audio_pts_us)} us.</p>
-      <p>IN_SYNC tolerance: ±20 ms; RMS display bounds: -96 to 0 dBFS. Cues are server-local; RTAV/RTFR carry video + telemetry only, not browser audio. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift. VAD marks energy activity, not speech recognition.</p>`;
+      <p>IN_SYNC tolerance: ±20 ms; RMS display bounds: -96 to 0 dBFS. RTAV transports cue-only PCM16LE mono for gesture-enabled browser playback; RTFR remains video-only. Microphone/source-media audio is not transported. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift. VAD marks energy activity, not speech recognition. Research only, not for clinical assessment.</p>`;
   }
 
   function buildOfflineCharts(source, samples, coverage, mask) {
@@ -2645,6 +2884,7 @@
         return;
       }
       const wasFallback = av2Stream.fallback;
+      cuePlayer.reset("reconnect");
       av2Stream.reset(true);
       if (wasFallback) dom.streamCodecSelect.value = "h264";
       socketConnected = true;
@@ -2672,6 +2912,7 @@
       if (socket !== current) {
         return;
       }
+      cuePlayer.reset("disconnect");
       av2Stream.close();
       socket = null;
       socketConnected = false;
@@ -2737,11 +2978,18 @@
   }
 
   function bindEvents() {
-    dom.audioMuteBtn.addEventListener("click", () => {
-      sendControl({ action: "audio_mute", muted: !audioMuted });
+    dom.audioMuteBtn.addEventListener("click", async () => {
+      const muted = !cuePlayer.muted;
+      const activation = muted ? (cuePlayer.mute(), Promise.resolve(false)) : cuePlayer.activate();
+      if (socketConnected) sendControl({ action: "audio_mute", muted });
+      const enabled = await activation;
+      if (!muted && !enabled && cuePlayer.muted) {
+        setNotice("Browser audio unavailable or blocked; cues remain silent. Click Audio Cue to retry.", "warn");
+      }
     });
     dom.streamCodecSelect.addEventListener("change", () => {
       const codec = dom.streamCodecSelect.value;
+      cuePlayer.reset("codec-change");
       av2Stream.reset(codec === "h264");
       if (codec === "h264" && (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk)) {
         av2Stream.useMjpeg("WebCodecs VideoDecoder is unavailable");
@@ -2749,7 +2997,7 @@
         sendControl({ type: "stream_codec", stream_codec: codec });
       }
     });
-    window.addEventListener("pagehide", () => av2Stream.close());
+    window.addEventListener("pagehide", () => { cuePlayer.mute(); av2Stream.close(); });
     dom.trendMetric.addEventListener("change", () => {
       updateLegends();
       scheduleChartRender();
@@ -2763,6 +3011,7 @@
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
     dom.dicomSrBtn.addEventListener("click", exportDicomSr);
+    dom.dicomExportBtn.addEventListener("click", exportDicom);
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
     dom.modalitySelect.addEventListener("change", () => {
@@ -2867,6 +3116,8 @@
     applyState("idle");
     loadVideos();
     connectSocket();
+    updateBrowserAudioReadout(cuePlayer.snapshot());
+    browserInitialized = true;
   }
 
   init();

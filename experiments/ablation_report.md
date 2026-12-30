@@ -522,6 +522,33 @@ Real Chromium received H.264/SEI video and native audio telemetry, toggled mute 
 
 Final verification: VS Release build successful; `node --check web/app.js` and Python compilation passed; **51/51 C++ and 145/145 Python tests, 196/196 total, no skips**, in the final default-thread-environment discovery run. The existing asynchronous P2 ROI test remains scheduler-sensitive: one alternate thread-cap run missed its contour window, while isolated and final default-environment runs passed without changing production ROI code or weakening its assertions. Expected FFmpeg diagnostics from deliberately cut final packets are not full-recording failures. All **161** historical CSV records retain their previous field values; two AV-3 measurement rows and one P10 architecture row produce **164 records**. Full, tracking-only and P2-only refresh tests preserve AV-3 precision and unknowns.
 
+## 16. AV-4 / P11 dual clocks, cue streaming, native OSD and Secondary Capture
+
+Source: [`av4_20261230T033358828781Z.json`](av4_20261230T033358828781Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av4.py`. The paired production-DLL passes run the actual Static QDQ detector on the same 242 frames of `102.mp4`, 560 × 480 at 25 source FPS, CPU with two inference threads. Single-step polling retains every observation; the governor latency target is relaxed to fix the upstream flow budget. This is not sustained real-time throughput or a comparison with AV-3's diagnostic-only probe.
+
+| Measurement | Native OSD off | Native OSD on |
+|---|---:|---:|
+| FILE_PTS offset mean / absolute P95 / absolute max, ms | 0 / 0 / 0 | 0 / 0 / 0 |
+| OSD clone-and-rasterization mean, ms/frame | 0 | 7.364917769 |
+| OSD clone-and-rasterization P95, ms/frame | 0 | 10.227380 |
+| PCM16 cue payload bytes, 242 frames | 929280 | 929280 |
+| PCM bytes / RTAV bytes excluding PCM | 11.319441941% | 11.361599583% |
+| Recorded fragmented MP4 bytes | 6526222 | 6495365 |
+| Keyframe SC bytes / RGB pixel bytes | 808030 / 806400 | 808030 / 806400 |
+| Stepped processing through recorder drain, ms | 26715.026400 | 25021.141700 |
+
+All 242 original BGR SHA-256 values and same-frame track IDs, states, boxes and confidences match across OSD off/on. Asynchronous ROI contours and timing fields are deliberately excluded from deterministic equality. The standard OpenCV/FFmpeg decoder reads both fMP4 files and observes different first-frame pixels, independently of the browser canvas. OSD timing includes its cloned output and rasterization, excludes encoding and export-cache preparation. These are single sequential passes: the lower total wall time with OSD enabled is uncontrolled scheduling/codec variation, not an OSD speedup. Recording queues remain bounded and may drop at other loads.
+
+FILE_PTS auto selection uses source-PTS-driven synthetic audio instead of comparing finite-file progress with a live microphone epoch. Absolute sample-boundary rounding also has a 242-frame fractional-FPS regression. The zero offset is a source/sample timeline invariant, not long-term device-drift correction. LIVE_MASTER uses capture/monotonic time, pacing and late-video drops. Live-loop reopen, pause/step/stop, silent loopback UDP opening and established-stream timeouts, cancellation during open/read/backpressure, and bounded unreachable RTSP failure are exercised locally. No hospital network or prolonged live-device trial is claimed.
+
+RTAV preserves magic and JSON framing; `payload_bytes` counts video plus PCM, while `video_bytes` and `audio_bytes` delimit the two payloads. Old header readers remain compatible; old H.264 consumers must use the video boundary rather than treating PCM as NAL bytes. RTFR remains JPEG-only. Each full 25 FPS window carries 1920 samples / 3840 B of 48 kHz PCM16LE mono. The percentages above count PCM alone relative to the rest of the completed envelope; additional JSON-field bytes, TCP overhead and retransmissions are not part of the numerator. Only synthesized cues leave the native process via RTAV, not microphone PCM.
+
+Real local Chromium ran with its normal GPU capability retained, activated AudioContext through actual mouse input, scheduled **1920 nonzero cue samples**, stopped all queued sources on mute, and downloaded `endoscope_keyframe_sc.dcm` through the real `Export .DCM` button. The downloaded 808030-byte dataset has a 560 × 480 interleaved RGB image, 806400 pixel bytes. There were **zero external page requests and zero console errors**. The cockpit screenshot was inspected, then temporary screenshots, browser profiles, downloads, diagnostic scripts and recordings were removed. This is browser scheduling/visual evidence, not a physical speaker-latency or acoustic validation.
+
+Built-in binary parsing verifies the Part 10 preamble, Explicit VR Little Endian lengths, File Meta Information group length, SC SOP class, matching instance UIDs, RGB attributes and complete pixel data. pydicom is not installed, so no pydicom acceptance is claimed. SC exports always composite a masked, anonymous snapshot even with recording OSD disabled; a missing frame gives HTTP 409 on both native and FastAPI services. Research Secondary Capture is not a binary SR, PACS conformance certification, or medical-device approval; corner masking does not guarantee de-identification.
+
+Release compilation succeeded. Sequential regression: **54/54 C++ and 157/157 Python, 211/211 total, no skips**. The final read-only browser-initialization observable adjustment was additionally checked with **11/11 AV-3/AV-4 Web tests**, `node --check`, and the successful real-browser benchmark. Expected codec fallback and deliberately damaged-fragment diagnostics are not failed assertions. Historical CSV values remain preserved; the archive-refresh tests include AV-4 precision, unknown values and all three rewrite entry points.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.
