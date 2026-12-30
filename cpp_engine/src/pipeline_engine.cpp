@@ -78,8 +78,9 @@ namespace rt {
 
 namespace {
 
-volatile std::sig_atomic_t pipeline_stop = 0;
-void request_pipeline_stop(int) { pipeline_stop = 1; }
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> pipeline_stop{false};
+void request_pipeline_stop(int) { pipeline_stop.store(true, std::memory_order_relaxed); }
 struct PipelineSignals {
     using Handler = void (*)(int);
     Handler old_int, old_term;
@@ -776,7 +777,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
     };
 
-    D3d11Preprocessor gpu_preprocessor(config.gpu_preprocess);
+    D3d11Preprocessor gpu_preprocessor(session_bundle.preprocess_mode(config.gpu_preprocess));
     const std::string adapter_name = gpu_preprocessor.adapter_name();
     int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
@@ -819,9 +820,24 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         std::uint64_t read_start_ns, read_end_ns, capture_ns;
     };
     BoundedBlockingQueue<ReplaySample> playback(replay ? (160u << 20) / kRgbBytes : 1);
-    std::thread replay_thread;
+    // A failed thread constructor leaves earlier producers without consumers.
+    // Wake blocked queue operations before the jthreads join during unwinding.
+    const auto launch = [&](auto task) {
+        try {
+            return std::jthread(std::move(task));
+        } catch (...) {
+            state.fail(std::current_exception());
+            playback.close();
+            input_queue.close();
+            output_queue.close();
+            input_ring.close();
+            output_ring.close();
+            throw;
+        }
+    };
+    std::jthread replay_thread;
     if (replay) {
-        replay_thread = std::thread([&] {
+        replay_thread = launch([&] {
             try {
                 std::uint64_t first_us = 0, start_ns = 0;
                 while (!pipeline_stop && !state.failed.load()) {
@@ -851,9 +867,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         });
     }
 
-    std::thread decode_thread([&] {
-        trace.register_thread(0, "T0_Decode_Quality");
+    auto decode_thread = launch([&] {
         try {
+            trace.register_thread(0, "T0_Decode_Quality");
             if (config.pin_cores) {
                 pin_current_thread(0);
             }
@@ -1041,10 +1057,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
     });
 
-    std::thread infer_thread([&] {
-        trace.register_thread(1, "T1_Preprocess_ORT");
+    auto infer_thread = launch([&] {
         FrameSlot* slot = nullptr;
         try {
+            trace.register_thread(1, "T1_Preprocess_ORT");
             if (config.pin_cores) {
                 pin_current_thread(1);
             }
@@ -1119,13 +1135,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
     });
 
-    std::thread postprocess_thread([&] {
-        trace.register_thread(2, "T2_Postprocess");
-        QualityScorer scorer;
-        DetectionScratch scratch;
-        int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
+    auto postprocess_thread = launch([&] {
         FrameSlot* slot = nullptr;
         try {
+            trace.register_thread(2, "T2_Postprocess");
+            QualityScorer scorer;
+            DetectionScratch scratch;
+            int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
             if (config.pin_cores) {
                 pin_current_thread(2);
             }

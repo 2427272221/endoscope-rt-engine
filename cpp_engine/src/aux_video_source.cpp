@@ -16,12 +16,11 @@ namespace rt {
 struct AuxiliaryVideoSource::Impl {
     FFmpegVideoReader reader;
     std::string path;
-    bool simd = true;
     std::thread worker;
     mutable std::mutex mutex;
     std::atomic<std::uint64_t> wake{0};
     std::atomic<bool> running{false};
-    std::atomic<bool> stopped{false};
+    std::stop_source stop;
     bool origin_set = false;
     std::int64_t main_origin = 0;
     std::atomic<std::int64_t> target{0};
@@ -37,7 +36,7 @@ struct AuxiliaryVideoSource::Impl {
     ~Impl() { close(); }
 
     void close() noexcept {
-        stopped.store(true, std::memory_order_relaxed);
+        stop.request_stop();
         running.store(false, std::memory_order_relaxed);
         wake.fetch_add(1, std::memory_order_release);
         wake.notify_one();
@@ -49,7 +48,7 @@ struct AuxiliaryVideoSource::Impl {
     bool wait_until(std::int64_t pts) {
         for (;;) {
             const auto observed = wake.load(std::memory_order_acquire);
-            if (stopped.load(std::memory_order_relaxed)) return false;
+            if (stop.stop_requested()) return false;
             if (target.load(std::memory_order_relaxed) >= pts) return true;
             // Epoch-based atomic waiting cannot lose a sample notification
             // between inspecting source time and parking the decoder worker.
@@ -62,7 +61,7 @@ struct AuxiliaryVideoSource::Impl {
             for (;;) {
                 MediaFrame next;
                 if (!reader.read(next)) {
-                    if (stopped.load(std::memory_order_relaxed)) return;
+                    if (stop.stop_requested()) return;
                     if (!loop_duration) {
                         if (last_local > std::numeric_limits<std::int64_t>::max() - final_step)
                             throw std::runtime_error("auxiliary video duration overflows");
@@ -74,9 +73,7 @@ struct AuxiliaryVideoSource::Impl {
                     // Once duration is known a large source-time jump skips
                     // entire loops rather than repeatedly decoding them.
                     loop_offset = target.load(std::memory_order_relaxed) / loop_duration * loop_duration;
-                    reader.close();
-                    reader.set_yuv_simd_enabled(simd);
-                    reader.open(path, false);
+                    reader.open(path, false, 2000, stop.get_token());
                     if (!reader.read(next))
                         throw std::runtime_error("auxiliary video has no frames after rewind");
                     source_origin = next.pts_us;
@@ -91,13 +88,13 @@ struct AuxiliaryVideoSource::Impl {
                 if (!wait_until(pts)) return;
                 {
                     std::lock_guard lock(mutex);
-                    if (stopped) return;
+                    if (stop.stop_requested()) return;
                     current = std::move(next.bgr);
                 }
             }
         } catch (...) {
             std::lock_guard lock(mutex);
-            if (!stopped) failure = std::current_exception();
+            if (!stop.stop_requested()) failure = std::current_exception();
         }
         running.store(false, std::memory_order_relaxed);
     }
@@ -110,7 +107,6 @@ void AuxiliaryVideoSource::open(const std::string& path, bool yuv_simd) {
     close();
     auto next = std::make_unique<Impl>();
     next->path = path;
-    next->simd = yuv_simd;
     next->reader.set_yuv_simd_enabled(yuv_simd);
     next->reader.open(path, false);
     MediaFrame first;
@@ -128,7 +124,7 @@ void AuxiliaryVideoSource::open(const std::string& path, bool yuv_simd) {
 cv::Mat AuxiliaryVideoSource::sample(std::int64_t main_pts_us) {
     if (!impl_) return {};
     auto& state = *impl_;
-    if (state.stopped.load(std::memory_order_relaxed)) return {};
+    if (state.stop.stop_requested()) return {};
     if (!state.origin_set) {
         state.main_origin = main_pts_us;
         state.origin_set = true;

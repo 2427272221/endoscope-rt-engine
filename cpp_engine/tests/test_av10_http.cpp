@@ -65,11 +65,13 @@ void send_request(SOCKET socket, std::string_view request) {
         request.remove_prefix(count);
     }
 }
-HttpReply fetch_http(int port, const std::string& path, const std::string& range = {}, bool head = false) {
+HttpReply fetch_http(int port, const std::string& path, const std::string& range = {}, bool head = false,
+                     const std::string& body = {}) {
     HttpSocket socket;
     connect_http(socket, port);
-    send_request(socket.value, std::string(head ? "HEAD " : "GET ") + path + " HTTP/1.1\r\nHost: localhost\r\n" +
-        (range.empty() ? "" : "Range: " + range + "\r\n") + "Connection: close\r\n\r\n");
+    send_request(socket.value, std::string(!body.empty() ? "POST " : head ? "HEAD " : "GET ") + path + " HTTP/1.1\r\nHost: localhost\r\n" +
+        (range.empty() ? "" : "Range: " + range + "\r\n") +
+        (body.empty() ? "" : "Content-Length: " + std::to_string(body.size()) + "\r\n") + "Connection: close\r\n\r\n" + body);
     std::string response;
     std::array<char, 4096> buffer{};
     for (;;) {
@@ -161,7 +163,12 @@ void test_av10_http() {
     require_http(reply.status == 206 && reply.body == bytes.substr(7), "open Range response incorrect");
     reply = fetch_http(config.port, "/api/clips/event%20fixture.mp4", "bytes=999999999-");
     require_http(reply.status == 416 && reply.headers.at("Content-Range") == "bytes */" + std::to_string(bytes.size()), "unsatisfiable Range lacks size");
-    for (const auto* range : {"bytes=0-1,3-4", "bytes=oops", "bytes=9-2"}) {
+    for (const auto* range : {"bytes=oops", "bytes=9-2", "bytes=--1", "bytes=-", "bytes=0-x", "bytes=-0"}) {
+        reply = fetch_http(config.port, "/api/clips/event%20fixture.mp4", range);
+        require_http(reply.status == 416 && reply.body.empty() &&
+            reply.headers.at("Content-Range") == "bytes */" + std::to_string(bytes.size()), "invalid single Range sent clip data");
+    }
+    for (const auto* range : {"bytes=0-1,3-4", "items=3-4"}) {
         reply = fetch_http(config.port, "/api/clips/event%20fixture.mp4", range);
         require_http(reply.status == 200 && reply.body == bytes, "unsupported Range must be ignored, not fabricated multipart");
     }
@@ -185,6 +192,13 @@ void test_av10_http() {
     setsockopt(slow.value, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receive_size), sizeof(receive_size));
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     require_http(fetch_http(config.port, "/api/health").status == 200, "slow clip download blocked the server event loop");
+    require_http(fetch_http(config.port, "/api/config", {}, false, R"({"burn_osd":true})").status == 409,
+                 "valid idle configuration must report inactive engine");
+    require_http(fetch_http(config.port, "/api/config", {}, false, R"({"conf_threshold":-1})").status == 422,
+                 "invalid configuration must be rejected before checking session state");
+    server.stop();
+    server.stop();
+    require_http(server.start(&error) && fetch_http(config.port, "/api/health").status == 200, "HTTP restart failed");
     server.stop();
 }
 #else

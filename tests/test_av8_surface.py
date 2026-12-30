@@ -212,9 +212,13 @@ class Av8GatewayTests(unittest.TestCase):
                 response = self.client.post("/api/config", content=json.dumps(values),
                                             headers={"Content-Type": "application/json"})
                 self.assertEqual(response.status_code, 422, response.text)
-        for raw in ('{"conf_threshold":NaN}', '{"conf_threshold":Infinity}', '{', ''):
+        for raw in ('{"conf_threshold":NaN}', '{"conf_threshold":Infinity}', '{', '',
+                    '{"burn_osd":true,"burn_osd":false}'):
             self.assertEqual(self.client.post("/api/config", content=raw,
                                              headers={"Content-Type": "application/json"}).status_code, 422)
+        oversized = self.client.post("/api/config", content=b" " * 32769)
+        self.assertEqual(oversized.status_code, 400)
+        self.assertEqual(oversized.json(), {"detail": "Invalid Content-Length"})
         self.assertEqual(self.fixture.runtime, before)
         self.assertEqual(len(self.fixture.calls), count)
 

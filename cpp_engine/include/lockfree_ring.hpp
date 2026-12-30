@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_line_atomic.hpp"
 
 #include <array>
 #include <atomic>
@@ -34,8 +35,10 @@ public:
     LockFreeSpscRing(const LockFreeSpscRing&) = delete;
     LockFreeSpscRing& operator=(const LockFreeSpscRing&) = delete;
 
+    // Returns the displaced item, or the unadmitted input after close.
     std::optional<T> publish(const T& value) {
         for (;;) {
+            if (closed_flag_.value.load(std::memory_order_acquire)) return value;
             Slot* target = nullptr;
             bool overwrote_ready = false;
             std::optional<T> overwritten;
@@ -89,16 +92,16 @@ public:
             }
 
             const std::uint64_t sequence =
-                write_seq_.load(std::memory_order_relaxed) + 1;
+                write_seq_.value.load(std::memory_order_relaxed) + 1;
             target->value = value;
             target->control.store(
                 pack(SlotState::Ready, sequence), std::memory_order_release);
-            write_seq_.store(sequence, std::memory_order_release);
+            write_seq_.value.store(sequence, std::memory_order_release);
             if (overwrote_ready) {
-                overwritten_count_.fetch_add(1, std::memory_order_relaxed);
+                overwritten_count_.value.fetch_add(1, std::memory_order_relaxed);
             }
-            wake_seq_.fetch_add(1, std::memory_order_release);
-            wake_seq_.notify_one();
+            wake_seq_.value.fetch_add(1, std::memory_order_release);
+            wake_seq_.value.notify_one();
             return overwritten;
         }
     }
@@ -136,7 +139,7 @@ public:
 
             result.value = selected.value;
             result.skipped_count = 0;
-            read_seq_.store(best_sequence, std::memory_order_release);
+            acquired_count_.value.fetch_add(1, std::memory_order_relaxed);
 
             for (std::size_t i = 0; i < Capacity; ++i) {
                 if (i == static_cast<std::size_t>(best_index)) {
@@ -164,7 +167,7 @@ public:
                     }
                     other.control.store(
                         pack(SlotState::Empty, sequence), std::memory_order_release);
-                    skipped_count_.fetch_add(1, std::memory_order_relaxed);
+                    skipped_count_.value.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
             }
@@ -173,21 +176,25 @@ public:
     }
 
     RingAcquireResult<T, Capacity> wait_acquire_latest() {
+        // Observe close before scanning: the producer may publish its last
+        // value and close between an empty scan and the next status check.
         for (int spin = 0; spin < 200; ++spin) {
+            const bool closing = closed_flag_.value.load(std::memory_order_acquire);
             RingAcquireResult<T, Capacity> result = try_acquire_latest();
-            if (result.value.has_value() || closed_flag_.load(std::memory_order_acquire)) {
+            if (result.value.has_value() || closing) {
                 return result;
             }
             _mm_pause();
         }
 
         for (;;) {
-            const std::uint64_t observed = wake_seq_.load(std::memory_order_acquire);
+            const std::uint64_t observed = wake_seq_.value.load(std::memory_order_acquire);
+            const bool closing = closed_flag_.value.load(std::memory_order_acquire);
             RingAcquireResult<T, Capacity> result = try_acquire_latest();
-            if (result.value.has_value() || closed_flag_.load(std::memory_order_acquire)) {
+            if (result.value.has_value() || closing) {
                 return result;
             }
-            wake_seq_.wait(observed, std::memory_order_acquire);
+            wake_seq_.value.wait(observed, std::memory_order_acquire);
         }
     }
 
@@ -209,30 +216,30 @@ public:
     }
 
     void close() noexcept {
-        if (!closed_flag_.exchange(true, std::memory_order_acq_rel)) {
-            wake_seq_.fetch_add(1, std::memory_order_release);
-            wake_seq_.notify_all();
+        if (!closed_flag_.value.exchange(true, std::memory_order_acq_rel)) {
+            wake_seq_.value.fetch_add(1, std::memory_order_release);
+            wake_seq_.value.notify_all();
         }
     }
 
     bool closed() const noexcept {
-        return closed_flag_.load(std::memory_order_acquire);
+        return closed_flag_.value.load(std::memory_order_acquire);
     }
 
     std::uint64_t published_count() const noexcept {
-        return write_seq_.load(std::memory_order_acquire);
+        return write_seq_.value.load(std::memory_order_acquire);
     }
 
     std::uint64_t acquired_count() const noexcept {
-        return read_seq_.load(std::memory_order_acquire);
+        return acquired_count_.value.load(std::memory_order_acquire);
     }
 
     std::uint64_t overwritten_count() const noexcept {
-        return overwritten_count_.load(std::memory_order_acquire);
+        return overwritten_count_.value.load(std::memory_order_acquire);
     }
 
     std::uint64_t skipped_count() const noexcept {
-        return skipped_count_.load(std::memory_order_acquire);
+        return skipped_count_.value.load(std::memory_order_acquire);
     }
 
     static constexpr std::size_t capacity() noexcept {
@@ -259,12 +266,12 @@ private:
         T value{};
     };
 
-    alignas(64) std::atomic<std::uint64_t> write_seq_{0};
-    alignas(64) std::atomic<std::uint64_t> read_seq_{0};
-    alignas(64) std::atomic<std::uint64_t> overwritten_count_{0};
-    alignas(64) std::atomic<std::uint64_t> skipped_count_{0};
-    alignas(64) std::atomic<std::uint64_t> wake_seq_{0};
-    alignas(64) std::atomic<bool> closed_flag_{false};
+    CacheLineAtomic<std::uint64_t> write_seq_;
+    CacheLineAtomic<std::uint64_t> acquired_count_;
+    CacheLineAtomic<std::uint64_t> overwritten_count_;
+    CacheLineAtomic<std::uint64_t> skipped_count_;
+    CacheLineAtomic<std::uint64_t> wake_seq_;
+    CacheLineAtomic<bool> closed_flag_;
     std::array<Slot, Capacity> slots_{};
 };
 

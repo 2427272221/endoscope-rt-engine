@@ -194,6 +194,19 @@ class CppCApiTests(unittest.TestCase):
         raw = self.lib.rt_engine_last_error(engine)
         return raw.decode("utf-8", errors="replace") if raw else ""
 
+    def test_create_rejects_non_boolean_flags(self):
+        create = self.lib.rt_engine_create_p6
+        create.argtypes = [c_char_p, c_int32, c_int32, c_int32, c_int32, c_char_p,
+                           c_int32, c_int32, c_int32, c_char_p]
+        create.restype = c_void_p
+        for render, binding in ((-1, 0), (2, 1), (1, -1), (0, 2)):
+            with self.subTest(render=render, binding=binding):
+                handle = create(bytes(MODEL_PATH), 560, 480, 4, render, b"cpu", 0, binding, 1, b"")
+                if handle:
+                    self.lib.rt_engine_destroy(handle)
+                self.assertIsNone(handle)
+                self.assertIn("0 or 1", self.last_error(None))
+
     def test_borrowed_frame_during_playback_and_restart(self):
         lib = self.lib
         for render in (0, 1):

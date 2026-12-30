@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -103,6 +105,47 @@ void test_live_schedule_and_rebase() {
         "backward sender discontinuity inside a stream was not rebased");
 }
 
+void test_timestamp_boundaries() {
+    constexpr auto first = std::numeric_limits<std::int64_t>::min();
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    rt::AvSyncController sync;
+    require_av4(sync.schedule(first, 0, 0).pts_us == first &&
+                sync.schedule(-1, 0, 0).pts_us == -1 &&
+                sync.schedule(first, 0, 0).pts_us == 0 &&
+                sync.schedule(first + 40, 0, 0).pts_us == 40,
+        "negative file timestamps must not mask a loop or overflow the rebased epoch");
+    require_av4(sync.schedule(last, 0, 1).pts_us == last &&
+                sync.schedule(0, 0, last, true).pts_us == last,
+        "terminal file timestamps must saturate instead of wrapping backwards");
+    sync.reset(rt::ClockDomain::LIVE_MASTER);
+    sync.schedule(first, 0, 40'000);
+    auto frame = sync.schedule(first + 40'000, 10'000, 40'000);
+    require_av4(frame.pts_us == 40'000 && frame.wait_us == 30'000 && !frame.drop,
+        "negative live source epochs must preserve cadence");
+    frame = sync.schedule(last, 50'000, 40'000);
+    require_av4(frame.pts_us == 50'000 && frame.wait_us == 0 && !frame.drop,
+        "full-width source jump must rebase rather than wrap");
+    sync.reset(rt::ClockDomain::LIVE_MASTER);
+    sync.schedule(0, 0, 0);
+    frame = sync.schedule(last - 1, last, 0);
+    require_av4(frame.pts_us == last - 1 && frame.wait_us == 0 && !frame.drop,
+        "near-terminal master must not spuriously rebase a synchronized source");
+    frame = sync.schedule(0, last, 0, true);
+    require_av4(frame.pts_us == last && !frame.drop, "live rebase lost the terminal timestamp");
+    frame = sync.schedule(0, first, 0, true);
+    require_av4(frame.pts_us == last && frame.wait_us >= 0 && frame.wait_us <= 2'000'000 && !frame.drop,
+        "backwards master jump must not wrap the target or produce an unbounded wait");
+    for (const auto delta : {-20'001, -20'000, 20'000, 20'001}) {
+        sync.reset();
+        sync.observe_video(last - 30'000 + delta, 0);
+        sync.observe_audio(last - 30'000, 0);
+        const auto state = sync.snapshot();
+        require_av4(state.av_sync_offset_ms == delta / 1000.0 &&
+                    state.av_sync_state == (delta > 20'000 ? 3 : delta < -20'000 ? 2 : 1),
+            "large PTS epochs lost microsecond precision at the AV sync threshold");
+    }
+}
+
 void test_rtav_cue_pcm_roundtrip() {
     rt::AudioEngine engine;
     engine.start("synthetic");
@@ -135,12 +178,12 @@ void test_rtav_cue_pcm_roundtrip() {
         (static_cast<std::uint32_t>(view.data[5]) << 8) |
         (static_cast<std::uint32_t>(view.data[6]) << 16) |
         (static_cast<std::uint32_t>(view.data[7]) << 24);
-    require_av4(header_size == view.header_bytes && json_integer(json, "video_bytes") == h264.size() &&
-                json_integer(json, "audio_bytes") == cues.size() * 2 &&
+    require_av4(std::cmp_equal(header_size, view.header_bytes) && std::cmp_equal(json_integer(json, "video_bytes"), h264.size()) &&
+                std::cmp_equal(json_integer(json, "audio_bytes"), cues.size() * 2) &&
                 json_integer(json, "audio_sample_rate") == 48000 &&
                 json_integer(json, "audio_pts_us") == origin + 40'000,
         "RTAV explicit video/audio boundaries are incorrect");
-    require_av4(json_integer(json, "payload_bytes") == h264.size() + cues.size() * 2 &&
+    require_av4(std::cmp_equal(json_integer(json, "payload_bytes"), h264.size() + cues.size() * 2) &&
                 view.size_bytes == 8 + view.header_bytes + json_integer(json, "payload_bytes") &&
                 view.jpeg_bytes == json_integer(json, "payload_bytes"),
         "legacy payload_bytes no longer covers the entire video-plus-audio payload");
@@ -198,6 +241,7 @@ void run_av4_core_tests() {
     static_assert(offsetof(RtTelemetryP11, clock_domain) == sizeof(RtTelemetryP10));
     test_file_pts_242_frames();
     test_live_schedule_and_rebase();
+    test_timestamp_boundaries();
     test_rtav_cue_pcm_roundtrip();
     test_render_copy_source_isolation();
 }

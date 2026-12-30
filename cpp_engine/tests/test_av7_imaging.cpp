@@ -90,7 +90,7 @@ std::uint32_t random_byte(std::uint32_t& state) {
     return state & 255;
 }
 
-void test_yuv_layout(int width, int height, int phase, bool reverse) {
+void test_yuv_layout(int width, int height, int phase, bool reverse, bool mixed = false) {
     constexpr int guard = 17;
     const int ys = width + 5, us = (width + 1) / 2 + 3, vs = (width + 1) / 2 + 7;
     const int ds = width * 3 + 11;
@@ -99,12 +99,15 @@ void test_yuv_layout(int width, int height, int phase, bool reverse) {
     std::vector<std::uint8_t> u(us * ch + guard * 2, 0xA7);
     std::vector<std::uint8_t> v(vs * ch + guard * 2, 0xA7);
     std::vector<std::uint8_t> scalar(ds * height + guard * 2, 0xA7), actual = scalar;
+    // U and destination are independently oriented from Y and V.
+    const bool reverse_ud = reverse != mixed;
     auto* yp = y.data() + guard + (reverse ? ys * (height - 1) : 0);
-    auto* up = u.data() + guard + (reverse ? us * (ch - 1) : 0);
+    auto* up = u.data() + guard + (reverse_ud ? us * (ch - 1) : 0);
     auto* vp = v.data() + guard + (reverse ? vs * (ch - 1) : 0);
-    auto* sp = scalar.data() + guard + (reverse ? ds * (height - 1) : 0);
-    auto* ap = actual.data() + guard + (reverse ? ds * (height - 1) : 0);
+    auto* sp = scalar.data() + guard + (reverse_ud ? ds * (height - 1) : 0);
+    auto* ap = actual.data() + guard + (reverse_ud ? ds * (height - 1) : 0);
     const int sign = reverse ? -1 : 1;
+    const int u_stride = reverse_ud ? -us : us, dst_stride = reverse_ud ? -ds : ds;
     std::uint32_t seed = 0x471bed35u + phase;
     for (int row = 0; row < height; ++row)
         for (int x = 0; x < width; ++x)
@@ -112,26 +115,26 @@ void test_yuv_layout(int width, int height, int phase, bool reverse) {
                 x % 3 == 0 ? phase : (x % 3 == 1 ? 255 - phase : random_byte(seed)));
     for (int row = 0; row < ch; ++row)
         for (int x = 0; x < (width + 1) / 2; ++x) {
-            up[row * us * sign + x] = static_cast<std::uint8_t>(x % 2 ? phase : random_byte(seed));
+            up[row * u_stride + x] = static_cast<std::uint8_t>(x % 2 ? phase : random_byte(seed));
             vp[row * vs * sign + x] = static_cast<std::uint8_t>(x % 2 ? random_byte(seed) : 255 - phase);
         }
     const auto original_y = y, original_u = u, original_v = v;
-    require_av7(!rt::convert_yuv420p_to_bgr24(yp, up, vp, ys * sign, us * sign, vs * sign,
-        sp, ds * sign, width, height, false), "disabled YUV conversion reports SIMD activity");
-    const bool active = rt::convert_yuv420p_to_bgr24(yp, up, vp, ys * sign, us * sign, vs * sign,
-        ap, ds * sign, width, height);
+    require_av7(!rt::convert_yuv420p_to_bgr24(yp, up, vp, ys * sign, u_stride, vs * sign,
+        sp, dst_stride, width, height, false), "disabled YUV conversion reports SIMD activity");
+    const bool active = rt::convert_yuv420p_to_bgr24(yp, up, vp, ys * sign, u_stride, vs * sign,
+        ap, dst_stride, width, height);
     require_av7(active == (width >= 16 && rt::yuv_simd_supported()),
                 "YUV dispatch does not report actual 16-pixel CPU/OS-safe execution");
     for (int row = 0; row < height; ++row) {
         for (int x = 0; x < width; ++x) {
             const int yy = yp[row * ys * sign + x] - 16;
-            const int uu = up[row / 2 * us * sign + x / 2] - 128;
+            const int uu = up[row / 2 * u_stride + x / 2] - 128;
             const int vv = vp[row / 2 * vs * sign + x / 2] - 128;
             const int expected[3]{(298 * yy + 516 * uu + 128) >> 8,
                 (298 * yy - 100 * uu - 208 * vv + 128) >> 8,
                 (298 * yy + 409 * vv + 128) >> 8};
             for (int c = 0; c < 3; ++c) {
-                const auto index = row * ds * sign + x * 3 + c;
+                const auto index = row * dst_stride + x * 3 + c;
                 require_av7(sp[index] == std::clamp(expected[c], 0, 255),
                             "scalar YUV conversion violates limited-range BT.601 integer arithmetic");
                 require_av7(std::abs(int(ap[index]) - sp[index]) <= 1,
@@ -157,6 +160,9 @@ void test_yuv_layout(int width, int height, int phase, bool reverse) {
 }
 
 void test_yuv_conversion() {
+    for (const auto size : {cv::Size(561, 481), cv::Size(15, 9), cv::Size(7, 5)})
+        for (bool reverse : {false, true})
+            test_yuv_layout(size.width, size.height, 97, reverse, true);
     for (int width : {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49})
         for (int height : {1, 2, 3, 7})
             for (bool reverse : {false, true})

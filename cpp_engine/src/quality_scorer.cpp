@@ -80,7 +80,7 @@ const QualityScore& QualityScorer::observe_frame(const TrackerFrame& tracked,
     QualityObservation observation;
     observation.frame_index = tracked.frame_index;
     observation.pts_us = pts_us;
-    observation.frame_seconds = std::isfinite(fps) && fps > 0 ? 1 / fps : 0;
+    observation.frame_seconds = std::isnormal(fps) && fps > 0 ? 1 / fps : 0;
     observation.degraded = tracked.is_degraded;
     observation.rapid = tracked.withdrawal_status == 2;
     observation.optical_modality = optical_modality;
@@ -95,7 +95,7 @@ const QualityScore& QualityScorer::observe_frame(const TrackerFrame& tracked,
             tracked.frame_index - mask.mask_frame_index <= 12 && // Refiner source-pair expiry.
             mask.mask_track_id == tracked.primary_track_id &&
             std::isfinite(mask.mask_area_pct) && mask.mask_area_pct > 0 && mask.mask_area_pct <= 100 &&
-            std::isfinite(mask.mask_eq_diameter_pct) && mask.mask_eq_diameter_pct > 0 &&
+            std::isfinite(mask.mask_eq_diameter_pct) && mask.mask_eq_diameter_pct > 0 && mask.mask_eq_diameter_pct <= 100 &&
             std::isfinite(mask.mask_raw_area_pct) && mask.mask_raw_area_pct > 0 && mask.mask_raw_area_pct <= 100;
         for (int i = 0; valid_mask && i < mask.contour_count; ++i) {
             valid_mask = std::isfinite(mask.contour_x[i]) && mask.contour_x[i] >= 0 && mask.contour_x[i] <= 1 &&

@@ -26,8 +26,12 @@ constexpr int rate = 48000;
 constexpr double tau = 6.2831853071795864769;
 constexpr auto no_pts = std::numeric_limits<std::int64_t>::min();
 std::int64_t sample_time(std::int64_t origin, std::uint64_t samples) noexcept {
-    return origin + static_cast<std::int64_t>(samples / rate) * 1000000 +
-        static_cast<std::int64_t>((samples % rate) * 1000000 / rate);
+    constexpr auto limit = std::numeric_limits<std::int64_t>::max();
+    const auto available = static_cast<std::uint64_t>(limit) - static_cast<std::uint64_t>(origin);
+    const auto seconds = samples / rate;
+    const auto fraction = (samples % rate) * 1000000 / rate;
+    if (seconds > available / 1000000 || fraction > available - seconds * 1000000) return limit;
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(origin) + seconds * 1000000 + fraction);
 }
 struct CueRequest { AudioCue cue; std::int64_t pts; float speed; std::int64_t enqueued_us; };
 struct PlaybackSample { float value = 0; std::int64_t enqueued_us = no_pts; };
@@ -95,8 +99,12 @@ struct NativeFormat {
     }
     float read(const BYTE* p) const noexcept {
         if (floating) {
-            if (bytes == 4) { float v; std::memcpy(&v, p, 4); return std::isfinite(v) ? v : 0; }
-            double v; std::memcpy(&v, p, 8); return std::isfinite(v) ? static_cast<float>(v) : 0;
+            if (bytes == 4) {
+                float v; std::memcpy(&v, p, 4);
+                return std::isfinite(v) ? std::clamp(v, -1.0f, 1.0f) : 0;
+            }
+            double v; std::memcpy(&v, p, 8);
+            return std::isfinite(v) ? static_cast<float>(std::clamp(v, -1.0, 1.0)) : 0;
         }
         if (bytes == 1) return (static_cast<int>(*p) - 128) / 128.0f;
         std::uint32_t bits = 0;
@@ -131,7 +139,8 @@ void AudioVadDetector::discontinuity() noexcept {
 }
 std::uint64_t AudioVadDetector::process(std::span<const float> samples) noexcept {
     const auto before = marker_count_;
-    for (const float sample : samples) {
+    for (float sample : samples) {
+        if (!std::isfinite(sample)) sample = 0;
         const double band = filter(filter(sample, highpass, high_z1_, high_z2_), lowpass, low_z1_, low_z2_);
         raw_power_ += 0.002 * (static_cast<double>(sample) * sample - raw_power_);
         band_power_ += 0.002 * (band * band - band_power_);
@@ -252,7 +261,8 @@ struct AudioEngine::Impl {
                 if (backend == "wasapi") cue_onset_enqueued_us = active.enqueued_us;
                 else {
                     alerts.fetch_add(1, std::memory_order_relaxed);
-                    latency.store(std::max(0.0, static_cast<double>(pts - active.pts) / 1000), std::memory_order_relaxed);
+                    const auto delay = static_cast<std::uint64_t>(pts) - static_cast<std::uint64_t>(active.pts);
+                    latency.store(static_cast<double>(delay) / 1000, std::memory_order_relaxed);
                 }
             }
         }
@@ -326,7 +336,7 @@ struct AudioEngine::Impl {
                     while (!quit.load(std::memory_order_acquire) && on.load(std::memory_order_acquire)) {
                         UINT32 packet = 0;
                         if (FAILED(recorder->GetNextPacketSize(&packet))) break;
-                        while (packet) {
+                        while (packet && !quit.load(std::memory_order_acquire)) {
                             BYTE* data = nullptr; UINT32 frames = 0; DWORD flags = 0;
                             UINT64 position = 0, qpc = 0;
                             if (FAILED(recorder->GetBuffer(&data, &frames, &flags, &position, &qpc))) {
@@ -384,7 +394,7 @@ struct AudioEngine::Impl {
                                 break;
                             }
                         }
-                        if (!on.load(std::memory_order_acquire)) break;
+                        if (quit.load(std::memory_order_acquire) || !on.load(std::memory_order_acquire)) break;
                         UINT32 padding = 0;
                         if (FAILED(out_client->GetCurrentPadding(&padding))) break;
                         const UINT32 available = output_capacity - padding;
@@ -494,20 +504,21 @@ std::int64_t AudioEngine::capture_head_us() const noexcept {
 void AudioEngine::render(std::span<float> mono, std::int64_t pts,
                          std::span<std::int16_t> cues, bool align_to_pts) noexcept {
     auto& s = *impl_;
-    if (!cues.empty()) std::fill(cues.begin(), cues.end(), 0);
-    if (!enabled()) { std::fill(mono.begin(), mono.end(), 0); return; }
+    if (!cues.empty()) std::fill(cues.begin(), cues.end(), std::int16_t{0});
+    if (!enabled()) { std::fill(mono.begin(), mono.end(), 0.0f); return; }
     if (mono.empty()) return;
-    if (s.origin == no_pts) {
-        s.origin = s.backend == "wasapi" ? s.capture_origin.load(std::memory_order_acquire) : pts;
-        if (s.origin == no_pts) { std::fill(mono.begin(), mono.end(), 0); return; }
-    }
     const bool native = s.backend == "wasapi";
+    if (s.origin == no_pts) {
+        s.origin = native ? s.capture_origin.load(std::memory_order_acquire) : pts;
+        if (!native && s.origin == no_pts) { std::fill(mono.begin(), mono.end(), 0.0f); return; }
+    }
     if (!native) {
         if (align_to_pts) {
             // Index into the media timeline, not the number of rendered video
             // frames. Round absolute boundaries so fractional FPS cannot drift.
-            const auto index = static_cast<std::uint64_t>(std::llround(
-                std::max<std::int64_t>(0, pts - s.origin) * (rate / 1e6)));
+            const auto elapsed = pts > s.origin ?
+                static_cast<std::uint64_t>(pts) - static_cast<std::uint64_t>(s.origin) : 0;
+            const auto index = elapsed / 1000000 * rate + (elapsed % 1000000 * rate + 500000) / 1000000;
             if (index != s.sample_count) {
                 s.detector.discontinuity();
                 s.detector_origin_index = index;
@@ -527,19 +538,18 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
     double energy = 0;
     for (float& sample : mono) {
         float mic = 0;
-        std::int64_t sample_pts = sample_time(s.origin, s.sample_count);
+        const auto sample_pts = native ? sample_time(render_pts, output_index) : sample_time(s.origin, s.sample_count);
         if (native) {
             CaptureSample captured;
-            while (s.capture.pop(captured)) {
+            while (s.origin != no_pts && s.capture.pop(captured)) {
                 if (align_to_pts && !observed_capture && sample_time(s.origin, captured.index) < pts) continue;
                 if (captured.discontinuity || captured.index != s.sample_count) {
                     s.detector.discontinuity();
                     s.detector_origin_index = captured.index;
                 }
                 s.sample_count = captured.index + 1;
-                sample_pts = sample_time(s.origin, captured.index);
                 if (!observed_capture) {
-                    s.published_pts.store(sample_pts, std::memory_order_release);
+                    s.published_pts.store(sample_time(s.origin, captured.index), std::memory_order_release);
                     observed_capture = true;
                 }
                 mic = captured.value;
@@ -552,7 +562,7 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
         }
         // Device underflow is silence, not fabricated capture progress. Cue
         // playback still follows its own actual wall-clock render scheduling.
-        const float cue = s.cue(native ? sample_time(render_pts, output_index) : sample_pts);
+        const float cue = s.cue(sample_pts);
         sample = std::clamp(mic + cue, -1.0f, 1.0f);
         if (output_index < cues.size()) cues[output_index] = static_cast<std::int16_t>(std::lround(cue * 32767));
         if (native) {

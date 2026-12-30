@@ -172,13 +172,13 @@ struct CmafHlsMuxer::Impl {
         for (std::size_t offset = 0; offset < output.size();) {
             if (output.size() - offset < 8) throw std::runtime_error("truncated CMAF output box");
             std::uint64_t size = be32(output.data() + offset);
-            std::size_t header = 8;
+            std::size_t header_bytes = 8;
             if (size == 1) {
                 if (output.size() - offset < 16) throw std::runtime_error("truncated CMAF extended box");
                 size = (std::uint64_t(be32(output.data() + offset + 8)) << 32) | be32(output.data() + offset + 12);
-                header = 16;
+                header_bytes = 16;
             }
-            if (size < header || size > output.size() - offset) throw std::runtime_error("invalid CMAF output box size");
+            if (size < header_bytes || size > output.size() - offset) throw std::runtime_error("invalid CMAF output box size");
             const auto* type = output.data() + offset + 4;
             if (!std::memcmp(type, "ftyp", 4) || !std::memcmp(type, "moov", 4)) {
                 init_bytes.insert(init_bytes.end(), output.begin() + offset, output.begin() + offset + size);
@@ -207,6 +207,10 @@ struct CmafHlsMuxer::Impl {
                        AVRational duration_base, AVStream* stream, bool keyframe) {
         if (bytes.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             throw std::invalid_argument("invalid CMAF packet size");
+        if (pts_us == AV_NOPTS_VALUE ||
+            (origin > 0 && pts_us <= INT64_MIN + origin) ||
+            (origin < 0 && pts_us > INT64_MAX + origin))
+            throw std::invalid_argument("CMAF timestamp outside source time base");
         Packet packet(av_packet_alloc());
         if (!packet) throw std::bad_alloc();
         check(av_new_packet(packet.get(), static_cast<int>(bytes.size())), "allocate CMAF packet");
@@ -294,7 +298,8 @@ struct CmafHlsMuxer::Impl {
     }
     void seal(std::int64_t end_us) {
         if (videos.empty() || videos.front().pts_us >= end_us) return;
-        if ((end_us - segment_start) / 1000000.0 > target_duration)
+        if (end_us <= segment_start ||
+            (static_cast<std::uint64_t>(end_us) - static_cast<std::uint64_t>(segment_start)) / 1000000.0 > target_duration)
             throw std::invalid_argument("CMAF GOP exceeds fixed HLS target duration");
         // The mov muxer buffers samples per track. Non-interleaved writes avoid
         // an interleaver retaining a packet across our explicit GOP flush.
@@ -361,7 +366,8 @@ CmafHlsMuxer::CmafHlsMuxer() = default;
 CmafHlsMuxer::~CmafHlsMuxer() = default;
 void CmafHlsMuxer::open(int width, int height, double fps, const EncodedAccessUnit& first_video,
                         bool audio_enabled, std::string_view audio_config) {
-    if (width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0 || fps > 1000)
+    if (width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0 || fps > 1000 ||
+        1000000.0 / fps >= static_cast<double>(INT64_MAX) || first_video.pts_us == AV_NOPTS_VALUE)
         throw std::invalid_argument("invalid CMAF configuration");
     Bytes sps, pps;
     bool idr = false;
@@ -423,9 +429,9 @@ void CmafHlsMuxer::open(int width, int height, double fps, const EncodedAccessUn
     next->target_duration = std::max<std::int64_t>(2,
         static_cast<std::int64_t>(std::ceil(std::ceil(fps) / fps + 2048.0 / 48000)));
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "movflags", "+cmaf+frag_custom+empty_moov+delay_moov+default_base_moof+skip_trailer", 0);
-    av_dict_set(&options, "use_editlist", "1", 0);
-    const auto result = avformat_write_header(next->format, &options);
+    int result = av_dict_set(&options, "movflags", "+cmaf+frag_custom+empty_moov+delay_moov+default_base_moof+skip_trailer", 0);
+    if (result >= 0) result = av_dict_set(&options, "use_editlist", "1", 0);
+    if (result >= 0) result = avformat_write_header(next->format, &options);
     av_dict_free(&options);
     check(result, "write CMAF header");
     next->collect();

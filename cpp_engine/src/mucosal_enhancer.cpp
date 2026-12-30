@@ -19,7 +19,8 @@ bool vascular_enhancement_active(VascularEnhancementMode mode, int optical_modal
 cv::Mat MucosalEnhancer::apply(const cv::Mat& source, int optical_modality,
                              VascularEnhancementMode mode) {
     if (source.empty() || !vascular_enhancement_active(mode, optical_modality)) return source;
-    if (source.type() != CV_8UC3) throw std::invalid_argument("mucosal enhancement requires CV_8UC3 BGR");
+    if (source.dims != 2 || source.type() != CV_8UC3)
+        throw std::invalid_argument("mucosal enhancement requires a 2D CV_8UC3 BGR image");
     blue_green_.create(source.size(), CV_8UC2);
     constexpr int channels[] = {0, 0, 1, 1};
     cv::mixChannels(&source, 1, &blue_green_, 1, channels, 2);

@@ -1,4 +1,6 @@
 #include "runtime_diag.hpp"
+#include "cache_line_atomic.hpp"
+#include "utf8_path.hpp"
 
 #include <array>
 #include <algorithm>
@@ -25,23 +27,46 @@
 namespace rt {
 namespace {
 constexpr std::size_t capacity = 1024;
+template<std::size_t N> struct LogText {
+    char data[N];
+    std::uint16_t size;
+    void assign(std::string_view text) noexcept {
+        auto length = (std::min)(N, text.size());
+        // Do not split a UTF-8 character at the bounded field boundary.
+        while (length && length < text.size() && (text[length] & 0xc0) == 0x80) --length;
+        if (length) std::memcpy(data, text.data(), length);
+        size = static_cast<std::uint16_t>(length);
+    }
+};
 struct LogEntry {
     std::int64_t time_us;
-    char level[16], event[64], message[384];
+    LogText<15> level;
+    LogText<63> event;
+    LogText<383> message;
 };
-template <std::size_t N> void copy_text(char (&out)[N], std::string_view in) noexcept {
-    const auto length = (std::min)(N - 1, in.size());
-    if (length) std::memcpy(out, in.data(), length);
-    out[length] = 0;
-}
-void json_text(std::ostream& file, const char* text) {
+template<std::size_t N> void json_text(std::ostream& file, const LogText<N>& text) {
     file.put('"');
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
-        if (*p == '"' || *p == '\\') { file.put('\\'); file.put(*p); }
-        else if (*p < 32 || *p >= 127) {
-            constexpr char hex[] = "0123456789abcdef";
-            file << "\\u00" << hex[*p >> 4] << hex[*p & 15];
-        } else file.put(*p);
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data);
+    const auto* end = p + text.size;
+    while (p < end) {
+        const auto ch = *p++;
+        if (ch == '"' || ch == '\\') file.put('\\');
+        if (ch >= 32 && ch < 127) {
+            file.put(static_cast<char>(ch));
+            continue;
+        }
+        if (ch >= 0xc2 && ch <= 0xf4) {
+            const int extra = ch < 0xe0 ? 1 : ch < 0xf0 ? 2 : 3;
+            if (end - p >= extra && (ch != 0xe0 || *p >= 0xa0) && (ch != 0xed || *p < 0xa0) &&
+                (ch != 0xf0 || *p >= 0x90) && (ch != 0xf4 || *p < 0x90) &&
+                std::all_of(p, p + extra, [](unsigned char c) { return (c & 0xc0) == 0x80; })) {
+                file.write(reinterpret_cast<const char*>(p - 1), extra + 1);
+                p += extra;
+                continue;
+            }
+        }
+        constexpr char hex[] = "0123456789abcdef";
+        file << "\\u00" << hex[ch >> 4] << hex[ch & 15];
     }
     file.put('"');
 }
@@ -79,67 +104,66 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* exception) noexcept {
 struct AsyncRingLogger::Impl {
     struct Cell { std::atomic<std::size_t> sequence{0}; LogEntry entry{}; };
     std::array<Cell, capacity> cells;
-    alignas(64) std::atomic<std::size_t> enqueue{0};
-    alignas(64) std::atomic<std::size_t> dequeue{0};
+    CacheLineAtomic<std::size_t> enqueue;
+    CacheLineAtomic<std::size_t> dequeue;
     std::atomic<std::uint64_t> dropped{0}, high_water{0};
     std::atomic<bool> stopping{false};
     std::ofstream file;
     std::thread worker;
-    explicit Impl(const std::string& path) : file(std::filesystem::u8path(path), std::ios::app | std::ios::binary) {
+    explicit Impl(const std::string& path) : file(utf8_path(path), std::ios::app | std::ios::binary) {
         if (!file) throw std::runtime_error("cannot open structured log file");
         for (std::size_t i = 0; i < capacity; ++i) cells[i].sequence.store(i);
         worker = std::thread([this] { run(); });
     }
     bool push(const LogEntry& entry) noexcept {
         if (stopping.load(std::memory_order_relaxed)) return false;
-        auto position = enqueue.load(std::memory_order_relaxed);
+        auto position = enqueue.value.load(std::memory_order_relaxed);
         Cell* cell;
         for (;;) {
             cell = &cells[position % capacity];
             const auto sequence = cell->sequence.load(std::memory_order_acquire);
             const auto difference = static_cast<std::intptr_t>(sequence - position);
             if (difference == 0) {
-                if (enqueue.compare_exchange_weak(position, position + 1, std::memory_order_relaxed)) break;
+                if (enqueue.value.compare_exchange_weak(position, position + 1, std::memory_order_relaxed)) break;
             } else if (difference < 0) {
                 dropped.fetch_add(1, std::memory_order_relaxed);
                 return false;
-            } else position = enqueue.load(std::memory_order_relaxed);
+            } else position = enqueue.value.load(std::memory_order_relaxed);
         }
         cell->entry = entry;
-        const auto depth = (std::min)(capacity, position + 1 - dequeue.load(std::memory_order_relaxed));
+        const auto depth = (std::min)(capacity, position + 1 - dequeue.value.load(std::memory_order_relaxed));
         auto high = high_water.load(std::memory_order_relaxed);
         while (depth > high && !high_water.compare_exchange_weak(high, depth, std::memory_order_relaxed)) {}
         cell->sequence.store(position + 1, std::memory_order_release);
         return true;
     }
     bool pop(LogEntry& entry) noexcept {
-        const auto position = dequeue.load(std::memory_order_relaxed);
+        const auto position = dequeue.value.load(std::memory_order_relaxed);
         auto& cell = cells[position % capacity];
         if (cell.sequence.load(std::memory_order_acquire) != position + 1) return false;
         entry = cell.entry;
         cell.sequence.store(position + capacity, std::memory_order_release);
-        dequeue.store(position + 1, std::memory_order_release);
+        dequeue.value.store(position + 1, std::memory_order_release);
         return true;
     }
     void run() noexcept {
         for (;;) {
             LogEntry entry;
-            bool batch = false;
-            while (pop(entry)) {
-                batch = true;
+            std::size_t batch = 0;
+            while (batch < capacity && pop(entry)) {
+                ++batch;
                 file << "{\"time_us\":" << entry.time_us << ",\"level\":";
                 json_text(file, entry.level);
                 file << ",\"event\":"; json_text(file, entry.event);
                 file << ",\"message\":"; json_text(file, entry.message);
                 file << "}\n";
-                if (!file) dropped.fetch_add(1, std::memory_order_relaxed);
             }
-            if (batch) file.flush();
+            if (batch && !file.flush()) dropped.fetch_add(batch, std::memory_order_relaxed);
             if (stopping.load(std::memory_order_acquire) &&
-                dequeue.load() == enqueue.load()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                dequeue.value.load() == enqueue.value.load()) break;
+            if (batch < capacity) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        file.flush();
+        file.close();
     }
 };
 AsyncRingLogger::AsyncRingLogger(const std::string& path) : impl_(std::make_unique<Impl>(path)) {}
@@ -148,13 +172,16 @@ bool AsyncRingLogger::log(std::string_view level, std::string_view event, std::s
     LogEntry entry{};
     entry.time_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    copy_text(entry.level, level); copy_text(entry.event, event); copy_text(entry.message, message);
+    entry.level.assign(level); entry.event.assign(event); entry.message.assign(message);
     return impl_->push(entry);
 }
 RingLogStats AsyncRingLogger::stats() const noexcept {
-    const auto read = impl_->dequeue.load(std::memory_order_acquire);
-    const auto written = impl_->enqueue.load(std::memory_order_acquire);
-    return {impl_->dropped.load(), (std::min)(capacity, written - read), impl_->high_water.load()};
+    for (;;) {
+        const auto read = impl_->dequeue.value.load(std::memory_order_acquire);
+        const auto written = impl_->enqueue.value.load(std::memory_order_acquire);
+        if (read == impl_->dequeue.value.load(std::memory_order_acquire))
+            return {impl_->dropped.load(), (std::min)(capacity, written - read), impl_->high_water.load()};
+    }
 }
 void AsyncRingLogger::close() noexcept {
     impl_->stopping.store(true, std::memory_order_release);
@@ -164,7 +191,7 @@ void AsyncRingLogger::close() noexcept {
 bool write_diagnostic_minidump(const std::string& path) noexcept {
 #ifdef _WIN32
     try {
-        const auto wide = std::filesystem::u8path(path).wstring();
+        const auto wide = utf8_path(path).wstring();
         std::lock_guard lock(dump_mutex);
         return dump_file(wide.c_str(), nullptr);
     } catch (...) { return false; }
@@ -184,7 +211,7 @@ struct CrashDumpGuard::Impl {
 #ifdef _WIN32
     LPTOP_LEVEL_EXCEPTION_FILTER previous;
     explicit Impl(const std::string& directory) {
-        const auto wide = std::filesystem::absolute(std::filesystem::u8path(directory)).wstring();
+        const auto wide = std::filesystem::absolute(utf8_path(directory)).wstring();
         if (wide.size() >= crash_directory.size()) throw std::invalid_argument("dump directory too long");
         std::copy(wide.begin(), wide.end(), crash_directory.begin());
         crash_directory[wide.size()] = 0;

@@ -172,9 +172,15 @@ struct InputOperation {
     }
 };
 
-struct InputOptions {
+struct AvOptions {
     AVDictionary* value = nullptr;
-    ~InputOptions() { av_dict_free(&value); }
+    ~AvOptions() { av_dict_free(&value); }
+    void set(const char* key, const char* text) {
+        check_av(av_dict_set(&value, key, text, 0), key);
+    }
+    void set(const char* key, std::int64_t number) {
+        check_av(av_dict_set_int(&value, key, number, 0), key);
+    }
 };
 
 void open_video_decoder(Input& input, const AVCodec* decoder, bool hardware, bool low_delay) {
@@ -219,19 +225,17 @@ std::unique_ptr<Input> open_input(const std::string& path, bool hardware, InputI
         return source.closing.load(std::memory_order_relaxed) || InputIo::interrupt(source.io);
     };
     input->format->interrupt_callback.opaque = input.get();
-    InputOptions options;
+    AvOptions options;
     if (io.live) {
         // Leave local-file probing defaults untouched. Protocol-specific options
         // not consumed by UDP are harmless and released with the dictionary.
-        av_dict_set(&options.value, "rtsp_transport", "tcp", 0);
-        av_dict_set(&options.value, "fflags", "nobuffer", 0);
-        av_dict_set(&options.value, "flags", "low_delay", 0);
+        options.set("rtsp_transport", "tcp");
+        options.set("fflags", "nobuffer");
+        options.set("flags", "low_delay");
         // Live probing must finish before its wall deadline even for a source
         // paced in real time. Local inputs keep FFmpeg's original probe defaults.
-        av_dict_set_int(&options.value, "analyzeduration",
-            std::min<std::int64_t>(500000, static_cast<std::int64_t>(io.timeout_ms) * 500), 0);
-        const auto timeout = std::to_string(static_cast<std::int64_t>(io.timeout_ms) * 1000);
-        av_dict_set(&options.value, "rw_timeout", timeout.c_str(), 0);
+        options.set("analyzeduration", std::min<std::int64_t>(500000, static_cast<std::int64_t>(io.timeout_ms) * 500));
+        options.set("rw_timeout", static_cast<std::int64_t>(io.timeout_ms) * 1000);
     }
     {
         InputOperation operation(io);
@@ -349,31 +353,29 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
             candidate->thread_count = streaming ? 1 : 0;
             if (global_header) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             if (streaming) candidate->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            AVDictionary* options = nullptr;
+            AvOptions options;
             if (std::string_view(name) == "libx264") {
-                av_dict_set(&options, "preset", streaming ? "ultrafast" : "veryfast", 0);
-                av_dict_set(&options, "tune", "zerolatency", 0);
+                options.set("preset", streaming ? "ultrafast" : "veryfast");
+                options.set("tune", "zerolatency");
                 // CRF overrides bit_rate in libx264. Streaming must use real
                 // bitrate-controlled encoding so RTCP feedback changes output.
-                if (!streaming) av_dict_set(&options, "crf", "23", 0);
-                av_dict_set(&options, "forced-idr", "1", 0);
+                if (!streaming) options.set("crf", "23");
+                options.set("forced-idr", "1");
                 if (streaming) {
-                    av_dict_set(&options, "bf", "0", 0);
-                    av_dict_set(&options, "rc-lookahead", "0", 0);
+                    options.set("bf", "0");
+                    options.set("rc-lookahead", "0");
                 }
-                av_dict_set(&options, "x264-params", streaming
+                options.set("x264-params", streaming
                     ? "bframes=0:rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1:annexb=1"
-                    : "bframes=0", 0);
+                    : "bframes=0");
             } else if (std::string_view(name) == "h264_qsv") {
-                av_dict_set(&options, "async_depth", "1", 0);
-                av_dict_set(&options, "look_ahead", "0", 0);
-                av_dict_set(&options, "low_delay_brc", "1", 0);
-                av_dict_set(&options, "forced_idr", "1", 0);
-                av_dict_set(&options, "repeat_pps", "1", 0);
+                options.set("async_depth", "1");
+                options.set("look_ahead", "0");
+                options.set("low_delay_brc", "1");
+                options.set("forced_idr", "1");
+                options.set("repeat_pps", "1");
             }
-            const int result = avcodec_open2(candidate, encoder, &options);
-            av_dict_free(&options);
-            check_av(result, "open H.264 encoder");
+            check_av(avcodec_open2(candidate, encoder, &options.value), "open H.264 encoder");
             if (candidate->max_b_frames != 0 || candidate->has_b_frames != 0) {
                 throw std::runtime_error("H.264 encoder did not disable B frames");
             }
@@ -453,15 +455,13 @@ void write_output_header(Output& output, const std::string& path, bool audio_ena
     if (audio_enabled) output.format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
     if (!(output.format->oformat->flags & AVFMT_NOFILE))
         check_av(avio_open(&output.format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
-    AVDictionary* options = nullptr;
-    av_dict_set(&options, "movflags", audio_enabled
+    AvOptions options;
+    options.set("movflags", audio_enabled
         ? "+frag_keyframe+empty_moov+default_base_moof+delay_moov"
-        : "+frag_keyframe+empty_moov+default_base_moof", 0);
-    av_dict_set(&options, "frag_duration", "1000000", 0);
-    if (audio_enabled) av_dict_set(&options, "use_editlist", "1", 0);
-    const int result = avformat_write_header(output.format, &options);
-    av_dict_free(&options);
-    check_av(result, "write fragmented MP4 header");
+        : "+frag_keyframe+empty_moov+default_base_moof");
+    options.set("frag_duration", "1000000");
+    if (audio_enabled) options.set("use_editlist", "1");
+    check_av(avformat_write_header(output.format, &options.value), "write fragmented MP4 header");
     output.header_written = true;
     avio_flush(output.format->pb);
     check_av(output.format->pb->error, "flush fragmented MP4 header");
@@ -766,7 +766,7 @@ struct FFmpegVideoReader::Impl {
                 InputOperation operation(io);
                 status = av_read_frame(input->format, input->packet.get());
                 if (stopped) return;
-                if (status != AVERROR_EOF || io.live) operation.check(status, "demux video packet");
+                operation.check(status == AVERROR_EOF && !io.live ? 0 : status, "demux video packet");
             }
             demux_pending_ms += elapsed_ms(start);
             if (status == AVERROR_EOF) {
@@ -815,7 +815,8 @@ struct FFmpegVideoReader::Impl {
 FFmpegVideoReader::FFmpegVideoReader() = default;
 FFmpegVideoReader::~FFmpegVideoReader() { close(); }
 
-void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int timeout_ms) {
+void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int timeout_ms,
+                             std::stop_token cancel_open) {
     if (path.empty()) throw std::invalid_argument("empty video input path");
     if (timeout_ms <= 0 || timeout_ms > 60000) {
         throw std::invalid_argument("video input timeout must be between 1 and 60000 ms");
@@ -828,8 +829,10 @@ void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int 
     next->io.live = is_live_input(path);
     std::unique_lock lock(next->lifecycle_mutex);
     // Publish cancellation before the first blocking open/probe operation.
-    std::atomic_store(&impl_, next);
+    impl_.store(next, std::memory_order_release);
+    std::stop_callback cancel(cancel_open, [state = next.get()] { state->request_interrupt(); });
     try {
+        if (next->stopped) throw MediaInputError(MediaInputErrorKind::Cancelled, "open input: input cancelled");
         next->input = open_input(path, prefer_hardware, next->io);
         if (next->stopped) {
             throw MediaInputError(MediaInputErrorKind::Cancelled, "open input: input cancelled");
@@ -851,7 +854,7 @@ void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int 
 }
 
 bool FFmpegVideoReader::read(MediaFrame& frame) {
-    const auto state = std::atomic_load(&impl_);
+    const auto state = impl_.load(std::memory_order_acquire);
     if (!state) throw std::logic_error("video reader is not open");
     if (state->stopped) return false;
     if (state->frames.pop(frame) && !state->stopped) return true;
@@ -861,21 +864,21 @@ bool FFmpegVideoReader::read(MediaFrame& frame) {
     return false;
 }
 void FFmpegVideoReader::request_interrupt() noexcept {
-    if (const auto state = std::atomic_load(&impl_)) state->request_interrupt();
+    if (const auto state = impl_.load(std::memory_order_acquire)) state->request_interrupt();
 }
 void FFmpegVideoReader::close() noexcept {
-    if (const auto state = std::atomic_load(&impl_)) state->close();
+    if (const auto state = impl_.load(std::memory_order_acquire)) state->close();
 }
 int FFmpegVideoReader::width() const {
-    const auto state = std::atomic_load(&impl_);
+    const auto state = impl_.load(std::memory_order_acquire);
     return state ? state->width : 0;
 }
 int FFmpegVideoReader::height() const {
-    const auto state = std::atomic_load(&impl_);
+    const auto state = impl_.load(std::memory_order_acquire);
     return state ? state->height : 0;
 }
 double FFmpegVideoReader::fps() const {
-    const auto state = std::atomic_load(&impl_);
+    const auto state = impl_.load(std::memory_order_acquire);
     return state ? state->fps : 0;
 }
 
@@ -1038,7 +1041,10 @@ struct AACStreamEncoder::Impl {
             if (duration > 0) {
                 EncodedAudioPacket result;
                 result.data.assign(packet->data, packet->data + packet->size);
-                result.pts_us = origin + av_rescale_q(packet->pts, AVRational{1, 48000}, kMicroseconds);
+                const auto offset = av_rescale_q(packet->pts, AVRational{1, 48000}, kMicroseconds);
+                if (offset == AV_NOPTS_VALUE || (offset > 0 && origin > std::numeric_limits<std::int64_t>::max() - offset))
+                    throw std::overflow_error("AAC timestamp exceeds microseconds");
+                result.pts_us = origin + offset;
                 result.duration_samples = static_cast<int>(duration);
                 packets.push_back(std::move(result));
             }
@@ -1148,6 +1154,9 @@ struct FMP4EncodedMuxer::Impl {
         if (!output.header_written) throw std::logic_error("encoded MP4 muxer is not open");
         if (bytes.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             throw std::invalid_argument("invalid encoded MP4 packet size");
+        if (pts_us == AV_NOPTS_VALUE || (origin > 0 && pts_us <= std::numeric_limits<std::int64_t>::min() + origin) ||
+            (origin < 0 && pts_us > std::numeric_limits<std::int64_t>::max() + origin))
+            throw std::invalid_argument("encoded clip timestamp cannot be rebased");
         auto* packet = output.packet.get();
         av_packet_unref(packet);
         check_av(av_new_packet(packet, static_cast<int>(bytes.size())), "allocate remux packet");
@@ -1168,7 +1177,8 @@ FMP4EncodedMuxer::~FMP4EncodedMuxer() = default;
 void FMP4EncodedMuxer::open(const std::string& path, int width, int height, double fps,
                            const EncodedAccessUnit& first_video, bool audio_enabled,
                            std::string_view audio_config) {
-    if (path.empty() || width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0 || fps > 1000)
+    if (path.empty() || width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0 || fps > 1000 ||
+        first_video.pts_us == AV_NOPTS_VALUE || av_d2q(fps, 1001000).num <= 0)
         throw std::invalid_argument("invalid encoded MP4 configuration");
     const auto nals = split_h264_annexb(first_video.annexb);
     bool idr = false;
@@ -1241,8 +1251,10 @@ void FMP4EncodedMuxer::append_audio(const EncodedAudioPacket& packet) {
                  impl_->output.audio_stream, impl_->audio_pts, true);
 }
 void FMP4EncodedMuxer::finish() {
-    if (!impl_ || !impl_->output.header_written) return;
-    auto& output = impl_->output;
+    if (!impl_) return;
+    // Release the file handle even if trailer writing or flushing throws.
+    auto state = std::move(impl_);
+    auto& output = state->output;
     const int trailer = av_write_trailer(output.format);
     output.header_written = false;
     check_av(trailer, "finalize encoded clip");
@@ -1331,14 +1343,14 @@ struct FMP4VideoRecorder::Impl {
     }
 
     void write_packet(AVPacket* packet, AVCodecContext* codec, AVStream* stream,
-                      std::int64_t& last_dts, std::int64_t& last_pts) {
+                      std::int64_t& last_dts, std::int64_t& stream_pts) {
         av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
         if (packet->dts == AV_NOPTS_VALUE || packet->pts == AV_NOPTS_VALUE ||
             (last_dts != AV_NOPTS_VALUE && packet->dts <= last_dts) ||
-            (last_pts != AV_NOPTS_VALUE && packet->pts <= last_pts))
+            (stream_pts != AV_NOPTS_VALUE && packet->pts <= stream_pts))
             throw std::runtime_error("non-increasing recording stream DTS/PTS");
         last_dts = packet->dts;
-        last_pts = packet->pts;
+        stream_pts = packet->pts;
         packet->stream_index = stream->index;
         check_av(av_interleaved_write_frame(output->format, packet), "interleave recording packet");
         av_packet_unref(packet);
@@ -1355,7 +1367,7 @@ struct FMP4VideoRecorder::Impl {
             // A partial final frame is explicitly padded for the fixed-size codec.
             // Its packet duration describes only the real timeline samples.
             const auto valid_end = static_cast<std::int64_t>(audio_samples.load());
-            if (audio_flushing && packet->pts >= 0 && packet->pts + packet->duration > valid_end)
+            if (audio_flushing && packet->pts >= 0 && packet->duration > valid_end - packet->pts)
                 packet->duration = std::max<std::int64_t>(1, valid_end - packet->pts);
             write_packet(packet, output->audio_codec, output->audio_stream, audio_dts, audio_pts);
         }

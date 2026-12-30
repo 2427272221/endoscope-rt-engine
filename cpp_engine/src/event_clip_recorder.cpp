@@ -53,7 +53,7 @@ struct EventClipRecorder::Impl {
     std::optional<Clip> collecting;
     mutable std::mutex mutex;
     std::condition_variable ready;
-    std::deque<Clip> jobs;
+    std::vector<Clip> jobs;
     EventClipRecorderStats status;
     std::thread writer;
     bool closing = false;
@@ -68,6 +68,7 @@ struct EventClipRecorder::Impl {
             config.fps <= 0 || config.fps > 1000 || config.pre_seconds < 0 ||
             config.post_seconds < 0 || config.max_bytes == 0)
             throw std::invalid_argument("invalid event clip recorder configuration");
+        jobs.reserve(2); // Admission bounds all pending clips, including the EOF tail.
         writer = std::thread(&Impl::run, this);
     }
     ~Impl() { close(); }
@@ -82,6 +83,10 @@ struct EventClipRecorder::Impl {
         status.ring_gops = gops.size();
         status.earliest_pts_us = gops.empty() ? -1 : gops.front().start();
     }
+    void drop_audio() {
+        ring_bytes -= bytes(*audio.front());
+        audio.pop_front();
+    }
     void trim_audio() {
         if (gops.empty()) {
             audio.clear();
@@ -90,14 +95,8 @@ struct EventClipRecorder::Impl {
         }
         const auto origin = gops.front().start();
         // Retain exactly one AAC packet preceding the oldest video IDR.
-        while (audio.size() > 1 && audio[1]->pts_us < origin) {
-            ring_bytes -= bytes(*audio.front());
-            audio.pop_front();
-        }
-        while (!audio.empty() && audio.front()->pts_us < origin - aac_preroll_us) {
-            ring_bytes -= bytes(*audio.front());
-            audio.pop_front();
-        }
+        while (audio.size() > 1 && audio[1]->pts_us < origin) drop_audio();
+        while (!audio.empty() && audio.front()->pts_us < origin - aac_preroll_us) drop_audio();
     }
     void drop_gop() {
         ring_bytes -= gops.front().bytes;
@@ -105,7 +104,10 @@ struct EventClipRecorder::Impl {
         trim_audio();
     }
     void trim() {
-        const auto cutoff = last_video - static_cast<std::int64_t>(config.pre_seconds) * second;
+        auto cutoff = last_video - static_cast<std::int64_t>(config.pre_seconds) * second;
+        // A delayed AAC tail can keep a clip open across subsequent GOPs.
+        // Its next manual extension still needs every intervening video frame.
+        if (collecting) cutoff = std::min(cutoff, collecting->end);
         while (gops.size() > 1 && gops[1].start() <= cutoff) drop_gop();
         while (ring_bytes > config.max_bytes && !gops.empty()) drop_gop();
         publish_ring();
@@ -174,27 +176,34 @@ struct EventClipRecorder::Impl {
             collecting->video.push_back(owned);
             collecting->bytes += bytes(packet);
         }
+        const bool first_idr = idr && gops.empty();
         if (idr) gops.emplace_back();
         if (!gops.empty()) {
             gops.back().video.push_back(owned);
             gops.back().bytes += bytes(packet);
             ring_bytes += bytes(packet);
+            if (first_idr) {
+                trim_audio();
+                // Priming arriving before the IDR must not evict the IDR itself.
+                while (ring_bytes > config.max_bytes && !audio.empty()) drop_audio();
+            }
         }
         trim();
         finish_if_ready();
     }
     void append_audio(const EncodedAudioPacket& packet) {
         if (closed || !config.audio_enabled) return;
+        const auto duration = (static_cast<std::int64_t>(packet.duration_samples) * second + 47999) / 48000;
         if (packet.data.empty() || packet.duration_samples <= 0 || packet.pts_us <= last_audio ||
-            packet.pts_us > std::numeric_limits<std::int64_t>::max() - second) {
+            packet.pts_us > std::numeric_limits<std::int64_t>::max() - duration) {
             error("invalid event AAC packet or non-increasing PTS");
             return;
         }
         last_audio = packet.pts_us;
-        audio_end = packet.pts_us + (static_cast<std::int64_t>(packet.duration_samples) * second + 47999) / 48000;
+        audio_end = packet.pts_us + duration;
         const bool keep_clip = collecting && packet.pts_us >= collecting->video.front()->pts_us - aac_preroll_us &&
             packet.pts_us < collecting->end;
-        const bool keep_ring = !gops.empty() && packet.pts_us >= gops.front().start() - aac_preroll_us;
+        const bool keep_ring = gops.empty() || packet.pts_us >= gops.front().start() - aac_preroll_us;
         if (!keep_clip && !keep_ring) { finish_if_ready(); return; }
         if (bytes(packet) > config.max_bytes) {
             if (collecting) {
@@ -211,6 +220,7 @@ struct EventClipRecorder::Impl {
         if (keep_ring) {
             audio.push_back(owned);
             ring_bytes += bytes(packet);
+            while (gops.empty() && ring_bytes > config.max_bytes) drop_audio();
         }
         trim();
         finish_if_ready();
@@ -227,20 +237,21 @@ struct EventClipRecorder::Impl {
             return reject();
         if (collecting) {
             if (!extend_active) return reject();
-            collecting->end = std::max(collecting->end,
-                pts_us + static_cast<std::int64_t>(config.post_seconds) * second);
+            const auto end = pts_us + static_cast<std::int64_t>(config.post_seconds) * second;
+            if (end <= collecting->end) return true;
+            collecting->end = end;
             // AAC can delay finalization beyond the old video end. Recover any
             // intervening packets from the ring before extending the live tail.
             for (const auto& gop : gops) for (const auto& packet : gop.video) {
                 if (packet->pts_us <= collecting->video.back()->pts_us || packet->pts_us > collecting->end) continue;
-                if (!clip_space(*packet)) return false;
+                if (!clip_space(*packet)) return reject();
                 collecting->video.push_back(packet);
                 collecting->bytes += bytes(*packet);
             }
             for (const auto& packet : audio) {
                 if ((!collecting->audio.empty() && packet->pts_us <= collecting->audio.back()->pts_us) ||
                     packet->pts_us < collecting->video.front()->pts_us - aac_preroll_us || packet->pts_us >= collecting->end) continue;
-                if (!clip_space(*packet)) return false;
+                if (!clip_space(*packet)) return reject();
                 collecting->audio.push_back(packet);
                 collecting->bytes += bytes(*packet);
             }
@@ -318,7 +329,7 @@ struct EventClipRecorder::Impl {
                 ready.wait(lock, [this] { return closing || !jobs.empty(); });
                 if (jobs.empty()) return;
                 clip = std::move(jobs.front());
-                jobs.pop_front();
+                jobs.erase(jobs.begin());
             }
             try { write_clip(clip); }
             catch (const std::exception& exception) { error(exception.what()); }
@@ -330,10 +341,7 @@ struct EventClipRecorder::Impl {
     void close() noexcept {
         if (closed) return;
         closed = true;
-        try { enqueue(); }
-        catch (const std::exception& exception) {
-            try { error(exception.what()); } catch (...) {}
-        }
+        enqueue();
         {
             std::lock_guard lock(mutex);
             closing = true;

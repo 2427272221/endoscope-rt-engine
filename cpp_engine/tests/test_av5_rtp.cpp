@@ -206,6 +206,44 @@ void check_sdp(const std::string& text, std::uint16_t port,
         "SDP decoded PPS differs from the source AU");
 }
 
+void test_rtp_packet_boundaries() {
+    rt::RtpH264Packetizer sender({16, 96, 0x12345678, 65534});
+    for (const auto& invalid : {std::vector<std::uint8_t>{0,0,1}, {0,0,1,0x65},
+             {0,0,1,0x65,0x80,0,0,1}, {0,0,1,0x65,0x80,0,0,1,0x41},
+             {0,0,1,0,0,1,0x41,0x80}}) {
+        rejects_rtp([&] { sender.packetize(invalid, 42); }, "empty NAL or slice accepted");
+    }
+    require_rtp(sender.next_sequence() == 65534, "rejected AU consumed RTP sequence numbers");
+
+    std::vector<std::uint8_t> au;
+    append_nal(au, {0x65, 1, 2, 3});     // Exact MTU.
+    append_nal(au, {0x41, 4, 5, 6, 7});  // One byte over; two full FU-A packets.
+    append_nal(au, {0x0a});              // Legal end_of_sequence_rbsp().
+    const auto packets = sender.packetize(au, 42);
+    require_rtp(packets.size() == 4 && packets[0].size() == 16 && packets[0][12] == 0x65 &&
+        packets[1].size() == 16 && packets[1][12] == 0x5c && packets[1][13] == 0x81 &&
+        packets[2].size() == 16 && packets[2][12] == 0x5c && packets[2][13] == 0x41 &&
+        packets[3].size() == 13 && packets[3][12] == 0x0a,
+        "exact MTU and MTU+1 must select single NAL and FU-A respectively");
+    rt::RtpH264Reassembler receiver;
+    std::vector<std::uint8_t> decoded;
+    for (const auto& packet : packets) {
+        const bool last = packet[12] == 0x0a;
+        require_rtp(((packet[1] & 0x80) != 0) == last && receiver.push(packet, decoded) == last,
+            "non-final FU-A end must not mark the whole AU complete");
+    }
+    require_rtp(decoded == au, "MTU-boundary packetization changed NAL payload bytes");
+
+    receiver.reset();
+    auto bad = packets.back();
+    bad[12] = 0x65;
+    rejects_rtp([&] { receiver.push(bad, decoded); }, "header-only IDR accepted");
+    bad[12] = 0x78;
+    bad.insert(bad.end(), {0, 1, 0x65});
+    rejects_rtp([&] { receiver.push(bad, decoded); }, "STAP-A accepted header-only IDR");
+    require_rtp(decoded.empty(), "rejected slice leaked stale RTP output");
+}
+
 void test_rtp_loopback_and_sdp() {
     TempDirectory temporary;
     LoopbackReceiver receiver;
@@ -409,6 +447,7 @@ void test_rtp_ipv6_loopback() {
 }  // namespace
 
 void run_av5_rtp_tests() {
+    test_rtp_packet_boundaries();
     test_rtp_loopback_and_sdp();
     test_rtp_invalid_configuration();
     test_rtp_closed_sdp_and_socket_lifetime();

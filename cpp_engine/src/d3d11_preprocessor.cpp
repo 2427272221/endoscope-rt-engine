@@ -335,7 +335,9 @@ struct D3d11Preprocessor::Impl {
         context->CSSetUnorderedAccessViews(0, 1, &no_result, nullptr);
 
         start = Clock::now();
-        context->CopyResource(readback.Get(), output.Get());
+        // Capacity survives smaller requests; only transfer the current tensor.
+        const D3D11_BOX tensor_region{0, 0, 0, static_cast<UINT>(output_bytes), 1, 1};
+        context->CopySubresourceRegion(readback.Get(), 0, 0, 0, 0, output.Get(), 0, &tensor_region);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         checked(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
         std::memcpy(tensor, mapped.pData, output_bytes);

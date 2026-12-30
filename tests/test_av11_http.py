@@ -112,6 +112,12 @@ class ClipTimelineHttpTests(unittest.TestCase):
         with patch("engine.web_server._read_clip_sei", side_effect=bridge.CppCoreUnsupportedError("unavailable")):
             self.assertEqual(self.client.get(self.url).status_code, 503)
 
+    def test_missing_sei_uses_native_error_schema(self):
+        response = self.client.get("/api/clips/missing.mp4/sei")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Clip not found"})
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
     def test_traversal_null_separators_residual_encoding_and_symlinks_never_reach_reader(self):
         invalid = ["%2e%2e%2foutside.mp4", "%252e%252e%252foutside.mp4", "..%5coutside.mp4", "C%3aoutside.mp4",
                    "event%20frame.mp4%00", "%00event.mp4", "event%20frame.mp4/other.mp4", "directory.mp4", "x.txt"]

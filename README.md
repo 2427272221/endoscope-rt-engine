@@ -347,7 +347,7 @@ Source: [av10_20261230T104156851381Z.json](experiments/av10_20261230T10415685138
 
 Start the native cockpit with `rt_engine_cli.exe --serve --port 2002 --clip-dir clips --enhance-vascular auto`, then select a source and press Start. H264 output publishes `/live/stream.m3u8`, `/live/init.mp4` and `/live/seg_<seq>.m4s` from memory. Complete short GOPs are grouped to at least one source second before an IDR boundary; the last six segments are retained, with a fixed two-second target duration and a shorter EOF tail. This prevents recovery IDRs from collapsing the live window to six frames. Readiness is HTTP503; invalid or evicted segments are404. Standard FFmpeg can read the playlist directly; native HLS support in a browser video element is browser-dependent.
 
-`GET /api/clips` lists completed MP4 clips and actual saved-SEI lesion statistics. Saved Clips Review opens the local native-video drawer. `GET /api/clips/<filename>` supports single closed, open-ended and suffix byte ranges with206/416 and byte-exact headers; malformed or multiple ranges are ignored, not represented as multipart responses. Clip downloads use bounded chunks and do not block native WebSocket polling.
+`GET /api/clips` lists completed MP4 clips and actual saved-SEI lesion statistics. Saved Clips Review opens the local native-video drawer. `GET /api/clips/<filename>` returns HTTP 206 for a satisfiable single closed, open-ended or suffix byte range. Malformed or unsatisfiable single `bytes=` ranges return HTTP 416. Unknown units and multiple ranges are ignored (full HTTP 200 response). Clip downloads use bounded chunks and do not block native WebSocket polling.
 
 `--enhance-vascular auto|on|off` defaults to output-only NBI enhancement; WLI-auto and off preserve the input pixels. `POST /api/config` with `{"enhance_vascular":"on"}` changes the next frame's output without altering inference input. P17 adds a separate1800-byte telemetry poll while the1768-byte P16 and earlier ABIs remain unchanged; health, cockpit and offline exports include HLS counts, enhancement state and native first-packet timing.
 
@@ -435,7 +435,7 @@ All197 pre-AV11 CSV rows and original field strings remain preserved; each uniqu
 
 `--srtp-key` now requires encrypted, authenticated SRTCP for feedback. RFC 3711 labels 03/04/05 select encryption/authentication/salt. SR, RR and NACK retain eight clear bytes, then ciphertext, E + 31-bit index and HMAC-SHA1-80. This profile requires E=1 and strictly increasing indices per SSRC; `srtcp_auth_failures` counts all rejected control packets including replays. Use fresh key material for each session; never reuse an SSRC/index under the same key. SDES signaling is not confidential by itself.
 
-`--gpu-preprocess auto|d3d11|cpu` defaults to hardware with CPU fallback. This is independent of the detector EP. `rt_engine_poll_latest_view_p19` preserves the 1824-byte P18 prefix; `/api/health`, the local cockpit, research DICOM-SR JSON and offline HTML expose the new fields. Binary Part 10 remains Secondary Capture; private creator `(0011,0010)` is `RT_RESEARCH_EQI` and `(0011,1001)` contains the session EQI JSON, which can be newer than the cached lesion image.
+`--gpu-preprocess auto|d3d11|cpu` defaults to `auto`: CPU inference uses CPU preprocessing. Explicit `d3d11` requests GPU preprocessing even for CPU inference, with CPU fallback if unavailable; `cpu` forces CPU preprocessing. The AV-12 GPU comparison explicitly requests `d3d11`. `rt_engine_poll_latest_view_p19` returns 2032 bytes including the unchanged 1824-byte P18 prefix; `/api/health`, the local cockpit, research DICOM-SR JSON and offline HTML expose the new fields. Binary Part 10 remains Secondary Capture; private creator `(0011,0010)` is `RT_RESEARCH_EQI` and `(0011,1001)` contains the session EQI JSON, which can be newer than the cached lesion image.
 
 EQI weights: non-RAPID stability 30, four-quadrant coverage 25, effective duration 25, WLI/NBI 10, confirmed-lesion measurement completeness 10. Without confirmed lesions the measurement weight is excluded. Duration saturates at 360 s; modality targets are 5 s WLI and 2 s NBI. These are demonstration parameters, not clinical thresholds.
 
@@ -868,7 +868,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR、P4-P7、AV-1/AV-2/AV-3/AV-4 数据与架构汇总，不会重新执行这些专项评测。`--tracking-only` 和 `--p2-only` 同样保留归档及原始精度。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 只更新 `experiments/ablation_report.md` 中本次复测的章节。`experiments/ablation_summary.csv` 保留现有 203 条历史记录，按 CSV 输出精度追加不同的测量行；相同结果重复发布不增行。`--tracking-only` 和 `--p2-only` 遵循同一规则。单独记录的 QDQ ring、RTFR、P4–P7、AV-1 至 AV-12 与架构汇总不会重新测量。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

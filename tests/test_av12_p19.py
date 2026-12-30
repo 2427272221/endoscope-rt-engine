@@ -160,7 +160,7 @@ class P19NativeTests(unittest.TestCase):
                     writer.write(np.full((80, 96, 3), 30 + index * 30, np.uint8))
             finally:
                 writer.release()
-            with bridge.CppCoreEngine(model, 96, 80, ep="cpu", threads=1, gpu_preprocess="cpu",
+            with bridge.CppCoreEngine(model, 96, 80, ep="cpu", threads=1, gpu_preprocess="auto",
                                       audio_source="off", stream_codec="mjpeg", async_media=False) as core:
                 core.start(video)
                 with self.assertRaises(bridge.CppCoreStateError):
@@ -182,6 +182,7 @@ class P19NativeTests(unittest.TestCase):
                     if suffix == "_p19":
                         actual = guarded.telemetry.av12_dict()
                         self.assertFalse(actual["gpu_preprocess_active"])
+                        self.assertEqual(actual["gpu_adapter_name"], "cpu")
                         for name in ("eqi_score", "eqi_stability_score", "eqi_coverage_score", "eqi_duration_score",
                                      "eqi_modality_score", "eqi_measurement_score"):
                             self.assertGreaterEqual(actual[name], 0)

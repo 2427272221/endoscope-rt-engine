@@ -609,7 +609,9 @@ def run_p2(videos, variants=P2_VARIANTS):
             if variant == "Mask replay":
                 times = [float(frame["stage2_dispatch_ms"]) for frames in clips.values() for frame in frames]
                 run.update(avg_dispatch_ms=fmean(times), p95_dispatch_ms=percentile(times, 95))
-            rows.append({**run, **p2_stats(clips), "experiment": "p2", "variant": variant,
+            # Frame dictionaries and latency vectors are aggregation inputs, not CSV cells.
+            metrics = {key: value for key, value in run.items() if key in SUMMARY_FIELDS}
+            rows.append({**metrics, **p2_stats(clips), "experiment": "p2", "variant": variant,
                          "video": name, "scope": "aggregate" if name == "all_4" else "video",
                          "active_ep": "CPUExecutionProvider", "io_binding": 1, "io_binding_fallback": 0,
                          "source": "rt_engine_cli / Static QDQ INT8"})
@@ -676,8 +678,7 @@ def refresh_p2(rows):
     start = report.find("## 7. P2")
     section = p2_report(rows)
     report = report[:end if start < 0 else start] + section + "\n\n" + report[end:]
-    prior = [r for r in read_csv_rows(SUMMARY_PATH) if r["experiment"] != "p2"]
-    write_summary_rows(prior + rows)
+    _append_measurements(rows)
     REPORT_PATH.write_text(report, encoding="utf-8")
     print(section, flush=True)
 
@@ -760,16 +761,11 @@ def run_tracking_ablation(videos, model_path):
 
 
 def refresh_tracking(rows):
-    # Keep the separately measured P0-A/P0-B sections and all non-tracking CSV rows.
-    prior = read_csv_rows(SUMMARY_PATH)
-    for item in prior:
-        if item["experiment"] == "tracking" and not item.get("reid_recoveries"):
-            item["experiment"] = "tracking_legacy"
     report = REPORT_PATH.read_text(encoding="utf-8")
     start = report.index("## 3. Cross-Frame Tracking")
     end = report.index("## 4.", start)
     report = report[:start] + tracking_report(rows) + "\n\n" + report[end:]
-    write_summary_rows([r for r in prior if r["experiment"] != "tracking"] + rows)
+    _append_measurements(rows)
     REPORT_PATH.write_text(report, encoding="utf-8")
 
 
@@ -790,6 +786,57 @@ def write_summary_rows(rows):
         writer.writeheader()
         for row in rows:
             writer.writerow({**row, **format_summary_row(row)})
+
+
+def _append_measurements(rows, *, archive=False):
+    """Compare reruns at CSV precision and AV publications by source."""
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    experiments = {row["experiment"] for row in rows}
+
+    def identity(row):
+        if archive:
+            fields = ("experiment", "source", "scope") if row["experiment"] == "av12" else (
+                "experiment", "source", "scope", "variant", "video")
+            return tuple(row.get(field, "") for field in fields)
+        return frozenset((key, str(value)) for key, value in row.items() if value not in (None, ""))
+
+    seen = {identity(row) for row in prior if row["experiment"] in experiments}
+    additions = []
+    for row in rows:
+        formatted = {**row, **format_summary_row(row)}
+        key = identity(formatted)
+        if key not in seen:
+            additions.append(formatted)
+            seen.add(key)
+    if not additions:
+        return len(prior)
+    if not prior or any(not row.keys() <= prior[0].keys() for row in additions):
+        # Only a schema extension needs a new header and empty cells for older rows.
+        write_summary_rows(prior + additions)
+    else:
+        with SUMMARY_PATH.open("a+b") as handle:
+            handle.seek(-1, os.SEEK_END)
+            separator = "" if handle.read(1) in (b"\n", b"\r") else "\n"
+            with io.TextIOWrapper(handle, encoding="utf-8", newline="") as text:
+                text.write(separator)
+                csv.DictWriter(text, fieldnames=list(prior[0]), lineterminator="\n").writerows(additions)
+    return len(prior) + len(additions)
+
+
+def _av_section(document, number, marker):
+    """Locate one AV section even when intermediate publications are absent."""
+    end = document.index(marker)
+    start = None
+    for heading in re.finditer(r"^#{2,3} [\d.]+ AV-(\d+)\b", document, re.MULTILINE):
+        if heading.start() >= end:
+            break
+        current = int(heading[1])
+        if current == number:
+            start = heading.start()
+        elif current > number:
+            end = heading.start()
+            break
+    return end if start is None else start, end
 
 
 def refresh_av6(archive_path):
@@ -846,13 +893,7 @@ def refresh_av6(archive_path):
                      "rtcp_physical_udp_missing_packets": rtcp["physical_udp_missing_packets"],
                      "rtp_packets_sent": last["rtp_packets_sent"], "rtp_packets_received": rtcp["udp_packets_received"],
                      "limitations": "Real SR/RR UDP, real H264 encoder; deterministic receiver discard, not physical network loss. Full per-frame targets and every RR retained in JSON."})
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    def identity(row):
-        return tuple(row.get(field, "") for field in ("experiment", "variant", "scope", "video", "source"))
-    existing = {identity(row) for row in prior}
-    # Append new archival observations, idempotently. Every historical row and
-    # original field string survives, even when publishing a later AV6 archive.
-    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    _append_measurements(rows, archive=True)
 
     def number(value):
         return f"{value:.6f}"
@@ -893,20 +934,12 @@ Observed target-change timeline: {'; '.join(changes)}.
 The encoder applies each changed target to the next frame using a safe zero-delay reopen/IDR. This is local application-level controlled impairment, not WAN congestion-control validation or physical network-loss emulation. Objective acceptance flags are retained in JSON; no browser, medical-device, clinical, remote capacity or hard-real-time claim follows from these timings. All 173 pre-AV6 CSV rows remain unchanged; each new archive adds six independent AV6 rows and republishing the same archive is idempotent.
 """
     report = REPORT_PATH.read_text(encoding="utf-8")
-    start = report.find("## 18. AV-6")
-    end = report.index("## Engineering Limits", max(0, start))
-    next_section = report.find("## 19. AV-7", max(0, start))
-    if next_section >= 0:
-        end = min(end, next_section)
-    report = report[:end if start < 0 else start] + section + "\n" + report[end:]
+    start, end = _av_section(report, 6, "## Engineering Limits")
+    report = report[:start] + section + "\n" + report[end:]
     REPORT_PATH.write_text(report, encoding="utf-8")
     readme_path = PROJECT_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
-    start = readme.find("### 2.11 AV-6")
-    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
-    next_section = readme.find("### 2.12 AV-7", max(0, start))
-    if next_section >= 0:
-        end = min(end, next_section)
+    start, end = _av_section(readme, 6, "## 3. 消融实验与传输实测")
     readme_section = f"""### 2.11 AV-6 / P13 SIMD OSD、异步媒体与 RTCP 自适应码率
 
 OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插值；`--osd-simd off` 保留标量对照。`--async-media on|off` 控制有界媒体工作线程，默认开启；四个待处理槽位满时覆盖最旧任务，`encode_dropped_frames` 如实累计，停止/EOF 排空。任务拥有独立 BGR、音频及同帧追踪/遥测，不借用可复用推理 arena。旧 `step()` 保持编码完成语义，新增 `step_async()` 只等待推理结果发布；发布 FPS 不等于编码交付 FPS。
@@ -927,7 +960,7 @@ OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插
 默认全 242 帧只在构建与测试结束后运行；`--frames` 用于短检查。实验自动清理临时 JSON/SDP、UDP socket 与接收线程，沿用 `experiments/av6_<UTC>.json` 独占归档约定。已有 `experiments/results/` 时归档到该目录。`--publish` 仅在正式观测全部通过时追加六条 CSV 并刷新本节和报告，原 173 条历史记录及原始精度保留；也可用 `run_ablation.py --av6-archive PATH` 从既有成功归档发布而不重跑。
 
 """
-    readme_path.write_text(readme[:end if start < 0 else start] + readme_section + readme[end:], encoding="utf-8")
+    readme_path.write_text(readme[:start] + readme_section + readme[end:], encoding="utf-8")
     print(f"Published AV6 observations from {source}", flush=True)
 
 
@@ -962,10 +995,7 @@ def refresh_av7(archive_path):
                  **{key: network[key] for key in ("decoded_h264_frames", "sei_frames", "received_bytes",
                     "aux_stream_observed", "log_entries", "log_dropped_entries", "log_queue_high_water")},
                  "limitations": network["boundary"]})
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    identity = lambda row: tuple(row.get(key, "") for key in ("experiment", "variant", "scope", "video", "source"))
-    existing = {identity(row) for row in prior}
-    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    _append_measurements(rows, archive=True)
     table = markdown_table(["Measurement", "AV7 observed"], [
         ["Warmed HUD + lesion PiP mean / P95, ms", f"{kernels['osd_mean_ms']:.6f} / {kernels['osd_p95_ms']:.6f}"],
         ["Warmed HUD + dual PiP mean / P95, ms", f"{kernels['dual_osd_mean_ms']:.6f} / {kernels['dual_osd_p95_ms']:.6f}"],
@@ -991,19 +1021,11 @@ RTSP uses bounded nonblocking TCP control and client-specific RTP/RTCP UDP socke
 `RtTelemetryP14` is 1176 bytes with the unchanged 1136-byte P13 prefix. Native/Python health and online/offline HTML/SR JSON expose RTSP, auxiliary, color dispatch and log counters. JSON SR remains research semantics, not a clinical DICOM-SR conformance claim. MiniDump tests write diagnostics on demand and check MDMP without crashing. Crash dumps may contain process memory: keep them local, access-controlled and out of version control. No WAN, clinical, crash recovery, zero-allocation encoder or full-pipeline allocation claim follows from this experiment. All 179 pre-AV7 CSV rows and original field precision are preserved; each unique formal archive adds six rows idempotently.
 """
     report = REPORT_PATH.read_text(encoding="utf-8")
-    start = report.find("## 19. AV-7")
-    end = report.index("## Engineering Limits", max(0, start))
-    following = report.find("## 20. AV-8", max(0, start))
-    if following >= 0:
-        end = min(end, following)
-    REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
+    start, end = _av_section(report, 7, "## Engineering Limits")
+    REPORT_PATH.write_text(report[:start] + section + "\n" + report[end:], encoding="utf-8")
     readme_path = PROJECT_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
-    start = readme.find("### 2.12 AV-7")
-    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
-    following = readme.find("### 2.13 AV-8", max(0, start))
-    if following >= 0:
-        end = min(end, following)
+    start, end = _av_section(readme, 7, "## 3. 消融实验与传输实测")
     introduction = f"""### 2.12 AV-7 / P14 RTSP 拉流、零分配 OSD、AVX2 色彩与双路 PiP
 
 `--rtsp-port 8554` 开启默认关闭的 `/live` RTSP/1.0 服务，支持 OPTIONS、DESCRIBE、SETUP、PLAY、TEARDOWN；SDP 使用最新真实 SPS/PPS。每个客户端协商独立 RTP/RTCP UDP 端口，首帧等待新 IDR；断连释放会话。最多 16 个客户端、有界请求/响应和非阻塞发送。仅 IPv4 单播 UDP 媒体，不实现 RTP-over-RTSP/TCP、认证、TLS、音频或公网防护；仅在可信网络/本机使用。没有播放器按需鉴权，不能直接暴露至公网。
@@ -1027,7 +1049,7 @@ third_party/ffmpeg/bin/ffplay.exe -rtsp_transport udp rtsp://127.0.0.1:8554/live
 均值/P95 <1 ms：**{status['osd_mean_below_1ms']} / {status['osd_p95_below_1ms']}**。较 AV6 历史 P95 1.111 ms 降低：**{status['p95_below_historical_av6_1_111ms']}**；历史 AV6 含首次缓存及独立输出分配，不作为配对加速比。swscale 是优化过的对照，不假设手写内核必然更快。真实本地 FFmpeg 拉流、ffprobe 解码、逐帧 UUID SEI 与辅助流闭环均单独校验，临时文件/进程自动清理。保留全部 179 条历史 CSV，每个新正式归档追加 6 条；详见实验报告第 19 节。
 
 """
-    readme_path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
+    readme_path.write_text(readme[:start] + introduction + readme[end:], encoding="utf-8")
     print(f"Published AV7 observations from {source}", flush=True)
 
 
@@ -1058,11 +1080,7 @@ def refresh_av8(archive_path):
                                             "post_seconds", "step_mean_ms", "step_p95_ms",
                                             "step_max_ms", "encode_dropped_frames")},
                  **{key: value for key, value in run["manual_clip"].items() if key != "sei_frame_indices"}})
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    identity = lambda row: tuple(str(row.get(key, "")) for key in
-                                 ("experiment", "variant", "scope", "video", "source"))
-    existing = {identity(row) for row in prior}
-    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    _append_measurements(rows, archive=True)
     tcp, udp = run["clients"]["tcp"], run["clients"]["udp"]
     table = markdown_table(["Measurement", "TCP client", "UDP client"], [
         ["Decoded H264 / ordered UUID SEI frames", f"{tcp['decoded_h264_frames']} / {tcp['sei_frames']}",
@@ -1094,15 +1112,11 @@ P15 appends a new telemetry structure without resizing P14 or older layouts. Bot
                + table + "\n\n" + detail + "\n\n" + protocol +
                "\nAll 185 pre-AV8 CSV rows and original field strings are preserved; each unique formal archive adds three rows idempotently.\n")
     report = REPORT_PATH.read_text(encoding="utf-8")
-    start = report.find("## 20. AV-8")
-    following = report.find("## 21. AV-9", max(0, start))
-    end = following if following >= 0 else report.index("## Engineering Limits", max(0, start))
-    REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
+    start, end = _av_section(report, 8, "## Engineering Limits")
+    REPORT_PATH.write_text(report[:start] + section + "\n" + report[end:], encoding="utf-8")
     path = PROJECT_ROOT / "README.md"
     readme = path.read_text(encoding="utf-8")
-    start = readme.find("### 2.13 AV-8")
-    following = readme.find("### 2.14 AV-9", max(0, start))
-    end = following if following >= 0 else readme.index("## 3. 消融实验与传输实测", max(0, start))
+    start, end = _av_section(readme, 8, "## 3. 消融实验与传输实测")
     introduction = ("### 2.13 AV-8 / P15 双轨 RTSP、预触发事件录像与运行时控制\n\n" + protocol +
                     f"\n实测归档：[{archive_path.name}]({source})。`102.mp4` 全 242 帧，真实生产 DLL 与两个独立 FFmpeg 客户端。\n\n" +
                     table + "\n\n" + detail + "\n\n" +
@@ -1110,7 +1124,7 @@ P15 appends a new telemetry structure without resizing P14 or older layouts. Bot
                     "third_party/ffmpeg/bin/ffplay.exe -rtsp_transport tcp rtsp://127.0.0.1:8554/live\n"
                     ".venv/Scripts/python.exe experiments/benchmark_av8.py --publish\n```\n\n"
                     "CSV 原有 185 条记录逐字段保留，新增三条 AV-8 实测记录；重复发布同一归档不增行。\n\n")
-    path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
+    path.write_text(readme[:start] + introduction + readme[end:], encoding="utf-8")
     print(f"Published AV8 observations from {source}", flush=True)
 
 
@@ -1140,11 +1154,7 @@ def refresh_av9(archive_path):
         {**common, "variant": "Shared memory double-buffer publication", "scope": "native-publish-microbenchmark",
          **publish, "limitations": result["boundaries"]["shm"]},
     ]
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    identity = lambda row: tuple(str(row.get(key, "")) for key in
-                                 ("experiment", "variant", "scope", "video", "source"))
-    existing = {identity(row) for row in prior}
-    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    _append_measurements(rows, archive=True)
     table = markdown_table(["Measurement", "AV-9 observed result"], [
         ["Chromium / codec", browser["browser"] + " / " + native["avc_codec_string"]],
         ["Native WebCodecs decoded / exact SEI frames", f"{browser['frames']} / {browser['exact_frame_sei_matches']}"],
@@ -1183,16 +1193,14 @@ P16 appends 48 bytes to the unchanged 1720-byte P15 prefix (new size 1768). Olde
             (REPORT_PATH, "## 21. AV-9 / P16 native WebCodecs, RTSP recovery and shared memory", "## Engineering Limits"),
             (PROJECT_ROOT / "README.md", "### 2.14 AV-9 / P16 原生 WebCodecs、RTSP 恢复与共享内存", "## 3. 消融实验与传输实测")):
         document = path.read_text(encoding="utf-8")
-        prefix = "## 21. AV-9" if path == REPORT_PATH else "### 2.14 AV-9"
-        start = document.find(prefix)
-        end = document.index(marker, max(0, start))
+        start, end = _av_section(document, 9, marker)
         section = (heading + "\n\nSource: [" + archive_path.name + "](" +
                    (archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source) +
                    "). One actual 242-frame source pass; separate short actual-UI acceptance.\n\n" +
                    table + "\n\n" + protocol + "\n" + boundaries + "\n\n" + reproduction +
                    "\nAll 188 pre-AV9 CSV rows and original field strings remain preserved; "
                    "each unique successful formal AV9 archive appends four rows idempotently.\n\n")
-        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+        path.write_text(document[:start] + section + document[end:], encoding="utf-8")
     print(f"Published AV9 observations from {source}", flush=True)
 
 
@@ -1265,11 +1273,7 @@ def refresh_av10(archive_path):
          "enhance_paired_pixel_observations": encode(enhancement["paired_pixel_samples"]),
          "limitations": boundaries["enhancement"]},
     ]
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    identity = lambda row: tuple(str(row.get(key, "")) for key in
-                                 ("experiment", "variant", "scope", "video", "source"))
-    existing = {identity(row) for row in prior}
-    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    _append_measurements(rows, archive=True)
     table = markdown_table(["Measurement", "AV-10 observed result"], [
         ["Chromium / exact production frames", f"{browser['browser']} / {browser['exact_frame_sei_matches']}"],
         ["First output / first-four maximum, ms", f"{browser['first_frame_ms']:.6f} / {browser['first_four_max_ms']:.6f}"],
@@ -1296,8 +1300,9 @@ def refresh_av10(archive_path):
         "with a fixed two-second target duration and a shorter EOF tail. This prevents recovery IDRs from collapsing the live window to six frames. "
         "Readiness is HTTP503; invalid or evicted segments are404. Standard FFmpeg can read the playlist directly; native HLS support in a browser video element is browser-dependent.\n\n"
         "`GET /api/clips` lists completed MP4 clips and actual saved-SEI lesion statistics. Saved Clips Review opens the local native-video drawer. "
-        "`GET /api/clips/<filename>` supports single closed, open-ended and suffix byte ranges with206/416 and byte-exact headers; "
-        "malformed or multiple ranges are ignored, not represented as multipart responses. Clip downloads use bounded chunks and do not block native WebSocket polling.\n\n"
+        "`GET /api/clips/<filename>` returns HTTP 206 for a satisfiable single closed, open-ended or suffix byte range. "
+        "Malformed or unsatisfiable single `bytes=` ranges return HTTP 416. Unknown units and multiple ranges are ignored (full HTTP 200 response). "
+        "Clip downloads use bounded chunks and do not block native WebSocket polling.\n\n"
         "`--enhance-vascular auto|on|off` defaults to output-only NBI enhancement; WLI-auto and off preserve the input pixels. "
         "`POST /api/config` with `{\"enhance_vascular\":\"on\"}` changes the next frame's output without altering inference input. "
         "P17 adds a separate1800-byte telemetry poll while the1768-byte P16 and earlier ABIs remain unchanged; "
@@ -1315,16 +1320,14 @@ def refresh_av10(archive_path):
             (REPORT_PATH, "## 22. AV-10 / P17 cold-inclusive decoding, HTTP HLS and clip review", "## Engineering Limits"),
             (PROJECT_ROOT / "README.md", "### 2.15 AV-10 / P17 冷启动实测、HTTP HLS 与病例回看", "## 3. 消融实验与传输实测")):
         document = path.read_text(encoding="utf-8")
-        prefix = "## 22. AV-10" if path == REPORT_PATH else "### 2.15 AV-10"
-        start = document.find(prefix)
-        end = document.index(marker, max(0, start))
+        start, end = _av_section(document, 10, marker)
         link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
         section = (heading + "\n\nSource: [" + archive_path.name + "](" + link + "). "
                    "Actual 242-frame source, separate full-source browser / HTTP acceptance.\n\n" + usage + table + "\n\n" + quality +
                    "\n\n" + protocol + "\n\n".join(boundaries.values()) + "\n\n" + reproduction +
                    "\nAll 192 pre-AV10 CSV rows and their original field strings remain preserved; "
                    "each unique successful formal AV10 archive appends five rows idempotently.\n\n")
-        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+        path.write_text(document[:start] + section + document[end:], encoding="utf-8")
     print(f"Published AV10 observations from {source}", flush=True)
 
 
@@ -1376,10 +1379,7 @@ def refresh_av11(archive_path):
          "clip_sei_endpoint_bytes": review["endpoint_bytes"], "overlay_seek_observations": encode(review["seek_observations"]),
          "overlay_playback": encode(review["playback"]), "limitations": boundaries["review"]},
     ]
-    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
-    identity = lambda row: tuple(str(row.get(name, "")) for name in ("experiment", "variant", "scope", "video", "source"))
-    identities = {identity(row) for row in prior}
-    write_summary_rows(prior + [row for row in rows if identity(row) not in identities])
+    _append_measurements(rows, archive=True)
     table = markdown_table(["Measurement", "AV-11 observed result"], [
         ["Actual source / encrypted RTP packets", f"242 frames / {native['packets']}"],
         ["Plain header validation only, us/packet", f"{native['plain_header_check_mean_us']:.6f}"],
@@ -1412,17 +1412,12 @@ def refresh_av11(archive_path):
             (REPORT_PATH, "## 23. AV-11 / P18 secure media, adaptive HLS and saved SEI review", "## Engineering Limits"),
             (PROJECT_ROOT / "README.md", "### 2.16 AV-11 / P18 SRTP、多码率 HLS 与录像 SEI 同步回放", "## 3. 消融实验与传输实测")):
         document = path.read_text(encoding="utf-8")
-        prefix = "## 23. AV-11" if path == REPORT_PATH else "### 2.16 AV-11"
-        next_section = "## 24. AV-12" if path == REPORT_PATH else "### 2.17 AV-12"
-        if next_section in document:
-            marker = next_section
-        start = document.find(prefix)
-        end = document.index(marker, max(start, 0))
+        start, end = _av_section(document, 11, marker)
         link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
         section = (heading + "\n\nSource: [" + archive_path.name + "](" + link + ").\n\n" + usage + table + "\n\n" +
                    "\n\n".join(boundaries.values()) + "\n\n" + reproduction +
                    "\nAll197 pre-AV11 CSV rows and original field strings remain preserved; each unique formal archive appends three rows idempotently.\n\n")
-        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+        path.write_text(document[:start] + section + document[end:], encoding="utf-8")
     print(f"Published AV11 observations from {source}", flush=True)
 
 
@@ -1483,9 +1478,6 @@ def refresh_av12(archive_path):
          "eqi_curve": json.dumps([[s["pts_us"], s["eqi_score"]] for s in curve], separators=(",", ":")),
          "dicom_eqi": result["dicom_eqi"], "limitations": limits["eqi"]},
     ]
-    prior = read_csv_rows(SUMMARY_PATH)
-    existing = {(r["experiment"], r["source"], r["scope"]) for r in prior}
-    additions = [row for row in rows if ("av12", source, row["scope"]) not in existing]
     table = markdown_table(["Measurement", "AV-12 / P19"], [
         ["Adapter / source / RGB NCHW FP32", f"{n['adapter']} / {n['width']} x {n['height']} / 3 x {n['side']} x {n['side']}"],
         ["CPU AVX2 / D3D11 mean wall, ms/frame", f"{n['cpu_ms']:.6f} / {n['gpu_ms']:.6f}"],
@@ -1502,8 +1494,10 @@ def refresh_av12(archive_path):
              "E + 31-bit index and HMAC-SHA1-80. This profile requires E=1 and strictly increasing indices per SSRC; "
              "`srtcp_auth_failures` counts all rejected control packets including replays. Use fresh key material for each session; "
              "never reuse an SSRC/index under the same key. SDES signaling is not confidential by itself.\n\n"
-             "`--gpu-preprocess auto|d3d11|cpu` defaults to hardware with CPU fallback. This is independent of the detector EP. "
-             "`rt_engine_poll_latest_view_p19` preserves the 1824-byte P18 prefix; `/api/health`, the local cockpit, "
+             "`--gpu-preprocess auto|d3d11|cpu` defaults to `auto`: CPU inference uses CPU preprocessing. "
+             "Explicit `d3d11` requests GPU preprocessing even for CPU inference, with CPU fallback if unavailable; "
+             "`cpu` forces CPU preprocessing. The AV-12 GPU comparison explicitly requests `d3d11`. "
+             "`rt_engine_poll_latest_view_p19` returns 2032 bytes including the unchanged 1824-byte P18 prefix; `/api/health`, the local cockpit, "
              "research DICOM-SR JSON and offline HTML expose the new fields. Binary Part 10 remains Secondary Capture; "
              "private creator `(0011,0010)` is `RT_RESEARCH_EQI` and `(0011,1001)` contains the session EQI JSON, "
              "which can be newer than the cached lesion image.\n\n"
@@ -1515,19 +1509,17 @@ def refresh_av12(archive_path):
             (REPORT_PATH, "## 24. AV-12 / P19 control protection, GPU preprocessing and EQI", "## Engineering Limits"),
             (PROJECT_ROOT / "README.md", "### 2.17 AV-12 / P19 控制面保护、GPU 预处理与 EQI", "## 3. 消融实验与传输实测")):
         document = path.read_text(encoding="utf-8")
-        end = document.index(marker)
-        start = document.find(heading, 0, end)
+        start, end = _av_section(document, 12, marker)
         link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
         section = (f"{heading}\n\n[242-frame archive and EQI curve]({link})\n\n" + usage + table + "\n\n" +
                    "\n\n".join(limits.values()) + "\n\n```bash\n.venv/Scripts/python.exe experiments/benchmark_av12.py\n"
                    f".venv/Scripts/python.exe experiments/run_ablation.py --av12-archive {source}\n```\n\n"
                    "The 200 pre-AV12 rows are retained. Each distinct AV12 archive adds three rows once.\n\n")
-        documents.append((path, document[:end if start < 0 else start] + section + document[end:]))
-    if additions:
-        write_summary_rows(prior + additions)
+        documents.append((path, document[:start] + section + document[end:]))
+    count = _append_measurements(rows, archive=True)
     for path, text in documents:
         path.write_text(text, encoding="utf-8")
-    print(f"Published AV12 observations from {source}; {len(prior) + len(additions)} rows", flush=True)
+    print(f"Published AV12 observations from {source}; {count} rows", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1937,6 +1929,9 @@ def main():
         refresh_av6(Path(sys.argv[2]))
         return
 
+    if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..12)]")
+
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:
         if video_frame_count(video) != TEST_FRAMES[video.name]:
@@ -2020,12 +2015,6 @@ def main():
         engine_rows,
         tracking_rows,
     )
-    # Refresh only the experiments actually rerun here. Preserve every other
-    # historical row, including future independently archived AV experiments.
-    if SUMMARY_PATH.exists():
-        refreshed = {row["experiment"] for row in summary_rows} | {"p2"}
-        summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] not in refreshed)
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),
@@ -2039,7 +2028,7 @@ def main():
     if "## 8. P4" in prior:
         section = prior[prior.index("## 8. P4"):prior.index("## Engineering Limits")]
         report = report.replace("## Engineering Limits", section + "## Engineering Limits")
-    write_summary_rows(summary_rows + p2)
+    _append_measurements(summary_rows + p2)
     REPORT_PATH.write_text(report, encoding="utf-8")
     print(f"ablation summary csv: {SUMMARY_PATH}")
     print(f"ablation report md: {REPORT_PATH}")

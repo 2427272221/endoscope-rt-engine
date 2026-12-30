@@ -22,7 +22,8 @@ cv::Mat vascular_fixture() {
         auto* row = frame.ptr<cv::Vec3b>(y);
         for (int x = 0; x < frame.cols; ++x) {
             const int stripe = (x / 4) % 2 ? 12 : -12;
-            row[x] = cv::Vec3b(115 + stripe, 145 + stripe, 47 + (x + y) % 32);
+            row[x] = cv::Vec3b(static_cast<uchar>(115 + stripe), static_cast<uchar>(145 + stripe),
+                               static_cast<uchar>(47 + (x + y) % 32));
         }
     }
     return frame;
@@ -94,6 +95,13 @@ void test_strides_and_edges() {
                 "black/saturated tiny borders must not wrap or acquire halos");
     }
     require(enhancer.apply(cv::Mat{}, 1).empty(), "empty images must stay empty");
+    const int dimensions[]{2, 2, 2};
+    for (const auto& invalid : {cv::Mat(3, dimensions, CV_8UC3), cv::Mat(2, 2, CV_32FC3), cv::Mat(2, 2, CV_8UC1)}) {
+        bool rejected = false;
+        try { (void)enhancer.apply(invalid, 1); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "active enhancement requires a two-dimensional 8-bit BGR frame");
+    }
     for (const char* mode : {"", "AUTO", "yes", "on\n", static_cast<const char*>(nullptr)}) {
         bool rejected = false;
         try { (void)rt::parse_vascular_enhancement_mode(mode); }

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -238,6 +239,75 @@ void test_strided_hud_and_pip_parity() {
     }
 }
 
+void test_padded_render_into() {
+    rt::OsdCompositor scalar(false), dispatched(true);
+    const RtTelemetryP10 telemetry{};
+    auto track = osd6_track(560, 480, 16);
+    track.x1 = 556; track.y1 = 476;
+    track.x2 = 1000000; track.y2 = 1000000;
+    for (const auto size : {cv::Size(561, 481), cv::Size(15, 9), cv::Size(7, 5)}) {
+        const int row_bytes = size.width * 3;
+        const int src_step = row_bytes + 10, dst_step = row_bytes + 14;
+        std::vector<unsigned char> source_bytes(src_step * size.height + 2, 0xA7);
+        std::vector<unsigned char> output_bytes(dst_step * size.height + 2, 0xB9);
+        cv::Mat source(size, CV_8UC3, source_bytes.data() + 1, src_step);
+        cv::Mat output(size, CV_8UC3, output_bytes.data() + 1, dst_step);
+        fill_pixels(source);
+        const auto original = source_bytes;
+        const auto expected = scalar.render(source.clone(), telemetry, std::span(&track, 1));
+        dispatched.render_into(source, output, telemetry, std::span(&track, 1));
+        require_osd6(source_bytes == original && output.data == output_bytes.data() + 1 &&
+                     output_bytes.front() == 0xB9 && output_bytes.back() == 0xB9,
+                     "render_into modifies source, replaces caller storage or overwrites guards");
+        for (int y = 0; y < size.height; ++y) {
+            const auto* row = output.ptr(y);
+            require_osd6(std::equal(row, row + row_bytes, expected.ptr(y)) &&
+                         std::all_of(row + row_bytes, row + dst_step, [](auto b) { return b == 0xB9; }),
+                         "padded OSD row differs from packed pixels or clobbers padding");
+        }
+        for (int c = 0; c < 3; ++c)
+            require_osd6(output.ptr(0)[c] == (source.ptr(0)[c] * 82 + 128) / 256,
+                         "top-left HUD pixel must use the fixed-point header alpha");
+        const auto& pip = dispatched.pip_diagnostics();
+        if (size.width == 561) {
+            const cv::Rect crop(553, 473, 8, 8);
+            require_osd6(pip.visible && pip.source_roi == crop, "edge PiP must crop the visible box");
+            cv::Mat zoom;
+            cv::resize(source(crop), zoom, {144, 144}, 0, 0, cv::INTER_LINEAR);
+            require_osd6(cv::norm(output(pip.destination_roi), zoom, cv::NORM_INF) <= 1,
+                         "clipped PiP samples padding instead of the last BGR pixel");
+        } else {
+            require_osd6(!pip.visible && pip.source_roi.empty(), "tiny OSD retains previous PiP");
+        }
+    }
+}
+
+void test_overlay_clipping() {
+    cv::Mat source(240, 260, CV_8UC3, cv::Scalar(9, 17, 31));
+    rt::OsdCompositor compositor;
+    RtTelemetryP10 telemetry{};
+    auto track = osd6_track(130, 120, 64);
+    const auto tracks = std::span(&track, 1);
+    const auto hud = compositor.render(source, telemetry, tracks);
+    require_osd6(!compositor.pip_diagnostics().visible &&
+                 hud.at<cv::Vec3b>(223, 195) == cv::Vec3b(50, 55, 60),
+                 "PiP must not overwrite the speed bar on short frames without a radar");
+    auto& contour = telemetry.p9.p8.p7.p6.p5.p4.p2.refinement;
+    contour.contour_count = 3;
+    contour.contour_x[0] = -0.4f; contour.contour_y[0] = 0.5f;
+    contour.contour_x[1] = -0.1f; contour.contour_y[1] = 0.6f;
+    contour.contour_x[2] = -0.3f; contour.contour_y[2] = 0.8f;
+    const auto clipped = compositor.render(source, telemetry, tracks);
+    require_osd6(cv::norm(hud, clipped, cv::NORM_INF) == 0,
+                 "a fully off-frame contour draws a line along the frame edge");
+    contour.contour_x[1] = 0.2f;
+    const auto partial = compositor.render(source, telemetry, tracks);
+    require_osd6(partial.at<cv::Vec3b>(150, 10) != hud.at<cv::Vec3b>(150, 10),
+                 "a contour crossing the frame edge must retain its visible fill");
+    (void)compositor.render(source, telemetry, tracks, false, true);
+    require_osd6(compositor.pip_diagnostics().visible, "HUD-free PiP reserves an invisible speed bar");
+}
+
 void test_cached_bilinear_maps() {
     cv::Mat owner(486, 568, CV_8UC3);
     fill_pixels(owner);
@@ -277,5 +347,7 @@ void test_av6_osd() {
     test_guarded_vector_boundaries();
 #endif
     test_strided_hud_and_pip_parity();
+    test_padded_render_into();
+    test_overlay_clipping();
     test_cached_bilinear_maps();
 }

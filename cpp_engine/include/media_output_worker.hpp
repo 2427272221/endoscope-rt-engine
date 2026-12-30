@@ -1,13 +1,12 @@
 #pragma once
 
 #include <array>
-#include <atomic>
+#include <cstddef>
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -25,6 +24,7 @@ struct MediaOutputStats {
 // replaced oldest-first under overload; a running job is never overwritten.
 // drain/close require producer admission to have stopped. Exceptions are retained
 // and rethrown on the producer; shutdown still drains all retained jobs.
+// A callback can request close; the owner must still close/join before destruction.
 class MediaOutputWorker {
 public:
     static constexpr std::size_t capacity = 4;
@@ -38,25 +38,18 @@ public:
     void rethrow_if_failed() const;
     MediaOutputStats stats() const noexcept;
 private:
-    struct Job {
-        std::uint64_t sequence;
-        std::chrono::steady_clock::time_point origin;
-        std::function<void()> run;
-    };
-    using Entry = std::shared_ptr<Job>;
-    Entry take_oldest();
     void run();
-    void retain_error() noexcept;
-    std::array<std::atomic<Entry>, capacity> slots_{};
-    std::atomic<bool> closed_{false};
-    std::atomic<std::uint64_t> submitted_{0}, dropped_{0}, completed_{0}, settled_{0};
-    std::atomic<double> encode_ms_{0};
-    std::atomic<double> cold_start_ms_{0};
+    std::array<std::function<void()>, capacity> slots_{};
+    std::size_t head_ = 0, size_ = 0;
+    bool closed_ = false, busy_ = false;
+    MediaOutputStats stats_;
     std::chrono::steady_clock::time_point first_admission_{};
     std::function<void()> idle_;
     mutable std::mutex mutex_;
-    std::condition_variable wake_;
+    std::condition_variable wake_, settled_;
     std::exception_ptr error_;
+    std::thread::id worker_id_;
+    std::once_flag joined_;
     std::thread thread_;
 };
 }  // namespace rt

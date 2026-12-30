@@ -52,7 +52,9 @@ bool hardware_available() {
 
 void compare_case(rt::D3d11Preprocessor& preprocessor, int width, int height,
                   int size, int pattern, bool expect_gpu) {
-    std::vector<std::uint8_t> input(static_cast<std::size_t>(width) * height * 3);
+    const std::size_t guard = pattern == 0 ? 1 : 0;
+    std::vector<std::uint8_t> storage(static_cast<std::size_t>(width) * height * 3 + 2 * guard, 0xA7);
+    auto* input = storage.data() + guard;
     std::uint32_t random = 0x19a78c31u;
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
@@ -70,10 +72,12 @@ void compare_case(rt::D3d11Preprocessor& preprocessor, int width, int height,
     std::vector<float> reference(elements);
     constexpr float sentinel = -1234.0f;
     std::vector<float> actual(elements + 2, sentinel);
-    rt::fused_preprocess_reference(input.data(), width, height, size, scratch.data(), reference.data());
+    rt::fused_preprocess_reference(input, width, height, size, scratch.data(), reference.data());
     // Repeated calls with different contents/sizes detect stale data and buffer
     // reuse errors, including 1/2/3-byte tails of the structured input buffer.
-    preprocessor.process(input.data(), width, height, size, actual.data() + 1);
+    preprocessor.process(input, width, height, size, actual.data() + 1);
+    require(!guard || (storage.front() == 0xA7 && storage.back() == 0xA7),
+            "preprocessing must leave unaligned packed BGR guards untouched");
     require(preprocessor.active() == expect_gpu,
             "hardware compute must stay active; CPU fallback must never claim GPU");
     require(actual.front() == sentinel && actual.back() == sentinel,
@@ -100,6 +104,25 @@ void compare_case(rt::D3d11Preprocessor& preprocessor, int width, int height,
     }
 }
 
+void test_wide_checkerboard_quality() {
+    // Two complete accumulator batches plus a vector and scalar tail. Each
+    // interior Laplacian is exactly +1020 or -1020, in equal numbers.
+    constexpr int width = 33060, height = 3;
+    std::vector<std::uint8_t> bgr(width * height * 3 + 2, 0xA7);
+    std::vector<std::uint8_t> gray(width * height + 2, 0xB9);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            std::fill_n(bgr.data() + 1 + (y * width + x) * 3, 3,
+                        static_cast<std::uint8_t>(((x + y) & 1) * 255));
+    const auto quality = rt::eval_frame_quality(bgr.data() + 1, width, height, gray.data() + 1);
+    require(quality.blur_score == 1020.0 * 1020.0 && quality.glare_ratio == 0.5,
+            "wide-frame Laplacian accumulation overflow or incorrect glare count");
+    require(gray.front() == 0xB9 && gray.back() == 0xB9 && bgr.front() == 0xA7 && bgr.back() == 0xA7,
+            "quality evaluation overwrites caller image bounds");
+    for (int i = 0; i < width * height; ++i)
+        require(gray[i + 1] == bgr[i * 3 + 1], "checkerboard grayscale changes vector or tail pixels");
+}
+
 void test_selection_and_validation(bool hardware) {
     rt::D3d11Preprocessor cpu("cpu"), automatic, requested("d3d11");
     require(!cpu.active() && cpu.adapter_name() == "cpu", "cpu mode must bypass Direct3D");
@@ -107,6 +130,9 @@ void test_selection_and_validation(bool hardware) {
             "auto/d3d11 must eagerly select hardware, or honestly fall back when unavailable");
     for (auto* selected : { &cpu, &automatic, &requested })
         compare_case(*selected, 7, 5, 9, 2, selected != &cpu && hardware);
+    compare_case(cpu, 561, 481, 417, 0, false);
+    compare_case(cpu, 15, 9, 17, 0, false);
+    compare_case(cpu, 7, 5, 17, 0, false);
     for (const char* invalid : { "", "GPU", "AUTO", "warp", "cpu ", "d3d12" }) {
         bool rejected = false;
         try { rt::D3d11Preprocessor bad(invalid); }
@@ -135,6 +161,7 @@ void test_selection_and_validation(bool hardware) {
 } // namespace
 
 void test_av12_gpu() {
+    test_wide_checkerboard_quality();
     const bool hardware = hardware_available();
     test_selection_and_validation(hardware);
     const rt::RgbNormalization normalization{{.5f, .25f, .75f}, {.25f, .5f, 2.f}};
@@ -154,12 +181,13 @@ void test_av12_gpu() {
     rt::D3d11Preprocessor selected("d3d11");
     // Deliberately alternate growing/shrinking, identity, exact 2x downscale,
     // noninteger downscale, clamped upscaling, and degenerate source axes.
-    const std::array<std::array<int, 3>, 18> cases{{
+    const std::array<std::array<int, 3>, 22> cases{{
         {1, 1, 1}, {1, 1, 17}, {1, 7, 9}, {9, 1, 13},
         {7, 5, 3}, {3, 3, 7}, {17, 11, 13}, {4, 4, 2},
         {560, 480, 416}, {2, 2, 1}, {31, 19, 23}, {16, 16, 16},
         {10, 10, 5}, {2, 3, 17}, {23, 17, 1}, {11, 13, 19},
-        {640, 360, 224}, {1, 1, 2}
+        {640, 360, 224}, {1, 1, 2}, {561, 481, 417},
+        {15, 9, 17}, {9, 15, 17}, {7, 5, 17}
     }};
     for (const auto& dimensions : cases)
         for (int pattern = 0; pattern < 3; ++pattern)

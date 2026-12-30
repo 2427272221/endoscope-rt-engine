@@ -377,8 +377,8 @@ int main(int argc, char** argv) try {
         sample.sync = sync.snapshot();
         if (args.empty_pcm) {
             // Explicit legacy-empty-PCM check is separate from the enabled engine path.
-            std::fill(sample.pcm.begin(), sample.pcm.end(), 0);
-            std::fill(sample.capture.begin(), sample.capture.end(), 0);
+            std::fill(sample.pcm.begin(), sample.pcm.end(), 0.0f);
+            std::fill(sample.capture.begin(), sample.capture.end(), 0.0f);
         }
         for (const auto value : sample.pcm) pcm_energy += static_cast<double>(value) * value;
         generated_samples = std::max(generated_samples, sample.start_sample + count);

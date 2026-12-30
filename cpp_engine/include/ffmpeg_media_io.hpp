@@ -2,11 +2,13 @@
 
 #include <opencv2/core.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,7 +48,9 @@ public:
     FFmpegVideoReader& operator=(const FFmpegVideoReader&) = delete;
 
     // Each open/probe/demux operation has its own deadline (1..60000 ms).
-    void open(const std::string& path, bool prefer_hardware = true, int timeout_ms = 2000);
+    // A caller rewinding in a worker can also cancel before the new session is published.
+    void open(const std::string& path, bool prefer_hardware = true, int timeout_ms = 2000,
+              std::stop_token cancel_open = {});
     // Configure before open(); preserved across close/open and reconnects.
     void set_yuv_simd_enabled(bool enabled) noexcept { yuv_simd_enabled_ = enabled; }
     bool read(MediaFrame& frame);
@@ -60,7 +64,7 @@ public:
 
 private:
     struct Impl;
-    std::shared_ptr<Impl> impl_;
+    std::atomic<std::shared_ptr<Impl>> impl_;
     bool yuv_simd_enabled_ = true;
 };
 
@@ -70,8 +74,8 @@ struct EncodedAccessUnit {
     bool keyframe = false;
 };
 
-// Synchronous, reusable, zero-B-frame H.264 encoder. Tries actual QSV opens
-// before libx264; encode throws if an encoder delays or misidentifies output.
+// Synchronous, reusable, zero-B-frame H.264 encoder. Tries libx264 before QSV;
+// encode throws if an encoder delays or misidentifies output.
 // Every keyframe carries SPS/PPS and each result is an Annex-B access unit.
 class H264StreamEncoder {
 public:

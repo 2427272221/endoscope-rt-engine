@@ -83,12 +83,17 @@ def _safe_clip_path(directory, filename):
 
 
 def _single_byte_range(value, size):
-    """RFC 7233 single range; unsupported/malformed (including multi) is ignored."""
-    if value is None or len(value) > 256:
+    """None ignores an unsupported unit/multipart request; False selects 416."""
+    if value is None:
         return None
-    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value.strip(), flags=re.I)
+    value = value.strip()
+    if value[:6].lower() != "bytes=" or "," in value:
+        return None
+    if len(value) > 256:
+        return False
+    match = re.fullmatch(r"([0-9]*)-([0-9]*)", value[6:])
     if match is None or not any(match.groups()):
-        return None
+        return False
     first, last = match.groups()
     if not first:
         suffix = int(last)
@@ -96,7 +101,7 @@ def _single_byte_range(value, size):
     start = int(first)
     end = int(last) if last else size - 1
     if last and start > end:
-        return None  # Invalid byte-range-spec: ignore, rather than label unsatisfiable.
+        return False
     return False if start >= size else (start, min(end, size - 1))
 
 
@@ -1133,7 +1138,7 @@ class CompareEngine:
             if ctx.native_engine is not None:
                 return ctx.native_engine.export_dicom_sc()
             if ctx.dicom_sc is None:
-                raise CppCoreError("No native keyframe is available for DICOM export")
+                raise CppCoreStateError("No native keyframe is available for DICOM export")
             return ctx.dicom_sc
 
     def _bootstrap(self, ctx):
@@ -1761,10 +1766,28 @@ def create_app(
         return JSONResponse({"detail": str(exc)}, status_code=status,
                             headers={"Cache-Control": "no-store"})
 
+    def config_object(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate configuration field")
+        return values
+
     @app.post("/api/config")
     async def api_config(request: Request):
         try:
-            values = await request.json()
+            limit = 32 * 1024
+            length = request.headers.get("content-length")
+            if length is not None and (not length.isascii() or not length.isdecimal() or
+                                       len(length) > 20 or int(length) > limit):
+                return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400,
+                                    headers={"Cache-Control": "no-store"})
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(chunk) > limit - len(body):
+                    return JSONResponse({"detail": "HTTP request too large"}, status_code=400,
+                                        headers={"Cache-Control": "no-store"})
+                body.extend(chunk)
+            values = json.loads(body, object_pairs_hook=config_object)
             if not isinstance(values, dict) or not values:
                 raise ValueError("configuration must be a nonempty object")
             runtime_values = {key: value for key, value in values.items() if key != "enhance_vascular"}
@@ -1778,6 +1801,8 @@ def create_app(
             health = await asyncio.to_thread(engine.update_runtime_config, **values)
             return JSONResponse({"status": "applied", "updated": values, "health": health},
                                 headers={"Cache-Control": "no-store"})
+        except RecursionError:
+            return control_error(ValueError("invalid runtime configuration JSON"))
         except (ValueError, CppCoreError, AttributeError) as exc:
             return control_error(exc)
 
@@ -1794,6 +1819,14 @@ def create_app(
                                 headers={"Cache-Control": "no-store"})
         except (ValueError, CppCoreError, AttributeError) as exc:
             return control_error(exc)
+
+    @app.api_route("/api/webrtc/offer", methods=["GET", "HEAD", "POST"])
+    def unavailable_webrtc():
+        return JSONResponse({"available": False, "webrtc": False, "transport": "websocket",
+                             "protocols": ["RTAV", "RTFR"], "rtp_transport": False,
+                             "reason": "No local libdatachannel WebRTC transport is installed; "
+                                       "use RTAV H264 over WebSocket or MJPEG fallback."},
+                            status_code=501, headers={"Cache-Control": "no-store"})
 
     @app.api_route("/live/{name:path}", methods=["GET", "HEAD"])
     def api_hls(name: str, request: Request):
@@ -1852,13 +1885,13 @@ def create_app(
         headers = {"Cache-Control": "no-store"}
         path = _safe_clip_path(Path(clip_dir), filename) if clip_dir else None
         if path is None:
-            return Response(status_code=404, headers=headers)
+            return JSONResponse({"detail": "Clip not found"}, status_code=404, headers=headers)
         try:
             before = path.lstat()
             timeline = _read_clip_sei(path)
             current = _safe_clip_path(Path(clip_dir), filename)
             if current is None or not os.path.samestat(before, current.lstat()):
-                return Response(status_code=404, headers=headers)
+                return JSONResponse({"detail": "Clip not found"}, status_code=404, headers=headers)
             return JSONResponse(timeline, headers=headers)
         except (CppCoreUnsupportedError, FileNotFoundError):
             return JSONResponse({"detail": "Local clip metadata reader unavailable"}, status_code=503, headers=headers)
@@ -1921,12 +1954,16 @@ def create_app(
     @app.get("/api/export/dicom")
     def api_export_dicom():
         engine = app.state.active_engine
-        if engine is None:
-            return Response("No native keyframe is available", status_code=409, media_type="text/plain")
         try:
+            if engine is None:
+                raise CppCoreStateError("DICOM export requires a frame")
             dataset = engine.export_dicom_sc()
-        except CppCoreError:
-            return Response("No native keyframe is available", status_code=409, media_type="text/plain")
+        except CppCoreStateError:
+            return Response("DICOM export requires a frame\n", status_code=409, media_type="text/plain",
+                            headers={"Cache-Control": "no-store"})
+        except (CppCoreError, OSError):
+            return Response("Cannot export DICOM\n", status_code=500, media_type="text/plain",
+                            headers={"Cache-Control": "no-store"})
         return Response(content=dataset, media_type="application/dicom", headers={
             "Content-Disposition": 'attachment; filename="endoscope_keyframe_sc.dcm"',
             "Cache-Control": "no-store",

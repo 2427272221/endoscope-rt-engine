@@ -152,7 +152,7 @@ void test_tamper11() {
 void test_window11() {
     rt::SrtpCipher sender(reference_key), receiver(reference_key);
     std::vector<std::vector<std::uint8_t>> wire;
-    for (std::uint16_t seq : {65533, 65534, 65535, 0, 1, 2}) {
+    for (const auto seq : std::array<std::uint16_t, 6>{65533, 65534, 65535, 0, 1, 2}) {
         auto p = packet11(seq);
         require11(sender.protect_rtp(p), "AV11 sender rollover failed");
         wire.push_back(std::move(p));
@@ -163,6 +163,17 @@ void test_window11() {
         require11(receiver.unprotect_rtp(p) && p == expected, "AV11 rollover or previous-ROC late packet rejected");
     }
     for (auto p : wire) require11(!receiver.unprotect_rtp(p), "AV11 previous-ROC replay accepted");
+    // The highest packet was 2 after rollover. Exercise exact and larger forward gaps.
+    for (const auto seq : std::array<std::uint16_t, 2>{66, 131}) {
+        auto late = packet11(static_cast<std::uint16_t>(seq - 1));
+        auto next = packet11(seq);
+        require11(sender.protect_rtp(late) && sender.protect_rtp(next), "AV11 gap protection failed");
+        auto duplicate = late;
+        require11(receiver.unprotect_rtp(next) && next == packet11(seq), "AV11 forward gap rejected");
+        require11(receiver.unprotect_rtp(late) && late == packet11(static_cast<std::uint16_t>(seq - 1)),
+                  "AV11 gap did not clear previous window bits");
+        require11(!receiver.unprotect_rtp(duplicate), "AV11 repeated late packet accepted after gap");
+    }
     rt::SrtpCipher tx(reference_key), rx(reference_key);
     std::vector<std::vector<std::uint8_t>> window;
     for (std::uint16_t seq = 0; seq <= 70; ++seq) {

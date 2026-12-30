@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,8 @@ class ClinicalAudio {
 public:
     void start(const std::string& source, bool muted, double fps,
                ClockDomain domain = ClockDomain::FILE_PTS) {
+        if (!std::isfinite(fps) || fps < 1.0)
+            throw std::invalid_argument("audio requires a finite frame rate of at least 1 fps");
         sync_.reset(domain);
         audio_.set_time_origin(sync_.time_origin());
         // Local replay must never inherit WASAPI's wall-clock epoch in auto.
@@ -65,8 +68,10 @@ public:
         if (origin_us_ < 0) origin_us_ = pts_us;
         // Round absolute sample boundaries independently; do not round a frame
         // size and accumulate its error (e.g. 29.97 FPS over 242 frames).
-        const auto first = std::llround(static_cast<long double>(pts_us - origin_us_) * 48000 / 1e6L);
-        const auto end = std::llround((static_cast<long double>(pts_us - origin_us_) / 1e6L + 1.0L / fps_) * 48000);
+        // Whole seconds contribute an integral sample count and cancel out.
+        const auto phase_us = (pts_us % 1000000 - origin_us_ % 1000000 + 1000000) % 1000000;
+        const auto first = std::llround(phase_us * 48000 / 1e6L);
+        const auto end = std::llround((phase_us / 1e6L + 1.0L / fps_) * 48000);
         for (const auto& track : tracked.tracks) {
             if (track.state == TrackState::Confirmed && seen_.insert(track.id).second) {
                 audio_.enqueue_cue(AudioCue::Confirmed, pts_us);
@@ -74,10 +79,12 @@ public:
         }
         if (tracked.withdrawal_status && (tracked.withdrawal_status != previous_withdrawal_ ||
                                           pts_us >= next_pulse_us_)) {
+            const auto speed = std::isfinite(tracked.calibrated_sweep_speed)
+                ? std::clamp(tracked.calibrated_sweep_speed, 0.0f, 1000.0f) : 0.0f;
             audio_.enqueue_cue(tracked.withdrawal_status == 2 ? AudioCue::Rapid : AudioCue::Caution,
-                               pts_us, std::clamp(tracked.calibrated_sweep_speed / 1000.0f, 0.0f, 1.0f));
-            const double speed = std::clamp(static_cast<double>(tracked.calibrated_sweep_speed), 0.0, 1000.0);
-            next_pulse_us_ = pts_us + static_cast<std::int64_t>(800000.0 - 550.0 * speed);
+                               pts_us, speed / 1000.0f);
+            const auto interval = static_cast<std::int64_t>(800000.0 - 550.0 * speed);
+            next_pulse_us_ = pts_us > INT64_MAX - interval ? INT64_MAX : pts_us + interval;
         }
         previous_withdrawal_ = tracked.withdrawal_status;
         pcm_.resize(static_cast<std::size_t>(std::max<std::int64_t>(1, end - first)));

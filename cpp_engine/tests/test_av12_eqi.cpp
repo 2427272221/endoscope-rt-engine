@@ -128,6 +128,23 @@ void test_duplicates_gaps_and_quality() {
     require_close(malformed.score().coverage_score, 25, "coverage must clamp invalid values without NaN propagation");
     require_close(malformed.score().effective_seconds, 0, "invalid frame durations cannot earn time");
 }
+void test_frame_rate_boundaries() {
+    rt::QualityScorer scorer;
+    rt::TrackerFrame tracked{};
+    const RtRefinement mask{};
+    scorer.observe_frame(tracked, mask, 0, 0, 1);
+    for (const double fps : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity(), std::numeric_limits<double>::denorm_min()}) {
+        ++tracked.frame_index;
+        const auto& score = scorer.observe_frame(tracked, mask, 0, tracked.frame_index * 1000000, fps);
+        finite_score(score);
+        require(score.effective_seconds == 0 && score.score == 0, "invalid FPS must not earn time or EQI");
+    }
+    ++tracked.frame_index;
+    const auto& recovered = scorer.observe_frame(tracked, mask, 0, std::numeric_limits<std::int64_t>::max(), 2);
+    finite_score(recovered);
+    require_close(recovered.effective_seconds, 0.5, "extreme PTS gap must earn only one valid frame interval");
+}
 void test_coverage_modality_and_pairing() {
     rt::QualityScorer covered, blind, dual, wli;
     for (int i = 0; i < 20; ++i) {
@@ -202,6 +219,13 @@ void test_coverage_modality_and_pairing() {
     scorer.observe_frame(tracked, mask, 1, 20000000, 1);
     require(scorer.score().confirmed_lesions == 2 && scorer.score().measured_lesions == 1,
             "expired masks cannot measure a newly confirmed lesion");
+    for (const auto diameter : {0.0f, -1.0f, std::numeric_limits<float>::max(),
+             std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        mask.mask_frame_index = ++tracked.frame_index;
+        mask.mask_eq_diameter_pct = diameter;
+        scorer.observe_frame(tracked, mask, 1, tracked.frame_index * 1000000, 1);
+        require(scorer.score().measured_lesions == 1, "impossible diameters must not earn measurement evidence");
+    }
 }
 std::string_view dicom_value(const std::vector<std::uint8_t>& data, unsigned group, unsigned element) {
     const auto u16 = [&](std::size_t i) { return unsigned(data.at(i)) | unsigned(data.at(i + 1)) << 8; };
@@ -238,7 +262,9 @@ void test_serialization_and_dicom() {
     p.srtcp_protected_packets = (1ull << 40) + 3;
     p.srtcp_auth_failures = 9;
     p.gpu_preprocess_active = 1;
-    std::strcpy(p.gpu_adapter_name, "GPU \"adapter\"\\test");
+    constexpr char adapter[] = "GPU \"adapter\"\\test";
+    static_assert(sizeof(adapter) <= sizeof(p.gpu_adapter_name));
+    std::memcpy(p.gpu_adapter_name, adapter, sizeof(adapter));
     const auto health = rt::health_json(p, "paused");
     rt::FramePacket packet;
     packet.pack(p, {}, {}, "CPU", false, 0, {}, 0, 0, "avc1.42c01e", true);
@@ -342,6 +368,7 @@ void test_av12_eqi() {
                   offsetof(RtTelemetryP19, eqi_measurement_score) == 2016 && offsetof(RtTelemetryP19, eqi_effective_seconds) == 2024);
     test_duration_and_no_lesion();
     test_duplicates_gaps_and_quality();
+    test_frame_rate_boundaries();
     test_coverage_modality_and_pairing();
     test_serialization_and_dicom();
     test_poll_canaries_and_restart();

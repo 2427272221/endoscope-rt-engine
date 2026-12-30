@@ -1,4 +1,5 @@
 #include "media_output_worker.hpp"
+#include "lockfree_ring.hpp"
 #include "rt_c_api.h"
 #include "../src/frame_packet.hpp"
 #include <cstddef>
@@ -61,6 +62,45 @@ void test_av6_media_worker() {
     try { errors.drain(); } catch (const std::runtime_error&) { raised = true; }
     require(raised, "encoder errors must be observable by producer");
     errors.close();
+    rt::LockFreeSpscRing<int, 2> ring;
+    ring.publish(1);
+    ring.publish(2);
+    ring.close();
+    require(ring.publish(3) == 3, "closed frame ring must return unadmitted storage");
+    const auto tail = ring.wait_acquire_latest();
+    require(tail.value == 2 && tail.skipped_count == 1 && tail.skipped[0] == 1,
+            "close must retain the final frame and return skipped storage");
+    ring.release();
+    require(!ring.wait_acquire_latest().value && ring.published_count() == 2 && ring.acquired_count() == 1,
+            "skipped frames must not be counted as acquired frames");
+
+    std::promise<void> started, resume;
+    auto proceed = resume.get_future();
+    rt::MediaOutputWorker stopping;
+    bool finalized = false;
+    stopping.submit([&] { started.set_value(); proceed.wait(); stopping.close(); });
+    started.get_future().wait();
+    stopping.submit([&] { finalized = true; });
+    resume.set_value();
+    stopping.close();
+    stopping.rethrow_if_failed();
+    require(finalized && stopping.stats().completed == 2, "callback stop must not self-join or abandon retained work");
+
+    std::promise<void> idle_started, fail_idle;
+    auto fail = fail_idle.get_future();
+    rt::MediaOutputWorker polling([&] {
+        idle_started.set_value();
+        fail.wait();
+        throw std::runtime_error("poll failed");
+    });
+    idle_started.get_future().wait();
+    bool delivered_after_error = false;
+    polling.submit([&] { delivered_after_error = true; });
+    fail_idle.set_value();
+    polling.close();
+    raised = false;
+    try { polling.rethrow_if_failed(); } catch (const std::runtime_error&) { raised = true; }
+    require(raised && delivered_after_error, "idle failure must remain observable without discarding admitted work");
     rt::MediaOutputWorker ordered;
     int completed = 0;
     for (int i = 0; i < 12; ++i) { ordered.submit([&] { ++completed; }); ordered.drain(); }

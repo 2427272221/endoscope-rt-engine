@@ -377,7 +377,8 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p7(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_mining_stats(
     void* engine, int32_t* mined, int32_t* dropped, int32_t* errors);
 
-/* Empty depth_model selects the photometric proxy; threads=0 selects the native default. */
+/* Empty depth_model selects the photometric proxy; threads=0 selects the native default.
+ * render_annotations and io_binding are boolean flags (0 or 1). */
 RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
     const char* model_path, int32_t width, int32_t height, int32_t capacity,
     int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
@@ -603,7 +604,7 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p19(
     void* engine, RtTelemetryP19* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
-/* Stopped only. auto|d3d11|cpu; unsupported/failed hardware uses CPU. */
+/* Stopped only. auto uses CPU for host inference; unsupported/failed hardware uses CPU. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_gpu_preprocess(
     void* engine, const char* mode);
 

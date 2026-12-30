@@ -1,4 +1,5 @@
 #include "rt_c_api.h"
+#include "utf8_path.hpp"
 #include "mucosal_enhancer.hpp"
 #include "cmaf_hls_muxer.hpp"
 #include "srtp_cipher.hpp"
@@ -93,7 +94,9 @@ static_assert(sizeof(RtTelemetryP12) == 1080 &&
               offsetof(RtTelemetryP12, working_set_mb) == sizeof(RtTelemetryP11));
 static_assert(sizeof(RtTelemetryP13) == 1136 && offsetof(RtTelemetryP13, osd_simd_active) == 1080);
 static_assert(sizeof(RtTelemetryP14) == 1176 && offsetof(RtTelemetryP14, rtsp_active_sessions) == 1136);
-static_assert(sizeof(RtTelemetryP15) == 1720 && offsetof(RtTelemetryP15, latest_clip_path) == 1204);
+static_assert(sizeof(RtTelemetryP15) == 1720 &&
+              offsetof(RtTelemetryP15, rtsp_tcp_sessions) == sizeof(RtTelemetryP14) &&
+              offsetof(RtTelemetryP15, latest_clip_path) == 1204);
 static_assert(sizeof(RtRuntimeConfig) == 24 && offsetof(RtRuntimeConfig, pip_enabled) == 20);
 static_assert(sizeof(RtTelemetryP16) == 1768 && offsetof(RtTelemetryP16, avc_codec_string) == 1720 &&
               offsetof(RtTelemetryP16, rtsp_sessions_reaped) == 1736);
@@ -342,10 +345,10 @@ public:
         if (started_) {
             return fail(RT_RC_ERR_STATE, "engine is already started");
         }
+        media_output_.reset();
         capture_.release();
         media_reader_.close();
         mp4_recorder_.reset();
-        media_finished_ = false;
         clip_control_.store(2u);
         {
             std::lock_guard producer(hls_mutex_);
@@ -436,6 +439,8 @@ public:
                 clips.audio_enabled = aac_encoder_ != nullptr;
                 clip_recorder_ = std::make_unique<rt::EventClipRecorder>(clips);
             }
+            gpu_preprocessor_ = std::make_unique<rt::D3d11Preprocessor>(
+                model_->runtime.preprocess_mode(gpu_preprocess_mode_));
             rebase_requested_.store(true);
             reopen_requested_.store(false);
             if (!record_mp4_path_.empty()) {
@@ -446,6 +451,8 @@ public:
             capture_.release();
             media_reader_.close();
             mp4_recorder_.reset();
+            clip_recorder_.reset();
+            aac_encoder_.reset();
             audio_.stop();
             rtp_streamer_.reset();
             rtsp_server_.reset();
@@ -455,8 +462,8 @@ public:
             errored_ = true;
             return fail(RT_RC_ERR_RUNTIME, std::string("media: ") + error.what());
         }
+        media_finished_ = false;
         last_pts_us_ = -1;
-        gpu_preprocessor_ = std::make_unique<rt::D3d11Preprocessor>(gpu_preprocess_mode_);
         quality_scorer_.reset();
         stream_encoder_.reset();
         hls_low_encoder_.reset();
@@ -490,6 +497,7 @@ public:
         try {
             miner_ = std::make_unique<rt::HardExampleMiner>(mine_dir_);
         } catch (const std::exception& error) {
+            refiner_.reset();
             finish_media();
             return fail(RT_RC_ERR_RUNTIME, std::string("miner: ") + error.what());
         }
@@ -558,6 +566,7 @@ public:
         } catch (const std::exception& error) {
             started_ = false;
             miner_.reset();
+            refiner_.reset();
             finish_media();
             return fail(RT_RC_ERR_RUNTIME,
                         std::string("failed to launch worker: ") + error.what());
@@ -976,7 +985,7 @@ public:
         try {
             const auto annotated = rt::OsdCompositor::compose(source, p10, tracks);
             const auto bytes = rt::DicomWriter::encode(annotated, telemetry);
-            std::ofstream output(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+            std::ofstream output(rt::utf8_path(path), std::ios::binary | std::ios::trunc);
             if (!output) throw std::runtime_error("cannot open DICOM output");
             output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             output.close();
@@ -1266,9 +1275,9 @@ private:
         if (confirmed >= 0 && confirmed <= media_pts_us_ &&
             confirmed_clip_pts_.compare_exchange_strong(confirmed, -1))
             clip_recorder_->trigger(confirmed);
-        if ((clip_control_.fetch_and(~1u, std::memory_order_acq_rel) & 1u) &&
-            !clip_recorder_->trigger(media_pts_us_, true))
-            throw std::runtime_error("manual event clip could not be admitted");
+        // No IDR or a full writer queue is a counted rejection, not a media failure.
+        if (clip_control_.fetch_and(~1u, std::memory_order_acq_rel) & 1u)
+            clip_recorder_->trigger(media_pts_us_, true);
         const auto error = clip_recorder_->stats().error;
         if (!error.empty()) throw std::runtime_error("event clip: " + error);
     }
@@ -1381,6 +1390,7 @@ private:
         media_reader_.close();
         aux_source_.close();
         aux_stream_active_.store(false);
+        if (rtp_streamer_) rtp_streamer_->close();
         if (rtsp_server_) rtsp_server_->close();
         if (shm_sink_) shm_sink_->close();
         if (logger_) { logger_->log("info", "engine_stop"); logger_->close(); }
@@ -1438,8 +1448,8 @@ private:
         std::unique_lock<std::mutex> lock(control_mutex_);
         while (true) {
             control_cv_.wait(lock, [this] {
-                return stop_requested_ || step_requests_ > step_started_ ||
-                       (running_ && !ended_ && !errored_);
+                return stop_requested_ || (!ended_ && !errored_ &&
+                       (step_requests_ > step_started_ || running_));
             });
             if (stop_requested_) {
                 break;
@@ -2379,6 +2389,8 @@ RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
     int32_t threads, const char* depth_model) {
     try {
         if (!model_path) throw std::invalid_argument("model path is null");
+        if ((render_annotations != 0 && render_annotations != 1) || (io_binding != 0 && io_binding != 1))
+            throw std::invalid_argument("render_annotations and io_binding must be 0 or 1");
         if (!ep || gpu_id < 0 || threads < 0) throw std::invalid_argument("invalid EP configuration");
         rt::PipelineConfig config;
         config.model = model_path;

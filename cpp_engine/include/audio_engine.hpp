@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_line_atomic.hpp"
 
 #include <array>
 #include <atomic>
@@ -19,21 +20,21 @@ class AudioSpscRing {
     static_assert(Capacity > 0 && std::is_trivially_copyable_v<T>);
 public:
     bool push(const T& value) noexcept {
-        const auto w = write_.load(std::memory_order_relaxed);
-        const auto used = w - read_.load(std::memory_order_acquire);
+        const auto w = write_.value.load(std::memory_order_relaxed);
+        const auto used = w - read_.value.load(std::memory_order_acquire);
         if (used == Capacity) return false;
         data_[w % Capacity] = value;
         // The producer alone raises this counter, before publishing its slot.
         if (used + 1 > high_watermark_.load(std::memory_order_relaxed))
             high_watermark_.store(used + 1, std::memory_order_release);
-        write_.store(w + 1, std::memory_order_release);
+        write_.value.store(w + 1, std::memory_order_release);
         return true;
     }
     bool pop(T& value) noexcept {
-        const auto r = read_.load(std::memory_order_relaxed);
-        if (r == write_.load(std::memory_order_acquire)) return false;
+        const auto r = read_.value.load(std::memory_order_relaxed);
+        if (r == write_.value.load(std::memory_order_acquire)) return false;
         value = data_[r % Capacity];
-        read_.store(r + 1, std::memory_order_release);
+        read_.value.store(r + 1, std::memory_order_release);
         return true;
     }
     // Retry if the consumer advances across the snapshot. Reading write then
@@ -41,9 +42,9 @@ public:
     // queue that never existed. A stable reader brackets a real occupancy.
     std::size_t size() const noexcept {
         for (;;) {
-            const auto r = read_.load(std::memory_order_acquire);
-            const auto w = write_.load(std::memory_order_acquire);
-            if (r == read_.load(std::memory_order_acquire))
+            const auto r = read_.value.load(std::memory_order_acquire);
+            const auto w = write_.value.load(std::memory_order_acquire);
+            if (w - r <= Capacity && r == read_.value.load(std::memory_order_acquire))
                 return static_cast<std::size_t>(w - r);
         }
     }
@@ -51,15 +52,15 @@ public:
         return static_cast<std::size_t>(high_watermark_.load(std::memory_order_acquire));
     }
     void clear() noexcept { // Only while both endpoints are stopped.
-        read_.store(0, std::memory_order_relaxed);
-        write_.store(0, std::memory_order_relaxed);
+        read_.value.store(0, std::memory_order_relaxed);
+        write_.value.store(0, std::memory_order_relaxed);
         high_watermark_.store(0, std::memory_order_relaxed);
     }
 private:
-    std::array<T, Capacity> data_{};
-    alignas(64) std::atomic<std::uint64_t> write_{0};
-    alignas(64) std::atomic<std::uint64_t> read_{0};
+    CacheLineAtomic<std::uint64_t> write_;
+    CacheLineAtomic<std::uint64_t> read_;
     std::atomic<std::uint64_t> high_watermark_{0};
+    std::array<T, Capacity> data_{};
 };
 
 struct AudioVadStats {
@@ -73,7 +74,7 @@ struct AudioVadStats {
     std::uint64_t vad_noise_suppressed = 0;
 };
 
-// Stateful mono, finite float PCM at 48 kHz. Two Butterworth biquads (300 Hz
+// Stateful mono float PCM at 48 kHz; nonfinite input is silence. Two biquads (300 Hz
 // highpass then 3400 Hz lowpass), exponential energy and rolling 20 ms ZCR.
 // No allocation in process; chunking does not change decisions or sample PTS.
 class AudioVadDetector {

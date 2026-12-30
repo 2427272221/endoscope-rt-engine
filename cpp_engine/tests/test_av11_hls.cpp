@@ -14,6 +14,7 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -300,6 +301,27 @@ void test_av11_hls_validation() {
     rejects<std::logic_error>([&] { muxer.append_video(f.high[0], f.low[0]); }, "unopened dual append accepted");
     muxer.open(66, 50, 4, f.high[0], false);
     rejects<std::logic_error>([&] { muxer.append_video(f.high[0], f.low[0]); }, "legacy mode accepted paired append");
+    // Local x264 66x50 High 4:4:4 IDR, SPS matrix flag set, first scaling list
+    // uses se(-8) for the default matrix. Exercise libavcodec, not a second SPS parser.
+    auto high444 = f.high[0];
+    high444.annexb = {
+        0x00,0x00,0x00,0x01,0x67,0xf4,0x00,0x0a,0x91,0xb0,0x88,0x00,0xd9,0x45,0x27,0x8f,
+        0x8f,0xc0,0x44,0x00,0x00,0x03,0x00,0x04,0x00,0x00,0x03,0x00,0x20,0x3c,0x48,0x96,
+        0x58,0x00,0x00,0x00,0x01,0x68,0xeb,0xe3,0xc4,0x48,0x44,0x00,0x00,0x00,0x01,0x65,
+        0x88,0x84,0x00,0x10,0xff,0xfe,0xf7,0x4a,0x7c,0xcb,0x2d,0x10,0xe9,0xfc,0xcb,0x2b,
+        0xe2,0x26,0xfc,0xcb,0x15,0x06,0x7f,0xff,0xd3,0xff,0x93,0x5d,0x14,0x5d,0x77,0xbe,
+        0x45,0xf9,0x0a,0x67,0xc1,
+    };
+    rt::CmafHlsMuxer variants;
+    variants.open_variants(66, 50, 4, high444, f.low[0], false);
+    variants.append_video(high444, f.low[0]);
+    variants.finish();
+    const auto picture = decode(joined(variants.resource("high/init.mp4"), variants.resource("high/seg_0.m4s")));
+    require(picture.width == 66 && picture.height == 50 && picture.video_pts.size() == 1,
+            "High 4:4:4 SPS with scaling list did not preserve dimensions");
+    high444.annexb.erase(high444.annexb.begin() + 10, high444.annexb.begin() + 33);
+    rejects([&] { variants.open_variants(66, 50, 4, high444, f.low[0], false); },
+            "truncated scaling-list Exp-Golomb code accepted");
     rejects([&] { muxer.open_variants(66, 50, 4, f.high[0], f.high[0], false); }, "high media was mislabeled low");
     require(muxer.variant_count() == 1, "invalid dual reopen destroyed current muxer");
     auto low = f.low[0];
@@ -309,6 +331,16 @@ void test_av11_hls_validation() {
     rejects([&] { muxer.open_variants(66, 50, 4, f.high[0], low, false); }, "dual open accepted incorrect key flag");
     rejects([&] { muxer.open_variants(68, 50, 4, f.high[0], f.low[0], false); }, "dual open accepted false SPS resolution");
     rejects([&] { muxer.open_variants(66, 50, 0, f.high[0], f.low[0], false); }, "dual open accepted invalid rate");
+    rejects([&] { muxer.open(66, 50, std::numeric_limits<double>::min(), f.high[0], false); },
+            "unrepresentable frame interval accepted");
+    auto invalid_start = f.high[0];
+    invalid_start.pts_us = AV_NOPTS_VALUE;
+    rejects([&] { muxer.open(66, 50, 4, invalid_start, false); }, "missing source PTS accepted");
+    muxer.open(66, 50, 4, f.high[0], true, f.config);
+    auto early = f.audio.front();
+    early.pts_us = INT64_MIN + 1;
+    rejects([&] { muxer.append_audio(early); }, "overflowing AAC offset accepted");
+    muxer.append_audio(f.audio.front());
     rejects([&] { muxer.open_variants(66, 50, 4, f.high[0], f.low[0], true, "zzzz"); }, "dual open accepted invalid AAC config");
     muxer.open_variants(66, 50, 4, f.high[0], f.low[0], false);
     rejects<std::logic_error>([&] { muxer.append_video(f.high[0]); }, "dual mode accepted unpaired high media");

@@ -62,13 +62,15 @@ bool transient_error(int error) {
 
 struct SocketOwner {
     NativeSocket value = invalid_socket;
-    ~SocketOwner() {
+    ~SocketOwner() { reset(); }
+    void reset() noexcept {
         if (value == invalid_socket) return;
 #ifdef _WIN32
         closesocket(value);
 #else
         close(value);
 #endif
+        value = invalid_socket;
     }
 };
 
@@ -582,6 +584,11 @@ struct RtpUdpStreamer::Impl {
 RtpUdpStreamer::RtpUdpStreamer(RtpUdpConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 RtpUdpStreamer::~RtpUdpStreamer() = default;
+void RtpUdpStreamer::close() noexcept {
+    impl_->rtcp_socket.reset();
+    impl_->socket.reset();
+    impl_->srtp.reset();
+}
 
 void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts_us) {
     // Splitting the conversion keeps even INT64_MAX source PTS multiplication in range.

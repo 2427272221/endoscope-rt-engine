@@ -1,4 +1,5 @@
 #include "hard_example_miner.hpp"
+#include "utf8_path.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 #include <atomic>
@@ -39,7 +40,7 @@ struct HardExampleMiner::Impl {
     std::atomic<int> mined{0}, dropped{0}, errors{0};
     std::thread worker;
 
-    explicit Impl(const std::string& path) : root(fs::u8path(path)), worker([this]{ run(); }) {}
+    explicit Impl(const std::string& path) : root(utf8_path(path)), worker([this]{ run(); }) {}
 
     void enqueue(Job job, bool drain = false) {
         std::unique_lock lock(mutex);

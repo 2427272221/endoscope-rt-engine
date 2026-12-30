@@ -15,6 +15,7 @@ extern "C" {
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -109,6 +110,13 @@ void test_aac_sample_timeline() {
     require_clip(encoder.flush().empty(), "AAC flush must be idempotent");
     encoder.open();
     require_clip(encoder.flush().empty(), "empty reopened AAC encoder must not emit a fabricated timeline");
+    encoder.open();
+    bool overflow = false;
+    try {
+        encoder.encode(std::vector<float>(3 * 1024), std::numeric_limits<std::int64_t>::max() - 1000);
+        encoder.flush();
+    } catch (const std::overflow_error&) { overflow = true; }
+    require_clip(overflow, "AAC output must not wrap a source timestamp into the negative range");
 }
 
 struct EncodedFixture {
@@ -329,6 +337,79 @@ void test_manual_overlap_with_delayed_audio(const EncodedFixture& fixture) {
         require_clip(decoded.metadata[i] == "{\"frame\":" + std::to_string(i) + "}",
                      "extended event has a missing or duplicate frame across its former end");
 }
+void test_media_reopen_and_rebase(const EncodedFixture& fixture) {
+    TempClips files;
+    const auto path = (files.path / "reopen.mp4").string();
+    rt::FMP4EncodedMuxer muxer;
+    muxer.open(path, 64, 48, 5, fixture.video.front(), false);
+    auto invalid = fixture.video.front();
+    invalid.pts_us = std::numeric_limits<std::int64_t>::min() + 1;
+    bool rejected = false;
+    try { muxer.append_video(invalid); } catch (const std::invalid_argument&) { rejected = true; }
+    require_clip(rejected, "clip accepted a timestamp which overflows when rebased");
+    muxer.append_video(fixture.video.front());
+    muxer.finish();
+    rt::FFmpegVideoReader reader;
+    std::stop_source stopped;
+    stopped.request_stop();
+    bool cancelled = false;
+    try { reader.open(path, false, 2000, stopped.get_token()); }
+    catch (const rt::MediaInputError& error) { cancelled = error.kind() == rt::MediaInputErrorKind::Cancelled; }
+    rt::MediaFrame frame;
+    require_clip(cancelled && !reader.read(frame), "pre-cancelled rewind opened a fresh decoder");
+    reader.open(path, false);
+    require_clip(reader.read(frame) && !frame.bgr.empty() && !reader.read(frame),
+                 "a cancelled rewind prevented a fresh local session from reaching EOF");
+}
+
+void test_early_audio_and_retriggers(const EncodedFixture& fixture) {
+    TempClips files;
+    auto config = clip_config(files.path);
+    config.audio_enabled = true;
+    config.audio_config = fixture.config;
+    config.pre_seconds = 0;
+    config.post_seconds = 1;
+    const auto origin = EncodedFixture::origin;
+    rt::EventClipRecorder recorder(config);
+    recorder.append_audio(fixture.audio[0]);
+    recorder.append_audio(fixture.audio[1]);
+    recorder.append_video(fixture.video[0]);
+    require_clip(recorder.trigger(origin), "first GOP was unavailable after AAC priming");
+    for (std::size_t i = 1; i <= 11; ++i) recorder.append_video(fixture.video[i]);
+    for (int i = 0; i < 8; ++i)
+        require_clip(recorder.trigger(fixture.video[11].pts_us, true), "rapid manual extension rejected");
+    for (std::size_t i = 2; i < fixture.audio.size() && fixture.audio[i].pts_us < origin + 2200000; ++i)
+        recorder.append_audio(fixture.audio[i]);
+    recorder.close();
+    const auto stats = recorder.stats();
+    require_clip(stats.error.empty() && stats.clips_saved_count == 1 && stats.pending_clips == 0,
+                 "rapid extensions must finalize exactly one clip");
+    const auto clip = decode_clip(stats.latest_path);
+    require_clip(clip.frames == 12 && clip.last_video_us == 2200000,
+                 "delayed AAC with short history lost a GOP during extension");
+    require_clip(clip.aac_packets.size() >= 2 && clip.aac_packets[0] == fixture.audio[0].data &&
+                 clip.aac_packets[1] == fixture.audio[1].data, "audio preceding the first video append lost priming");
+
+    config.post_seconds = 0;
+    config.max_bytes = sizeof(rt::EncodedAccessUnit) + std::max(fixture.video[0].annexb.size(), fixture.video[5].annexb.size());
+    rt::EventClipRecorder bounded(config);
+    bounded.append_video(fixture.video[0]);
+    require_clip(bounded.trigger(origin), "bounded initial trigger failed");
+    bounded.append_video(fixture.video[5]);
+    require_clip(!bounded.trigger(fixture.video[5].pts_us, true) && bounded.stats().rejected_triggers == 1,
+                 "byte-capped manual extension was not counted as rejected");
+    bounded.close();
+    require_clip(bounded.stats().clips_saved_count == 1 && !bounded.stats().error.empty(),
+                 "byte-capped extension lost the admitted clip or hid early finalization");
+
+    rt::EventClipRecorder invalid(config);
+    auto packet = fixture.audio.front();
+    packet.duration_samples = 96000;
+    packet.pts_us = std::numeric_limits<std::int64_t>::max() - 1500000;
+    invalid.append_audio(packet);
+    require_clip(!invalid.stats().error.empty(), "AAC packet end must not overflow the source clock");
+}
+
 void test_short_history_and_eof(const EncodedFixture& fixture) {
     TempClips files;
     rt::EventClipRecorder recorder(clip_config(files.path));
@@ -396,6 +477,8 @@ void test_av8_clip() {
     const EncodedFixture fixture;
     test_clip_decode_history_and_writer(fixture);
     test_manual_overlap_with_delayed_audio(fixture);
+    test_media_reopen_and_rebase(fixture);
+    test_early_audio_and_retriggers(fixture);
     test_short_history_and_eof(fixture);
     test_queued_writer(fixture);
     test_writer_error_and_bounded_admission(fixture);

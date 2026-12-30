@@ -56,6 +56,20 @@ class Av5NativeTests(unittest.TestCase):
             core.stop()
             self.assertEqual(core.health()["state"], "stopped")
 
+    def test_stop_releases_feedback_port_before_destroy(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        with self.engine(audio_source="off", rtp_dst="127.0.0.1:5004", rtcp_port=port,
+                         sdp_out=self.directory / "feedback.sdp") as core:
+            for _ in range(2):
+                core.start(self.source)
+                core.stop()
+                core.stop()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    probe.bind(("127.0.0.1", port))
+                    self.assertEqual(probe.getsockname()[1], port)
+
     def test_rtp_survives_independent_web_jpeg_selection(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
             receiver.bind(("127.0.0.1", 0))

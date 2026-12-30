@@ -18,7 +18,8 @@ class ArchivePreservationTests(unittest.TestCase):
         directory = Path(self.temp.name)
         self.summary = directory / "summary.csv"
         self.report = directory / "report.md"
-        self.summary.write_bytes(ab.SUMMARY_PATH.read_bytes())
+        self.original_csv = ab.SUMMARY_PATH.read_bytes()
+        self.summary.write_bytes(self.original_csv)
         # A separately collected AV-1 record must survive every rerun entry point,
         # including values whose precision exceeds the scheduling formatter.
         rows = ab.read_csv_rows(self.summary)
@@ -126,9 +127,39 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assert_archive_preserved()
 
     def test_tracking_refresh_keeps_p7_precision_unknowns_and_report(self):
+        before = self.summary.read_bytes()
+        tracking = [row for row in self.legacy if row["experiment"] == "tracking"]
         with patch.object(ab, "tracking_report", return_value="## 3. Cross-Frame Tracking refreshed\n"):
-            ab.refresh_tracking([])
+            ab.refresh_tracking(tracking)
+        self.assertEqual(self.summary.read_bytes(), before)
         self.assert_archive_preserved()
+
+    def test_p2_keeps_raw_frame_vectors_out_of_the_archive(self):
+        video = Path("102.mp4")
+        frame = {"stage2_runs": "1", "governor_level": "0", "window_ms": "8", "frame_index": "1",
+                 "mask_frame_index": "0", "mask_track_id": "1", "primary_track_id": "1",
+                 "active_ep": "CPUExecutionProvider", "io_binding": "1", **dict.fromkeys(ab.MASK_FIELDS, "1")}
+        run = {"frames": [frame], "mode": "cpp_ring", "frames_captured": ab.TEST_FRAMES[video.name],
+               "frames_inferred": 1, "span_s": 0.01, "e2e_ms": [10.0], "peak_mem_increment_mb": None,
+               "avg_e2e_result_ms": 11.0, **dict.fromkeys(ab.CPP_COUNTERS, 0)}
+        with patch.object(ab, "run_cpp_case", return_value=run):
+            rows = ab.run_p2([video], variants=["Stage 2 async"])
+        before = self.summary.read_bytes()
+        with patch.object(ab, "p2_report", return_value="## 7. P2 refreshed\n"):
+            ab.refresh_p2(rows)
+            once = self.summary.read_bytes()
+            ab.refresh_p2(rows)
+        self.assertTrue(once.startswith(before))
+        self.assertEqual(self.summary.read_bytes(), once)
+        last = ab.read_csv_rows(self.summary)[-2]
+        self.assertEqual(last["mask_samples"], "1")
+        self.assertFalse(last.get("frames"))
+
+    def test_missing_archive_path_does_not_launch_full_rerun(self):
+        with patch.object(sys, "argv", ["run_ablation.py", "--av12-archive"]), \
+                patch.object(ab, "video_frame_count", side_effect=AssertionError("opened video")):
+            with self.assertRaisesRegex(SystemExit, "Usage"):
+                ab.main()
 
     def test_full_refresh_keeps_p7_and_architecture(self):
         existing = self.summary.parent / "available-resource"
@@ -150,14 +181,29 @@ class ArchivePreservationTests(unittest.TestCase):
             self.stack.enter_context(patch.object(ab, name, side_effect=run))
         self.stack.enter_context(patch.object(ab, "aggregate_schedule", return_value={
             "frames_captured": 614, "frames_inferred": 614, "avg_e2e_ms": 1}))
-        for name in ("run_tracking_ablation", "load_engine_benchmark", "build_summary_rows", "run_p2"):
+        for name in ("run_tracking_ablation", "load_engine_benchmark"):
             self.stack.enter_context(patch.object(ab, name, return_value=[]))
+        schedule = next(row for row in self.legacy if row["experiment"] == "schedule")
+        changed = {**schedule, "avg_e2e_ms": 12345.6789}
+        self.stack.enter_context(patch.object(ab, "build_summary_rows", return_value=[schedule, changed]))
+        p2 = next(row for row in self.legacy if row["experiment"] == "p2")
+        self.stack.enter_context(patch.object(ab, "run_p2", return_value=[p2]))
         self.stack.enter_context(patch.object(ab, "load_legacy_serial_reference", return_value={}))
         self.stack.enter_context(patch.object(ab, "render_report", return_value=(
             "## 3. Cross-Frame Tracking\n\n## 5. Execution Provider\n\n## Engineering Limits\n")))
         self.stack.enter_context(patch.object(ab, "p2_report", return_value="## 7. P2 refreshed\n"))
         ab.main()
         self.assert_archive_preserved()
+        # Exercise the checked-in bytes directly, including quoted multiline AV10 data.
+        self.summary.write_bytes(self.original_csv)
+        ab.main()
+        once = self.summary.read_bytes()
+        self.assertTrue(once.startswith(self.original_csv))
+        rows = ab.read_csv_rows(self.summary)
+        self.assertEqual(len(rows), len(self.legacy) + 1)
+        self.assertEqual(rows[-1]["avg_e2e_ms"], "12345.679")
+        ab.main()
+        self.assertEqual(self.summary.read_bytes(), once)
 
 
 if __name__ == "__main__":

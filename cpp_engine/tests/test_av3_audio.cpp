@@ -201,7 +201,7 @@ void test_audio_pcm_and_cues() {
     const auto db = 10 * std::log10(mean_square / short_output.size());
     require_audio(std::abs(engine.stats().audio_rms_dbfs - db) < 0.0001, "PCM RMS does not measure emitted samples");
     engine.start("off");
-    std::fill(short_output.begin(), short_output.end(), 1);
+    std::fill(short_output.begin(), short_output.end(), 1.0f);
     engine.render(short_output, 555);
     require_audio(!engine.enabled() && !engine.enqueue_cue(rt::AudioCue::Caution, 0) &&
         std::all_of(short_output.begin(), short_output.end(), [](float v) { return v == 0; }) &&

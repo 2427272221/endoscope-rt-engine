@@ -246,39 +246,44 @@ FrameQuality eval_frame_quality(const std::uint8_t* bgr,
         const std::uint8_t* cur = gray + static_cast<std::size_t>(y) * width;
         const std::uint8_t* next = gray + static_cast<std::size_t>(y + 1) * width;
 
-        __m256i sum_row = _mm256_setzero_si256();
-        __m256i sum_sq_row = _mm256_setzero_si256();
         int x = 1;
-        for (; x + 15 <= width - 2; x += 16) {
-            const __m256i left = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x - 1)));
-            const __m256i center = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x)));
-            const __m256i right = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x + 1)));
-            const __m256i up = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + x)));
-            const __m256i down = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(next + x)));
+        while (width - 1 - x >= 16) {
+            // Each madd lane adds at most 2 * 1020^2 per vector. Reduce
+            // after 1024 vectors while the signed 32-bit sum still fits.
+            const int end = x + 16 * std::min(1024, (width - 1 - x) / 16);
+            __m256i sum_row = _mm256_setzero_si256();
+            __m256i sum_sq_row = _mm256_setzero_si256();
+            for (; x < end; x += 16) {
+                const __m256i left = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x - 1)));
+                const __m256i center = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x)));
+                const __m256i right = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + x + 1)));
+                const __m256i up = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + x)));
+                const __m256i down = _mm256_cvtepu8_epi16(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(next + x)));
 
-            const __m256i laplacian = _mm256_sub_epi16(
-                _mm256_sub_epi16(
-                    _mm256_sub_epi16(_mm256_slli_epi16(center, 2), left),
-                    right),
-                _mm256_add_epi16(up, down));
-            sum_row = _mm256_add_epi32(
-                sum_row, _mm256_madd_epi16(laplacian, _mm256_set1_epi16(1)));
-            sum_sq_row = _mm256_add_epi32(
-                sum_sq_row, _mm256_madd_epi16(laplacian, laplacian));
-        }
+                const __m256i laplacian = _mm256_sub_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(_mm256_slli_epi16(center, 2), left),
+                        right),
+                    _mm256_add_epi16(up, down));
+                sum_row = _mm256_add_epi32(
+                    sum_row, _mm256_madd_epi16(laplacian, _mm256_set1_epi16(1)));
+                sum_sq_row = _mm256_add_epi32(
+                    sum_sq_row, _mm256_madd_epi16(laplacian, laplacian));
+            }
 
-        alignas(32) std::int32_t sum_lanes[8];
-        alignas(32) std::int32_t sum_sq_lanes[8];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(sum_lanes), sum_row);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(sum_sq_lanes), sum_sq_row);
-        for (int lane = 0; lane < 8; ++lane) {
-            laplacian_sum += sum_lanes[lane];
-            laplacian_sum_sq += static_cast<std::uint64_t>(sum_sq_lanes[lane]);
+            alignas(32) std::int32_t sum_lanes[8];
+            alignas(32) std::int32_t sum_sq_lanes[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(sum_lanes), sum_row);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(sum_sq_lanes), sum_sq_row);
+            for (int lane = 0; lane < 8; ++lane) {
+                laplacian_sum += sum_lanes[lane];
+                laplacian_sum_sq += static_cast<std::uint64_t>(sum_sq_lanes[lane]);
+            }
         }
 
         for (; x < width - 1; ++x) {

@@ -18,8 +18,8 @@ class Av9ArchiveTests(unittest.TestCase):
             experiments.mkdir()
             summary, report = experiments / "summary.csv", experiments / "report.md"
             readme = root / "README.md"
-            report.write_text("## 20. AV-8\nHistorical report\n## Engineering Limits\nLimits\n", encoding="utf-8")
-            readme.write_text("### 2.13 AV-8\nHistorical readme\n## 3. 消融实验与传输实测\nOriginal\n", encoding="utf-8")
+            report.write_text("## 20. AV-8\nHistorical report\n## 21. AV-9\nOld\n## 23. AV-11\nLater report\n## Engineering Limits\nLimits\n", encoding="utf-8")
+            readme.write_text("### 2.13 AV-8\nHistorical readme\n### 2.14 AV-9\nOld\n### 2.16 AV-11\nLater readme\n## 3. 消融实验与传输实测\nOriginal\n", encoding="utf-8")
             source = experiments / "av9_fixture.json"
             result = {
                 "experiment": "av9", "source_clip": "102", "requested_frames": 242,
@@ -54,6 +54,8 @@ class Av9ArchiveTests(unittest.TestCase):
                 self.assertEqual(snapshot, (summary.read_bytes(), report.read_bytes(), readme.read_bytes()))
                 self.assertIn("Historical report", report.read_text(encoding="utf-8"))
                 self.assertIn("Historical readme", readme.read_text(encoding="utf-8"))
+                self.assertIn("## 23. AV-11\nLater report", report.read_text(encoding="utf-8"))
+                self.assertIn("### 2.16 AV-11\nLater readme", readme.read_text(encoding="utf-8"))
                 result["checks"]["fixture_completed"] = False
                 source.write_text(json.dumps(result), encoding="utf-8")
                 with self.assertRaises(ValueError):

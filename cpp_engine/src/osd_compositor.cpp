@@ -57,6 +57,7 @@ const cv::Scalar red(65, 65, 245);
 const cv::Scalar white(235, 240, 245);
 constexpr int line_height = 22;
 constexpr int header_height = line_height * 3 + 8;
+constexpr int speed_bar_extent = 22;
 constexpr int pip_extent = 144;
 constexpr double center_gain = 0.25;
 
@@ -287,7 +288,7 @@ void OsdCompositor::cache_layout(cv::Size size) {
     mask_.setTo(0);
     int scan_top = size.height;
     if (size.width >= 80 && size.height >= header_height + 32) {
-        scan_top = size.height - 22;
+        scan_top = size.height - speed_bar_extent;
         const int width = std::min(260, size.width - 24);
         for (int i = 1; i < 3; ++i)
             cv::line(mask_, {12 + width * i / 3, size.height - 20},
@@ -373,7 +374,8 @@ void OsdCompositor::translucent_polygon(cv::Mat& image, const cv::Point* points,
 void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
                              std::span<const RtTrackInfo> tracks, bool hud) {
     const int top = hud ? header_height + 8 : 8;
-    const int bottom = hud && radar_visible(size_) ? size_.height - 180 : size_.height - 8;
+    const int reserved = !hud ? 8 : (radar_visible(size_) ? 180 : speed_bar_extent);
+    const int bottom = size_.height - reserved;
     if (size_.width < pip_extent + 18 || bottom - top < pip_extent + 2) {
         pip_ = {};
         return;
@@ -567,13 +569,18 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
     if (count >= 3) {
         std::array<cv::Point, RT_MAX_CONTOUR_POINTS> polygon;
         bool valid = true;
+        // Reject contours wholly beyond one edge before clamping can turn
+        // them into a spurious line along the frame border.
+        int common_outside = 15;
         for (int i = 0; i < count; ++i) {
             const double x = refinement.contour_x[i], y = refinement.contour_y[i];
             if (!std::isfinite(x) || !std::isfinite(y)) { valid = false; break; }
+            common_outside &= (x < 0 ? 1 : 0) | (x > 1 ? 2 : 0) |
+                              (y < 0 ? 4 : 0) | (y > 1 ? 8 : 0);
             polygon[i] = {coordinate(x * (image.cols - 1), image.cols),
                           coordinate(y * (image.rows - 1), image.rows)};
         }
-        if (valid) translucent_polygon(image, polygon.data(), count, green);
+        if (valid && !common_outside) translucent_polygon(image, polygon.data(), count, green);
     }
     for (const auto& track : tracks) {
         const bool predicted = track.state == 2;

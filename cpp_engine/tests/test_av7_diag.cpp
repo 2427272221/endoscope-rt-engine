@@ -52,6 +52,27 @@ void test_av7_diag() {
     }
     require(lines == accepted && lines > 0, "every admitted concurrent message must be persisted once");
     require(!logger.log("info", "closed"), "closed logger must not admit unwritable data");
+    {
+        Files text;
+        rt::AsyncRingLogger messages(text.log.string());
+        const std::string label = "\xe6\xb5\x8b\xe8\xaf\x95";
+        require(messages.log("info", label, std::string_view("a\0b", 3)) &&
+                messages.log("info", "cut", std::string(382, 'x') + label), "text log admission failed");
+        messages.close();
+        std::ifstream records(text.log);
+        require(std::getline(records, line) && line.find(label) != std::string::npos &&
+                line.find("a\\u0000b") != std::string::npos, "logger must preserve UTF-8 and embedded NULs");
+        require(std::getline(records, line) && line.ends_with(std::string(382, 'x') + "\"}"),
+                "bounded logging must not emit a partial UTF-8 character");
+    }
+#ifdef __linux__
+    if (std::filesystem::exists("/dev/full")) {
+        rt::AsyncRingLogger full("/dev/full");
+        require(full.log("error", "write"), "flush fixture did not admit an entry");
+        full.close();
+        require(full.stats().dropped_entries == 1, "failed buffered flush must count its lost record");
+    }
+#endif
 #ifdef _WIN32
     require(rt::write_diagnostic_minidump(files.dump.string()), "on-demand MiniDump must succeed without a crash");
     std::ifstream dump(files.dump, std::ios::binary);

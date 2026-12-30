@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -163,6 +164,32 @@ void test_av5_audio_dc_silence_and_reset() {
         "new-session reset retained old marker or suppression totals");
 }
 
+void test_av5_audio_numeric_edges() {
+    rt::AudioVadDetector detector;
+    const std::array<float, 3> damaged{std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    detector.process(damaged);
+    require_av5_audio(detector.stats().raw_rms_dbfs == -120 && detector.stats().bandpass_rms_dbfs == -120,
+        "nonfinite PCM must not poison the detector energy or filter state");
+    const auto speech = tone(rate / 4, 1000, 0.2);
+    require_av5_audio(detector.process(speech) == 1 && detector.stats().voice_activity_active,
+        "valid speech must recover after nonfinite capture samples");
+
+    constexpr auto first = std::numeric_limits<std::int64_t>::min() + 1;
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    std::array<float, 8> samples{};
+    rt::AudioEngine engine;
+    engine.start("synthetic");
+    engine.render(samples, first, {}, true);
+    require_av5_audio(engine.enqueue_cue(rt::AudioCue::Confirmed, first), "late cue admission failed");
+    engine.render(samples, last, {}, true);
+    const auto stats = engine.stats();
+    require_av5_audio(stats.audio_pts_us >= last - 21 && stats.cue_response_latency_ms > 1.8e16,
+        "wide source-clock jump wrapped the sample index or cue delay");
+    engine.render(samples, 0);
+    require_av5_audio(engine.stats().audio_pts_us == last, "sample clock wrapped past the final representable PTS");
+}
+
 void test_av5_audio_cues_and_shared_detector() {
     rt::AudioEngine mic, audible;
     mic.start("synthetic", true);
@@ -311,6 +338,7 @@ void run_av5_audio_tests() {
     test_av5_audio_noise_rejection();
     test_av5_audio_voice_and_chunk_boundaries();
     test_av5_audio_dc_silence_and_reset();
+    test_av5_audio_numeric_edges();
     test_av5_audio_cues_and_shared_detector();
     test_av5_audio_real_queue_watermarks();
     test_av5_audio_ring_observer();

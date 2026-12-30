@@ -1,5 +1,6 @@
 #include "rtp_aac_packetizer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -35,16 +36,21 @@ void test_roundtrip_boundaries() {
                         "AAC-hbr fragment count does not respect the MTU");
             for (std::size_t i = 0; i < packets.size(); ++i) {
                 const auto& packet = packets[i];
-                require_aac(packet.size() <= mtu && packet[0] == 0x80 && (packet[1] & 127) == 97 &&
+                const auto offset = i * (mtu - 16);
+                const auto count = std::min(mtu - 16, size - offset);
+                require_aac(packet.size() == 16 + count && packet[0] == 0x80 && (packet[1] & 127) == 97 &&
                     packet[2] == static_cast<std::uint8_t>(expected_sequence >> 8) &&
                     packet[3] == static_cast<std::uint8_t>(expected_sequence) &&
+                    packet[8] == 0x12 && packet[9] == 0x34 && packet[10] == 0x56 && packet[11] == 0x78 &&
                     packet[12] == 0 && packet[13] == 16 &&
-                    ((std::uint16_t(packet[14]) << 8) | packet[15]) == size * 8 &&
+                    ((std::size_t(packet[14]) << 8) | packet[15]) == (size << 3) &&
                     packet[4] == static_cast<std::uint8_t>(timestamp >> 24) &&
                     packet[5] == static_cast<std::uint8_t>(timestamp >> 16) &&
                     packet[6] == static_cast<std::uint8_t>(timestamp >> 8) &&
                     packet[7] == static_cast<std::uint8_t>(timestamp),
                     "AAC-hbr RTP header, sequence wrap, size or clock changed");
+                require_aac(std::equal(packet.begin() + 16, packet.end(), source.begin() + offset),
+                    "AAC-hbr fragment must contain unmodified raw AU bytes after its header");
                 ++expected_sequence;
                 const bool last = i + 1 == packets.size();
                 require_aac(receiver.push(packet, decoded) == last &&

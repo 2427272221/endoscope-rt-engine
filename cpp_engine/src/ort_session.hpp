@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <string_view>
 
 namespace rt {
 
@@ -15,6 +16,11 @@ struct SessionBundle {
     std::string device_label;
     bool host_binding = false;
     bool fallback = false;
+
+    std::string_view preprocess_mode(std::string_view requested) const noexcept {
+        // CPU and OpenVINO-CPU consume host tensors. Avoid synchronous GPU readback.
+        return requested == "auto" && host_binding ? std::string_view("cpu") : requested;
+    }
 };
 
 SessionBundle create_session_bundle(

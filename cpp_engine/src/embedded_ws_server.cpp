@@ -1,4 +1,5 @@
 #include "embedded_ws_server.hpp"
+#include "utf8_path.hpp"
 #include "clip_sei_reader.hpp"
 #include "clip_sei_json.hpp"
 
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cctype>
@@ -294,6 +296,7 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
                                     std::string path) {
     if (path.empty() || path == "/") path = "/index.html";
     if (path.front() == '/') path.erase(path.begin());
+    if (path.find_first_of(":%") != std::string::npos || path.find('\0') != std::string::npos) return {};
     std::filesystem::path relative(path);
     // Only one nested asset is served, with an exact URL spelling.
     if (path.find_first_of("/\\") != std::string::npos && path != "vendor/echarts.min.js") return {};
@@ -414,11 +417,13 @@ struct ByteRange {
 ByteRange byte_range(std::string value, std::uint64_t size) {
     ByteRange result{false, false, 0, size};
     value = trim(std::move(value));
-    if (value.empty() || value.size() > 256 || lower(value.substr(0, 6)) != "bytes=") return result;
+    if (lower(value.substr(0, 6)) != "bytes=" || value.find(',') != std::string::npos) return result;
+    constexpr ByteRange invalid{false, true, 0, 0};
+    if (value.size() > 256) return invalid;
     const std::string_view spec(value.data() + 6, value.size() - 6);
     const auto dash = spec.find('-');
     if (dash == std::string_view::npos || spec.find_first_not_of("0123456789-") != std::string_view::npos ||
-        spec.find('-', dash + 1) != std::string_view::npos || spec.size() == 1) return result;
+        spec.find('-', dash + 1) != std::string_view::npos || spec.size() == 1) return invalid;
     const auto number = [](std::string_view text) {
         std::uint64_t number = 0;
         const auto [ptr, error] = std::from_chars(text.data(), text.data() + text.size(), number);
@@ -434,7 +439,7 @@ ByteRange byte_range(std::string value, std::uint64_t size) {
     } else {
         result.start = number(first);
         const auto end = last.empty() ? (size ? size - 1 : 0) : number(last);
-        if (!last.empty() && result.start > end) return {false, false, 0, size};
+        if (!last.empty() && result.start > end) return invalid;
         result.partial = true;
         result.unsatisfiable = result.start >= size;
         result.length = result.unsatisfiable ? 0 : std::min(end, size - 1) - result.start + 1;
@@ -657,10 +662,10 @@ struct EmbeddedWsServer::Impl {
         if (config.clip_dir.empty()) return {};
         const auto name = decode_filename(encoded);
         if (name.empty()) return {};
-        const auto directory = std::filesystem::u8path(config.clip_dir);
+        const auto directory = utf8_path(config.clip_dir);
         const auto root_attributes = GetFileAttributesW(directory.c_str());
         if (root_attributes == INVALID_FILE_ATTRIBUTES || (root_attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
-        const auto candidate = directory / std::filesystem::u8path(name);
+        const auto candidate = directory / utf8_path(name);
         if (lower(candidate.extension().string()) != ".mp4") return {};
         const auto attributes = GetFileAttributesW(candidate.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return {};
@@ -669,7 +674,7 @@ struct EmbeddedWsServer::Impl {
 
     std::string clips_json() {
         std::string json = "{\"clips\":[";
-        const auto directory = std::filesystem::u8path(config.clip_dir);
+        const auto directory = utf8_path(config.clip_dir);
         std::set<std::string> found;
         std::error_code error;
         if (!config.clip_dir.empty() && std::filesystem::is_directory(directory, error)) {
@@ -783,7 +788,10 @@ struct EmbeddedWsServer::Impl {
             peer.remaining = range.length;
             peer.chunk_size = peer.chunk_sent = 0;
             u_long nonblocking = 1;
-            ioctlsocket(socket, FIONBIO, &nonblocking);
+            if (ioctlsocket(socket, FIONBIO, &nonblocking) != 0) {
+                peer.clip.reset();
+                return false;
+            }
             return true;
         }
         return false;
@@ -912,14 +920,21 @@ struct EmbeddedWsServer::Impl {
             return true;
         }
         if (path == "/api/config" || path == "/api/clip/trigger") {
-            if (!engine || (state != "running" && state != "paused"))
-                return send_http(socket, 409, "application/json", R"({"detail":"engine is not active"})");
             int32_t code = RT_RC_ERR_ARGUMENT;
             std::string_view body;
             try {
+                HttpConfigPatch patch;
                 if (path == "/api/config") {
                     body = request.substr(request.find("\r\n\r\n") + 4);
-                    const auto patch = http_config_patch(body);
+                    patch = http_config_patch(body);
+                }
+                if (!engine || (state != "running" && state != "paused")) {
+                    RtRuntimeConfig limits{0, 0, 64, 100000, 0, 0};
+                    if (!merge_runtime_config(limits, patch.runtime))
+                        return send_http(socket, 422, "application/json", R"({"detail":"invalid runtime configuration"})");
+                    return send_http(socket, 409, "application/json", R"({"detail":"engine is not active"})");
+                }
+                if (path == "/api/config") {
                     code = patch.runtime.mask ? rt_engine_update_runtime_config(engine, &patch.runtime) : RT_RC_OK;
                     if (code >= 0 && patch.enhancement) {
                         code = rt_engine_set_vascular_enhancement(engine, patch.enhancement->c_str());
@@ -1309,8 +1324,9 @@ struct EmbeddedWsServer::Impl {
         u_long blocking = 0;
         const DWORD timeout = 1000;
         const BOOL enabled = TRUE;
-        ioctlsocket(socket, FIONBIO, &blocking);
-        setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        if (ioctlsocket(socket, FIONBIO, &blocking) != 0 ||
+            setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0)
+            return close_socket(socket);
         setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
         for (auto& peer : http) {
             if (peer.socket != INVALID_SOCKET) continue;
@@ -1329,7 +1345,11 @@ struct EmbeddedWsServer::Impl {
         const int n = recv(peer.socket, data, sizeof(data), 0);
         if (n <= 0) return close_http(peer);
         peer.request.append(data, n);
-        if (peer.request.size() > kMaxHttpRequest) return close_http(peer);
+        if (peer.request.size() > kMaxHttpRequest) {
+            head_request = peer.request.starts_with("HEAD ");
+            send_http(peer.socket, 400, "application/json", R"({"detail":"HTTP request too large"})");
+            return close_http(peer);
+        }
         const auto end = peer.request.find("\r\n\r\n");
         if (end == std::string::npos) return;
         head_request = peer.request.starts_with("HEAD ");
@@ -1339,7 +1359,7 @@ struct EmbeddedWsServer::Impl {
             const auto [ptr, error] = std::from_chars(length.data(), length.data() + length.size(), body_size);
             if (error != std::errc{} || ptr != length.data() + length.size() ||
                 body_size > kMaxHttpRequest - (end + 4)) {
-                send_http(peer.socket, 400, "text/plain", "Invalid Content-Length\n");
+                send_http(peer.socket, 400, "application/json", R"({"detail":"Invalid Content-Length"})");
                 return close_http(peer);
             }
         }
@@ -1439,7 +1459,12 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         u_long non_blocking = 1;
-        ioctlsocket(listener, FIONBIO, &non_blocking);
+        if (ioctlsocket(listener, FIONBIO, &non_blocking) != 0) {
+            error = "cannot configure nonblocking HTTP listener";
+            close_socket(listener);
+            WSACleanup();
+            return false;
+        }
         return true;
     }
 
@@ -1457,6 +1482,8 @@ EmbeddedWsServer::~EmbeddedWsServer() = default;
 
 bool EmbeddedWsServer::start(std::string* error) {
     if (impl_->running_flag.load(std::memory_order_acquire)) return true;
+    // The poll loop can finish before the owner calls stop or wait.
+    if (impl_->thread.joinable()) impl_->thread.join();
     std::string detail;
     if (!impl_->initialize(detail)) {
         if (error) *error = detail;

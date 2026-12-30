@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace rt {
@@ -50,7 +51,8 @@ private:
     std::int64_t observe(Track&, std::int64_t, std::int64_t);
     Clock::time_point t0_;
     ClockDomain domain_ = ClockDomain::FILE_PTS;
-    std::int64_t source_origin_ = -1, master_origin_ = 0, last_target_ = -1, last_source_ = -1;
+    std::int64_t source_origin_ = 0, master_origin_ = 0, last_target_ = 0;
+    std::optional<std::int64_t> last_source_;
     Track video_, audio_;
     bool audio_enabled_ = true;
     std::uint64_t corrections_ = 0;

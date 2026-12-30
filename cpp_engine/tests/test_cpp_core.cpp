@@ -1695,6 +1695,12 @@ void test_flight_recorder_round_trip() {
 
 void test_clinical_audio_frame_events() {
     rt::ClinicalAudio audio;
+    for (double fps : {0.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        bool rejected = false;
+        try { audio.start("synthetic", false, fps); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "clinical audio must reject invalid frame duration before startup");
+    }
     audio.start("synthetic", false, 25);
     rt::TrackerFrame tracked;
     rt::TrackInfo lesion;
@@ -1724,6 +1730,11 @@ void test_clinical_audio_frame_events() {
     audio.fill(state);
     check(state.audio_muted == 1 && state.audio_sample_rate == 48000,
           "mute does not disable sampling");
+    tracked.withdrawal_status = 1;
+    tracked.calibrated_sweep_speed = std::numeric_limits<float>::quiet_NaN();
+    audio.process(tracked, INT64_MAX - 50000);
+    check(audio.pcm().size() == 1920 && std::all_of(audio.pcm().begin(), audio.pcm().end(),
+          [](float sample) { return std::isfinite(sample); }), "extreme pulse time must retain finite PCM");
     audio.stop();
     audio.start("off", false, 25);
     audio.process(tracked, 0);

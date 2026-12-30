@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <set>
@@ -134,14 +135,22 @@ Elements parse_dicom(const std::vector<std::uint8_t>& bytes) {
         require_imaging(length <= bytes.size() - position, "DICOM element extends beyond file");
         const auto value = std::span(bytes).subspan(position, length);
         position += length;
-        result.emplace(tag, Element{vr, value, position});
+        const Element field{vr, value, position};
+        if (vr != "OB" && vr != "US" && vr != "UL") {
+            const auto text = field.text();
+            const auto pad = text.size() & 1;
+            require_imaging(text.find('\0') == std::string_view::npos && value.size() == text.size() + pad &&
+                            (!pad || value.back() == (vr == "UI" ? 0 : ' ')),
+                            "DICOM text must have exactly one VR-specific pad byte only when odd");
+        }
+        result.emplace(tag, field);
     }
     require_imaging(position == bytes.size(), "DICOM has trailing partial bytes");
     const auto& length = result.at(0x00020000);
-    const auto dataset_start = length.end + read32(length.value, 0);
-    require_imaging(length.vr == "UL" && length.value.size() == 4 && dataset_start + 8 <= bytes.size() &&
-                    read16(bytes, dataset_start) == 0x0008 &&
-                    dataset_start == result.at(0x00020013).end, "incorrect File Meta Information Group Length");
+    const auto dataset_start = result.at(0x00020013).end;
+    require_imaging(length.end == 144 && length.vr == "UL" && length.value.size() == 4 &&
+                    read32(length.value, 0) == dataset_start - length.end && read16(bytes, dataset_start) == 0x0008,
+                    "incorrect File Meta Information Group Length");
     return result;
 }
 
@@ -160,7 +169,6 @@ void check_uid(const Element& element) {
             component_start = false;
         }
     }
-    if (value.size() % 2) require_imaging(element.value.back() == 0, "UID is not padded with NUL");
 }
 
 void test_dicom_metadata_and_rgb() {
@@ -242,6 +250,41 @@ void test_dicom_metadata_and_rgb() {
                     "DICOM summary asserts a physical diameter without calibration");
 }
 
+void test_dicom_private_values_and_padding() {
+    RtTelemetryP19 telemetry;
+    std::memset(&telemetry, 0, sizeof(telemetry));
+    telemetry.eqi_coverage_score = std::numeric_limits<double>::max();
+    telemetry.eqi_effective_seconds = std::numeric_limits<double>::infinity();
+    auto& p6 = telemetry.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6;
+    p6.p5.physical.scale_calibrated = 1;
+    p6.p5.physical.scale_mm_per_px = std::numeric_limits<float>::quiet_NaN();
+    p6.p5.physical.physical_diameter_mm = 12;
+    p6.calibrated_sweep_speed = std::numeric_limits<float>::infinity();
+    const cv::Mat pixel(1, 1, CV_8UC3, cv::Scalar(9, 8, 7));
+    // Changing one digit toggles the private UT's padding independently of the odd OB.
+    for (const double score : {std::numeric_limits<double>::quiet_NaN(), 12.0}) {
+        telemetry.eqi_score = score;
+        const auto bytes = rt::DicomWriter::encode(pixel, telemetry);
+        const auto tags = parse_dicom(bytes);
+        const auto& field = tags.at(0x00111001);
+        const auto json = field.text();
+        require_imaging(tags.at(0x00110010).vr == "LO" && tags.at(0x00110010).text() == "RT_RESEARCH_EQI" &&
+                        field.vr == "UT" && json.ends_with('}') &&
+                        json.starts_with(std::isnan(score) ? "{\"eqi_score\":0," : "{\"eqi_score\":12,") &&
+                        json.find("\"eqi_coverage_score\":100,") != std::string_view::npos &&
+                        json.find("\"eqi_effective_seconds\":0,") != std::string_view::npos,
+                        "P19 private UT must contain finite bounded EQI values");
+        const auto comments = tags.at(0x00284000).text();
+        require_imaging(comments.find("UNCALIBRATED diameter unavailable") != std::string_view::npos &&
+                        comments.find("sweep 0.000 px/s") != std::string_view::npos,
+                        "invalid scale or sweep produced a physical measurement or nonfinite summary");
+        const auto& pixels = tags.at(0x7fe00010);
+        require_imaging(pixels.vr == "OB" && pixels.end == bytes.size() && pixels.value.size() == 4 &&
+                        pixels.value[0] == 7 && pixels.value[1] == 8 && pixels.value[2] == 9 && pixels.value[3] == 0,
+                        "P19 odd RGB must end the dataset with a single zero pad");
+    }
+}
+
 void test_imaging_input_validation() {
     const RtTelemetryP10 telemetry{};
     for (const auto& image : {cv::Mat(), cv::Mat(2, 2, CV_8UC1), cv::Mat(2, 2, CV_8UC4), cv::Mat(2, 2, CV_32FC3)}) {
@@ -270,5 +313,6 @@ void test_imaging_input_validation() {
 void run_av4_imaging_tests() {
     test_osd_pixels_and_isolation();
     test_dicom_metadata_and_rgb();
+    test_dicom_private_values_and_padding();
     test_imaging_input_validation();
 }

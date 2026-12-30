@@ -76,6 +76,8 @@ class RtpUdpStreamer {
 public:
     explicit RtpUdpStreamer(RtpUdpConfig config);
     ~RtpUdpStreamer();
+    // Terminal producer operation; release both ports while retaining stats.
+    void close() noexcept;
     RtpUdpStreamer(const RtpUdpStreamer&) = delete;
     RtpUdpStreamer& operator=(const RtpUdpStreamer&) = delete;
 

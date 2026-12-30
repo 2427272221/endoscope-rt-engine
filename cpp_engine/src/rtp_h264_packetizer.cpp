@@ -17,6 +17,11 @@ bool single_nal(std::uint8_t header) {
     const auto type = header & 31;
     return !(header & 0x80) && type >= 1 && type <= 23;
 }
+// Coded slices require payload; end-of-sequence and end-of-stream may be header-only.
+bool empty_slice(std::uint8_t header, std::size_t size) {
+    const auto type = header & 31;
+    return size == 1 && ((type >= 1 && type <= 5) || (type >= 19 && type <= 21));
+}
 }  // namespace
 
 RtpH264Packetizer::RtpH264Packetizer(RtpH264Config config) : config_(config) {
@@ -30,7 +35,7 @@ std::vector<std::vector<std::uint8_t>> RtpH264Packetizer::packetize(
     const auto nals = split_h264_annexb(annexb);
     if (nals.empty()) throw std::invalid_argument("empty H264 access unit");
     for (const auto nal : nals) {
-        if (!single_nal(nal[0])) throw std::invalid_argument("unsupported H264 NAL");
+        if (empty_slice(nal[0], nal.size())) throw std::invalid_argument("empty H264 coded slice");
     }
     std::vector<std::vector<std::uint8_t>> packets;
     const auto payload_limit = config_.mtu - 12;
@@ -123,7 +128,7 @@ bool RtpH264Reassembler::push(std::span<const std::uint8_t> packet,
         };
         const std::uint8_t prefix[]{0, 0, 0, 1};
         if (single_nal(nal)) {
-            require(!fragmented_);
+            require(!fragmented_ && !empty_slice(nal, payload.size()));
             append(prefix);
             append(payload);
         } else if ((nal & 31) == 24) {
@@ -133,7 +138,8 @@ bool RtpH264Reassembler::push(std::span<const std::uint8_t> packet,
                 require(payload.size() - pos >= 2);
                 const auto size = be16(payload.data() + pos);
                 pos += 2;
-                require(size > 0 && size <= payload.size() - pos && single_nal(payload[pos]));
+                require(size > 0 && size <= payload.size() - pos && single_nal(payload[pos]) &&
+                        !empty_slice(payload[pos], size));
                 append(prefix);
                 append(payload.subspan(pos, size));
                 pos += size;

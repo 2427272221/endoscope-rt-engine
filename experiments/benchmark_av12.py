@@ -76,7 +76,7 @@ def cockpit(directory, executable, screenshot):
     port, debug = free_port(), free_port()
     origin = f"http://127.0.0.1:{port}"
     command = [CLI, "--serve", "--port", port, "--web-dir", "web", "--model", MODEL,
-               "--ep", "cpu", "--threads", 2, "--gpu-preprocess", "auto", "--audio-source", "off"]
+               "--ep", "cpu", "--threads", 2, "--gpu-preprocess", "d3d11", "--audio-source", "off"]
     browser = [chrome_executable(executable), "--headless=new", "--no-first-run", "--disable-background-networking",
                "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-default-apps",
                "--metrics-recording-only", "--no-default-browser-check", "--window-size=1440,1100",

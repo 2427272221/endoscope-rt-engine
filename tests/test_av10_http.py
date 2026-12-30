@@ -1,4 +1,5 @@
 """AV10 HTTP resources: real files, byte ranges, and optional real native media."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -81,8 +82,16 @@ class ClipHttpTests(unittest.TestCase):
         self.assertEqual(empty.status_code, 416)
         self.assertEqual(empty.headers["content-range"], "bytes */0")
 
-    def test_malformed_and_multiple_ranges_are_ignored_and_head_has_no_body(self):
-        for value in ("bytes=0-1,4-5", "bytes=nope", "items=0-1", "bytes=-", "bytes=9-3"):
+    def test_malformed_single_range_never_sends_the_full_clip(self):
+        for value in ("bytes=nope", "bytes=-", "bytes=9-3", "bytes=--1", "bytes=1-x", "bytes=" + "1" * 256 + "-"):
+            with self.subTest(value=value):
+                response = self.client.get(self.url, headers={"Range": value})
+                self.assertEqual(response.status_code, 416)
+                self.assertEqual(response.headers["content-range"], f"bytes */{len(self.data)}")
+                self.assertEqual(response.content, b"")
+
+    def test_unsupported_units_and_multiple_ranges_are_ignored_and_head_has_no_body(self):
+        for value in ("bytes=0-1,4-5", "items=0-1"):
             with self.subTest(value=value):
                 response = self.client.get(self.url, headers={"Range": value})
                 self.assertEqual(response.status_code, 200)
@@ -121,6 +130,15 @@ class ClipHttpTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/clips/linked.mp4").status_code, 404)
         self.assertNotIn("linked.mp4", self.client.get("/api/clips").text)
 
+    def test_unavailable_transport_and_export_status(self):
+        reply = self.client.post("/api/webrtc/offer")
+        self.assertEqual(reply.status_code, 501)
+        self.assertFalse(reply.json()["available"])
+        self.assertEqual(reply.json()["protocols"], ["RTAV", "RTFR"])
+        self.assertEqual(self.client.get("/api/export/dicom").status_code, 409)
+        with self.assertRaises(bridge.CppCoreStateError):
+            CompareEngine().export_dicom_sc()
+
     def test_hls_unavailable_and_validation_do_not_invent_native_success(self):
         for name in ("stream.m3u8", "init.mp4", "seg_0.m4s"):
             response = self.client.get("/live/" + name)
@@ -149,7 +167,7 @@ class NativeHlsHttpTests(unittest.TestCase):
             writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 4, (96, 80))
             self.assertTrue(writer.isOpened())
             try:
-                for index in range(8):
+                for index in range(33):
                     writer.write(np.full((80, 96, 3), 50 + index * 5, dtype=np.uint8))
             finally:
                 writer.release()
@@ -206,6 +224,29 @@ class NativeHlsHttpTests(unittest.TestCase):
                 self.assertEqual(head.content, b"")
                 self.assertEqual(int(head.headers["content-length"]), len(init.content))
                 self.assertEqual(client.get("/live/seg_999999.m4s").status_code, 404)
+
+                # Exercise the gateway's serialized native borrow/copy during rolling eviction.
+                paths = ["/live/high/seg_0.m4s", "/live/low/seg_0.m4s"]
+                initial = [client.get(path) for path in paths]
+                self.assertTrue(all(r.status_code == 200 and b"moof" in r.content for r in initial))
+                self.assertNotEqual(initial[0].content, initial[1].content)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    for index in range(8, 33):
+                        pending = [pool.submit(client.get, path) for path in paths]
+                        if index % 4 == 0:
+                            core.request_keyframe()
+                        self.assertEqual(core.step(), bridge.RT_RC_OK)
+                        header, _, _ = unpack_packet(core.poll_latest_packet())
+                        headers.append(header)
+                        for original, future in zip(initial, pending):
+                            result = future.result(timeout=5)
+                            if result.status_code == 200:
+                                self.assertEqual(result.content, original.content)
+                            else:
+                                self.assertGreaterEqual(index, 28)
+                                self.assertEqual(result.status_code, 404)
+                for path in paths:
+                    self.assertEqual(client.get(path).status_code, 404)
                 core.stop()
                 catalog = client.get("/api/clips").json()["clips"]
                 self.assertEqual([item["filename"] for item in catalog], ["recorded.mp4"])

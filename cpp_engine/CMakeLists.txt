@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -88,15 +92,16 @@ add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/r
     src/aux_video_source.cpp src/rtp_aac_packetizer.cpp src/event_clip_recorder.cpp
     src/cmaf_hls_muxer.cpp src/mucosal_enhancer.cpp src/srtp_cipher.cpp src/clip_sei_reader.cpp)
 set_target_properties(rt_media PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS}
-    PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS})
+target_include_directories(rt_media SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(rt_media PUBLIC ${OpenCV_LIBS} PRIVATE ${FFmpeg_LIBRARIES})
 
 add_executable(media_io_probe src/media_io_probe.cpp src/flight_recorder.cpp src/phi_masker.cpp)
 target_link_libraries(media_io_probe PRIVATE rt_media)
 
 add_executable(av2_probe src/av2_probe.cpp src/jpeg_encoder.cpp)
-target_include_directories(av2_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(av2_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(av2_probe SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(av2_probe PRIVATE rt_core rt_media ${FFmpeg_LIBRARIES})
 if(WIN32)
     target_link_libraries(av2_probe PRIVATE windowscodecs ole32)
@@ -118,11 +123,11 @@ add_executable(av9_probe src/av9_probe.cpp)
 target_link_libraries(av9_probe PRIVATE rt_media)
 
 add_executable(av7_probe src/av7_probe.cpp)
-target_include_directories(av7_probe PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(av7_probe SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(av7_probe PRIVATE rt_media ${FFmpeg_LIBRARIES})
 
 add_executable(av3_probe src/av3_probe.cpp)
-target_include_directories(av3_probe PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(av3_probe SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(av3_probe PRIVATE rt_media ${FFmpeg_LIBRARIES})
 
 add_executable(smoke_infer src/smoke_infer.cpp)
@@ -152,7 +157,7 @@ target_include_directories(rt_engine_cli PRIVATE
 )
 target_compile_definitions(rt_engine_cli PRIVATE RT_CORE_BUILD)
 target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}" ${FFmpeg_LIBRARIES})
-target_include_directories(rt_engine_cli PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(rt_engine_cli SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
@@ -204,7 +209,7 @@ target_include_directories(test_cpp_core PRIVATE
     ${OpenCV_INCLUDE_DIRS}
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
-target_include_directories(test_cpp_core PRIVATE "${FFmpeg_INCLUDE_DIR}")
+target_include_directories(test_cpp_core SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(test_cpp_core PRIVATE ${FFmpeg_LIBRARIES})
 
 add_library(rt_core SHARED

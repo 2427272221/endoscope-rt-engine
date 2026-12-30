@@ -151,17 +151,26 @@ std::string avc_codec_string_from_sps(std::span<const std::uint8_t> sps) {
 
 void H264ParameterSets::prepare(std::vector<std::uint8_t>& annexb) {
     const auto nals = split_h264_annexb(annexb);
+    // A later truncated SPS must not leave a rejected AU's parameter sets cached.
+    std::span<const std::uint8_t> sps, pps;
+    std::string codec;
     bool idr = false;
     for (const auto nal : nals) {
         const auto type = nal[0] & 31;
         if (type == 7) {
-            codec_ = avc_codec_string_from_sps(nal);
-            sps_.assign(nal.begin(), nal.end());
-        } else if (type == 8) pps_.assign(nal.begin(), nal.end());
+            codec = avc_codec_string_from_sps(nal);
+            sps = nal;
+        } else if (type == 8) pps = nal;
         else if (type == 5) idr = true;
     }
+    if (idr && ((sps.empty() && sps_.empty()) || (pps.empty() && pps_.empty())))
+        malformed("IDR requires SPS and PPS");
+    if (!sps.empty()) {
+        sps_.assign(sps.begin(), sps.end());
+        codec_.swap(codec);
+    }
+    if (!pps.empty()) pps_.assign(pps.begin(), pps.end());
     if (!idr) return;
-    if (sps_.empty() || pps_.empty()) malformed("IDR requires SPS and PPS");
     if (nals.size() >= 2 && (nals[0][0] & 31) == 7 && (nals[1][0] & 31) == 8) return;
     std::vector<std::uint8_t> complete;
     complete.reserve(annexb.size() + sps_.size() + pps_.size() + 8);
