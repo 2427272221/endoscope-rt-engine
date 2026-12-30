@@ -31,7 +31,27 @@ std::int64_t sample_time(std::int64_t origin, std::uint64_t samples) noexcept {
 }
 struct CueRequest { AudioCue cue; std::int64_t pts; float speed; std::int64_t enqueued_us; };
 struct PlaybackSample { float value = 0; std::int64_t enqueued_us = no_pts; };
-struct CaptureSample { float value = 0; std::uint64_t index = 0; };
+struct CaptureSample { float value = 0; bool discontinuity = false; std::uint64_t index = 0; };
+struct BiquadCoefficients { double b0, b1, b2, a1, a2; };
+BiquadCoefficients butterworth(double hz, bool highpass) noexcept {
+    const double omega = tau * hz / rate;
+    const double cosine = std::cos(omega), alpha = std::sin(omega) / std::sqrt(2.0);
+    const double denominator = 1 + alpha;
+    const double b0 = (1 + (highpass ? cosine : -cosine)) / (2 * denominator);
+    return {b0, (highpass ? -2 : 2) * b0, b0,
+        -2 * cosine / denominator, (1 - alpha) / denominator};
+}
+const auto highpass = butterworth(300, true);
+const auto lowpass = butterworth(3400, false);
+double filter(double input, const BiquadCoefficients& c, double& z1, double& z2) noexcept {
+    const double output = c.b0 * input + z1;
+    z1 = c.b1 * input - c.a1 * output + z2;
+    z2 = c.b2 * input - c.a2 * output;
+    return output;
+}
+float power_dbfs(double power) noexcept {
+    return static_cast<float>(10 * std::log10(std::max(power, 1e-12)));
+}
 static_assert(std::atomic<std::int64_t>::is_always_lock_free &&
               std::atomic<double>::is_always_lock_free &&
               std::atomic<float>::is_always_lock_free,
@@ -102,6 +122,66 @@ struct NativeFormat {
 #endif
 } // namespace
 
+void AudioVadDetector::reset() noexcept { *this = AudioVadDetector{}; }
+void AudioVadDetector::discontinuity() noexcept {
+    const auto markers = marker_count_, suppressed = suppressed_;
+    reset();
+    marker_count_ = markers;
+    suppressed_ = suppressed;
+}
+std::uint64_t AudioVadDetector::process(std::span<const float> samples) noexcept {
+    const auto before = marker_count_;
+    for (const float sample : samples) {
+        const double band = filter(filter(sample, highpass, high_z1_, high_z2_), lowpass, low_z1_, low_z2_);
+        raw_power_ += 0.002 * (static_cast<double>(sample) * sample - raw_power_);
+        band_power_ += 0.002 * (band * band - band_power_);
+        const double threshold = std::max(0.000144, noise_power_ * 16);
+        const bool raw = raw_power_ > threshold;
+        if (raw && !raw_above_) raw_onset_ = sample_count_;
+        raw_above_ = raw;
+
+        crossing_count_ -= crossings_[window_position_];
+        const auto crossed = static_cast<std::uint8_t>(sample_count_ && ((band < 0) != (previous_band_ < 0)));
+        crossings_[window_position_] = crossed;
+        crossing_count_ += crossed;
+        previous_band_ = band;
+        if (++window_position_ == window_samples) window_position_ = 0;
+        if (window_filled_ < window_samples) ++window_filled_;
+        // Require a full short window: startup filter transients alone must
+        // never satisfy the onset debounce (including loud 60 Hz and DC).
+        const bool joint = window_filled_ == window_samples && band_power_ > threshold &&
+            crossing_count_ >= 0.04 * window_samples && crossing_count_ <= 0.35 * window_samples;
+        if (joint) {
+            quiet_samples_ = 0;
+            if (!active_) {
+                // Retain an immediately preceding raw onset, not a stale
+                // mechanical-noise rise from before speech entered the band.
+                if (!rise_samples_) rise_sample_ = raw && sample_count_ - raw_onset_ < window_samples ?
+                    raw_onset_ : sample_count_;
+                if (++rise_samples_ == 960) {
+                    active_ = true;
+                    last_marker_sample_ = rise_sample_;
+                    ++marker_count_;
+                }
+            }
+        } else {
+            rise_samples_ = 0;
+            if (active_ && ++quiet_samples_ >= 4800) active_ = false;
+        }
+        // Keep the legacy raw-energy onset/noise estimator, but never let it
+        // bypass the bandpass/ZCR confirmation or marker debounce above.
+        if (!raw && !active_) noise_power_ += 0.00004 * (raw_power_ - noise_power_);
+        if (!window_position_ && raw && !joint) ++suppressed_;
+        ++sample_count_;
+    }
+    return marker_count_ - before;
+}
+AudioVadStats AudioVadDetector::stats() const noexcept {
+    return {power_dbfs(raw_power_), power_dbfs(band_power_),
+        window_filled_ ? static_cast<float>(crossing_count_) / window_filled_ : 0,
+        active_, marker_count_, suppressed_};
+}
+
 struct AudioEngine::Impl {
     AudioSpscRing<CueRequest, 64> cues;
     AudioSpscRing<std::int64_t, 128> markers;
@@ -109,9 +189,9 @@ struct AudioEngine::Impl {
     AudioSpscRing<PlaybackSample, 96000> playback;
     std::atomic<bool> on{false}, muted{false}, quit{false};
     std::atomic<std::int64_t> capture_origin{no_pts}, capture_head{no_pts}, published_pts{0};
-    std::atomic<float> rms{-120};
+    std::atomic<float> rms{-120}, band_rms{-120}, zcr{0};
     std::atomic<bool> voice{false};
-    std::atomic<std::uint64_t> alerts{0}, marker_count{0};
+    std::atomic<std::uint64_t> alerts{0}, marker_count{0}, suppressed{0};
     std::atomic<double> latency{0};
     std::string backend = "off";
     Clock::time_point t0 = Clock::now();
@@ -122,19 +202,19 @@ struct AudioEngine::Impl {
     CueRequest pending{}, active{};
     bool has_pending = false, has_active = false;
     std::uint32_t cue_sample = 0;
-    double cue_phase = 0, power = 0, noise_power = 0.000004;
-    std::uint32_t rise_samples = 0, quiet_samples = 0;
-    std::int64_t rise_pts = 0;
+    double cue_phase = 0;
+    AudioVadDetector detector;
+    std::uint64_t detector_origin_index = 0;
     std::int64_t cue_onset_enqueued_us = no_pts;
-    bool vad_active = false;
 
     void reset() noexcept {
         cues.clear(); markers.clear(); capture.clear(); playback.clear();
         capture_origin.store(no_pts); capture_head.store(no_pts); published_pts.store(0); rms.store(-120);
         voice.store(false); alerts.store(0); marker_count.store(0); latency.store(0);
+        band_rms.store(-120); zcr.store(0); suppressed.store(0);
         sample_count = 0; origin = no_pts; has_pending = has_active = false;
-        cue_sample = 0; cue_phase = power = 0; noise_power = 0.000004;
-        rise_samples = quiet_samples = 0; rise_pts = 0; vad_active = false;
+        cue_sample = 0; cue_phase = 0;
+        detector.reset(); detector_origin_index = 0;
         cue_onset_enqueued_us = no_pts;
     }
 
@@ -147,29 +227,17 @@ struct AudioEngine::Impl {
         if (local >= rate && local < rate + 14400) {
             const double x = static_cast<double>(local - rate);
             const double envelope = std::min({1.0, x / 240.0, (14400.0 - x) / 240.0});
-            v += static_cast<float>(envelope * (0.13 * std::sin(tau * 211 * t) +
-                0.05 * std::sin(tau * 422 * t)));
+            v += static_cast<float>(envelope * (0.13 * std::sin(tau * 1200 * t) +
+                0.05 * std::sin(tau * 2400 * t)));
         }
         return v;
     }
 
-    void detect_voice(float mic, std::int64_t pts) noexcept {
-        power += 0.002 * (static_cast<double>(mic) * mic - power);
-        const double threshold = std::max(0.000144, noise_power * 16);
-        if (power > threshold) {
-            quiet_samples = 0;
-            if (!vad_active) {
-                if (!rise_samples) rise_pts = pts;
-                if (++rise_samples == 960) {
-                    vad_active = true;
-                    // Count only delivered markers; overflow drops newest.
-                    if (markers.push(rise_pts)) marker_count.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        } else {
-            rise_samples = 0;
-            if (vad_active && ++quiet_samples >= 4800) vad_active = false;
-            if (!vad_active) noise_power += 0.00004 * (power - noise_power);
+    void detect_voice(float mic) noexcept {
+        if (detector.process(std::span<const float>(&mic, 1))) {
+            const auto onset = sample_time(origin, detector_origin_index + detector.last_marker_sample());
+            // Count only delivered markers; overflow drops newest.
+            if (markers.push(onset)) marker_count.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -289,6 +357,7 @@ struct AudioEngine::Impl {
                                 capture_origin.store(std::chrono::duration_cast<std::chrono::microseconds>(now - t0).count() - age_us,
                                     std::memory_order_release);
                             }
+                            bool discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                             for (UINT32 f = 0; f < frames; ++f) {
                                 float mono = 0;
                                 if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
@@ -302,7 +371,8 @@ struct AudioEngine::Impl {
                                     const float value = static_cast<float>(previous_input + (mono - previous_input) * fraction);
                                     // Preserve the hardware-derived counter even on overflow.
                                     // A later reader sees the gap instead of compressed time.
-                                    capture.push({value, captured_samples++});
+                                    capture.push({value, discontinuity, captured_samples++});
+                                    discontinuity = false;
                                     next_input += static_cast<double>(in_format.hz) / rate;
                                 }
                                 previous_input = mono; ++input_position;
@@ -438,12 +508,14 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
             // frames. Round absolute boundaries so fractional FPS cannot drift.
             const auto index = static_cast<std::uint64_t>(std::llround(
                 std::max<std::int64_t>(0, pts - s.origin) * (rate / 1e6)));
+            if (index != s.sample_count) {
+                s.detector.discontinuity();
+                s.detector_origin_index = index;
+            }
             if (index > s.sample_count) {
                 // Advance an active envelope through dropped video, not the entire gap.
                 while (s.has_active && s.sample_count < index)
                     s.cue(sample_time(s.origin, s.sample_count++));
-                s.rise_samples = s.quiet_samples = 0;
-                s.vad_active = false;
             }
             s.sample_count = index;
         }
@@ -460,6 +532,10 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
             CaptureSample captured;
             while (s.capture.pop(captured)) {
                 if (align_to_pts && !observed_capture && sample_time(s.origin, captured.index) < pts) continue;
+                if (captured.discontinuity || captured.index != s.sample_count) {
+                    s.detector.discontinuity();
+                    s.detector_origin_index = captured.index;
+                }
                 s.sample_count = captured.index + 1;
                 sample_pts = sample_time(s.origin, captured.index);
                 if (!observed_capture) {
@@ -467,12 +543,12 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
                     observed_capture = true;
                 }
                 mic = captured.value;
-                s.detect_voice(mic, sample_pts);
+                s.detect_voice(mic);
                 break;
             }
         } else {
             mic = s.microphone(s.sample_count++);
-            s.detect_voice(mic, sample_pts);
+            s.detect_voice(mic);
         }
         // Device underflow is silence, not fabricated capture progress. Cue
         // playback still follows its own actual wall-clock render scheduling.
@@ -486,14 +562,22 @@ void AudioEngine::render(std::span<float> mono, std::int64_t pts,
         energy += static_cast<double>(sample) * sample;
         ++output_index;
     }
-    s.rms.store(static_cast<float>(10 * std::log10(std::max(energy / mono.size(), 1e-12))), std::memory_order_relaxed);
-    s.voice.store(s.vad_active, std::memory_order_relaxed);
+    s.rms.store(power_dbfs(energy / mono.size()), std::memory_order_relaxed);
+    const auto vad = s.detector.stats();
+    s.voice.store(vad.voice_activity_active, std::memory_order_relaxed);
+    s.band_rms.store(vad.bandpass_rms_dbfs, std::memory_order_relaxed);
+    s.zcr.store(vad.zero_crossing_rate, std::memory_order_relaxed);
+    s.suppressed.store(vad.vad_noise_suppressed, std::memory_order_relaxed);
 }
 AudioStats AudioEngine::stats() const noexcept {
     const auto& s = *impl_;
     return {s.published_pts.load(std::memory_order_acquire), s.rms.load(std::memory_order_relaxed),
         s.voice.load(std::memory_order_relaxed), s.alerts.load(std::memory_order_relaxed),
-        s.marker_count.load(std::memory_order_relaxed), rate, s.latency.load(std::memory_order_relaxed)};
+        s.marker_count.load(std::memory_order_relaxed), rate, s.latency.load(std::memory_order_relaxed),
+        s.band_rms.load(std::memory_order_relaxed), s.zcr.load(std::memory_order_relaxed),
+        s.suppressed.load(std::memory_order_relaxed),
+        s.capture.size(), s.capture.high_watermark(), s.cues.size(), s.cues.high_watermark(),
+        s.markers.size(), s.markers.high_watermark()};
 }
 bool AudioEngine::pop_voice_marker(std::int64_t& pts) noexcept { return impl_->markers.pop(pts); }
 

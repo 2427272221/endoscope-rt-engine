@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
+import json
 import os
 import threading
 import tempfile
@@ -260,7 +262,7 @@ class RtTelemetryP9(RtTelemetryP8):
     ]
 
     def stream_dict(self):
-        """WebSocket counters; rtp_packets_sent is zero without an RTP transport."""
+        """Stream counters; RTP is an optional native transport independent of WebSocket."""
         return {
             "stream_codec_label": self.stream_codec_label.decode("ascii"),
             "stream_bitrate_kbps": float(self.stream_bitrate_kbps),
@@ -311,6 +313,54 @@ class RtTelemetryP11(RtTelemetryP10):
             "osd_enabled": bool(self.osd_enabled),
             "osd_compose_ms": float(self.osd_compose_ms),
         }
+
+
+class RtTelemetryP12(RtTelemetryP11):
+    _fields_ = [
+        ("working_set_mb", c_double),
+        ("rtp_bytes_sent", c_uint64), ("rtp_packets_dropped", c_uint64),
+        ("rtp_send_errors", c_uint64), ("vad_noise_suppressed", c_uint64),
+        ("bandpass_rms_dbfs", c_float), ("zero_crossing_rate", c_float),
+        ("pip_enabled", c_int32), ("worker_busy", c_int32),
+        ("worker_queue_depth", c_uint64), ("worker_queue_high_water", c_uint64),
+        ("audio_capture_depth", c_uint64), ("audio_capture_high_water", c_uint64),
+        ("audio_cue_depth", c_uint64), ("audio_cue_high_water", c_uint64),
+        ("audio_marker_depth", c_uint64), ("audio_marker_high_water", c_uint64),
+        ("stream_encode_ms", c_double),
+    ]
+
+    def av5_dict(self):
+        """Flat P12 frame metrics, including optional RTP and bounded queue counters."""
+        values = {name: getattr(self, name) for name, _ in self._fields_}
+        values["pip_enabled"] = bool(self.pip_enabled)
+        values["worker_busy"] = bool(self.worker_busy)
+        values["rtp_packets_sent"] = int(self.rtp_packets_sent)
+        return values
+
+
+def _validate_av5_config(pip_zoom, rtp_dst, sdp_out):
+    if pip_zoom is not None and not isinstance(pip_zoom, bool):
+        raise ValueError("pip_zoom must be None, True or False")
+    if not isinstance(rtp_dst, str) or any(char.isspace() or ord(char) < 32 for char in rtp_dst):
+        raise ValueError("rtp_dst must be host:port or [IPv6]:port")
+    if rtp_dst:
+        host, separator, port = rtp_dst.rpartition(":")
+        bracketed = host.startswith("[") and host.endswith("]") and len(host) > 2
+        if bracketed:
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError as exc:
+                raise ValueError("rtp_dst has an invalid bracketed IPv6 address") from exc
+        if (not separator or not host or not port.isascii() or not port.isdecimal()
+                or not 1 <= int(port) <= 65535
+                or any(char in host for char in "/\\@?#\x00")
+                or (not bracketed and any(char in host for char in ":[]"))):
+            raise ValueError("rtp_dst must be host:1..65535 or [IPv6]:1..65535")
+    if (not isinstance(sdp_out, (str, os.PathLike))
+            or not isinstance(os.fspath(sdp_out), str) or "\x00" in os.fspath(sdp_out)):
+        raise ValueError("sdp_out must be a local path without NUL characters")
+    if sdp_out and not rtp_dst:
+        raise ValueError("sdp_out requires rtp_dst")
 
 
 class CppCoreError(RuntimeError):
@@ -411,6 +461,17 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p12"):
+            lib.rt_engine_poll_latest_view_p12.argtypes = [
+                c_void_p, POINTER(RtTelemetryP12), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p12.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p12"):
+            lib.rt_engine_configure_p12.argtypes = [c_void_p, c_int32, c_char_p, c_char_p]
+            lib.rt_engine_configure_p12.restype = c_int32
+        if hasattr(lib, "rt_engine_get_health_json"):
+            lib.rt_engine_get_health_json.argtypes = [c_void_p]
+            lib.rt_engine_get_health_json.restype = c_char_p
         if hasattr(lib, "rt_engine_poll_latest_view_p11"):
             lib.rt_engine_poll_latest_view_p11.argtypes = [
                 c_void_p, POINTER(RtTelemetryP11), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -570,12 +631,17 @@ class CppCoreEngine:
         burn_osd=False,
         live_loop=False,
         io_timeout_ms=2000,
+        pip_zoom=None,
+        rtp_dst="",
+        sdp_out="",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p11", RtTelemetryP11), ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
+        _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
+        for suffix, telemetry in (("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
+                                  ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
@@ -617,6 +683,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP12):
+                self.configure_p12(pip_zoom, rtp_dst, sdp_out)
+            elif pip_zoom is not None or rtp_dst or sdp_out:
+                raise CppCoreError("AV5 configuration requires the P12 DLL")
             if isinstance(self._telemetry, RtTelemetryP11):
                 self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
             elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
@@ -679,12 +749,46 @@ class CppCoreEngine:
         burn_osd=False,
         live_loop=False,
         io_timeout_ms=2000,
+        pip_zoom=None,
+        rtp_dst="",
+        sdp_out="",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
-                   clock_domain, burn_osd, live_loop, io_timeout_ms)
+                   clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out)
+
+    def configure_p12(self, pip_zoom=None, rtp_dst="", sdp_out=""):
+        """Configure PiP and optional RTP/SDP output while stopped."""
+        _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP12):
+                raise CppCoreError("AV5 configuration requires the P12 DLL")
+            return self._check(self._lib.rt_engine_configure_p12(
+                self._require_handle(), -1 if pip_zoom is None else int(pip_zoom),
+                rtp_dst.encode("utf-8"), os.fsencode(sdp_out)), "rt_engine_configure_p12")
+
+    def health(self):
+        """Copy thread-local borrowed native JSON under the handle lock."""
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_get_health_json", None)
+            if function is None:
+                raise CppCoreError("Native health telemetry requires the P12 DLL")
+            raw = function(self._require_handle())
+            if not raw:
+                raise CppCoreError("Native health telemetry is unavailable")
+            value = json.loads(raw.decode("utf-8"))
+            if not isinstance(value, dict):
+                raise CppCoreError("Native health telemetry must be a JSON object")
+            return value
+
+    def av5_telemetry(self):
+        """Return the last P12 frame snapshot without advancing a poll cursor."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP12):
+                raise CppCoreError("AV5 telemetry requires the P12 DLL")
+            return self._telemetry.av5_dict()
 
     def configure_p11(self, clock_domain="auto", burn_osd=False, live_loop=False, io_timeout_ms=2000):
         """Configure output-only OSD and the media clock while stopped."""

@@ -15,6 +15,8 @@
 #include "rt_c_api.h"
 #include "ffmpeg_media_io.hpp"
 #include "av_sync_controller.hpp"
+#include "runtime_health.hpp"
+#include "native_fault_guard.hpp"
 
 #include <opencv2/videoio.hpp>
 
@@ -525,6 +527,17 @@ struct EmbeddedWsServer::Impl {
                 R"({"available":false,"webrtc":false,"transport":"websocket","protocols":["RTAV","RTFR"],"rtp_transport":false,"reason":"No local libdatachannel WebRTC transport is installed; use RTAV H264 over WebSocket or MJPEG fallback."})");
         }
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
+        if (path == "/api/health") {
+            std::string json;
+            if (state == "error" && !engine) {
+                RtTelemetryP12 snapshot{};
+                snapshot.working_set_mb = process_working_set_mb();
+                snapshot.bandpass_rms_dbfs = -120;
+                json = health_json(snapshot, "error");
+            } else json = rt_engine_get_health_json(engine);
+            return send_http(socket, 200, "application/json; charset=utf-8", json,
+                             "Cache-Control: no-store\r\n");
+        }
         if (path == "/api/export/dicom") {
             if (!engine) return send_http(socket, 409, "text/plain", "DICOM export requires a frame\n");
             std::array<wchar_t, MAX_PATH + 1> directory{}, filename{};
@@ -646,6 +659,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_audio(engine, config.audio_source.c_str(), config.audio_mute) < 0 ||
             rt_engine_configure_p11(engine, config.clock_domain.c_str(), config.burn_osd,
                                     config.live_loop, config.io_timeout_ms) < 0 ||
+            rt_engine_configure_p12(engine, config.pip_zoom, config.rtp_dst.c_str(), config.sdp_out.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
@@ -992,7 +1006,7 @@ bool EmbeddedWsServer::start(std::string* error) {
     impl_->stop_requested.store(false, std::memory_order_release);
     impl_->running_flag.store(true, std::memory_order_release);
     try {
-        impl_->thread = std::thread([this] { impl_->loop(); });
+        impl_->thread = std::thread([this] { guard_native_faults([this] { impl_->loop(); }); });
     } catch (const std::exception& exception) {
         close_socket(impl_->listener);
         WSACleanup();

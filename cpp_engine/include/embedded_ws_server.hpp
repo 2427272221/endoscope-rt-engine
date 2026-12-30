@@ -40,6 +40,9 @@ struct EmbeddedWsServerConfig {
     bool audio_mute = false;
     std::string clock_domain = "auto";
     bool burn_osd = false;
+    int pip_zoom = -1;
+    std::string rtp_dst;
+    std::string sdp_out;
     bool live_loop = false;
     int io_timeout_ms = 2000;
     std::string record_mp4_path;

@@ -31,6 +31,9 @@ struct PipelineConfig {
     bool audio_mute = false;
     std::string clock_domain = "auto";
     bool burn_osd = false;
+    int pip_zoom = -1;
+    std::string rtp_dst;
+    std::string sdp_out;
     bool live_loop = false;
     int io_timeout_ms = 2000;
     std::string record_mp4_path;
@@ -113,6 +116,8 @@ struct PipelineSummary {
     int av_sync_state = 0;
     float audio_rms_dbfs = -120;
     std::uint64_t acoustic_alerts_played = 0, voice_markers_count = 0;
+    std::uint64_t rtp_packets_sent = 0, rtp_bytes_sent = 0;
+    std::uint64_t rtp_packets_dropped = 0, rtp_send_errors = 0;
     std::string active_ep = "unknown";
     std::string ep_device_label;
     bool ep_fallback = false;

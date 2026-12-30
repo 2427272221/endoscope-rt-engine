@@ -21,6 +21,7 @@ class ArchivePreservationTests(unittest.TestCase):
         # A separately collected AV-1 record must survive every rerun entry point,
         # including values whose precision exceeds the scheduling formatter.
         rows = ab.read_csv_rows(self.summary)
+        self.legacy = [dict(row) for row in rows]
         rows.append({"experiment": "av1", "variant": "archive sentinel",
                      "avg_media_decode_ms": "0.0123456789012345", "hw_decode_active": "0",
                      "truncated_decoded_frames": "", "limitations": "unknown is not zero"})
@@ -34,13 +35,24 @@ class ArchivePreservationTests(unittest.TestCase):
         rows.append({"experiment": "av4", "variant": "SC sentinel",
                      "osd_compose_mean_ms": "0.0123456789012345", "dicom_bytes": "1234",
                      "clock_domain": "FILE_PTS", "limitations": "SC is not a structured report"})
+        rows.append({"experiment": "av5", "variant": "native P12 sentinel",
+                     "osd_historical_mean_ratio": "7.364917769012345",
+                     "rtp_packets_received": "731", "rtp_payload_matched_frames": "242",
+                     "pip_predicate_coverage_pct": "98.7603305785124",
+                     "ffmpeg_rtp_decoded_frames": "", "vad_noise_markers": "0",
+                     "limitations": "historical ratio is not a controlled paired speedup"})
         with patch.object(ab, "SUMMARY_PATH", self.summary):
             ab.write_summary_rows(rows)
         self.original_report = ab.REPORT_PATH.read_text(encoding="utf8")
         self.report.write_text(self.original_report, encoding="utf8")
         self.archived = [row for row in ab.read_csv_rows(self.summary)
-                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "architecture"}]
+                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "architecture"}]
         self.assertTrue(self.archived, "The fixture must contain the P7 archive")
+        sentinel = next(row for row in self.archived if row["variant"] == "native P12 sentinel")
+        self.assertEqual(sentinel["osd_historical_mean_ratio"], "7.364917769012345")
+        self.assertEqual(sentinel["pip_predicate_coverage_pct"], "98.7603305785124")
+        self.assertEqual(sentinel["ffmpeg_rtp_decoded_frames"], "")
+        self.assertEqual(sentinel["vad_noise_markers"], "0")
         self.tail = self.original_report.split("## 11. P7", 1)[1].split("## Engineering Limits", 1)[0]
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -50,11 +62,22 @@ class ArchivePreservationTests(unittest.TestCase):
 
     def assert_archive_preserved(self):
         rows = [row for row in ab.read_csv_rows(self.summary)
-                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "architecture"}]
+                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "architecture"}]
         self.assertEqual(rows, self.archived)
         report = self.report.read_text(encoding="utf8")
         self.assertEqual(report.count("## 11. P7"), 1)
         self.assertEqual(report.split("## 11. P7", 1)[1].split("## Engineering Limits", 1)[0], self.tail)
+
+    def test_legacy_rows_keep_all_field_values_after_repeated_archive_writes(self):
+        # The pre-AV5 archive has 167 rows; compare every original field rather
+        # than hard-coding a row count that grows with separately collected runs.
+        for _ in range(2):
+            ab.write_summary_rows(ab.read_csv_rows(self.summary))
+        current = ab.read_csv_rows(self.summary)
+        self.assertEqual([{key: row[key] for key in original}
+                          for row, original in zip(current, self.legacy)], self.legacy)
+        self.assertEqual(len(current), len(self.legacy) + 5)
+        self.assert_archive_preserved()
 
     def test_p2_refresh_keeps_p7_precision_unknowns_and_report(self):
         with patch.object(ab, "p2_report", return_value="## 7. P2 refreshed\n"):

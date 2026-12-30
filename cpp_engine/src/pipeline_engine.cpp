@@ -1,6 +1,9 @@
 #include "pipeline_engine.hpp"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
+#include "rtp_udp_streamer.hpp"
+#include "runtime_health.hpp"
+#include "h264_sei_codec.hpp"
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
@@ -155,6 +158,7 @@ struct FrameRow {
     int clock_domain = 0;
     bool osd_enabled = false;
     double osd_compose_ms = 0;
+    RtTelemetryP12 health{};
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
     int phi_masked_regions = 0, gallery_recoveries = 0;
@@ -615,6 +619,18 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (!config.record_mp4_path.empty()) {
         mp4_recorder = std::make_unique<FMP4VideoRecorder>();
         mp4_recorder->open(config.record_mp4_path, kFrameWidth, kFrameHeight, video_fps, 8, audio.enabled());
+    }
+
+    OsdCompositor compositor;
+    const bool pip_enabled = config.pip_zoom < 0 ? config.burn_osd : config.pip_zoom != 0;
+    if (config.rtp_dst.empty() && !config.sdp_out.empty())
+        throw std::invalid_argument("--sdp-out requires --rtp-dst");
+    std::unique_ptr<RtpUdpStreamer> rtp;
+    H264StreamEncoder rtp_encoder;
+    if (!config.rtp_dst.empty()) {
+        rtp = std::make_unique<RtpUdpStreamer>(RtpUdpConfig{config.rtp_dst,
+            config.sdp_out.empty() ? "stream.sdp" : config.sdp_out});
+        rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     }
 
     int infer_count = 0;
@@ -1119,8 +1135,21 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     audio.fill(row.audio);
                     row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
                     row.osd_enabled = config.burn_osd;
-                    if (mp4_recorder || config.burn_osd) {
-                        RtTelemetryP11 p11{};
+                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp) {
+                        auto& p12 = row.health;
+                        auto& p11 = p12.p11;
+                        p12.working_set_mb = process_working_set_mb();
+                        p12.pip_enabled = pip_enabled;
+                        const auto a = audio.stats();
+                        p12.bandpass_rms_dbfs = a.bandpass_rms_dbfs;
+                        p12.zero_crossing_rate = a.zero_crossing_rate;
+                        p12.vad_noise_suppressed = a.vad_noise_suppressed;
+                        p12.audio_capture_depth = a.capture_queue_size;
+                        p12.audio_capture_high_water = a.capture_queue_high_watermark;
+                        p12.audio_cue_depth = a.cue_queue_size;
+                        p12.audio_cue_high_water = a.cue_queue_high_watermark;
+                        p12.audio_marker_depth = a.marker_queue_size;
+                        p12.audio_marker_high_water = a.marker_queue_high_watermark;
                         p11.p10 = row.audio;
                         p11.clock_domain = row.clock_domain;
                         p11.osd_enabled = row.osd_enabled;
@@ -1221,17 +1250,36 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
                         cv::Mat rendered;
-                        if (config.burn_osd) {
+                        if (config.burn_osd || pip_enabled) {
                             const auto compose_start = steady_now_ns();
-                            rendered = OsdCompositor::compose(bgr, p10, tracks);
+                            rendered = compositor.render(bgr, p10, tracks, config.burn_osd, pip_enabled);
                             p11.osd_compose_ms = row.osd_compose_ms =
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                         }
+                        const cv::Mat& output = (config.burn_osd || pip_enabled) ? rendered : bgr;
+                        if (rtp) {
+                            const auto encode_start = steady_now_ns();
+                            auto unit = rtp_encoder.encode(output, slot->pts_us);
+                            if (unit.pts_us != slot->pts_us || unit.annexb.empty())
+                                throw std::runtime_error("RTP encoder returned a delayed access unit");
+                            recording_metadata.pack(p12, tracks, flows, session_bundle.active_ep,
+                                io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
+                                {}, 0, slot->capture_ns, {}, true, audio.markers());
+                            const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
+                            unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
+                            rtp->send(unit.annexb, slot->pts_us);
+                            const auto net = rtp->stats();
+                            p9.rtp_packets_sent = net.packets_sent;
+                            p12.rtp_bytes_sent = net.bytes_sent;
+                            p12.rtp_packets_dropped = net.packets_dropped;
+                            p12.rtp_send_errors = net.send_errors;
+                            p12.stream_encode_ms = static_cast<double>(steady_now_ns() - encode_start) / 1e6;
+                        }
                         if (mp4_recorder) {
-                            recording_metadata.pack(p11, tracks, flows, session_bundle.active_ep,
+                            recording_metadata.pack(p12, tracks, flows, session_bundle.active_ep,
                                 io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
                                 {}, 0, slot->capture_ns, {}, false, audio.markers());
-                            mp4_recorder->append(config.burn_osd ? rendered : bgr, slot->pts_us,
+                            mp4_recorder->append(output, slot->pts_us,
                                 recording_metadata.metadata_json(), audio.pcm(), p10.audio_pts_us);
                             const auto error = mp4_recorder->error();
                             if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
@@ -1301,6 +1349,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     audio.stop();
     summary.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? "LIVE_MASTER" : "FILE_PTS";
     summary.osd_enabled = config.burn_osd;
+    summary.rtp_packets_sent = rtp ? rtp->stats().packets_sent : 0;
+    summary.rtp_bytes_sent = rtp ? rtp->stats().bytes_sent : 0;
+    summary.rtp_packets_dropped = rtp ? rtp->stats().packets_dropped : 0;
+    summary.rtp_send_errors = rtp ? rtp->stats().send_errors : 0;
     for (const auto& row : rows) summary.osd_compose_ms += row.osd_compose_ms;
     summary.osd_compose_ms /= rows.size();
     summary.audio_backend_label = rows.back().audio.audio_backend_label;

@@ -98,6 +98,17 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP12& p12,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12);
+    }
+
     void pack(const RtTelemetryP11& p11,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
@@ -126,7 +137,8 @@ struct FramePacket {
               std::uint64_t capture_ns = 0, std::string_view codec = {},
               bool h264 = false, const RtTelemetryP10* audio = nullptr,
               std::span<const std::int64_t> markers = {},
-              std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr) {
+              std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr,
+              const RtTelemetryP12* p12 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -204,6 +216,19 @@ struct FramePacket {
                 R"("clock_domain":"{}","osd_enabled":{},"osd_compose_ms":{},)",
                 p11->clock_domain ? "LIVE_MASTER" : "FILE_PTS",
                 p11->osd_enabled != 0, p11->osd_compose_ms);
+        }
+        if (p12) {
+            std::format_to(out,
+                R"("working_set_mb":{},"rtp_bytes_sent":{},"rtp_packets_dropped":{},"rtp_send_errors":{},)"
+                R"("vad_noise_suppressed":{},"bandpass_rms_dbfs":{},"zero_crossing_rate":{},"pip_enabled":{},)"
+                R"("worker_busy":{},"worker_queue_depth":{},"worker_queue_high_water":{},)"
+                R"("audio_capture_depth":{},"audio_capture_high_water":{},"audio_cue_depth":{},"audio_cue_high_water":{},)"
+                R"("audio_marker_depth":{},"audio_marker_high_water":{},"stream_encode_ms":{},)",
+                p12->working_set_mb, p12->rtp_bytes_sent, p12->rtp_packets_dropped, p12->rtp_send_errors,
+                p12->vad_noise_suppressed, p12->bandpass_rms_dbfs, p12->zero_crossing_rate, p12->pip_enabled != 0,
+                p12->worker_busy != 0, p12->worker_queue_depth, p12->worker_queue_high_water,
+                p12->audio_capture_depth, p12->audio_capture_high_water, p12->audio_cue_depth, p12->audio_cue_high_water,
+                p12->audio_marker_depth, p12->audio_marker_high_water, p12->stream_encode_ms);
         }
         if (audio) {
             std::format_to(out,

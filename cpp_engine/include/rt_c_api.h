@@ -267,7 +267,7 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p8(
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 /* P9 is append-only. Older caller-owned telemetry buffers retain their sizes.
  * Bitrate is the completed RTAV envelope bytes * source fps * 8 / 1000.
- * WebSocket packets are not RTP: rtp_packets_sent stays zero on this path. */
+ * WebSocket packets are not RTP: this counter is zero without a UDP transport. */
 typedef struct RtTelemetryP9 {
     RtTelemetryP8 p8;
     char stream_codec_label[32];
@@ -321,6 +321,39 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p11(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p11(
     void* engine, const char* clock_domain, int32_t burn_osd,
     int32_t live_loop, int32_t io_timeout_ms);
+/* P12 is separate: all earlier buffers retain their original sizes. */
+typedef struct RtTelemetryP12 {
+    RtTelemetryP11 p11;
+    double working_set_mb;
+    uint64_t rtp_bytes_sent;
+    uint64_t rtp_packets_dropped;
+    uint64_t rtp_send_errors;
+    uint64_t vad_noise_suppressed;
+    float bandpass_rms_dbfs;
+    float zero_crossing_rate;
+    int32_t pip_enabled;
+    int32_t worker_busy;
+    uint64_t worker_queue_depth;
+    uint64_t worker_queue_high_water;
+    uint64_t audio_capture_depth;
+    uint64_t audio_capture_high_water;
+    uint64_t audio_cue_depth;
+    uint64_t audio_cue_high_water;
+    uint64_t audio_marker_depth;
+    uint64_t audio_marker_high_water;
+    double stream_encode_ms;
+} RtTelemetryP12;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
+    void* engine, RtTelemetryP12* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. pip_zoom: -1 follows burn_osd, 0 disables, 1 enables. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p12(
+    void* engine, int32_t pip_zoom, const char* rtp_dst, const char* sdp_out);
+/* Thread-local JSON borrowed until the next health query on this thread. */
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine);
+
 /* Snapshot export is safe concurrently with frame publication. Requires a frame. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_dicom_sc(void* engine, const char* path);
 

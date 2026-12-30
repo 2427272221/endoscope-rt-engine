@@ -549,6 +549,35 @@ Built-in binary parsing verifies the Part 10 preamble, Explicit VR Little Endian
 
 Release compilation succeeded. Sequential regression: **54/54 C++ and 157/157 Python, 211/211 total, no skips**. The final read-only browser-initialization observable adjustment was additionally checked with **11/11 AV-3/AV-4 Web tests**, `node --check`, and the successful real-browser benchmark. Expected codec fallback and deliberately damaged-fragment diagnostics are not failed assertions. Historical CSV values remain preserved; the archive-refresh tests include AV-4 precision, unknown values and all three rewrite entry points.
 
+## 17. AV-5 / P12 cached OSD, stabilized PiP, UDP/RTP and runtime health
+
+Source: [`av5_20261230T040909514290Z.json`](av5_20261230T040909514290Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av5.py`. The production DLL processes all 242 frames of `102.mp4`, 560 × 480, CPU with two inference threads, single-step polling, HUD enabled and PiP following HUD. OSD timing includes owned-output cloning, first-use layout construction and eligible PiP rendering, excludes H264 encoding. No historical slow pass was rerun.
+
+| Measurement | AV-4 historical | AV-5 measured |
+|---|---:|---:|
+| OSD mean / P95, ms/frame | 7.364917769 / 10.227380 | 1.637455372 / 3.851540 |
+| Historical/current time ratio, mean / P95 | — | 4.497782288 / 2.655400178 |
+| Actual UDP packets sent / received | 0 / not measured | 6243 / 6243 |
+| Actual UDP bytes sent / received | not measured | 6591224 / 6591224 |
+| Sender drops / errors / receiver missing packets | not measured | 0 / 0 / 0 |
+| Sequence gaps / duplicates / reordered packets | not measured | 0 / 0 / 0 |
+| Completed RFC6184 AUs / exact same-PTS NAL matches / aligned project SEI | memory loopback only | 242 / 242 / 242 |
+| Receive completion rate, FPS | not measured | 8.409556278 |
+| Original-SDP FFmpeg smoke output | not measured | 8 RGB24 frames, 6451200 B |
+| 60 Hz phase-0 false markers, old / joint VAD | not measured | 5 / 0 |
+| 60 Hz phase-90 false markers, old / joint VAD | not measured | 5 / 0 |
+| AM 1 kHz speech-band markers, old / joint VAD | not measured | 5 / 5 |
+
+The **under-1-ms OSD mean target was not met**. Ratios compare separate historical runs, not a controlled paired speedup; host scheduling and PiP workload differ. Confirmed tracks are observed on 230/242 frames. Renderer eligibility predicts 174/242 PiP frames (71.900826%); this is explicitly an inference, not compositor-visible telemetry. Native pixel tests separately verify bilinear crops, 0.25-gain center smoothing, identity/resolution/loss resets, integer alpha and upstream frame isolation.
+
+The receive rate is 241 intervals divided by 28.6578735 seconds between first/last complete arrivals, bounded by stepped inference rather than network capacity. The separate FFmpeg smoke consumes the original native SDP without editing it, sends at most 16 source frames including parameter-set priming and requires eight complete nonzero RGB images. No remote-network, RTCP, congestion-control, sustained line-rate or jitter-resilience claim is made. Nonblocking send failures count as drops; successful sends alone do not establish remote delivery.
+
+Both VAD algorithms consume identical 48 kHz PCM with the same 3.6-second burst/silence schedule (four complete bursts and a final partial burst). The old control reproduces AV-4's adaptive raw-energy floor and 20/100 ms debounce. Strong 60 Hz input has approximately -3.52 dBFS raw energy, -31.45/-30.99 dBFS filtered energy and 0.00252/0.00260 ZCR; both phases fall from five false marker events to zero. The modulated 1 kHz control retains five markers, approximately -19.71 dBFS filtered energy and 0.04161 ZCR. Rejected raw-energy-positive windows are a separate counter: 106 per noise case, not 106 rejected marker events. Synthetic tones do not establish speech sensitivity or real operating-room noise performance.
+
+P12 is a separate 1080-byte C ABI extension; P9/P10/P11 remain 832/936/952 bytes. Both HTTP services expose `/api/health`, with real working set, worker/audio queue occupancy and high-water marks, existing analysis-stage timings, OSD/stream-encode timings, RTP and VAD counters. `stages_ms.total` retains the existing pre-output analysis boundary and is not the sum including encoding. The production-DLL snapshot's process working set is 231.804688 MiB and worker queue peak is one; the hosting Python process includes Python and native-library memory. Native fatal-fault boundaries terminate on structured faults rather than resuming corrupted state; ordinary C++ exceptions retain normal unwinding.
+
+Real Chromium acceptance verifies P12 inspector values, live health JSON, actual decoded canvas pixels, downloaded offline HTML with numeric memory and interactive embedded charts. Live and offline network violations and console/script errors are all zero. All legacy DOM IDs and local-only assets are retained. Release compilation and **58/58 C++ plus 176/176 Python tests passed, 234/234 total without skips**. Old ABI canaries, native and Python health lifecycles, independent JPEG-WebSocket/H264-RTP selection, automatic SDP, socket delivery and fatal-fault child termination are covered. The original 167 CSV rows retain every original field value; six new AV-5 rows bring the archive to 173. Temporary SDP/media, browser profiles, downloads and child processes are cleaned up.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

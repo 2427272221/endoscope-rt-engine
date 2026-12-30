@@ -19,6 +19,7 @@
 #include "pipeline_engine.hpp"
 #include "preprocessor.hpp"
 #include "rt_c_api.h"
+#include "native_fault_guard.hpp"
 #include "relative_depth.hpp"
 #include "../src/ort_session.hpp"
 
@@ -1753,13 +1754,26 @@ void test_mucosal_coverage_radar() {
 void run_av4_core_tests();
 void run_av4_imaging_tests();
 void run_av4_network_tests();
+void run_av5_osd_tests();
+void run_av5_rtp_tests();
+void run_av5_audio_tests();
+void run_av5_health_tests();
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--av5-native-fault") {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        rt::guard_native_faults([] { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); });
+        return 7;
+    }
     const std::vector<std::pair<std::string, void (*)()>> tests = {
         {"av3_audio_and_clock", run_av3_audio_tests},
         {"av4_clock_and_transport", run_av4_core_tests},
         {"av4_osd_and_dicom", run_av4_imaging_tests},
         {"av4_network_timeouts", run_av4_network_tests},
+        {"av5_fixed_point_osd_and_pip", run_av5_osd_tests},
+        {"av5_udp_rtp_and_sdp", run_av5_rtp_tests},
+        {"av5_bandpass_zcr_vad", run_av5_audio_tests},
+        {"av5_health_abi_and_fault_boundary", run_av5_health_tests},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

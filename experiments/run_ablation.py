@@ -117,6 +117,18 @@ SUMMARY_FIELDS = (
     "clock_domain", "osd_enabled", "osd_compose_mean_ms", "osd_compose_p95_ms",
     "rtav_audio_bytes", "rtav_audio_overhead_pct", "detection_identical",
     "dicom_bytes", "dicom_width", "dicom_height", "browser_audio_initialized", "browser_dicom_download",
+    "confirmed_frames", "confirmed_frame_coverage_pct", "pip_enabled", "pip_predicate_frames",
+    "pip_predicate_coverage_pct", "coverage_basis", "osd_historical_mean_ms", "osd_historical_p95_ms",
+    "osd_historical_mean_ratio", "osd_historical_p95_ratio", "stream_encode_mean_ms",
+    "stream_encode_p95_ms", "rtp_packets_sent", "rtp_bytes_sent", "rtp_packets_received",
+    "rtp_bytes_received", "rtp_packets_dropped", "rtp_send_errors", "rtp_sequence_gaps",
+    "rtp_sequence_duplicates", "rtp_sequence_reordered", "rtp_loss_pct", "rtp_completed_frames",
+    "rtp_payload_matched_frames", "rtp_receive_fps", "rtp_sei_frames", "ffmpeg_rtp_decoded_frames",
+    "vad_noise_markers", "vad_speech_markers", "vad_legacy_energy_markers", "vad_false_marker_reduction_pct",
+    "vad_noise_suppressed", "bandpass_rms_dbfs",
+    "zero_crossing_rate", "working_set_mb", "worker_queue_high_water", "audio_capture_high_water",
+    "audio_cue_high_water", "audio_marker_high_water", "browser_p12_details", "browser_health",
+    "browser_offline_p12",
 )
 
 
@@ -150,7 +162,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "architecture"}:
+        if row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1226,7 +1238,7 @@ def main():
     # Keep the measurements collected separately from the scheduling runs.
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "av1", "av2", "av3", "av4", "architecture"})
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "av1", "av2", "av3", "av4", "av5", "architecture"})
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

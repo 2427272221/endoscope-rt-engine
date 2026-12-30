@@ -89,6 +89,8 @@ public:
         while (audio_.pop_voice_marker(marker)) markers_.push_back(marker);
     }
 
+    AudioStats stats() const noexcept { return audio_.stats(); }
+
     std::span<const float> pcm() const { return pcm_; }
     std::span<const std::int16_t> cue_pcm() const { return cue_pcm_; }
     std::span<const std::int64_t> markers() const { return markers_; }

@@ -32,7 +32,7 @@ from engine.pipeline import (
     prepare_frame,
     probe_video,
 )
-from engine.cpp_bridge import CppCoreEngine, CppCoreError, cpp_core_available
+from engine.cpp_bridge import CppCoreEngine, CppCoreError, cpp_core_available, _validate_av5_config
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
 
@@ -233,6 +233,17 @@ def draw_optimized_frame(frame, snapshot):
     return canvas
 
 
+def _unavailable_health(state="idle", backend=None, reason="No native engine is active"):
+    """Unavailable native resources are null, never invented zero measurements."""
+    state = {"starting": "idle", "finished": "ended"}.get(state, state)
+    return {
+        "schema_version": 12, "state": state, "healthy": False,
+        "available": False, "native": False, "backend": backend, "reason": reason,
+        "working_set_mb": None, "queues": None, "stages_ms": None,
+        "rtp": None, "vad": None, "pip_enabled": None,
+    }
+
+
 class _RunContext:
     def __init__(self, fps, capacity):
         self.condition = threading.Condition()
@@ -271,6 +282,7 @@ class _RunContext:
         self.audio_muted = False
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
         self.dicom_sc = None
+        self.health_snapshot = None
 
 
 class CompareEngine:
@@ -301,6 +313,9 @@ class CompareEngine:
         burn_osd=False,
         live_loop=False,
         io_timeout_ms=2000,
+        pip_zoom=None,
+        rtp_dst="",
+        sdp_out="",
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -325,6 +340,10 @@ class CompareEngine:
         self.burn_osd = burn_osd
         self.live_loop = live_loop
         self.io_timeout_ms = io_timeout_ms
+        _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
+        self.pip_zoom = pip_zoom
+        self.rtp_dst = rtp_dst
+        self.sdp_out = sdp_out
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -599,7 +618,11 @@ class CompareEngine:
             except CppCoreError:
                 pass  # No frame was processed, or an older DLL has no SC exporter.
             try:
+                # EOF health must be captured before stop changes the core state.
+                self._health_locked(ctx)
                 ctx.native_engine.stop()
+                if ctx.health_snapshot is None or ctx.health_snapshot.get("state") != "ended":
+                    self._health_locked(ctx)
             except Exception as exc:
                 self._fail_context(ctx, exc)
             finally:
@@ -657,6 +680,36 @@ class CompareEngine:
                 "right": right,
             }
 
+    def _health_locked(self, ctx):
+        if ctx.native_engine is not None:
+            try:
+                snapshot = dict(ctx.native_engine.health())
+            except (RuntimeError, AttributeError, ValueError, OSError):
+                ctx.health_snapshot = _unavailable_health(
+                    "error" if ctx.error else "ended" if ctx.state == "finished" else ctx.state,
+                    ctx.active_engine, "Native core does not provide readable P12 health telemetry")
+                return dict(ctx.health_snapshot)
+            snapshot.update(available=True, native=True, backend="cpp")
+            if ctx.error:
+                snapshot.update(state="error", healthy=False)
+            ctx.health_snapshot = snapshot
+            return dict(snapshot)
+        if ctx.health_snapshot is not None:
+            snapshot = dict(ctx.health_snapshot)
+            if ctx.error:
+                snapshot.update(state="error", healthy=False)
+            return snapshot
+        state = "ended" if ctx.state == "finished" else ctx.state
+        return _unavailable_health(state, ctx.active_engine,
+            "Python backend does not expose native resource telemetry" if ctx.active_engine == "python"
+            else "No native engine is active")
+
+    def health(self):
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                return self._health_locked(ctx)
+
     def export_perfetto_trace(self):
         with self._lock:
             ctx = self._ctx
@@ -709,6 +762,7 @@ class CompareEngine:
                         audio_source=self.audio_source, audio_mute=configured_audio_muted,
                         clock_domain=self.clock_domain, burn_osd=self.burn_osd,
                         live_loop=self.live_loop, io_timeout_ms=self.io_timeout_ms,
+                        pip_zoom=self.pip_zoom, rtp_dst=self.rtp_dst, sdp_out=self.sdp_out,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -731,6 +785,8 @@ class CompareEngine:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
                     raise RuntimeError("MP4 recording requires the native P8 engine")
+                if self.pip_zoom is not None or self.rtp_dst or self.sdp_out:
+                    raise RuntimeError("PiP and RTP configuration require the native P12 engine")
                 if self.burn_osd or self.live_loop or self.clock_domain != "auto":
                     raise RuntimeError("Clock and OSD configuration require the native P11 engine")
                 roi_box = detect_roi_box(ctx.video_path, width, height)
@@ -1184,7 +1240,11 @@ def create_app(
     burn_osd=False,
     live_loop=False,
     io_timeout_ms=2000,
+    pip_zoom=None,
+    rtp_dst="",
+    sdp_out="",
 ):
+    _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1205,6 +1265,7 @@ def create_app(
                 audio_source=audio_source, audio_mute=audio_mute,
                 clock_domain=clock_domain, burn_osd=burn_osd,
                 live_loop=live_loop, io_timeout_ms=io_timeout_ms,
+                pip_zoom=pip_zoom, rtp_dst=rtp_dst, sdp_out=sdp_out,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1220,6 +1281,18 @@ def create_app(
     app.state.video_dir = resolved_video_dir
     app.state.model_path = resolved_model_path
     app.state.active_engine = None
+    app.state.health_snapshot = None
+
+    @app.get("/api/health")
+    def api_health(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        engine = app.state.active_engine
+        if engine is not None:
+            health = getattr(engine, "health", None)
+            if health is not None:
+                return health()
+            return _unavailable_health(reason="Active gateway engine has no native health API")
+        return app.state.health_snapshot or _unavailable_health()
 
     @app.get("/api/videos")
     def api_videos():
@@ -1256,6 +1329,7 @@ def create_app(
         await websocket.accept()
         engine = engine_factory()
         app.state.active_engine = engine
+        app.state.health_snapshot = None
         receiver = asyncio.create_task(websocket.receive_json())
         last_version = -1
         last_status = None
@@ -1358,6 +1432,8 @@ def create_app(
                 pass
             await asyncio.to_thread(engine.stop)
             if app.state.active_engine is engine:
+                health = getattr(engine, "health", None)
+                app.state.health_snapshot = health() if health is not None else None
                 app.state.active_engine = None
 
     if resolved_web_dir.is_dir():
@@ -1384,6 +1460,10 @@ if __name__ == "__main__":
     parser.add_argument("--live-loop", action="store_true", help="Loop the native source at its real-time cadence")
     parser.add_argument("--burn-osd", nargs="?", const="on", choices=("on", "off"), default="off")
     parser.add_argument("--io-timeout-ms", type=int, default=2000)
+    parser.add_argument("--pip-zoom", nargs="?", const="on", choices=("on", "off"), default=None,
+                        help="PiP zoom; omitted follows burn-osd")
+    parser.add_argument("--rtp-dst", default="", help="Optional native RTP destination host:port")
+    parser.add_argument("--sdp-out", type=Path, help="Local SDP output path; requires --rtp-dst")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1402,7 +1482,9 @@ if __name__ == "__main__":
                      stream_codec=args.stream_codec, audio_source=args.audio_source,
                      audio_mute=args.audio_mute, clock_domain="live" if args.live else args.clock_domain,
                      burn_osd=args.burn_osd == "on", live_loop=args.live_loop,
-                     io_timeout_ms=args.io_timeout_ms)
+                     io_timeout_ms=args.io_timeout_ms,
+                     pip_zoom=None if args.pip_zoom is None else args.pip_zoom == "on",
+                     rtp_dst=args.rtp_dst, sdp_out=args.sdp_out or "")
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

@@ -416,6 +416,8 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .waterfall-track { height: 5px; }
 .waterfall-track i { display: block; height: 100%; width: 0; background: var(--stage, var(--muted)); border-radius: 0 4px 4px 0; }
 .qc-readout { gap: 6px; margin-top: 9px; }
+.resource-readout strong { font-family: var(--font-mono, Consolas, monospace); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.resource-card .chart-head > b { color: var(--optimized, #2DD4BF); font-size: 11px; }
 .physical-readout.qc-readout { grid-template-columns: minmax(0, 1fr); }
 .physical-readout.qc-readout > div { flex-flow: row wrap; align-items: center; gap: 5px 10px; }
 .physical-readout strong { color: var(--text); overflow-wrap: anywhere; }

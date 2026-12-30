@@ -497,6 +497,18 @@
     browserAudioState: document.getElementById("browserAudioState"),
     clockDomain: document.getElementById("clockDomain"),
     nativeOsd: document.getElementById("nativeOsd"),
+    rtpSent: document.getElementById("rtpSent"),
+    rtpLoss: document.getElementById("rtpLoss"),
+    vadBandpass: document.getElementById("vadBandpass"),
+    vadSuppressed: document.getElementById("vadSuppressed"),
+    pipState: document.getElementById("pipState"),
+    workingSet: document.getElementById("workingSet"),
+    workerState: document.getElementById("workerState"),
+    workerQueue: document.getElementById("workerQueue"),
+    captureQueue: document.getElementById("captureQueue"),
+    cueQueue: document.getElementById("cueQueue"),
+    markerQueue: document.getElementById("markerQueue"),
+    streamEncode: document.getElementById("streamEncode"),
     streamCodecSelect: document.getElementById("streamCodecSelect"),
     streamProtocol: document.getElementById("streamProtocol"),
     streamBitrate: document.getElementById("streamBitrate"),
@@ -1354,7 +1366,45 @@
     dom.effectiveFpsVal.textContent = dom.rightFpsVal.textContent;
   }
 
+  function av5Snapshot(right) {
+    const data = {};
+    for (const key of ["rtp_packets_sent", "rtp_bytes_sent", "rtp_packets_dropped", "rtp_send_errors",
+      "vad_noise_suppressed", "worker_queue_depth", "worker_queue_high_water", "audio_capture_depth",
+      "audio_capture_high_water", "audio_cue_depth", "audio_cue_high_water", "audio_marker_depth",
+      "audio_marker_high_water"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    for (const key of ["working_set_mb", "bandpass_rms_dbfs", "zero_crossing_rate", "stream_encode_ms"]) {
+      data[key] = isFiniteNumber(right?.[key]) ? right[key] : null;
+    }
+    for (const key of ["pip_enabled", "worker_busy"]) {
+      const value = right?.[key];
+      data[key] = typeof value === "boolean" ? value : value === 0 || value === 1 ? Boolean(value) : null;
+    }
+    return data;
+  }
+
+  function av5Readout(right) {
+    const data = av5Snapshot(right);
+    const pair = (current, high) => `${formatInteger(data[current])} / ${formatInteger(data[high])}`;
+    return {
+      rtpSent: pair("rtp_packets_sent", "rtp_bytes_sent"),
+      rtpLoss: pair("rtp_packets_dropped", "rtp_send_errors"),
+      vadBandpass: `${formatFixed(data.bandpass_rms_dbfs, 1)} dBFS / ${formatFixed(data.zero_crossing_rate, 4)}`,
+      vadSuppressed: formatInteger(data.vad_noise_suppressed),
+      pipState: data.pip_enabled === null ? "--" : data.pip_enabled ? "PiP ON" : "PiP OFF",
+      workingSet: `${formatFixed(data.working_set_mb, 1)} MB`,
+      workerState: data.worker_busy === null ? "--" : data.worker_busy ? "BUSY" : "IDLE",
+      workerQueue: pair("worker_queue_depth", "worker_queue_high_water"),
+      captureQueue: pair("audio_capture_depth", "audio_capture_high_water"),
+      cueQueue: pair("audio_cue_depth", "audio_cue_high_water"),
+      markerQueue: pair("audio_marker_depth", "audio_marker_high_water"),
+      streamEncode: formatMs(data.stream_encode_ms),
+    };
+  }
+
   function updateInspectorMetrics(right) {
+    for (const [key, value] of Object.entries(av5Readout(right))) dom[key].textContent = value;
     dom.clockDomain.textContent = ["FILE_PTS", "LIVE_MASTER"].includes(right?.clock_domain) ? right.clock_domain : "--";
     const osd = right?.osd_enabled;
     dom.nativeOsd.textContent = typeof osd === "boolean" || osd === 0 || osd === 1
@@ -2350,6 +2400,7 @@
         runs: number(right.stage2_runs),
         physical: physicalReadout(right),
         device: safeDeviceLabel(right) || "--",
+        av5: av5Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -2698,6 +2749,15 @@
       <p>IN_SYNC tolerance: ±20 ms; RMS display bounds: -96 to 0 dBFS. RTAV transports cue-only PCM16LE mono for gesture-enabled browser playback; RTFR remains video-only. Microphone/source-media audio is not transported. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift. VAD marks energy activity, not speech recognition. Research only, not for clinical assessment.</p>`;
   }
 
+  function buildAv5Report(right) {
+    const view = av5Readout(right);
+    return `<h2>Native Resources / PiP / VAD</h2>
+      <p>RTP packets / bytes: ${view.rtpSent} · RTP drops / send errors: ${view.rtpLoss}. Native RTP/UDP output is independent of browser WebSocket video; sender counters do not establish receiver delivery.</p>
+      <p>300–3400 Hz RMS / ZCR: ${view.vadBandpass} · Noise windows suppressed: ${view.vadSuppressed}. Band-limited VAD is an energy/noise heuristic, not speech recognition.</p>
+      <p>Working set: ${view.workingSet} · Worker: ${view.workerState} · Worker queue: ${view.workerQueue} · Audio capture queue: ${view.captureQueue} · Audio cue queue: ${view.cueQueue} · Audio marker queue: ${view.markerQueue} (current / high-water).</p>
+      <p>${view.pipState} · Stream encode: ${view.streamEncode}. PiP is output-only zoom, not a second inference. Missing native measurements remain --; resource snapshots are received frame samples, not continuous process monitoring. Research only, not for clinical assessment.</p>`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -2784,7 +2844,8 @@
         item.device, item.sweep.speed, item.sweep.depth, item.sweep.axial, item.sweep.source,
         item.coverage ? item.coverage.map(formatPct).join(" / ") : "--",
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
-        formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / ")];
+        formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / "),
+        ...Object.values(av5Readout(item.av5))];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const physical = sessionTelemetry.at(-1).physical;
@@ -2794,11 +2855,11 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}<h2>Streaming and SEI verification</h2>
       <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
-      <p>H.264 overlays and clinical telemetry come from in-band same-frame SEI, not the outer envelope. RTP packets sent: ${formatInteger(qc?.rtp_packets_sent)} (zero on WebSocket).</p>
+      <p>H.264 overlays and clinical telemetry come from in-band same-frame SEI, not the outer envelope. Optional native RTP counters are reported independently above.</p>
       <h2>Scan Speed QC</h2>
       <p>Detector: ${escapeHtml(qc?.ep_device_label && safeDeviceLabel(qc) || "--")} · Latest sweep: ${escapeHtml(sweep.speed)} · ${escapeHtml(sweep.depth)} (${escapeHtml(sweep.source)}) · Axial ${escapeHtml(sweep.axial)}</p>
       <p>Native frames: NORMAL ${formatInteger(normal)} · CAUTION ${formatInteger(qc?.caution_frames)} · RAPID ${formatInteger(qc?.rapid_frames)}</p>
@@ -2834,7 +2895,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });

@@ -183,6 +183,42 @@ AV-4 实测归档：[av4_20261230T033358828781Z.json](experiments/av4_20261230T0
 
 真实 Chromium 通过用户手势创建并运行 AudioContext，已调度 1920 个非零提示音样本，静音后队列清空，并实际下载、解析 `.dcm`；页面外部请求与控制台错误均为 0。该观测证明浏览器音频调度，不是扬声器声压或临床听觉验证。DICOM 用内置二进制解析核对魔数、Explicit VR、元信息长度、SOP UID 配对与完整 RGB 矩阵；本机未安装 pydicom，不宣称其解析通过。最终 Release 构建成功，C++ **54/54**、Python **157/157**，合计 **211/211，无跳过**；最后的浏览器观测字段调整后，AV-3/AV-4 Web 定向 **11/11** 及真实浏览器实验再次通过。
 
+### 2.10 AV-5 / P12 定点 OSD、稳像 PiP、UDP/RTP 与健康探针
+
+OSD 使用尺寸相关静态行跨度缓存、预烘焙 8×16 ASCII 字形和整数 `>> 8` Alpha 混合；输出仍为独立 BGR 图像，不修改推理/追踪原帧。`--pip-zoom [on|off]` 默认跟随 `--burn-osd`，也可独立启用。仅已确认病灶进入 PiP，以 0.25 增益平滑中心、外扩裁剪、双线性放大到 144×144；切换 ID、丢失目标、尺寸变化或空间不足时重置/隐藏，不把失锁区域继续显示为锁定病灶。
+
+`--rtp-dst host:port` 打开真实非阻塞 UDP 发送器，复用 RFC 6184 单 NAL/FU-A、递增序列号和 90 kHz 时间戳。`--sdp-out` 可指定 SDP，否则写入 `stream.sdp`；收到编码器真实 SPS/PPS 后原子发布含 `sprop-parameter-sets` 的会话描述。RTP 只发送 H.264 + SEI，不发送麦克风或提示音；WebSocket 的 JPEG 回退不关闭独立 H.264/RTP。成功包/字节、丢弃和发送错误分别统计；UDP 无确认、重传或拥塞控制，不能据发送成功推断远端收到。SEI 内计数是封装前已完成发送量，外层 RTAV 和健康快照包含当前帧发送结果。
+
+VAD 在 48 kHz 单声道上级联二阶 Butterworth 高通 300 Hz 和低通 3400 Hz，再联合带通能量与 20 ms ZCR（0.04–0.35）判定，保留去抖/挂起与提示音隔离。`vad_noise_suppressed` 统计原始能量阳性但联合判据拒绝的 20 ms 窗口，不是语音事件数；合成频段测试不能替代真实手术室录音评估。
+
+`RtTelemetryP12` 为独立 1080 B 扩展，旧 P9/P10/P11 仍为 832/936/952 B。两套服务的 `GET /api/health` 返回状态、Windows 工作集（MiB）、实际工作/音频队列当前值与高水位、分阶段耗时、RTP 和 VAD 诊断；Python 非原生后端明确返回不可用原生项。详情面板和离线报告使用相同遥测。Windows 原生工作线程和 CLI 入口的 SEH 边界保留普通 C++ 展开，原生致命异常立即终止进程，不宣称故障后恢复或继续使用损坏状态。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --serve --burn-osd --rtp-dst 127.0.0.1:5004 --sdp-out stream.sdp
+third_party/ffmpeg/bin/ffplay.exe -protocol_whitelist file,udp,rtp -i stream.sdp
+cpp_engine/build/rt_engine_cli.exe --video data/test_videos/102.mp4 --pip-zoom on --rtp-dst 127.0.0.1:5004
+.venv/Scripts/python.exe -m engine.web_server --right-only --burn-osd --pip-zoom on
+.venv/Scripts/python.exe experiments/benchmark_av5.py
+```
+
+AV-5 正式归档：[av5_20261230T040909514290Z.json](experiments/av5_20261230T040909514290Z.json)。`102.mp4` 全 242 帧、560×480、CPU 2 线程、生产 DLL 单步，开启 HUD/PiP；计时包含输出副本、静态缓存首次构建和有目标时的 PiP，不含 H.264 编码。
+
+| 实测项 | AV-4 历史基线 | AV-5 |
+|---|---:|---:|
+| OSD 均值 / P95，ms | 7.364918 / 10.227380 | 1.637455 / 3.851540 |
+| 历史耗时 / 本次耗时，均值 / P95 | — | 4.497782 / 2.655400 |
+| UDP 发出 / 收到包数 | 0 / 未测 | 6243 / 6243 |
+| UDP 字节数 / 丢包率 | 未测 | 6591224 / 0% |
+| RFC 6184 完整重组 / 同 PTS 视频载荷一致 / SEI 对齐 | 仅内存环回 | 242 / 242 / 242 |
+| 接收端首末完整 AU 间重组帧率 | 未测 | 8.409556 FPS |
+| 原始 SDP 的独立 FFmpeg 解码冒烟 | 未测 | 8 帧 RGB24 |
+| 60 Hz 强噪声误标记，旧能量 / 新联合 VAD | 未测 | 5 / 0，两种相位均相同 |
+| 调制 1 kHz 有效标记，旧 / 新 VAD | 未测 | 5 / 5 |
+
+**本次未达到 OSD 均值 <1 ms 目标**；历史耗时比不是受控配对加速比。230 帧观测到确认轨迹；按渲染器准入条件推断 174 帧（71.900826%）满足 PiP 显示条件，该数量不是实际可见性遥测，真实裁剪/平滑像素由 C++ 测试验证。8.409556 FPS 受单步推理速度限制，不能解释为 UDP 网络容量；发送错误、丢弃、乱序、重复与序列缺口均为 0。FFmpeg 原封不动读取生成的 SDP，在独立不超过 16 源帧的冒烟中输出 8 帧。
+
+健康快照显示调用进程工作集 231.804688 MiB、工作队列高水位 1；DLL 模式的进程包含 Python 和本机库，不是 DLL 独占内存。`stages_ms.total` 保留既有分析管线计时，OSD/stream_encode 单列，不是含编码的总端到端耗时。真实 Chromium 已验证 P12 详情、健康接口、视频像素及离线 HTML，在线页面与离线报告外部网络请求、控制台/脚本错误均为 0。Release 构建成功，C++ **58/58**、Python **176/176**，共 **234/234，无跳过**。原 167 条历史记录保留，新增 6 条 AV-5 记录；临时 SDP、媒体、浏览器配置与子进程均清理。
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
