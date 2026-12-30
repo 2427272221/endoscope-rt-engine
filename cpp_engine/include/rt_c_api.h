@@ -535,6 +535,25 @@ typedef struct RtTelemetryP15 {
     char latest_clip_path[512];
 } RtTelemetryP15;
 
+/* P16 appends to the unchanged 1720-byte P15 prefix. Codec is RFC 6381,
+ * NUL terminated; empty until an SPS has been observed. sizeof 1768. */
+typedef struct RtTelemetryP16 {
+    RtTelemetryP15 p15;
+    char avc_codec_string[16];
+    uint64_t rtsp_sessions_reaped;
+    uint64_t rtcp_nack_received;
+    uint64_t rtp_retransmitted_packets;
+    uint64_t shm_frames_published;
+} RtTelemetryP16;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p16(
+    void* engine, RtTelemetryP16* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Timeout 1..86400 seconds; empty mapping disables output. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p16(
+    void* engine, int32_t rtsp_timeout_sec, const char* shm_sink);
+
 #define RT_CONFIG_CONF_THRESHOLD 1u
 #define RT_CONFIG_ABR_MIN_KBPS 2u
 #define RT_CONFIG_ABR_MAX_KBPS 4u

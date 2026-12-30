@@ -108,7 +108,7 @@ Web 使用已提交的 Apache ECharts 6.1.0 标准压缩发行文件 `web/vendor
 
 `H264SeiCodec` 在 type-6 SEI 中使用 payloadType 5 和固定 16 字节 UUID `ENSC-RT-AV2-SEI0`。JSON 字节经 RBSP 防竞争转义后注入 VCL 前，解析器支持三/四字节 Annex-B 起始码和 fMP4 解复用后的长度前缀 NAL。追踪完成后才提交录制任务，元数据与编码包按 PTS 关联；异步队列仍有界，生产默认队列满可丢弃录制帧，不能把实验的完整 242 帧推广为所有负载下零丢帧。
 
-SEI 保留当帧框、轮廓来源、物理尺寸未知值和 QC。浏览器从 SPS 推导实际 AVC codec，使用 `VideoDecoder` 的低延迟与 `prefer-hardware` 配置，以输出 `VideoFrame.timestamp` 匹配 SEI 快照后绘制。硬件偏好不是硬件解码证明；API 缺失、配置或解码失败时发送控制指令切到 RTFR。安全上下文、浏览器和驱动支持决定能否使用 WebCodecs。最新包覆盖、重新订阅和解码器恢复需要 IDR 与 SPS/PPS，不能把独立 JPEG 的任意跳帧语义直接套给 P 帧。
+SEI 保留当帧框、轮廓来源、物理尺寸未知值和 QC。浏览器从 SPS 推导实际 AVC codec，使用 `VideoDecoder` 的低延迟与 `no-preference` 配置，以输出 `VideoFrame.timestamp` 匹配 SEI 快照后绘制。该配置不是硬件解码证明；API 缺失或连续配置、解码异常时发送控制指令切到 RTFR。安全上下文、浏览器和驱动支持决定能否使用 WebCodecs。最新包覆盖、重新订阅和解码器恢复需要 IDR 与 SPS/PPS，不能把独立 JPEG 的任意跳帧语义直接套给 P 帧。
 
 独立 `RtTelemetryP9` 扩展提供实际 `stream_codec_label`、`stream_bitrate_kbps`、`sei_packets_injected` 和 `rtp_packets_sent`，旧 P8 及更早 ABI 不变。码率按源 FPS 折算，不等于推理受限时的实收吞吐。RFC 6184 打包器支持 Single NAL 与 FU-A，默认 1200 B 包括 12 B RTP 头；当前 RTAV 媒体走 WebSocket，重组环回不算网络发送，`rtp_packets_sent=0`。未安装可选 libdatachannel SDK 时，`/api/webrtc/offer` 明确返回不可用，不伪装成已建立的 WebRTC 媒体连接。
 
@@ -294,6 +294,52 @@ third_party/ffmpeg/bin/ffplay.exe -rtsp_transport tcp rtsp://127.0.0.1:8554/live
 ```
 
 CSV 原有 185 条记录逐字段保留，新增三条 AV-8 实测记录；重复发布同一归档不增行。
+
+### 2.14 AV-9 / P16 原生 WebCodecs、RTSP 恢复与共享内存
+
+Source: [av9_20261230T090328107069Z.json](experiments/av9_20261230T090328107069Z.json). One actual 242-frame source pass; separate short actual-UI acceptance.
+
+| Measurement | AV-9 observed result |
+| --- | --- |
+| Chromium / codec | Chrome/159.0.8154.113 / avc1.42c01e |
+| Native WebCodecs decoded / exact SEI frames | 242 / 242 |
+| MJPEG fallback / decoder / console errors | 0 / 0 / 0 |
+| Accept-to-output mean / P95, ms | 14.400413 / 3.000000 |
+| Accept-to-output maximum including cold start, ms | 814.900000 |
+| Discarded / byte-exact retransmitted UDP packets | 9 / 9 |
+| NACK exact recovery rate | 100.00% |
+| Timeout setting / observed idle reap, ms | 1000 / 1031.868 |
+| SHM published / independent exact snapshots | 242 / 242 |
+| SHM publish mean / P95, us | 87.054959 / 169.945000 |
+| SHM timed publish payload, MiB/s | 8833.994 |
+| SHM stable-read mean / P95, us | 143.591736 / 281.995000 |
+| SHM timed independent-read payload, MiB/s | 5355.761 |
+
+AV-8 browser acceptance used MJPEG fallback; its source already derived the codec from SPS, so a hardcoded codec was not the demonstrated root cause. AV-9 advertises the exact SPS-derived `avc_codec_string` and `is_keyframe`, ensures SPS/PPS before each IDR, uses `hardwareAcceleration: "no-preference"`, and submits the initial complete keyframe immediately. Only unavailable WebCodecs or repeated decoder exceptions switch to MJPEG. The active cockpit path follows actual decoded/rendered output. Native WebCodecs success does not prove GPU decoding.
+
+`--rtsp-timeout-sec 15` applies to both UDP and interleaved TCP sessions. Complete RTSP commands and valid track-matching RTCP RR refresh the steady-clock watchdog; outgoing media and NACK-only packets do not keep zombies alive. Each client retains 128 original video RTP packets; validated RFC 4585 PT205/FMT1 feedback selects PID and BLP packets, preserving original bytes and sequence numbers. Feedback must match the negotiated peer and media SSRC. Cache eviction is a recovery limit, not an unbounded reliability promise.
+
+`--shm-sink Local\EndoscopeVideo` enables the Windows-x64 BGR24 bus after OSD composition, published by the media worker. Its version-1 128-byte `ENSC_SHM` header and two 64-byte-aligned pixel slots are documented in `cpp_engine/include/shm_video_sink.hpp`. A reader must acquire-load latest and slot sequence, read/copy the selected slot, issue a full fence, and recheck the same even sequence. A borrowed pixel view is speculative and not indefinitely stable; retained snapshots require copy/retry. Publication copies pixels once into shared pages; this is not end-to-end zero-copy. Existing mappings reject a second publisher, and handles close on stop/destruction. This is an interprocess feed for a purpose-built consumer, not a registered DirectShow/OBS virtual-camera driver.
+
+P16 appends 48 bytes to the unchanged 1720-byte P15 prefix (new size 1768). Older polling entry points retain their original write sizes. The Python bridge negotiates the newest available ABI and rejects explicit unsupported P16 configuration. Both health servers, cockpit telemetry and offline HTML / research DICOM-SR JSON expose codec, reclaimed sessions, NACKs, retransmissions and shared frames. No CDN is used; SR JSON remains research semantics, not a clinical DICOM-SR conformance claim.
+
+One CPU2 QDQ production-DLL stepped pass over actual 102.mp4; model/startup excluded. Independent native publish probe decodes the same requested real source frames; extra actual-UI acceptance is a separate short source replay.
+
+Every captured RTAV packet is fetched locally into the shipped Av2StreamDecoder. Per-frame performance.now starts immediately before accept (includes AU/SEI parsing/configure/decode and scheduling), ends at VideoFrame output before drawing; excludes HTTP fetch/envelope parsing, inference, compositor/display and physical latency. Bounded pending frames with one terminal WebCodecs flush include output scheduling and terminal flush wait. no-preference does NOT prove GPU/hardware decoding.
+
+Localhost negotiated UDP client retains deliberately discarded originals solely as a byte oracle; PID+BLP recovery is checked before the 128-packet cache can evict originals. No actual link-loss emulator, congestion/WAN guarantee or decoded damaged-stream claim. First priming frame precedes PLAY. Complete OPTIONS requests keep the session alive during streaming; final idle measurement leaves the TCP socket open, sends no teardown/keepalive and observes native expiry at 5ms polling resolution.
+
+Windows x64 independent native process opens existing mapping and uses aligned interlocked sequence reads, private pixel copy, full fence and slot recheck; every byte/frame_id/PTS compared with borrowed native view. Parent waits for each reader acknowledgement, so exact-frame coverage is not an unpaced overwrite stress claim. Write throughput is timed publish payload bytes/s, excluding decode; first two actual-frame buffer/page warmups excluded. Independent reader snapshot timing spans acquire/latest through successful full-fence/slot recheck and includes retry/copy, but excludes oracle pipe transfer, comparison and output. Read throughput divides actual copied payload bytes by summed snapshot time; reader runs in another process with producer waiting. Oracle-pipe acknowledgement timing is separate and includes expected pixel IPC/byte comparison/JSON acknowledgement, not SHM-only throughput. Neither path is zero-copy or an unpaced contention benchmark.
+
+Cold-start outputs for the first 4 frames span 637.400 to 814.900 ms. They remain included in the mean, percentiles and maximum; no steady-state-only latency claim is made.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av9.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av9-archive experiments/av9_20261230T090328107069Z.json
+cpp_engine/build/rt_engine_cli.exe --serve --rtsp-port 8554 --rtsp-timeout-sec 15 --burn-osd on --shm-sink Local\EndoscopeVideo
+```
+
+All 188 pre-AV9 CSV rows and original field strings remain preserved; each unique successful formal AV9 archive appends four rows idempotently.
 
 ## 3. 消融实验与传输实测
 

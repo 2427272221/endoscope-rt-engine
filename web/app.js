@@ -119,8 +119,13 @@
     const sps = nals.find(nal => (nal[0] & 31) === 7);
     if (sps && sps.length < 4) throw new Error("Truncated SPS");
     const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-    const codec = sps ? `avc1.${hex(sps.subarray(1, 4))}` : null;
+    const codecString = value => typeof value === "string" && /^avc1\.[0-9a-f]{6}$/i.test(value) ? value : null;
+    // Native RTAV declares the encoder configuration; older packets derive it
+    // from the SPS before consulting the legacy, sometimes stale codec hint.
+    const codec = codecString(header.avc_codec_string) ||
+      (sps ? `avc1.${hex(sps.subarray(1, 4))}` : codecString(header.codec));
     const keyframe = nals.some(nal => (nal[0] & 31) === 5);
+    const declaredKeyframe = header.is_keyframe ?? header.keyframe;
     if (!nals.some(nal => [1, 5].includes(nal[0] & 31))) throw new Error("Missing H.264 picture");
     const records = extractAv2Sei(nals);
     if (records.length !== 1) throw new Error("Expected one AV2 SEI record");
@@ -129,7 +134,10 @@
         metadata.pts_us !== header.pts_us || metadata.frame_index !== header.frame_index ||
         !metadata.telemetry || !Array.isArray(metadata.tracks) || !Array.isArray(metadata.flow_vectors) ||
         (metadata.telemetry.pts_us !== undefined && metadata.telemetry.pts_us !== metadata.pts_us) ||
-        Boolean(header.keyframe) !== keyframe) throw new Error("SEI/frame timestamp alignment failed");
+        (declaredKeyframe !== undefined &&
+          (![true, false, 0, 1].includes(declaredKeyframe) || Boolean(declaredKeyframe) !== keyframe))) {
+      throw new Error("SEI/frame timestamp alignment failed");
+    }
     const parameters = nals.filter(nal => [7, 8].includes(nal[0] & 31));
     return { metadata, codec, keyframe, parameters: parameters.length ?
       Object.fromEntries(parameters.map(nal => [nal[0] & 31, hex(nal)])) : null };
@@ -152,8 +160,9 @@
       this.lastFrame = null;
       this.waitingForKeyframe = true;
       this.recoveryErrors = 0;
-      this.stats = { protocol: "--", codec: "--", bitrateKbps: null, keyframe: false,
+      this.stats = { protocol: "--", codec: "--", activePath: "--", bitrateKbps: null, keyframe: false,
         seiMatched: 0, seiErrors: 0, decoded: 0, dropped: 0, decoderErrors: 0, recoveries: 0,
+        configured: 0, submitted: 0, firstSubmittedFrame: null, firstDecodedFrame: null,
         keyframes: 0, fallbackCount: newConnection ? 0 : this.stats?.fallbackCount || 0 };
       if (newConnection) this.fallback = false;
       this.publish();
@@ -169,6 +178,7 @@
 
     publish() { this.onUpdate(this.snapshot()); }
     snapshot() { return { ...this.stats, pendingFrames: this.frames.size,
+      decodeQueueSize: this.decoder?.decodeQueueSize || 0,
       waitingForKeyframe: this.waitingForKeyframe, fallback: this.fallback }; }
 
     useMjpeg(reason) {
@@ -194,10 +204,10 @@
       let unit;
       try {
         unit = parseAv2AccessUnit(packet.header, packet.payload);
-      } catch (error) {
+      } catch (_) {
         this.stats.seiErrors += 1;
+        this.stats.dropped += 1;
         this.recover();
-        if (++this.recoveryErrors >= 3) this.useMjpeg(error.message);
         return;
       }
       this.stats.protocol = "RTAV";
@@ -215,9 +225,12 @@
       // sets actually present; an omitted SPS is not a configuration change.
       if (unit.parameters && this.parameters && Object.entries(unit.parameters).some(
         ([type, value]) => this.parameters[type] && this.parameters[type] !== value)) this.recover();
+      if (this.decoder && unit.codec && unit.codec !== this.codec &&
+          (unit.parameters?.[7] || packet.header.avc_codec_string === unit.codec)) this.recover();
       if (unit.parameters && this.decoder) Object.assign(this.parameters, unit.parameters);
       if (this.decoder && (this.decoder.decodeQueueSize >= 8 || this.frames.size >= AV2_FRAME_LIMIT)) this.recover();
-      if (this.waitingForKeyframe && (!unit.keyframe || !unit.codec)) {
+      if (this.waitingForKeyframe && (!unit.keyframe || !unit.codec ||
+          !unit.parameters?.[7] || !unit.parameters?.[8])) {
         this.stats.dropped += 1;
         this.onKeyframe();
         this.publish();
@@ -237,6 +250,8 @@
                 if (!pending) { this.stats.seiErrors += 1; this.recover(); return; }
                 this.frames.delete(frame.timestamp);
                 this.stats.seiMatched += 1;
+                this.stats.activePath = "WebCodecs H264+SEI";
+                if (this.stats.firstDecodedFrame === null) this.stats.firstDecodedFrame = pending.unit.metadata.frame_index;
                 this.recoveryErrors = 0;
                 this.onFrame(frame, pending.unit.metadata, pending.packet);
                 this.publish();
@@ -249,7 +264,8 @@
               if (++this.recoveryErrors >= 3) this.useMjpeg(error.message || "H.264 decoder failed");
             },
           });
-          this.decoder.configure({ codec: this.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+          this.decoder.configure({ codec: this.codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+          this.stats.configured += 1;
           this.waitingForKeyframe = false;
           this.stats.codec = this.codec;
           this.lastFrame = packet.header.frame_index;
@@ -257,11 +273,13 @@
         this.frames.set(packet.header.pts_us, { unit, packet });
         this.decoder.decode(new this.Chunk({ type: unit.keyframe ? "key" : "delta",
           timestamp: packet.header.pts_us, data: packet.payload }));
+        this.stats.submitted += 1;
+        if (this.stats.firstSubmittedFrame === null) this.stats.firstSubmittedFrame = packet.header.frame_index;
         this.publish();
       } catch (error) {
         this.stats.decoderErrors += 1;
         this.recover();
-        if (error.name === "NotSupportedError" || ++this.recoveryErrors >= 3) {
+        if (++this.recoveryErrors >= 3) {
           this.useMjpeg(error.message || "H.264 decoder configuration failed");
         }
       }
@@ -530,6 +548,11 @@
     runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
     rtspTransportSessions: document.getElementById("rtspTransportSessions"),
     rtspAudioPackets: document.getElementById("rtspAudioPackets"),
+    avcCodecString: document.getElementById("avcCodecString"),
+    rtspSessionsReaped: document.getElementById("rtspSessionsReaped"),
+    rtcpNackReceived: document.getElementById("rtcpNackReceived"),
+    rtpRetransmittedPackets: document.getElementById("rtpRetransmittedPackets"),
+    shmFramesPublished: document.getElementById("shmFramesPublished"),
     latestClipPath: document.getElementById("latestClipPath"),
     yuvSimd: document.getElementById("yuvSimd"),
     auxStream: document.getElementById("auxStream"),
@@ -707,7 +730,8 @@
     dom.streamKeyframe.textContent = stats.protocol === "RTAV" ? (stats.keyframe ? "IDR" : "P") : "--";
     dom.seiMatched.textContent = String(stats.seiMatched);
     dom.seiErrors.textContent = String(stats.seiErrors);
-    dom.streamDecoder.textContent = stats.protocol === "RTAV" ? `WebCodecs ${stats.codec}` : stats.protocol === "RTFR" ? "Browser JPEG" : "--";
+    dom.streamDecoder.textContent = stats.activePath;
+    dom.streamDecoder.title = `Configured codec: ${stats.codec}; acceleration: no-preference. Path reflects received/decoded video, not the requested codec.`;
     dom.streamRecovery.textContent = `${stats.recoveries} / ${stats.dropped}`;
     dom.streamProtocol.title = stats.protocol === "RTAV" ? "H.264 Annex-B over WebSocket, not RTP/WebRTC" : "MJPEG over WebSocket";
   }
@@ -1402,6 +1426,27 @@
   let av8HealthRevision = 0;
   let av8HealthRequest = null;
 
+  function av9Snapshot(right) {
+    const data = {};
+    const codec = right?.avc_codec_string;
+    data.avc_codec_string = typeof codec === "string" && /^avc1\.[0-9a-f]{6}$/i.test(codec) ? codec : null;
+    for (const key of ["rtsp_sessions_reaped", "rtcp_nack_received", "rtp_retransmitted_packets", "shm_frames_published"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    return data;
+  }
+
+  function av9Readout(right) {
+    const data = av9Snapshot(right);
+    return {
+      avcCodecString: data.avc_codec_string || "--",
+      rtspSessionsReaped: formatInteger(data.rtsp_sessions_reaped),
+      rtcpNackReceived: formatInteger(data.rtcp_nack_received),
+      rtpRetransmittedPackets: formatInteger(data.rtp_retransmitted_packets),
+      shmFramesPublished: formatInteger(data.shm_frames_published),
+    };
+  }
+
   function av8Snapshot(right) {
     const data = {};
     for (const key of ["rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent", "clips_saved_count"]) {
@@ -1451,7 +1496,7 @@
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
-        Object.assign(latest.right, data);
+        Object.assign(latest.right, data, av9Snapshot(health));
         const rtsp = av7Snapshot(health);
         for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
           if (rtsp[key] !== null) latest.right[key] = rtsp[key];
@@ -1633,6 +1678,7 @@
     for (const [key, value] of Object.entries(av6Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av7Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av8Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av9Readout(right))) dom[key].textContent = value;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
     dom.confidenceRange.disabled = !liveNative;
@@ -2410,6 +2456,7 @@
       setNotice(`Native cues ${audioMuted ? "muted" : "enabled"}; browser cues ${cuePlayer.muted ? "silent (click Audio Cue to enable)" : "gesture-enabled"}. Cue-only audio; not for clinical assessment.`, "info");
       updateButtons();
     } else if (action === "stream_codec") {
+      if (message.stream_codec === "h264" && av2Stream.fallback) av2Stream.reset(true);
       dom.streamCodecSelect.value = message.stream_codec;
       setNotice(`Requested ${message.stream_codec === "h264" ? "H.264 RTAV" : "MJPEG RTFR"}; waiting for actual packets.`, "info");
     } else if (action === "config" && message.model_precision) {
@@ -2499,7 +2546,7 @@
     }
     cuePlayer.reset("video-only");
     av2Stream.close();
-    Object.assign(av2Stream.stats, { protocol: "RTFR", codec: "mjpeg", keyframe: false,
+    Object.assign(av2Stream.stats, { protocol: "RTFR", codec: "mjpeg", activePath: "MJPEG Fallback", keyframe: false,
       bitrateKbps: packet.header.telemetry.stream_bitrate_kbps ?? null });
     av2Stream.publish();
     const { telemetry, ...frame } = packet.header;
@@ -2656,6 +2703,7 @@
         av6: av6Snapshot(right),
         av7: av7Snapshot(right),
         av8: av8Snapshot(right),
+        av9: av9Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -2879,6 +2927,7 @@
     const coverage = radarCoverage(r);
     const media = av6Snapshot(r);
     const diagnostics = av7Snapshot(r);
+    const reliability = av9Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -2914,6 +2963,7 @@
       NativeMedia: media,
       NativeDiagnostics: diagnostics,
       NativeEventClips: av8Snapshot(r),
+      NativeTransportReliability: reliability,
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -2957,6 +3007,13 @@
             num("Log dropped entries", diagnostics.log_dropped_entries, "1"),
             num("Log queue depth", diagnostics.log_queue_depth, "1"),
             num("Log queue high-water", diagnostics.log_queue_high_water, "1"),
+          ]),
+          group("Native codec and transport reliability", [
+            { ValueType: "TEXT", ConceptName: "AVC codec string", TextValue: reliability.avc_codec_string },
+            num("RTSP sessions reaped", reliability.rtsp_sessions_reaped, "1"),
+            num("RTCP NACK received", reliability.rtcp_nack_received, "1"),
+            num("RTP retransmitted packets", reliability.rtp_retransmitted_packets, "1"),
+            num("Shared-memory frames published", reliability.shm_frames_published, "1"),
           ]), ...lesions,
         ], "DCM:126010"),
       ], "DCM:126000"),
@@ -3066,6 +3123,14 @@
       <p>Clip requests are asynchronous; the count and path identify completed local files, not queued requests. Paths are included explicitly for local retrieval; inspect them before sharing this report. Transport counters do not establish receiver delivery. Missing legacy measurements remain --.</p>`;
   }
 
+  function buildAv9Report(right) {
+    const view = av9Readout(right);
+    return `<h2>Native Codec / Transport Reliability / Shared Memory</h2>
+      <p>AVC codec string: ${view.avcCodecString} · RTSP sessions reaped: ${view.rtspSessionsReaped}.</p>
+      <p>RTCP NACK received: ${view.rtcpNackReceived} · RTP retransmitted packets: ${view.rtpRetransmittedPackets} · Shared-memory frames published: ${view.shmFramesPublished}.</p>
+      <p>Cumulative native counters are independent of browser WebSocket delivery. Retransmission and publication do not establish receiver consumption. Missing or unsafe legacy measurements remain --.</p>`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -3155,7 +3220,8 @@
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / "),
         ...Object.values(av5Readout(item.av5)), ...Object.values(av6Readout(item.av6)),
-        ...Object.values(av7Readout(item.av7)), ...Object.values(av8Readout(item.av8))];
+        ...Object.values(av7Readout(item.av7)), ...Object.values(av8Readout(item.av8)),
+        ...Object.values(av9Readout(item.av9))];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const physical = sessionTelemetry.at(-1).physical;
@@ -3165,8 +3231,8 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}<h2>Streaming and SEI verification</h2>
-      <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}${buildAv9Report(qc)}<h2>Streaming and SEI verification</h2>
+      <p>Active browser path: ${escapeHtml(transport.activePath)} · Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Acceleration: no-preference; hardware decoding is not assumed.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
       <p>H.264 overlays and clinical telemetry come from in-band same-frame SEI, not the outer envelope. Optional native RTP counters are reported independently above.</p>
@@ -3205,7 +3271,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry, allowlisted backend labels and the explicitly requested latest local clip path are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });

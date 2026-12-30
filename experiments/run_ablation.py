@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1095,12 +1095,14 @@ P15 appends a new telemetry structure without resizing P14 or older layouts. Bot
                "\nAll 185 pre-AV8 CSV rows and original field strings are preserved; each unique formal archive adds three rows idempotently.\n")
     report = REPORT_PATH.read_text(encoding="utf-8")
     start = report.find("## 20. AV-8")
-    end = report.index("## Engineering Limits", max(0, start))
+    following = report.find("## 21. AV-9", max(0, start))
+    end = following if following >= 0 else report.index("## Engineering Limits", max(0, start))
     REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
     path = PROJECT_ROOT / "README.md"
     readme = path.read_text(encoding="utf-8")
     start = readme.find("### 2.13 AV-8")
-    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    following = readme.find("### 2.14 AV-9", max(0, start))
+    end = following if following >= 0 else readme.index("## 3. 消融实验与传输实测", max(0, start))
     introduction = ("### 2.13 AV-8 / P15 双轨 RTSP、预触发事件录像与运行时控制\n\n" + protocol +
                     f"\n实测归档：[{archive_path.name}]({source})。`102.mp4` 全 242 帧，真实生产 DLL 与两个独立 FFmpeg 客户端。\n\n" +
                     table + "\n\n" + detail + "\n\n" +
@@ -1110,6 +1112,88 @@ P15 appends a new telemetry structure without resizing P14 or older layouts. Bot
                     "CSV 原有 185 条记录逐字段保留，新增三条 AV-8 实测记录；重复发布同一归档不增行。\n\n")
     path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
     print(f"Published AV8 observations from {source}", flush=True)
+
+
+def refresh_av9(archive_path):
+    """Append successful P16 observations; leave every historical field unchanged."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    if (result.get("experiment") != "av9" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or not result.get("checks")
+            or any(value is not True for value in result["checks"].values())):
+        raise ValueError("AV9 publication requires a successful formal 242-frame archive")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    browser, native, publish = result["browser"], result["native"], result["shm_publish"]
+    rtsp, shm = native["rtsp"], native["shm"]
+    common = {"experiment": "av9", "phase": "AV9", "video": "102.mp4",
+              "frames_captured": 242, "frames_inferred": 242, "source": source}
+    rows = [
+        {**common, "variant": "Chromium native WebCodecs H264 + SEI", "scope": "browser-native-decoder",
+         **{key: browser[key] for key in ("frames", "exact_frame_sei_matches", "submission_to_output_mean_ms",
+             "submission_to_output_p95_ms", "console_errors", "external_requests")},
+         "avc_codec_string": native["avc_codec_string"], "fallback_count": browser["stats"]["fallbackCount"],
+         "decoder_errors": browser["stats"]["decoderErrors"], "limitations": result["boundaries"]["browser"]},
+        {**common, "variant": "RTSP UDP PID+BLP NACK and timeout", "scope": "udp-recovery-and-watchdog",
+         **rtsp, "limitations": result["boundaries"]["rtsp"]},
+        {**common, "variant": "Shared memory independent process reader", "scope": "cross-process-bgr24",
+         **shm, "limitations": result["boundaries"]["shm"]},
+        {**common, "variant": "Shared memory double-buffer publication", "scope": "native-publish-microbenchmark",
+         **publish, "limitations": result["boundaries"]["shm"]},
+    ]
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    identity = lambda row: tuple(str(row.get(key, "")) for key in
+                                 ("experiment", "variant", "scope", "video", "source"))
+    existing = {identity(row) for row in prior}
+    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    table = markdown_table(["Measurement", "AV-9 observed result"], [
+        ["Chromium / codec", browser["browser"] + " / " + native["avc_codec_string"]],
+        ["Native WebCodecs decoded / exact SEI frames", f"{browser['frames']} / {browser['exact_frame_sei_matches']}"],
+        ["MJPEG fallback / decoder / console errors", f"{browser['stats']['fallbackCount']} / {browser['stats']['decoderErrors']} / {browser['console_errors']}"],
+        ["Accept-to-output mean / P95, ms", f"{browser['submission_to_output_mean_ms']:.6f} / {browser['submission_to_output_p95_ms']:.6f}"],
+        ["Accept-to-output maximum including cold start, ms", f"{browser['submission_to_output_max_ms']:.6f}"],
+        ["Discarded / byte-exact retransmitted UDP packets", f"{rtsp['deliberately_discarded_packets']} / {rtsp['byte_exact_recovered_packets']}"],
+        ["NACK exact recovery rate", f"{rtsp['exact_recovery_rate'] * 100:.2f}%"],
+        ["Timeout setting / observed idle reap, ms", f"{rtsp['timeout_config_sec'] * 1000} / {rtsp['idle_response_to_reap_ms']:.3f}"],
+        ["SHM published / independent exact snapshots", f"{shm['published_frames']} / {shm['byte_exact_frames']}"],
+        ["SHM publish mean / P95, us", f"{publish['publish_mean_us']:.6f} / {publish['publish_p95_us']:.6f}"],
+        ["SHM timed publish payload, MiB/s", f"{publish['publish_payload_mib_per_second']:.3f}"],
+        ["SHM stable-read mean / P95, us", f"{shm['snapshot_mean_us']:.6f} / {shm['snapshot_p95_us']:.6f}"],
+        ["SHM timed independent-read payload, MiB/s", f"{shm['read_payload_mib_per_second']:.3f}"],
+    ])
+    protocol = """AV-8 browser acceptance used MJPEG fallback; its source already derived the codec from SPS, so a hardcoded codec was not the demonstrated root cause. AV-9 advertises the exact SPS-derived `avc_codec_string` and `is_keyframe`, ensures SPS/PPS before each IDR, uses `hardwareAcceleration: \"no-preference\"`, and submits the initial complete keyframe immediately. Only unavailable WebCodecs or repeated decoder exceptions switch to MJPEG. The active cockpit path follows actual decoded/rendered output. Native WebCodecs success does not prove GPU decoding.
+
+`--rtsp-timeout-sec 15` applies to both UDP and interleaved TCP sessions. Complete RTSP commands and valid track-matching RTCP RR refresh the steady-clock watchdog; outgoing media and NACK-only packets do not keep zombies alive. Each client retains 128 original video RTP packets; validated RFC 4585 PT205/FMT1 feedback selects PID and BLP packets, preserving original bytes and sequence numbers. Feedback must match the negotiated peer and media SSRC. Cache eviction is a recovery limit, not an unbounded reliability promise.
+
+`--shm-sink Local\\EndoscopeVideo` enables the Windows-x64 BGR24 bus after OSD composition, published by the media worker. Its version-1 128-byte `ENSC_SHM` header and two 64-byte-aligned pixel slots are documented in `cpp_engine/include/shm_video_sink.hpp`. A reader must acquire-load latest and slot sequence, read/copy the selected slot, issue a full fence, and recheck the same even sequence. A borrowed pixel view is speculative and not indefinitely stable; retained snapshots require copy/retry. Publication copies pixels once into shared pages; this is not end-to-end zero-copy. Existing mappings reject a second publisher, and handles close on stop/destruction. This is an interprocess feed for a purpose-built consumer, not a registered DirectShow/OBS virtual-camera driver.
+
+P16 appends 48 bytes to the unchanged 1720-byte P15 prefix (new size 1768). Older polling entry points retain their original write sizes. The Python bridge negotiates the newest available ABI and rejects explicit unsupported P16 configuration. Both health servers, cockpit telemetry and offline HTML / research DICOM-SR JSON expose codec, reclaimed sessions, NACKs, retransmissions and shared frames. No CDN is used; SR JSON remains research semantics, not a clinical DICOM-SR conformance claim.
+"""
+    boundaries = "\n\n".join(result["boundaries"].values())
+    samples = browser.get("samples", [])
+    if samples:
+        boundaries += (f"\n\nCold-start outputs for the first {min(4, len(samples))} frames span "
+                       f"{min(item['submission_to_output_ms'] for item in samples[:4]):.3f} to "
+                       f"{max(item['submission_to_output_ms'] for item in samples[:4]):.3f} ms. "
+                       "They remain included in the mean, percentiles and maximum; no steady-state-only latency claim is made.")
+    reproduction = ("```bash\n.venv/Scripts/python.exe experiments/benchmark_av9.py\n"
+                    ".venv/Scripts/python.exe experiments/run_ablation.py --av9-archive " + source + "\n"
+                    "cpp_engine/build/rt_engine_cli.exe --serve --rtsp-port 8554 --rtsp-timeout-sec 15 "
+                    "--burn-osd on --shm-sink Local\\EndoscopeVideo\n```\n")
+    for path, heading, marker in (
+            (REPORT_PATH, "## 21. AV-9 / P16 native WebCodecs, RTSP recovery and shared memory", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.14 AV-9 / P16 原生 WebCodecs、RTSP 恢复与共享内存", "## 3. 消融实验与传输实测")):
+        document = path.read_text(encoding="utf-8")
+        prefix = "## 21. AV-9" if path == REPORT_PATH else "### 2.14 AV-9"
+        start = document.find(prefix)
+        end = document.index(marker, max(0, start))
+        section = (heading + "\n\nSource: [" + archive_path.name + "](" +
+                   (archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source) +
+                   "). One actual 242-frame source pass; separate short actual-UI acceptance.\n\n" +
+                   table + "\n\n" + protocol + "\n" + boundaries + "\n\n" + reproduction +
+                   "\nAll 188 pre-AV9 CSV rows and original field strings remain preserved; "
+                   "each unique successful formal AV9 archive appends four rows idempotently.\n\n")
+        path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
+    print(f"Published AV9 observations from {source}", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1489,6 +1573,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av9-archive":
+        refresh_av9(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av8-archive":

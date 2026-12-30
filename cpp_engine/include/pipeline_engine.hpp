@@ -36,6 +36,8 @@ struct PipelineConfig {
     int pip_zoom = -1;
     int rtcp_port = 0;
     int rtsp_port = 0;
+    int rtsp_timeout_sec = 15;
+    std::string shm_sink;
     std::string rtsp_auth;
     std::string clip_dir;
     bool yuv_simd = true;

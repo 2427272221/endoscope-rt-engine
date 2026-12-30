@@ -16,6 +16,19 @@ std::vector<std::span<const std::uint8_t>> split_h264_annexb(
 std::vector<std::span<const std::uint8_t>> split_h264_avcc(
     std::span<const std::uint8_t> bytes, unsigned length_size = 4);
 
+// RFC 6381 from one SPS NAL, excluding the Annex-B start code.
+std::string avc_codec_string_from_sps(std::span<const std::uint8_t> sps);
+
+// Encoder-local parameter cache; reset whenever the encoder is reopened.
+class H264ParameterSets {
+public:
+    void prepare(std::vector<std::uint8_t>& annexb);
+    const std::string& codec() const noexcept { return codec_; }
+private:
+    std::vector<std::uint8_t> sps_, pps_;
+    std::string codec_;
+};
+
 class H264SeiCodec {
 public:
     inline static constexpr std::array<std::uint8_t, 16> uuid{

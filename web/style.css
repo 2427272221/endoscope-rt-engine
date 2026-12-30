@@ -354,6 +354,9 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .stream-readout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .stream-readout strong { overflow-wrap: anywhere; font-size: 11px; }
 .stream-readout strong::before { display: none; }
+.stream-active-path { grid-column: 1 / -1; }
+#streamDecoder { color: var(--teal-bright); }
+#avcCodecString { font-variant-numeric: tabular-nums; }
 #streamAbr, #rtcpLink { font-variant-numeric: tabular-nums; }
 #rtcpLink[data-level="good"] { color: var(--teal-bright); }
 #rtcpLink[data-level="warn"] { color: #FBBF24; }

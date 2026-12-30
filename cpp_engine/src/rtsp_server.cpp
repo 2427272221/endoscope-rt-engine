@@ -112,6 +112,75 @@ constexpr std::size_t max_input = 65539 + max_header + max_body;
 constexpr std::size_t max_output = 2 * 1024 * 1024;
 constexpr std::size_t max_parameter_set = 4096;
 constexpr std::size_t max_au = 16 * 1024 * 1024;
+constexpr std::size_t video_history_size = 128;
+
+std::uint16_t read_be16(const std::uint8_t* bytes) {
+    return static_cast<std::uint16_t>((unsigned(bytes[0]) << 8) | bytes[1]);
+}
+std::uint32_t read_be32(const std::uint8_t* bytes) {
+    return (std::uint32_t(bytes[0]) << 24) | (std::uint32_t(bytes[1]) << 16) |
+        (std::uint32_t(bytes[2]) << 8) | bytes[3];
+}
+bool valid_sdes(std::span<const std::uint8_t> bytes, unsigned chunks) {
+    std::size_t offset = 4;
+    for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+        if (bytes.size() - offset < 4) return false;
+        offset += 4;  // Chunk SSRC.
+        bool ended = false;
+        while (offset < bytes.size()) {
+            const auto type = bytes[offset++];
+            if (!type) { ended = true; break; }
+            if (offset == bytes.size()) return false;
+            const auto length = bytes[offset++];
+            if (length > bytes.size() - offset) return false;
+            offset += length;
+        }
+        if (!ended) return false;
+        while (offset % 4) {
+            if (offset == bytes.size() || bytes[offset++] != 0) return false;
+        }
+    }
+    return offset == bytes.size();
+}
+// Validate the entire compound before any retransmission or keepalive effect.
+// Reduced-size standalone feedback is accepted as well as compound RR+NACK.
+// Padding is legal only on the final packet and never inside an FCI entry.
+bool valid_feedback(std::span<const std::uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() % 4) return false;
+    for (std::size_t offset = 0; offset < bytes.size();) {
+        if (bytes.size() - offset < 4) return false;
+        const auto* packet = bytes.data() + offset;
+        const auto count = unsigned(packet[0] & 31);
+        const auto type = packet[1];
+        const auto size = (std::size_t(read_be16(packet + 2)) + 1) * 4;
+        if ((packet[0] >> 6) != 2 || type < 192 || type > 223 || size > bytes.size() - offset)
+            return false;
+        auto content = size;
+        if (packet[0] & 0x20) {
+            const auto padding = packet[size - 1];
+            if (offset + size != bytes.size() || !padding || padding > size - 4) return false;
+            content -= padding;
+        }
+        if (type == 200 || type == 201) {
+            if (content != (type == 200 ? 28u : 8u) + count * 24u) return false;
+        } else if (type == 202) {
+            if (!valid_sdes({packet, content}, count)) return false;
+        } else if (type == 203) {
+            const auto base = 4 + std::size_t(count) * 4;
+            if (content < base) return false;
+            if (content > base) {
+                const auto end = base + 1 + packet[base];
+                if (end > content || ((end + 3) & ~std::size_t(3)) != content) return false;
+                for (auto at = end; at < content; ++at) if (packet[at]) return false;
+            }
+        } else if (type == 204 || type == 205 || type == 206) {
+            if (content < 12 || content % 4) return false;
+            if (type == 205 && count == 1 && content < 16) return false;
+        } else if (content < 4) return false;
+        offset += size;
+    }
+    return true;
+}
 
 std::string_view trim(std::string_view value) {
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
@@ -333,6 +402,7 @@ struct RtspLiteServer::Impl {
         OwnedSocket tcp;
         sockaddr_in peer{};
         std::array<Track, 2> tracks;
+        std::array<std::vector<std::uint8_t>, video_history_size> video_history;
         std::string input, output, session, base_url;
         std::size_t output_offset = 0;
         bool closing = false, output_shutdown = false, playing = false, awaiting_idr = true;
@@ -346,6 +416,8 @@ struct RtspLiteServer::Impl {
     double fps;
     std::string authorization, audio_config;
     bool audio_enabled;
+    std::chrono::duration<double> timeout;
+    std::string session_timeout;
     std::uint16_t port = 0;
     std::mt19937 random{std::random_device{}()};
     std::uint64_t session_serial = 0, sdp_version = 0;
@@ -353,10 +425,18 @@ struct RtspLiteServer::Impl {
     std::atomic<int> active_sessions{0}, tcp_sessions{0}, udp_sessions{0};
     std::atomic<std::uint16_t> published_port{0};
     std::atomic<std::uint64_t> packets_sent{0}, audio_packets_sent{0};
+    std::atomic<std::uint64_t> rtsp_sessions_reaped{0}, rtcp_nack_received{0}, rtp_retransmitted_packets{0};
 
     Impl(std::uint16_t requested_port, int w, int h, double rate, std::string auth,
-         bool audio, std::string config)
-        : width(w), height(h), fps(rate), audio_config(std::move(config)), audio_enabled(audio) {
+         bool audio, std::string config, double timeout_sec)
+        : width(w), height(h), fps(rate), audio_config(std::move(config)), audio_enabled(audio),
+          timeout(timeout_sec) {
+        if (!std::isfinite(timeout_sec) || timeout_sec <= 0)
+            throw std::invalid_argument("RTSP requires a finite positive session timeout");
+        std::ostringstream advertised_timeout;
+        advertised_timeout.imbue(std::locale::classic());
+        advertised_timeout << std::fixed << std::setprecision(0) << std::ceil(timeout_sec);
+        session_timeout = advertised_timeout.str();
         if (width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0)
             throw std::invalid_argument("RTSP requires positive dimensions and finite positive frame rate");
         if (audio_enabled && (audio_config.empty() || audio_config.size() > 128 ||
@@ -408,6 +488,7 @@ struct RtspLiteServer::Impl {
         if (has_transport(client, false)) udp_sessions.fetch_sub(1, std::memory_order_relaxed);
         client.session.clear();
         for (auto& track : client.tracks) track = Track{};
+        for (auto& packet : client.video_history) packet.clear();
         client.playing = false;
         client.awaiting_idr = true;
     }
@@ -568,7 +649,8 @@ struct RtspLiteServer::Impl {
                     std::to_string(transport->second) + ";server_port=" + std::to_string(server_port) + "-" +
                     std::to_string(server_port + 1);
             }
-            reply(client, request, 200, "Session: " + client.session + ";timeout=60\r\nTransport: " +
+            reply(client, request, 200, "Session: " + client.session + ";timeout=" + session_timeout +
+                "\r\nTransport: " +
                 transport_header + ";ssrc=" + hex32(track.ssrc) + "\r\n");
         } else if (request.method == "PLAY" || request.method == "TEARDOWN") {
             if (!request.has_session || client.session.empty()) { reply(client, request, 454); return; }
@@ -597,6 +679,49 @@ struct RtspLiteServer::Impl {
         client.closing = true;
         end_session(client);
     }
+    void retransmit(Client& client, Track& track, std::uint16_t sequence) {
+        const auto& packet = client.video_history[sequence % video_history_size];
+        if (packet.empty() || read_be16(packet.data() + 2) != sequence) return;
+        bool sent;
+        if (track.tcp) sent = interleave(client, track.rtp_channel, packet);
+        else sent = sendto(track.rtp.value, reinterpret_cast<const char*>(packet.data()),
+            static_cast<int>(packet.size()), send_flags, reinterpret_cast<const sockaddr*>(&track.destination),
+            sizeof(track.destination)) == static_cast<int>(packet.size());
+        if (!sent) return;
+        // Retransmit the original RTP header/payload, not a new packetization.
+        rtp_retransmitted_packets.fetch_add(1, std::memory_order_relaxed);
+        packets_sent.fetch_add(1, std::memory_order_relaxed);
+        ++track.packet_count;
+        track.octet_count += static_cast<std::uint32_t>(packet.size() - 12);
+    }
+    void feedback(Client& client, Track& track, std::span<const std::uint8_t> bytes) {
+        if (!valid_feedback(bytes)) return;
+        for (std::size_t offset = 0; offset < bytes.size() && client.tcp.value != no_socket;) {
+            const auto* packet = bytes.data() + offset;
+            const auto count = unsigned(packet[0] & 31);
+            const auto size = (std::size_t(read_be16(packet + 2)) + 1) * 4;
+            const auto content = size - ((packet[0] & 0x20) ? packet[size - 1] : 0);
+            if (packet[1] == 201) {
+                for (unsigned block = 0; block < count; ++block) {
+                    if (read_be32(packet + 8 + block * 24) == track.ssrc) {
+                        client.activity = Clock::now();
+                        break;
+                    }
+                }
+            } else if (packet[1] == 205 && count == 1 && &track == &client.tracks[0] &&
+                       read_be32(packet + 8) == track.ssrc) {
+                rtcp_nack_received.fetch_add(1, std::memory_order_relaxed);
+                for (std::size_t at = 12; at < content && client.tcp.value != no_socket; at += 4) {
+                    const auto pid = read_be16(packet + at), blp = read_be16(packet + at + 2);
+                    retransmit(client, track, pid);
+                    for (unsigned bit = 0; bit < 16 && client.tcp.value != no_socket; ++bit)
+                        if (blp & (1u << bit))
+                            retransmit(client, track, static_cast<std::uint16_t>(pid + bit + 1));
+                }
+            }
+            offset += size;
+        }
+    }
     void parse(Client& client, unsigned& requests) {
         while (requests < 8 && !client.closing && client.tcp.value != no_socket && !client.input.empty()) {
             if (client.input.front() == '$') {
@@ -604,14 +729,14 @@ struct RtspLiteServer::Impl {
                 const auto channel = static_cast<std::uint8_t>(client.input[1]);
                 const std::size_t size = (std::size_t(static_cast<std::uint8_t>(client.input[2])) << 8) |
                                          static_cast<std::uint8_t>(client.input[3]);
-                const bool feedback_channel = std::any_of(client.tracks.begin(), client.tracks.end(),
+                const auto feedback_track = std::find_if(client.tracks.begin(), client.tracks.end(),
                     [channel](const Track& track) {
                         return track.setup && track.tcp && track.rtcp_channel == channel;
                     });
-                if (!feedback_channel || size < 4) { malformed(client); return; }
+                if (feedback_track == client.tracks.end() || size < 4) { malformed(client); return; }
                 if (client.input.size() < size + 4) return;
-                // Consume the complete opaque RTCP frame, never parse its bytes
-                // as RTSP or use receiver reports to change media destinations.
+                feedback(client, *feedback_track,
+                    {reinterpret_cast<const std::uint8_t*>(client.input.data() + 4), size});
                 client.input.erase(0, size + 4);
                 ++requests;
                 continue;
@@ -629,6 +754,7 @@ struct RtspLiteServer::Impl {
             const auto total = header_size + request.body_size;
             if (client.input.size() < total) return;
             ++requests;
+            client.activity = Clock::now();
             handle(client, request);
             client.input.erase(0, total);
         }
@@ -675,10 +801,20 @@ struct RtspLiteServer::Impl {
     void rtcp_poll(Client& client, Track& track, Clock::time_point now, int clock_rate) {
         if (!track.setup || client.tcp.value == no_socket) return;
         if (!track.tcp) {
-            std::array<char, 1500> bytes{};
-            for (int count = 0; count < 8; ++count)
-                if (recvfrom(track.rtcp.value, bytes.data(), static_cast<int>(bytes.size()), 0,
-                             nullptr, nullptr) < 0) break;
+            // Receive the entire possible UDP datagram; a truncated valid prefix
+            // must never hide an invalid compound tail.
+            std::array<std::uint8_t, 65536> bytes;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                sockaddr_in peer{};
+                SocketLength size = sizeof(peer);
+                const auto count = recvfrom(track.rtcp.value, reinterpret_cast<char*>(bytes.data()),
+                    static_cast<int>(bytes.size()), 0, reinterpret_cast<sockaddr*>(&peer), &size);
+                if (count < 0) break;
+                if (size != sizeof(peer) || peer.sin_family != AF_INET ||
+                    peer.sin_addr.s_addr != track.feedback.sin_addr.s_addr ||
+                    peer.sin_port != track.feedback.sin_port) continue;
+                feedback(client, track, {bytes.data(), static_cast<std::size_t>(count)});
+            }
         }
         if (!track.packet_count || now < track.next_report) return;
         const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -719,7 +855,6 @@ struct RtspLiteServer::Impl {
         }
         for (auto& owned : clients) {
             auto& client = *owned;
-            if (now - client.activity >= std::chrono::seconds(60)) { disconnect(client); continue; }
             unsigned requests = 0;
             parse(client, requests);
             std::array<char, 4096> buffer{};
@@ -730,12 +865,16 @@ struct RtspLiteServer::Impl {
                 const auto received = recv(client.tcp.value, buffer.data(), static_cast<int>(capacity), 0);
                 if (received < 0) { if (!would_block()) disconnect(client); break; }
                 if (received == 0) { disconnect(client); break; }
-                client.activity = now;
                 client.input.append(buffer.data(), static_cast<std::size_t>(received));
                 parse(client, requests);
             }
             rtcp_poll(client, client.tracks[0], now, 90000);
             rtcp_poll(client, client.tracks[1], now, 48000);
+            if (client.tcp.value != no_socket && now - client.activity >= timeout) {
+                if (!client.session.empty()) rtsp_sessions_reaped.fetch_add(1, std::memory_order_relaxed);
+                disconnect(client);
+                continue;
+            }
             write(client);
         }
         clients.erase(std::remove_if(clients.begin(), clients.end(), [](const auto& client) {
@@ -758,6 +897,10 @@ struct RtspLiteServer::Impl {
                 sizeof(track.destination)) == static_cast<int>(packet.size());
             if (client.tcp.value == no_socket) return false;
             if (sent) {
+                if (!audio) {
+                    const auto sequence = read_be16(packet.data() + 2);
+                    client.video_history[sequence % video_history_size].assign(packet.begin(), packet.end());
+                }
                 packets_sent.fetch_add(1, std::memory_order_relaxed);
                 if (audio) audio_packets_sent.fetch_add(1, std::memory_order_relaxed);
                 ++track.packet_count;
@@ -838,9 +981,10 @@ struct RtspLiteServer::Impl {
 };
 
 RtspLiteServer::RtspLiteServer(std::uint16_t port, int width, int height, double fps,
-                               std::string auth, bool audio_enabled, std::string audio_config)
+                               std::string auth, bool audio_enabled, std::string audio_config,
+                               double timeout_sec)
     : impl_(std::make_unique<Impl>(port, width, height, fps, std::move(auth), audio_enabled,
-                                   std::move(audio_config))) {}
+                                   std::move(audio_config), timeout_sec)) {}
 RtspLiteServer::~RtspLiteServer() = default;
 void RtspLiteServer::poll() { impl_->poll(); }
 void RtspLiteServer::close() noexcept { impl_->close(); }
@@ -859,7 +1003,10 @@ RtspServerStats RtspLiteServer::stats() const noexcept {
         impl_->packets_sent.load(std::memory_order_relaxed),
         impl_->tcp_sessions.load(std::memory_order_relaxed),
         impl_->udp_sessions.load(std::memory_order_relaxed),
-        impl_->audio_packets_sent.load(std::memory_order_relaxed)};
+        impl_->audio_packets_sent.load(std::memory_order_relaxed),
+        impl_->rtsp_sessions_reaped.load(std::memory_order_relaxed),
+        impl_->rtcp_nack_received.load(std::memory_order_relaxed),
+        impl_->rtp_retransmitted_packets.load(std::memory_order_relaxed)};
 }
 
 }  // namespace rt

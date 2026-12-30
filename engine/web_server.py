@@ -36,7 +36,7 @@ from engine.pipeline import (
 from engine.cpp_bridge import (
     CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
-    _validate_av8_config, _validate_runtime_config,
+    _validate_av8_config, _validate_av9_config, _validate_runtime_config,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -242,7 +242,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 15, "state": state, "healthy": False,
+        "schema_version": 16, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -256,6 +256,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "rtsp_tcp_sessions": None, "rtsp_udp_sessions": None,
         "rtsp_audio_packets_sent": None, "clips_saved_count": None,
         "active_conf_threshold": None, "latest_clip_path": None,
+        "avc_codec_string": None, "rtsp_sessions_reaped": None, "rtcp_nack_received": None,
+        "rtp_retransmitted_packets": None, "shm_frames_published": None,
     }
 
 
@@ -340,6 +342,8 @@ class CompareEngine:
         log_file="",
         rtsp_auth="",
         clip_dir="",
+        rtsp_timeout_sec=15,
+        shm_sink="",
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -380,6 +384,9 @@ class CompareEngine:
         _validate_av8_config(rtsp_auth, clip_dir)
         self.rtsp_auth = rtsp_auth
         self.clip_dir = clip_dir
+        _validate_av9_config(rtsp_timeout_sec, shm_sink)
+        self.rtsp_timeout_sec = rtsp_timeout_sec
+        self.shm_sink = shm_sink
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -739,9 +746,11 @@ class CompareEngine:
                         "rtsp_port", "rtsp_active_sessions", "yuv_simd_active", "aux_stream_active",
                         "log_dropped_entries", "log_queue_depth", "log_queue_high_water",
                         "rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent",
-                        "clips_saved_count", "active_conf_threshold", "latest_clip_path"):
+                        "clips_saved_count", "active_conf_threshold", "latest_clip_path",
+                        "avc_codec_string", "rtsp_sessions_reaped", "rtcp_nack_received",
+                        "rtp_retransmitted_packets", "shm_frames_published"):
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=15, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=16, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -838,6 +847,7 @@ class CompareEngine:
                         rtsp_port=self.rtsp_port, yuv_simd=self.yuv_simd,
                         aux_video=self.aux_video, log_file=self.log_file,
                         rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
+                        rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -860,6 +870,8 @@ class CompareEngine:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
                     raise RuntimeError("MP4 recording requires the native P8 engine")
+                if self.rtsp_timeout_sec != 15 or self.shm_sink:
+                    raise RuntimeError("RTSP watchdog and shared memory require the native P16 engine")
                 if self.rtsp_auth or self.clip_dir:
                     raise RuntimeError("RTSP authentication and event clips require the native P15 engine")
                 if self.rtsp_port or not self.yuv_simd or self.aux_video or self.log_file:
@@ -1333,11 +1345,14 @@ def create_app(
     log_file="",
     rtsp_auth="",
     clip_dir="",
+    rtsp_timeout_sec=15,
+    shm_sink="",
 ):
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     _validate_av6_config(simd_enabled, async_media, rtcp_port)
     _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
     _validate_av8_config(rtsp_auth, clip_dir)
+    _validate_av9_config(rtsp_timeout_sec, shm_sink)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1362,6 +1377,7 @@ def create_app(
                 simd_enabled=simd_enabled, async_media=async_media, rtcp_port=rtcp_port,
                 rtsp_port=rtsp_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
                 rtsp_auth=rtsp_auth, clip_dir=clip_dir,
+                rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1599,6 +1615,8 @@ if __name__ == "__main__":
     parser.add_argument("--async-media", choices=("on", "off"), default="on")
     parser.add_argument("--rtcp-port", type=int, default=0, help="Native RTCP receiver port; 0 disables feedback")
     parser.add_argument("--rtsp-port", type=int, default=0, help="Native RTSP server port; 0 disables RTSP")
+    parser.add_argument("--rtsp-timeout-sec", type=int, default=15, help="Native session inactivity timeout, 1..86400 s")
+    parser.add_argument("--shm-sink", default="", help="Optional Windows named BGR24 shared-memory mapping")
     parser.add_argument("--yuv-simd", choices=("on", "off"), default="on")
     parser.add_argument("--aux-video", type=Path, help="Local auxiliary video for output-only PiP")
     parser.add_argument("--log-file", type=Path, help="Local native asynchronous diagnostic log")
@@ -1629,7 +1647,8 @@ if __name__ == "__main__":
                      rtcp_port=args.rtcp_port, rtsp_port=args.rtsp_port,
                      yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
-                     clip_dir=args.clip_dir or "")
+                     clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
+                     shm_sink=args.shm_sink)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

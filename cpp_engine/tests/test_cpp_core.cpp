@@ -1776,8 +1776,14 @@ void test_av8_rtsp();
 void test_av8_aac();
 void test_av8_clip();
 void test_av8_control();
+void test_av9_codec_abi();
+void test_av9_rtsp();
+void test_av9_shm();
+int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--av9-shm-reader")
+        return run_av9_shm_reader(argv[2]);
     if (argc == 2 && std::string_view(argv[1]) == "--av5-native-fault") {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         rt::guard_native_faults([] { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); });
@@ -1803,6 +1809,9 @@ int main(int argc, char** argv) {
         {"av8_aac_rfc3640_packetization", test_av8_aac},
         {"av8_compressed_gop_pretrigger_dvr", test_av8_clip},
         {"av8_p15_runtime_config_and_control", test_av8_control},
+        {"av9_sps_parameter_sets_and_p16_abi", test_av9_codec_abi},
+        {"av9_rtsp_watchdog_and_nack", test_av9_rtsp},
+        {"av9_shared_memory_video", test_av9_shm},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

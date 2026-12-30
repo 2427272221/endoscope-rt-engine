@@ -102,4 +102,15 @@ inline std::string health_json(const RtTelemetryP15& p, std::string_view state) 
     json += "\"}";
     return json;
 }
+inline std::string health_json(const RtTelemetryP16& p, std::string_view state) {
+    auto json = health_json(p.p15, state);
+    json.replace(json.find("\"schema_version\":15"), 19, "\"schema_version\":16");
+    json.pop_back();
+    std::format_to(std::back_inserter(json),
+        R"(,"avc_codec_string":"{}","rtsp_sessions_reaped":{},"rtcp_nack_received":{},)"
+        R"("rtp_retransmitted_packets":{},"shm_frames_published":{}}})",
+        p.avc_codec_string, p.rtsp_sessions_reaped, p.rtcp_nack_received,
+        p.rtp_retransmitted_packets, p.shm_frames_published);
+    return json;
+}
 } // namespace rt

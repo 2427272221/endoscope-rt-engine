@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <format>
 #include <stdexcept>
 
 namespace rt {
@@ -139,6 +140,42 @@ std::vector<std::span<const std::uint8_t>> split_h264_avcc(
         offset += length;
     }
     return nals;
+}
+
+std::string avc_codec_string_from_sps(std::span<const std::uint8_t> sps) {
+    validate_nal(sps);
+    if ((sps[0] & 31) != 7 || sps.size() < 4 || (sps[2] & 3))
+        malformed("invalid or truncated H.264 SPS profile/constraints/level");
+    return std::format("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]);
+}
+
+void H264ParameterSets::prepare(std::vector<std::uint8_t>& annexb) {
+    const auto nals = split_h264_annexb(annexb);
+    bool idr = false;
+    for (const auto nal : nals) {
+        const auto type = nal[0] & 31;
+        if (type == 7) {
+            codec_ = avc_codec_string_from_sps(nal);
+            sps_.assign(nal.begin(), nal.end());
+        } else if (type == 8) pps_.assign(nal.begin(), nal.end());
+        else if (type == 5) idr = true;
+    }
+    if (!idr) return;
+    if (sps_.empty() || pps_.empty()) malformed("IDR requires SPS and PPS");
+    if (nals.size() >= 2 && (nals[0][0] & 31) == 7 && (nals[1][0] & 31) == 8) return;
+    std::vector<std::uint8_t> complete;
+    complete.reserve(annexb.size() + sps_.size() + pps_.size() + 8);
+    const auto append = [&](std::span<const std::uint8_t> nal) {
+        complete.insert(complete.end(), {0, 0, 0, 1});
+        complete.insert(complete.end(), nal.begin(), nal.end());
+    };
+    append(sps_);
+    append(pps_);
+    for (const auto nal : nals) {
+        const auto type = nal[0] & 31;
+        if (type != 7 && type != 8 && type != 9) append(nal);
+    }
+    annexb.swap(complete);
 }
 
 std::vector<std::uint8_t> H264SeiCodec::encode(std::string_view metadata_json) {

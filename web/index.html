@@ -225,7 +225,8 @@
         <section class="stream-card panel" aria-label="Streaming and SEI verification">
           <header class="chart-head"><h2>Streaming / SEI Verification</h2><b class="mono" id="streamKeyframe">--</b></header>
           <div class="qc-readout stream-readout">
-            <div>Browser decoder <strong id="streamDecoder">--</strong></div>
+            <div class="stream-active-path">Active browser path <strong id="streamDecoder" role="status" aria-live="polite">--</strong></div>
+            <div>Native AVC codec <strong id="avcCodecString">--</strong></div>
             <div title="Complete access unit plus RTAV envelope at source FPS; not measured network throughput">Source-rate bitrate <strong id="streamBitrate">-- kbps</strong></div>
             <div title="Decoded VideoFrame timestamps matched to same-frame in-band metadata">SEI matched / errors <strong><span id="seiMatched">0</span> / <span id="seiErrors">0</span></strong></div>
             <div title="Keyframe recovery resets / discarded access units or pending frames">Recoveries / drops <strong id="streamRecovery">0 / 0</strong></div>
@@ -239,8 +240,12 @@
             <div>Receiver reports <strong id="rtcpReports">--</strong></div>
             <div>Native RTSP <strong id="rtspState" role="status">UNAVAILABLE</strong></div>
             <div>RTSP active sessions <strong id="rtspSessions">--</strong></div>
+            <div>RTSP sessions reaped <strong id="rtspSessionsReaped">--</strong></div>
+            <div>RTCP NACK received <strong id="rtcpNackReceived">--</strong></div>
+            <div>RTP retransmitted packets <strong id="rtpRetransmittedPackets">--</strong></div>
+            <div>Shared-memory frames published <strong id="shmFramesPublished">--</strong></div>
           </div>
-          <p class="research-note">Browser video uses WebSocket, not RTP/WebRTC. Optional native RTP/UDP output is independent; counters describe sender activity, not receiver delivery. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
+          <p class="research-note">Browser video uses WebSocket, not RTP/WebRTC. Active path reflects decoded H.264+SEI or received MJPEG, not the requested codec. WebCodecs uses no-preference acceleration. Optional native RTP/UDP and shared-memory output are independent; counters do not establish receiver consumption. Overlays use in-band SEI. MJPEG fallback is requested only when WebCodecs is unavailable or decoder errors repeat.</p>
         </section>
 
         <section class="audio-card panel" aria-label="A/V synchronization and browser audio cues">

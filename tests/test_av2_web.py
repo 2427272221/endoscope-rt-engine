@@ -148,7 +148,7 @@ const stream=new api.Av2StreamDecoder({Decoder,Chunk,onFrame:(f,m)=>rendered.pus
 stream.accept(packet()); stream.accept(packet(1,140000,false));
 const decoder=Decoder.instances.at(-1);
 assert.equal(decoder.config.codec,'avc1.640028');
-assert.equal(decoder.config.hardwareAcceleration,'prefer-hardware');
+assert.equal(decoder.config.hardwareAcceleration,'no-preference');
 assert.equal(decoder.chunks[0].timestamp,100000);
 const later=frame(140000), earlier=frame(100000);
 decoder.callbacks.output(later); decoder.callbacks.output(earlier);
@@ -224,6 +224,8 @@ assert.equal(messages.length,2);
 class Av2BridgeGatewayTests(unittest.TestCase):
     def test_p9_poll_and_control_keep_old_abi_and_native_counters(self):
         lib = Mock()
+        lib.rt_engine_poll_latest_view_p16 = None
+        lib.rt_engine_configure_p16 = None
         lib.rt_engine_poll_latest_view_p15 = None
         lib.rt_engine_configure_p15 = None
         lib.rt_engine_update_runtime_config = None

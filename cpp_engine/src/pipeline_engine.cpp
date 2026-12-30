@@ -9,6 +9,7 @@
 #include "h264_sei_codec.hpp"
 #include "media_output_worker.hpp"
 #include "event_clip_recorder.hpp"
+#include "shm_video_sink.hpp"
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
@@ -668,12 +669,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::unique_ptr<RtspLiteServer> rtsp;
     if (config.rtsp_port) rtsp = std::make_unique<RtspLiteServer>(
         static_cast<std::uint16_t>(config.rtsp_port), kFrameWidth, kFrameHeight, video_fps,
-        config.rtsp_auth, aac != nullptr, audio_config);
+        config.rtsp_auth, aac != nullptr, audio_config, config.rtsp_timeout_sec);
+    std::unique_ptr<SharedMemoryVideoSink> shm;
+    if (!config.shm_sink.empty()) shm = std::make_unique<SharedMemoryVideoSink>(
+        config.shm_sink, kFrameWidth, kFrameHeight);
     const bool pip_enabled = config.pip_zoom < 0 ? config.burn_osd : config.pip_zoom != 0;
     if (config.rtp_dst.empty() && !config.sdp_out.empty())
         throw std::invalid_argument("--sdp-out requires --rtp-dst");
     std::unique_ptr<RtpUdpStreamer> rtp;
     H264StreamEncoder rtp_encoder;
+    H264ParameterSets network_parameters;
     if (!config.rtp_dst.empty()) {
         RtpUdpConfig rtp_config;
         rtp_config.destination = config.rtp_dst;
@@ -718,7 +723,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     // Declared after every resource used by a job so exceptional unwinding also
     // joins the worker before the encoder, recorder or metadata buffer dies.
     std::unique_ptr<MediaOutputWorker> media_worker;
-    if ((config.async_media && (rtp || mp4_recorder)) || rtsp || clips) {
+    if ((config.async_media && (rtp || mp4_recorder)) || rtsp || clips || shm) {
         media_worker = std::make_unique<MediaOutputWorker>(poll_rtcp);
     }
     const auto fill_media_stats = [&](RtTelemetryP13& p13) {
@@ -1382,12 +1387,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                         }
                         fill_media_stats(row.health);
-                        if (rtp || rtsp || clips || mp4_recorder) {
+                        if (rtp || rtsp || clips || mp4_recorder || shm) {
                             // Worker jobs cannot borrow either the arena or reusable OSD output.
                             cv::Mat output = media_worker ?
                                 (!rendered.empty() ? rendered.clone() : bgr.clone()) :
                                 (!rendered.empty() ? rendered : bgr);
-                            RtTelemetryP15 p15{};
+                            RtTelemetryP16 p16;
+                            std::memset(&p16, 0, sizeof(p16));
+                            auto& p15 = p16.p15;
                             auto& p14 = p15.p14;
                             p15.active_conf_threshold = 0.15f;
                             p14.p13 = row.health;
@@ -1407,7 +1414,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto pcm = audio.pcm();
                             const auto markers = audio.markers();
                             const auto cues = audio.cue_pcm();
-                            auto output_media = [&, output = std::move(output), telemetry = p15,
+                            auto output_media = [&, output = std::move(output), telemetry = p16,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1419,26 +1426,38 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 poll_rtcp();
                                 const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
                                 const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
-                                auto& health = telemetry.p14.p13.p12;
+                                auto& p15 = telemetry.p15;
+                                auto& health = p15.p14.p13.p12;
+                                if (shm) {
+                                    const auto composed = config.burn_osd ? output : OsdCompositor::compose(
+                                        output, health.p11.p10, tracks);
+                                    shm->publish(composed, pts_us, health.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
+                                    telemetry.shm_frames_published = shm->frames_published();
+                                }
                                 if (rtsp) {
                                     const auto stats = rtsp->stats();
-                                    telemetry.rtsp_tcp_sessions = stats.tcp_sessions;
-                                    telemetry.rtsp_udp_sessions = stats.udp_sessions;
-                                    telemetry.rtsp_audio_packets_sent = stats.audio_packets_sent;
+                                    p15.rtsp_tcp_sessions = stats.tcp_sessions;
+                                    p15.rtsp_udp_sessions = stats.udp_sessions;
+                                    p15.rtsp_audio_packets_sent = stats.audio_packets_sent;
+                                    telemetry.rtsp_sessions_reaped = stats.rtsp_sessions_reaped;
+                                    telemetry.rtcp_nack_received = stats.rtcp_nack_received;
+                                    telemetry.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
                                 }
                                 if (clips) {
                                     const auto stats = clips->stats();
-                                    telemetry.clips_saved_count = stats.clips_saved_count;
-                                    std::copy_n(stats.latest_path.c_str(), std::min(stats.latest_path.size(), sizeof(telemetry.latest_clip_path) - 1),
-                                        telemetry.latest_clip_path);
+                                    p15.clips_saved_count = stats.clips_saved_count;
+                                    std::copy_n(stats.latest_path.c_str(), std::min(stats.latest_path.size(), sizeof(p15.latest_clip_path) - 1),
+                                        p15.latest_clip_path);
                                 }
                                 if (rtp || rtsp || clips) {
                                     const auto encode_start = steady_now_ns();
                                     auto unit = rtp_encoder.encode(output, pts_us);
                                     if (unit.pts_us != pts_us || unit.annexb.empty())
                                         throw std::runtime_error("RTP encoder returned a delayed access unit");
+                                    network_parameters.prepare(unit.annexb);
+                                    std::copy_n(network_parameters.codec().c_str(), network_parameters.codec().size(), telemetry.avc_codec_string);
                                     recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
-                                        binding, dropped, {}, 0, capture_ns, {}, true, frame_markers);
+                                        binding, dropped, {}, 0, capture_ns, network_parameters.codec(), true, frame_markers);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
                                     unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
                                     if (rtsp) rtsp->send(unit.annexb, pts_us);

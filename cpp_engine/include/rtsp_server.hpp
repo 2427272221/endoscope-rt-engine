@@ -14,6 +14,9 @@ struct RtspServerStats {
     int tcp_sessions = 0;
     int udp_sessions = 0;
     std::uint64_t audio_packets_sent = 0;
+    std::uint64_t rtsp_sessions_reaped = 0;
+    std::uint64_t rtcp_nack_received = 0;
+    std::uint64_t rtp_retransmitted_packets = 0;
 };
 
 // IPv4 RTSP/1.0 server for /live (H264/PT96, optional mono AAC/PT97).
@@ -21,11 +24,13 @@ struct RtspServerStats {
 // poll(), send() and take_keyframe_request() share the media-worker thread;
 // stats() alone may be called concurrently. All socket I/O is nonblocking.
 // Port zero binds an ephemeral listener. Construction throws on bind failure.
+// Complete RTSP requests and matching RTCP receiver reports refresh the finite,
+// positive timeout; outgoing media and partial input do not keep sessions alive.
 class RtspLiteServer {
 public:
     explicit RtspLiteServer(std::uint16_t port, int width, int height, double fps,
                             std::string auth = {}, bool audio_enabled = false,
-                            std::string audio_config = "1188");
+                            std::string audio_config = "1188", double timeout_sec = 15.0);
     ~RtspLiteServer();
     RtspLiteServer(const RtspLiteServer&) = delete;
     RtspLiteServer& operator=(const RtspLiteServer&) = delete;

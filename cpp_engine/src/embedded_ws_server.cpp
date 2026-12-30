@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -483,11 +484,12 @@ struct EmbeddedWsServer::Impl {
     std::string native_health_json() const {
         std::string json;
         if (state == "error" && !engine) {
-            RtTelemetryP15 snapshot{};
-            snapshot.p14.p13.p12.working_set_mb = process_working_set_mb();
-            snapshot.p14.p13.p12.bandpass_rms_dbfs = -120;
-            snapshot.p14.p13.abr_target_bitrate_kbps = 1200;
-            snapshot.active_conf_threshold = 0.15f;
+            RtTelemetryP16 snapshot;
+            std::memset(&snapshot, 0, sizeof(snapshot));
+            snapshot.p15.p14.p13.p12.working_set_mb = process_working_set_mb();
+            snapshot.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
+            snapshot.p15.p14.p13.abr_target_bitrate_kbps = 1200;
+            snapshot.p15.active_conf_threshold = 0.15f;
             json = health_json(snapshot, "error");
         } else json = rt_engine_get_health_json(engine);
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
@@ -694,6 +696,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||
+            rt_engine_configure_p16(engine, config.rtsp_timeout_sec, config.shm_sink.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||

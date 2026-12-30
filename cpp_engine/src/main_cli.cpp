@@ -61,6 +61,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
                 << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
                 << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
+                << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -147,6 +148,13 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--clip-dir") {
             if (value.empty()) throw std::invalid_argument("empty clip directory");
             config.clip_dir = value;
+        } else if (flag == "--shm-sink") {
+            if (value.empty()) throw std::invalid_argument("empty shared-memory mapping name");
+            config.shm_sink = value;
+        } else if (flag == "--rtsp-timeout-sec") {
+            config.rtsp_timeout_sec = to_int(value, "--rtsp-timeout-sec");
+            if (config.rtsp_timeout_sec < 1 || config.rtsp_timeout_sec > 86400)
+                throw std::invalid_argument("--rtsp-timeout-sec must be in [1, 86400]");
         } else if (flag == "--rtsp-port") {
             config.rtsp_port = to_int(value, "--rtsp-port");
             if (config.rtsp_port < 0 || config.rtsp_port > 65535)
@@ -313,6 +321,8 @@ int main_impl(int argc, char** argv) {
             server_config.async_media = config.async_media;
             server_config.rtcp_port = config.rtcp_port;
             server_config.rtsp_port = config.rtsp_port;
+            server_config.rtsp_timeout_sec = config.rtsp_timeout_sec;
+            server_config.shm_sink = config.shm_sink;
             server_config.rtsp_auth = config.rtsp_auth;
             server_config.clip_dir = config.clip_dir;
             server_config.yuv_simd = config.yuv_simd;

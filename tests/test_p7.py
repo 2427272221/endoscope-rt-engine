@@ -161,7 +161,7 @@ class P7Contracts(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_sr_download_and_missing_measurements(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|buildDicomSr|exportDicomSr'
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|buildDicomSr|exportDicomSr'
         source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(',js))
         source += """
@@ -213,7 +213,7 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_measurement_and_unknown_value_boundaries(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|buildDicomSr'
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|buildDicomSr'
         source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(', js))
         source += r'''

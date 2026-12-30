@@ -382,6 +382,26 @@ class RtTelemetryP15(RtTelemetryP14):
         return values
 
 
+class RtTelemetryP16(RtTelemetryP15):
+    _fields_ = [
+        ("avc_codec_string", ctypes.c_char * 16),
+        ("rtsp_sessions_reaped", c_uint64), ("rtcp_nack_received", c_uint64),
+        ("rtp_retransmitted_packets", c_uint64), ("shm_frames_published", c_uint64),
+    ]
+
+    def av9_dict(self):
+        values = {name: getattr(self, name) for name, _ in RtTelemetryP16._fields_}
+        values["avc_codec_string"] = self.avc_codec_string.decode("ascii", errors="replace")
+        return values
+
+
+def _validate_av9_config(rtsp_timeout_sec, shm_sink):
+    if isinstance(rtsp_timeout_sec, bool) or not isinstance(rtsp_timeout_sec, int) or not 1 <= rtsp_timeout_sec <= 86400:
+        raise ValueError("rtsp_timeout_sec must be an integer in 1..86400")
+    if not isinstance(shm_sink, str) or "\x00" in shm_sink:
+        raise ValueError("shm_sink must be a mapping name without NUL characters")
+
+
 class RtRuntimeConfig(Structure):
     _fields_ = [("mask", c_uint32), ("conf_threshold", c_float),
                 ("abr_min_kbps", c_int32), ("abr_max_kbps", c_int32),
@@ -574,6 +594,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p16"):
+            lib.rt_engine_poll_latest_view_p16.argtypes = [
+                c_void_p, POINTER(RtTelemetryP16), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p16.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p16"):
+            lib.rt_engine_configure_p16.argtypes = [c_void_p, c_int32, c_char_p]
+            lib.rt_engine_configure_p16.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p15"):
             lib.rt_engine_poll_latest_view_p15.argtypes = [
                 c_void_p, POINTER(RtTelemetryP15), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -785,6 +813,8 @@ class CppCoreEngine:
         log_file="",
         rtsp_auth="",
         clip_dir="",
+        rtsp_timeout_sec=15,
+        shm_sink="",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -794,7 +824,8 @@ class CppCoreEngine:
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
         _validate_av8_config(rtsp_auth, clip_dir)
-        for suffix, telemetry in (("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_av9_config(rtsp_timeout_sec, shm_sink)
+        for suffix, telemetry in (("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -838,6 +869,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP16):
+                self.configure_av9(rtsp_timeout_sec, shm_sink)
+            elif rtsp_timeout_sec != 15 or shm_sink:
+                raise CppCoreUnsupportedError("AV9 configuration requires the P16 DLL")
             if isinstance(self._telemetry, RtTelemetryP15):
                 self.configure_av8(rtsp_auth, clip_dir)
             elif rtsp_auth or clip_dir:
@@ -928,6 +963,8 @@ class CppCoreEngine:
         log_file="",
         rtsp_auth="",
         clip_dir="",
+        rtsp_timeout_sec=15,
+        shm_sink="",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -935,7 +972,23 @@ class CppCoreEngine:
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
-                   rtsp_auth, clip_dir)
+                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink)
+
+    def configure_av9(self, rtsp_timeout_sec=15, shm_sink=""):
+        """Configure the session watchdog and named video bus while stopped."""
+        _validate_av9_config(rtsp_timeout_sec, shm_sink)
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_configure_p16", None)
+            if function is None:
+                raise CppCoreUnsupportedError("AV9 configuration requires the P16 DLL")
+            return self._check(function(self._require_handle(), rtsp_timeout_sec, shm_sink.encode("utf-8")),
+                               "rt_engine_configure_p16")
+
+    def av9_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP16):
+                raise CppCoreUnsupportedError("AV9 telemetry requires the P16 DLL")
+            return self._telemetry.av9_dict()
 
     def _av8_function(self, name):
         function = getattr(self._lib, name, None)
