@@ -212,7 +212,7 @@ assert.equal(unsafe.acoustic_alerts_played,null);assert.equal(unsafe.voice_marke
 assert.ok(!buildAudioReport(unsafe,[]).includes('PRIVATE'));
 ''')
         source = JS.read_text(encoding="utf-8")
-        names = "isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|buildDicomSr"
+        names = "isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|buildDicomSr"
         helpers = "\n".join(source[match.start():source.index("\n  }", match.start()) + 4]
                             for match in re.finditer(r"  function (?:" + names + r")\(", source))
         result = subprocess.run(["node", "-"], input=helpers + "\nconsole.log(JSON.stringify(buildDicomSr({},[]).AudioSynchronization));",

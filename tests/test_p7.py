@@ -161,7 +161,7 @@ class P7Contracts(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_sr_download_and_missing_measurements(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|buildDicomSr|exportDicomSr'
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|buildDicomSr|exportDicomSr'
         source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(',js))
         source += """
@@ -191,7 +191,12 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
         self.assertIn('not a conformant DICOM dataset', report['Disclaimer'])
         device, measurements = report['ContentSequence']
         self.assertEqual(device['ContentSequence'][0]['TextValue'], 'CPU:AVX2')
-        qc, coverage, privacy, lesion = [g['ContentSequence'] for g in measurements['ContentSequence']]
+        groups_by_name = {group['ConceptName']: group['ContentSequence']
+                          for group in measurements['ContentSequence']}
+        qc = groups_by_name['Withdrawal QC']
+        coverage = groups_by_name['Mucosal coverage']
+        privacy = groups_by_name['Privacy at latest snapshot']
+        lesion = groups_by_name['Measurement Group']
         self.assertEqual(qc[0]['NumericValue'], 70)
         self.assertEqual([v['NumericValue'] for v in coverage], [0,75,80,99])
         self.assertEqual([v['NumericValue'] for v in privacy[1:3]], [2,3])
@@ -208,7 +213,7 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_measurement_and_unknown_value_boundaries(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|buildDicomSr'
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|buildDicomSr'
         source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(', js))
         source += r'''

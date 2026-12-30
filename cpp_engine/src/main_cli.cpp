@@ -57,8 +57,8 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4] [--stream-codec h264|mjpeg]\n"
                 << "  [--audio-source auto|wasapi|synthetic|off] [--audio-mute]\n"
                 << "  [--clock-domain auto|file|live] [--live] [--live-loop] [--io-timeout-ms 2000]\n"
-                << "  [--burn-osd [on|off]] [--pip-zoom [on|off]]\n"
-                << "  [--rtp-dst host:port] [--sdp-out path.sdp]\n"
+                << "  [--burn-osd [on|off]] [--pip-zoom [on|off]] [--osd-simd on|off]\n"
+                << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -132,6 +132,15 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         if (flag == "--clock-domain") {
             rt::AvSyncController::resolve(value, false);
             config.clock_domain = value;
+        } else if (flag == "--osd-simd" || flag == "--async-media") {
+            if (value != "on" && value != "off")
+                throw std::invalid_argument(flag + " must be on or off");
+            if (flag == "--osd-simd") config.osd_simd = value == "on";
+            else config.async_media = value == "on";
+        } else if (flag == "--rtcp-port") {
+            config.rtcp_port = to_int(value, "--rtcp-port");
+            if (config.rtcp_port < 0 || config.rtcp_port > 65535)
+                throw std::invalid_argument("--rtcp-port must be in [0, 65535]");
         } else if (flag == "--rtp-dst") {
             config.rtp_dst = value;
         } else if (flag == "--sdp-out") {
@@ -276,6 +285,9 @@ int main_impl(int argc, char** argv) {
             server_config.audio_mute = config.audio_mute;
             server_config.clock_domain = config.clock_domain;
             server_config.burn_osd = config.burn_osd;
+            server_config.osd_simd = config.osd_simd;
+            server_config.async_media = config.async_media;
+            server_config.rtcp_port = config.rtcp_port;
             server_config.pip_zoom = config.pip_zoom;
             server_config.rtp_dst = config.rtp_dst;
             server_config.sdp_out = config.sdp_out;
@@ -331,6 +343,14 @@ int main_impl(int argc, char** argv) {
                   << " rtp_bytes_sent=" << summary.rtp_bytes_sent
                   << " rtp_packets_dropped=" << summary.rtp_packets_dropped
                   << " rtp_send_errors=" << summary.rtp_send_errors << '\n';
+        std::cout << "osd_simd_active=" << summary.osd_simd_active
+                  << " abr_target_bitrate_kbps=" << summary.abr_target_bitrate_kbps
+                  << " rtcp_fraction_lost=" << summary.rtcp_fraction_lost
+                  << " rtcp_jitter_ms=" << summary.rtcp_jitter_ms
+                  << " rtcp_rr_received=" << summary.rtcp_rr_received
+                  << " encode_queue_depth=" << summary.encode_queue_depth
+                  << " encode_dropped_frames=" << summary.encode_dropped_frames
+                  << " async_encode_ms=" << summary.async_encode_ms << '\n';
         std::cout << "audio_backend_label=" << summary.audio_backend_label
                   << " av_sync_offset_ms=" << summary.av_sync_offset_ms
                   << " av_sync_state=" << summary.av_sync_state

@@ -512,6 +512,14 @@
     streamCodecSelect: document.getElementById("streamCodecSelect"),
     streamProtocol: document.getElementById("streamProtocol"),
     streamBitrate: document.getElementById("streamBitrate"),
+    streamAbr: document.getElementById("streamAbr"),
+    rtcpLink: document.getElementById("rtcpLink"),
+    rtcpJitter: document.getElementById("rtcpJitter"),
+    rtcpReports: document.getElementById("rtcpReports"),
+    osdSimd: document.getElementById("osdSimd"),
+    encodeQueue: document.getElementById("encodeQueue"),
+    encodeDropped: document.getElementById("encodeDropped"),
+    asyncEncode: document.getElementById("asyncEncode"),
     streamKeyframe: document.getElementById("streamKeyframe"),
     seiMatched: document.getElementById("seiMatched"),
     seiErrors: document.getElementById("seiErrors"),
@@ -1366,6 +1374,36 @@
     dom.effectiveFpsVal.textContent = dom.rightFpsVal.textContent;
   }
 
+  function av6Snapshot(right) {
+    const data = {};
+    for (const key of ["abr_target_bitrate_kbps", "rtcp_rr_received", "encode_queue_depth", "encode_dropped_frames"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    for (const key of ["rtcp_jitter_ms", "async_encode_ms"]) {
+      data[key] = isFiniteNumber(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    const loss = right?.rtcp_fraction_lost;
+    data.rtcp_fraction_lost = isFiniteNumber(loss) && loss >= 0 && loss <= 1 ? loss : null;
+    const simd = right?.osd_simd_active;
+    data.osd_simd_active = typeof simd === "boolean" ? simd : simd === 0 || simd === 1 ? Boolean(simd) : null;
+    return data;
+  }
+
+  function av6Readout(right) {
+    const data = av6Snapshot(right);
+    const received = data.rtcp_rr_received > 0;
+    return {
+      streamAbr: `${formatInteger(data.abr_target_bitrate_kbps)} kbps / ${received && data.rtcp_fraction_lost !== null ? formatPct(data.rtcp_fraction_lost * 100) : "--"}`,
+      rtcpLink: data.rtcp_rr_received === null ? "UNAVAILABLE" : received ? "RR RECEIVED" : "NO RR",
+      rtcpJitter: formatMs(received ? data.rtcp_jitter_ms : null),
+      rtcpReports: formatInteger(data.rtcp_rr_received),
+      osdSimd: data.osd_simd_active === null ? "--" : data.osd_simd_active ? "SIMD ACTIVE" : "SCALAR / INACTIVE",
+      encodeQueue: formatInteger(data.encode_queue_depth),
+      encodeDropped: formatInteger(data.encode_dropped_frames),
+      asyncEncode: formatMs(data.async_encode_ms),
+    };
+  }
+
   function av5Snapshot(right) {
     const data = {};
     for (const key of ["rtp_packets_sent", "rtp_bytes_sent", "rtp_packets_dropped", "rtp_send_errors",
@@ -1405,6 +1443,11 @@
 
   function updateInspectorMetrics(right) {
     for (const [key, value] of Object.entries(av5Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av6Readout(right))) dom[key].textContent = value;
+    const feedback = av6Snapshot(right);
+    dom.rtcpLink.dataset.level = !(feedback.rtcp_rr_received > 0) ? "unavailable"
+      : feedback.rtcp_fraction_lost === null ? "unavailable"
+      : feedback.rtcp_fraction_lost >= 0.1 ? "error" : feedback.rtcp_fraction_lost >= 0.03 ? "warn" : "good";
     dom.clockDomain.textContent = ["FILE_PTS", "LIVE_MASTER"].includes(right?.clock_domain) ? right.clock_domain : "--";
     const osd = right?.osd_enabled;
     dom.nativeOsd.textContent = typeof osd === "boolean" || osd === 0 || osd === 1
@@ -2401,6 +2444,7 @@
         physical: physicalReadout(right),
         device: safeDeviceLabel(right) || "--",
         av5: av5Snapshot(right),
+        av6: av6Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -2622,6 +2666,7 @@
       ? 100 * (frames - caution - rapid) / frames : null;
     const device = safeDeviceLabel(r);
     const coverage = radarCoverage(r);
+    const media = av6Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -2654,6 +2699,7 @@
         timing_boundary: "Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift.",
         transport: "RTAV carries video, telemetry and cue-only PCM16LE mono. Browser playback requires an explicit gesture; RTFR is video-only. Microphone/source-media audio is not transported.",
       },
+      NativeMedia: media,
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -2678,6 +2724,16 @@
             num("Cases saved this session", count(r.hard_cases_mined), "1"),
             num("Cases dropped", count(r.hard_cases_dropped), "1"),
             num("Write errors", count(r.hard_case_errors), "1"),
+          ]),
+          group("Native media transport and encoding", [
+            num("OSD SIMD active", media.osd_simd_active === null ? null : Number(media.osd_simd_active), "1"),
+            num("ABR target bitrate", media.abr_target_bitrate_kbps, "kbit/s"),
+            num("RTCP receiver-reported loss", media.rtcp_fraction_lost, "1"),
+            num("RTCP interarrival jitter", media.rtcp_jitter_ms, "ms"),
+            num("RTCP receiver reports", media.rtcp_rr_received, "1"),
+            num("Async encode queue depth", media.encode_queue_depth, "1"),
+            num("Encode dropped frames", media.encode_dropped_frames, "1"),
+            num("Async encode duration", media.async_encode_ms, "ms"),
           ]), ...lesions,
         ], "DCM:126010"),
       ], "DCM:126000"),
@@ -2756,6 +2812,14 @@
       <p>300–3400 Hz RMS / ZCR: ${view.vadBandpass} · Noise windows suppressed: ${view.vadSuppressed}. Band-limited VAD is an energy/noise heuristic, not speech recognition.</p>
       <p>Working set: ${view.workingSet} · Worker: ${view.workerState} · Worker queue: ${view.workerQueue} · Audio capture queue: ${view.captureQueue} · Audio cue queue: ${view.cueQueue} · Audio marker queue: ${view.markerQueue} (current / high-water).</p>
       <p>${view.pipState} · Stream encode: ${view.streamEncode}. PiP is output-only zoom, not a second inference. Missing native measurements remain --; resource snapshots are received frame samples, not continuous process monitoring. Research only, not for clinical assessment.</p>`;
+  }
+
+  function buildAv6Report(right) {
+    const view = av6Readout(right);
+    return `<h2>ABR / RTCP / Async Media</h2>
+      <p>ABR target / receiver loss: ${view.streamAbr} · RTCP feedback: ${view.rtcpLink} · Receiver reports: ${view.rtcpReports} · Jitter: ${view.rtcpJitter}.</p>
+      <p>OSD composition: ${view.osdSimd} · Async encode queue: ${view.encodeQueue} · Encode frames dropped: ${view.encodeDropped} · Async encode duration: ${view.asyncEncode}.</p>
+      <p>RTCP reports are cumulative for this session, not proof of current connectivity. Loss is a receiver-reported fraction; jitter is converted from the RTP clock to milliseconds. With no receiver report, loss and jitter remain --. Native RTP feedback is independent of browser WebSocket delivery. Missing legacy measurements remain --.</p>`;
   }
 
   function buildOfflineCharts(source, samples, coverage, mask) {
@@ -2845,7 +2909,7 @@
         item.coverage ? item.coverage.map(formatPct).join(" / ") : "--",
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / "),
-        ...Object.values(av5Readout(item.av5))];
+        ...Object.values(av5Readout(item.av5)), ...Object.values(av6Readout(item.av6))];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const physical = sessionTelemetry.at(-1).physical;
@@ -2855,7 +2919,7 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}<h2>Streaming and SEI verification</h2>
       <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
@@ -2895,7 +2959,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th></tr></thead><tbody>${rows}</tbody></table></div></section>
       <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });

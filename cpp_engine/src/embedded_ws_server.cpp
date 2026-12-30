@@ -530,9 +530,10 @@ struct EmbeddedWsServer::Impl {
         if (path == "/api/health") {
             std::string json;
             if (state == "error" && !engine) {
-                RtTelemetryP12 snapshot{};
-                snapshot.working_set_mb = process_working_set_mb();
-                snapshot.bandpass_rms_dbfs = -120;
+                RtTelemetryP13 snapshot{};
+                snapshot.p12.working_set_mb = process_working_set_mb();
+                snapshot.p12.bandpass_rms_dbfs = -120;
+                snapshot.abr_target_bitrate_kbps = 1200;
                 json = health_json(snapshot, "error");
             } else json = rt_engine_get_health_json(engine);
             return send_http(socket, 200, "application/json; charset=utf-8", json,
@@ -660,6 +661,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p11(engine, config.clock_domain.c_str(), config.burn_osd,
                                     config.live_loop, config.io_timeout_ms) < 0 ||
             rt_engine_configure_p12(engine, config.pip_zoom, config.rtp_dst.c_str(), config.sdp_out.c_str()) < 0 ||
+            rt_engine_configure_p13(engine, config.osd_simd, config.async_media, config.rtcp_port) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||

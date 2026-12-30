@@ -354,6 +354,10 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .stream-readout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .stream-readout strong { overflow-wrap: anywhere; font-size: 11px; }
 .stream-readout strong::before { display: none; }
+#streamAbr, #rtcpLink { font-variant-numeric: tabular-nums; }
+#rtcpLink[data-level="good"] { color: var(--teal-bright); }
+#rtcpLink[data-level="warn"] { color: #FBBF24; }
+#rtcpLink[data-level="error"] { color: #FB7185; }
 .trend-metric-control { display: flex; align-items: center; gap: 5px; margin-right: 70px; color: var(--muted); font-size: 10px; }
 .trend-metric-control select { width: auto; min-height: 26px; height: 26px; padding: 3px 6px; font-size: 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg-inset); }
 .radar-plot { position: relative; width: 100%; aspect-ratio: 1; min-height: 150px; }

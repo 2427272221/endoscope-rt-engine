@@ -129,6 +129,15 @@ SUMMARY_FIELDS = (
     "zero_crossing_rate", "working_set_mb", "worker_queue_high_water", "audio_capture_high_water",
     "audio_cue_high_water", "audio_marker_high_water", "browser_p12_details", "browser_health",
     "browser_offline_p12",
+    "osd_simd_active", "osd_different_pixels", "osd_different_channels", "osd_max_channel_error",
+    "osd_mean_absolute_channel_error", "osd_mean_speedup", "osd_p95_speedup", "pip_visible_frames",
+    "async_media", "inference_publication_fps", "drained_input_fps", "publication_wall_ms",
+    "drain_wall_ms", "drained_wall_ms", "inference_publication_speedup", "drained_input_speedup",
+    "encode_queue_depth", "encode_queue_depth_peak_observed", "encode_dropped_frames", "async_encode_ms",
+    "rtcp_sender_reports", "rtcp_receiver_reports", "rtcp_fraction_lost", "rtcp_jitter_ms",
+    "abr_target_bitrate_kbps", "abr_minimum_bitrate_kbps", "abr_loss_triggered_down",
+    "abr_zero_loss_triggered_up", "abr_fully_recovered", "rtcp_application_discarded_packets",
+    "rtcp_impaired_phase_loss_pct", "rtcp_physical_udp_missing_packets",
 )
 
 
@@ -162,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -765,12 +774,155 @@ def refresh_tracking(rows):
 
 
 def write_summary_rows(rows):
+    rows = list(rows)
+    # A later independently measured experiment may add columns before this
+    # runner knows about them. Never silently discard archived measurements.
+    fields = list(SUMMARY_FIELDS)
+    known = set(fields)
+    for row in rows:
+        for field in row:
+            if field not in known:
+                fields.append(field)
+                known.add(field)
     SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
     with SUMMARY_PATH.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, lineterminator="\n")
+        writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         for row in rows:
-            writer.writerow(format_summary_row(row))
+            writer.writerow({**row, **format_summary_row(row)})
+
+
+def refresh_av6(archive_path):
+    """Publish only completed, successful formal observations; never rerun work."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    if (result.get("experiment") != "av6" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or not result.get("checks")
+            or any(value is not True for value in result["checks"].values())):
+        raise ValueError("AV6 publication requires the successful formal 242-frame archive")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    osd, inference, rtcp = result["osd"], result["inference"], result["rtcp"]
+    common = {"experiment": "av6", "video": "102.mp4", "frames_captured": 242,
+              "frames_inferred": 242, "source": source, "phase": "AV6"}
+    rows = []
+    for variant, prefix, active in (("Scalar HUD + PiP", "scalar", False),
+                                    ("SIMD HUD + PiP", "simd", bool(osd["simd_active"]))):
+        rows.append({**common, "variant": variant, "scope": "paired-osd",
+                     "osd_simd_active": active, "osd_compose_mean_ms": osd[prefix + "_mean_ms"],
+                     "osd_compose_p95_ms": osd[prefix + "_p95_ms"], "pip_visible_frames": osd["pip_visible_frames"],
+                     "osd_different_pixels": osd["different_pixels"], "osd_different_channels": osd["different_channels"],
+                     "osd_max_channel_error": osd["max_channel_error"],
+                     "osd_mean_absolute_channel_error": osd["mean_absolute_channel_error"],
+                     "osd_mean_speedup": osd["mean_speedup"], "osd_p95_speedup": osd["p95_speedup"],
+                     "coverage_basis": "Actual native PiP diagnostics, visible on both paired paths",
+                     "limitations": "Real decoded source pixels, deterministic diagnostic overlays; no detection accuracy claim. Alternating order, single paired pass, clone/cache construction included."})
+    for name, run in inference.items():
+        rows.append({**common, "variant": name + " real inference + H264", "scope": "inference-throughput",
+                     "effective_fps": run["inference_publication_fps"], "avg_infer_ms": run["infer_mean_ms"],
+                     "async_media": run["async_media"], "stream_codec_label": run["final_stream"]["stream_codec_label"],
+                     **{key: run[key] for key in ("inference_publication_fps", "drained_input_fps", "publication_wall_ms",
+                                                 "drain_wall_ms", "drained_wall_ms")},
+                     "encode_queue_depth_peak_observed": run["queue_depth_peak_observed"],
+                     **{key: run["final_p13"][key] for key in ("encode_queue_depth", "encode_dropped_frames", "async_encode_ms")},
+                     "inference_publication_speedup": result["inference_publication_speedup"],
+                     "drained_input_speedup": result["drained_input_speedup"],
+                     "limitations": "One sync then async CPU2 QDQ run; publication FPS is not delivered encoded FPS. Startup excluded, media drain/drops reported separately."})
+    last = rtcp["timeline"][-1]
+    loss_sample = next(sample for sample in rtcp["timeline"]
+                       if sample["abr_target_bitrate_kbps"] == rtcp["minimum_target_kbps"])
+    for variant, sample in (("Receiver application discard nominal 15%", loss_sample),
+                            ("Receiver accepts all, ABR recovery", last)):
+        rows.append({**common, "variant": variant, "scope": "rtcp-loopback",
+                     "rtcp_sender_reports": rtcp["sender_reports_received"],
+                     "rtcp_receiver_reports": sample["rtcp_rr_received"],
+                     "rtcp_fraction_lost": sample["rtcp_fraction_lost"], "rtcp_jitter_ms": sample["rtcp_jitter_ms"],
+                     "abr_target_bitrate_kbps": sample["abr_target_bitrate_kbps"],
+                     "abr_minimum_bitrate_kbps": rtcp["minimum_target_kbps"],
+                     "abr_loss_triggered_down": rtcp["loss_triggered_down"],
+                     "abr_zero_loss_triggered_up": rtcp["zero_loss_triggered_up"],
+                     "abr_fully_recovered": rtcp["fully_recovered_to_1200"],
+                     "rtcp_application_discarded_packets": rtcp["application_discarded_packets"],
+                     "rtcp_impaired_phase_loss_pct": rtcp["impaired_phase_loss_pct"],
+                     "rtcp_physical_udp_missing_packets": rtcp["physical_udp_missing_packets"],
+                     "rtp_packets_sent": last["rtp_packets_sent"], "rtp_packets_received": rtcp["udp_packets_received"],
+                     "limitations": "Real SR/RR UDP, real H264 encoder; deterministic receiver discard, not physical network loss. Full per-frame targets and every RR retained in JSON."})
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    def identity(row):
+        return tuple(row.get(field, "") for field in ("experiment", "variant", "scope", "video", "source"))
+    existing = {identity(row) for row in prior}
+    # Append new archival observations, idempotently. Every historical row and
+    # original field string survives, even when publishing a later AV6 archive.
+    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+
+    def number(value):
+        return f"{value:.6f}"
+    sync, asynchronous = inference["sync"], inference["async"]
+    changes, previous = [], 1200
+    for sample in rtcp["timeline"]:
+        target = sample["abr_target_bitrate_kbps"]
+        if target != previous:
+            changes.append(f"f{sample['frame_index']}@{sample['elapsed_ms']:.1f}ms: {previous}→{target}")
+            previous = target
+    section = f"""## 18. AV-6 / P13 paired SIMD OSD, asynchronous media and RTCP ABR
+
+Source: [`{archive_path.name}`]({archive_path.relative_to(EXPERIMENTS).as_posix()}). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av6.py`; use `--frames N` only for narrow checks. The formal pass uses all 242 frames of `102.mp4` at {osd['width']} × {osd['height']}. Both OSD paths receive identical real decoded BGR and deterministic diagnostic tracks/telemetry, with full HUD, contour, radar and PiP actually visible on {osd['pip_visible_frames']} frames. These overlays are explicitly not detector predictions. Scalar/SIMD order alternates per frame; timing includes independent output cloning and first-use cache construction, excludes decode, comparison and encoding. No historical timing is treated as a paired baseline.
+
+| Paired OSD measurement | Scalar | SIMD |
+|---|---:|---:|
+| Mean, ms/frame | {number(osd['scalar_mean_ms'])} | {number(osd['simd_mean_ms'])} |
+| P95, ms/frame | {number(osd['scalar_p95_ms'])} | {number(osd['simd_p95_ms'])} |
+| Scalar/SIMD time ratio, mean / P95 | — | {number(osd['mean_speedup'])} / {number(osd['p95_speedup'])} |
+
+Different pixels / channels: **{osd['different_pixels']} / {osd['different_channels']}** across {osd['compared_channels']} compared channels; maximum channel error **{osd['max_channel_error']}**, mean absolute channel error **{number(osd['mean_absolute_channel_error'])}**. Actual SIMD dispatch: **{bool(osd['simd_active'])}**. SIMD mean below 1 ms: **{osd['simd_mean_ms'] < 1}**. This is a measured host result, not a worst-case deadline.
+
+| Actual QDQ inference + H264, CPU two threads, HUD/PiP | Synchronous | Asynchronous |
+|---|---:|---:|
+| Frames inferred | {sync['frames_inferred']} | {asynchronous['frames_inferred']} |
+| Inference publication FPS | {number(sync['inference_publication_fps'])} | {number(asynchronous['inference_publication_fps'])} |
+| Input FPS including media drain | {number(sync['drained_input_fps'])} | {number(asynchronous['drained_input_fps'])} |
+| Publication wall / stop-drain wall, ms | {number(sync['publication_wall_ms'])} / {number(sync['drain_wall_ms'])} | {number(asynchronous['publication_wall_ms'])} / {number(asynchronous['drain_wall_ms'])} |
+| Final pending queue / overwritten media frames | {sync['final_p13']['encode_queue_depth']} / {sync['final_p13']['encode_dropped_frames']} | {asynchronous['final_p13']['encode_queue_depth']} / {asynchronous['final_p13']['encode_dropped_frames']} |
+| Actual encoder | {sync['final_stream']['stream_codec_label']} | {asynchronous['final_stream']['stream_codec_label']} |
+
+Async/sync publication throughput ratio **{number(result['inference_publication_speedup'])}**, drained input throughput ratio **{number(result['drained_input_speedup'])}**. Model construction/startup excluded. `step()` preserves output-drained legacy behavior; `step_async()` waits for inference publication only. Media jobs own cloned pixels and same-frame metadata; a fixed four-pending-job overwrite queue favors freshness and stop/EOF drains accepted work. Publication FPS is not delivered encode FPS; discarded media is not silently counted as output. One sync-then-async sequential pair cannot isolate host-load/order effects or prove a statistical speedup.
+
+The separate network pass uses actual production H264 encoding and localhost UDP SR + SDES/CNAME / RR + SDES/CNAME. First eight AUs deliberately discard three of every twenty arriving RTP packets at the receiver; later AUs accept every datagram. RR loss and RFC3550 arrival jitter are computed from the actual receiver, not injected statistics. Measured impaired-phase application loss: **{number(rtcp['impaired_phase_loss_pct'])}%**. Physical UDP missing packets: **{rtcp['physical_udp_missing_packets']}**; application-discarded packets: **{rtcp['application_discarded_packets']}**. Sender reports received / receiver reports sent / consumed: **{rtcp['sender_reports_received']} / {rtcp['receiver_reports_sent']} / {last['rtcp_rr_received']}**. Production target: **1200 → {rtcp['minimum_target_kbps']} → {last['abr_target_bitrate_kbps']} kbps**; full recovery: **{rtcp['fully_recovered_to_1200']}**. RR loss is quantized to 1/256. Every per-frame applied/target bitrate, report loss/jitter, SR NTP/RTP mapping and RR is archived.
+
+Observed target-change timeline: {'; '.join(changes)}.
+
+The encoder applies each changed target to the next frame using a safe zero-delay reopen/IDR. This is local application-level controlled impairment, not WAN congestion-control validation or physical network-loss emulation. Objective acceptance flags are retained in JSON; no browser, medical-device, clinical, remote capacity or hard-real-time claim follows from these timings. All 173 pre-AV6 CSV rows remain unchanged; each new archive adds six independent AV6 rows and republishing the same archive is idempotent.
+"""
+    report = REPORT_PATH.read_text(encoding="utf-8")
+    start = report.find("## 18. AV-6")
+    end = report.index("## Engineering Limits", max(0, start))
+    report = report[:end if start < 0 else start] + section + "\n" + report[end:]
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    readme_path = PROJECT_ROOT / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    start = readme.find("### 2.11 AV-6")
+    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    readme_section = f"""### 2.11 AV-6 / P13 SIMD OSD、异步媒体与 RTCP 自适应码率
+
+OSD 按 CPU 与操作系统实际 AVX2 能力选择向量混合和 PiP 纵向插值；`--osd-simd off` 保留标量对照。`--async-media on|off` 控制有界媒体工作线程，默认开启；四个待处理槽位满时覆盖最旧任务，`encode_dropped_frames` 如实累计，停止/EOF 排空。任务拥有独立 BGR、音频及同帧追踪/遥测，不借用可复用推理 arena。旧 `step()` 保持编码完成语义，新增 `step_async()` 只等待推理结果发布；发布 FPS 不等于编码交付 FPS。
+
+`--rtcp-port N` 是本地 RTCP 绑定端口，0 默认 RTP 目标端口加一；SR 发送到远端 RTP 端口加一，同机接收器需显式使用不同本地端口。真实 SR/SDES 和 RR 驱动码率：连续两份高丢包/抖动报告降档，连续八份低丢包低抖动报告增加 50 kbps，范围 450–1200 kbps。编码器下一帧安全重开并发 IDR。P13 独立追加 SIMD、RTCP/ABR 与媒体队列遥测，旧 ABI 不变。
+
+实测归档：[{archive_path.name}]({source})。同一 `102.mp4` 全 242 帧配对、诊断 HUD/轮廓/雷达与实际可见 PiP：标量 OSD 均值/P95 **{number(osd['scalar_mean_ms'])} / {number(osd['scalar_p95_ms'])} ms**，SIMD **{number(osd['simd_mean_ms'])} / {number(osd['simd_p95_ms'])} ms**，配对耗时比 **{number(osd['mean_speedup'])} / {number(osd['p95_speedup'])}**；差异像素 **{osd['different_pixels']}**，最大通道误差 **{osd['max_channel_error']}**。这组叠加是显式诊断输入，不是检测结果准确性评估；实际 CPU 两线程 QDQ 推理另测。
+
+真实同步/异步推理发布吞吐 **{number(sync['inference_publication_fps'])} / {number(asynchronous['inference_publication_fps'])} FPS**，含媒体排空的输入吞吐 **{number(sync['drained_input_fps'])} / {number(asynchronous['drained_input_fps'])} FPS**，最终媒体丢弃 **{sync['final_p13']['encode_dropped_frames']} / {asynchronous['final_p13']['encode_dropped_frames']} 帧**。单次顺序对照，不能当作统计性加速保证。
+
+独立真实 UDP 接收器在前八个 AU 按每二十包丢弃三包，随后全部接受：实测应用层丢弃 **{number(rtcp['impaired_phase_loss_pct'])}%**、非主动 UDP 缺失 **{rtcp['physical_udp_missing_packets']} 包**，SR/RR **{rtcp['sender_reports_received']} / {rtcp['receiver_reports_sent']}**，生产码率目标 **1200 → {rtcp['minimum_target_kbps']} → {last['abr_target_bitrate_kbps']} kbps**。完整逐帧码率/丢包/抖动时间线与每份 SR/RR 均在归档；这是本机应用层受控丢弃，不是 WAN 网络或临床验证。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av6.py --frames 4
+.venv/Scripts/python.exe experiments/benchmark_av6.py --publish
+```
+
+默认全 242 帧只在构建与测试结束后运行；`--frames` 用于短检查。实验自动清理临时 JSON/SDP、UDP socket 与接收线程，沿用 `experiments/av6_<UTC>.json` 独占归档约定。已有 `experiments/results/` 时归档到该目录。`--publish` 仅在正式观测全部通过时追加六条 CSV 并刷新本节和报告，原 173 条历史记录及原始精度保留；也可用 `run_ablation.py --av6-archive PATH` 从既有成功归档发布而不重跑。
+
+"""
+    readme_path.write_text(readme[:end if start < 0 else start] + readme_section + readme[end:], encoding="utf-8")
+    print(f"Published AV6 observations from {source}", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1152,6 +1304,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av6-archive":
+        refresh_av6(Path(sys.argv[2]))
+        return
+
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:
         if video_frame_count(video) != TEST_FRAMES[video.name]:
@@ -1235,10 +1391,12 @@ def main():
         engine_rows,
         tracking_rows,
     )
-    # Keep the measurements collected separately from the scheduling runs.
+    # Refresh only the experiments actually rerun here. Preserve every other
+    # historical row, including future independently archived AV experiments.
     if SUMMARY_PATH.exists():
+        refreshed = {row["experiment"] for row in summary_rows} | {"p2"}
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "av1", "av2", "av3", "av4", "av5", "architecture"})
+                            if r["experiment"] not in refreshed)
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

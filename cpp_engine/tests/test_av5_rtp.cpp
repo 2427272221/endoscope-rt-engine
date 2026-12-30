@@ -337,6 +337,17 @@ void test_rtp_closed_sdp_and_socket_lifetime() {
         {
             rt::RtpUdpConfig other;
             other.destination = receiver.destination();
+            // Distinct local RTCP binds are required for simultaneous senders
+            // targeting the same receiver. Keep the receiver's RTP endpoint.
+            LoopbackReceiver feedback_port;
+            other.rtcp_port = feedback_port.port;
+            // Release the reservation before the streamer binds that port.
+#ifdef _WIN32
+            closesocket(feedback_port.socket.value);
+#else
+            close(feedback_port.socket.value);
+#endif
+            feedback_port.socket.value = no_socket;
             rt::RtpUdpStreamer independent(other);
             independent.send(sps_only, 0);
             require_rtp(receiver.receive().size() == 17, "independent sender did not reach UDP receiver");

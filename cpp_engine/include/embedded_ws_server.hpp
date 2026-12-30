@@ -40,7 +40,10 @@ struct EmbeddedWsServerConfig {
     bool audio_mute = false;
     std::string clock_domain = "auto";
     bool burn_osd = false;
+    bool osd_simd = true;
+    bool async_media = true;
     int pip_zoom = -1;
+    int rtcp_port = 0;
     std::string rtp_dst;
     std::string sdp_out;
     bool live_loop = false;

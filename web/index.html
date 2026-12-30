@@ -217,6 +217,10 @@
           <div class="qc-readout stream-readout resource-readout">
             <div>RTP packets / bytes <strong id="rtpSent">-- / --</strong></div>
             <div>RTP drops / send errors <strong id="rtpLoss">-- / --</strong></div>
+            <div title="Native encoder target and receiver-reported loss; not browser throughput">ABR target / loss <strong id="streamAbr">-- kbps / --</strong></div>
+            <div title="Cumulative receiver reports this session; does not establish current connectivity">RTCP feedback <strong id="rtcpLink" role="status">UNAVAILABLE</strong></div>
+            <div>RTCP jitter <strong id="rtcpJitter">-- ms</strong></div>
+            <div>Receiver reports <strong id="rtcpReports">--</strong></div>
           </div>
           <p class="research-note">Browser video uses WebSocket, not RTP/WebRTC. Optional native RTP/UDP output is independent; counters describe sender activity, not receiver delivery. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
         </section>
@@ -247,6 +251,10 @@
             <div>Audio cue queue <strong id="cueQueue">-- / --</strong></div>
             <div>Audio marker queue <strong id="markerQueue">-- / --</strong></div>
             <div>Stream encode <strong id="streamEncode">-- ms</strong></div>
+            <div>OSD composition <strong id="osdSimd">--</strong></div>
+            <div>Async encode queue <strong id="encodeQueue">--</strong></div>
+            <div>Encode frames dropped <strong id="encodeDropped">--</strong></div>
+            <div>Async encode duration <strong id="asyncEncode">-- ms</strong></div>
           </div>
           <p class="research-note">Queues show current / high-water depth. Missing native measurements remain --. PiP is an output-only zoom, not a second inference. Band-limited VAD is an energy/noise heuristic, not speech recognition or a clinical measurement.</p>
         </section>

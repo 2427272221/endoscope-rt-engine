@@ -1,6 +1,8 @@
 #include "rt_c_api.h"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
+#include "media_output_worker.hpp"
+#include <deque>
 #include "rtp_udp_streamer.hpp"
 #include "runtime_health.hpp"
 #include "native_fault_guard.hpp"
@@ -76,6 +78,7 @@ static_assert(sizeof(RtTelemetryP11) == 952 &&
 
 static_assert(sizeof(RtTelemetryP12) == 1080 &&
               offsetof(RtTelemetryP12, working_set_mb) == sizeof(RtTelemetryP11));
+static_assert(sizeof(RtTelemetryP13) == 1136 && offsetof(RtTelemetryP13, osd_simd_active) == 1080);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -342,9 +345,13 @@ public:
             }
             rtp_streamer_.reset();
             rtp_encoder_.reset();
-            if (!rtp_dst_.empty())
-                rtp_streamer_ = std::make_unique<rt::RtpUdpStreamer>(rt::RtpUdpConfig{rtp_dst_, sdp_out_});
+            if (!rtp_dst_.empty()) {
+                rt::RtpUdpConfig network{rtp_dst_, sdp_out_};
+                network.rtcp_port = static_cast<std::uint16_t>(rtcp_port_);
+                rtp_streamer_ = std::make_unique<rt::RtpUdpStreamer>(network);
+            }
             osd_.reset();
+            osd_.set_simd_enabled(simd_enabled_);
             const auto domain = rt::AvSyncController::resolve(clock_domain_, network_input_ || live_loop_);
             audio_.start(audio_source_, audio_muted_.load(), fps_, domain);
             rebase_requested_.store(true);
@@ -409,6 +416,10 @@ public:
             latest_p10_ = {};
             latest_p11_ = {};
             latest_p12_ = {};
+            latest_p13_ = {};
+            latest_p13_.abr_target_bitrate_kbps = 1200;
+            latest_p13_.osd_simd_active = osd_.simd_active();
+            packet_publish_version_ = 0;
             latest_p12_.bandpass_rms_dbfs = -120;
             export_frame_.release();
             export_tracks_.clear();
@@ -427,10 +438,22 @@ public:
         step_requests_ = 0;
         step_started_ = 0;
         step_completed_ = 0;
+        step_wait_media_.clear();
         worker_queue_high_water_ = 0;
         set_error({});
         started_ = true;
         try {
+            media_output_ = std::make_unique<rt::MediaOutputWorker>([this] {
+                if (rtp_streamer_) {
+                    rtp_streamer_->poll_rtcp();
+                    const auto network = rtp_streamer_->stats();
+                    std::lock_guard lock(publish_mutex_);
+                    latest_p13_.rtcp_fraction_lost = network.rtcp_fraction_lost;
+                    latest_p13_.rtcp_jitter_ms = network.rtcp_jitter_ms;
+                    latest_p13_.rtcp_rr_received = network.rtcp_rr_received;
+                    latest_p13_.abr_target_bitrate_kbps = network.abr_target_bitrate_kbps;
+                }
+            });
             worker_ = std::thread([this] { rt::guard_native_faults([this] { worker_loop(); }); });
         } catch (const std::exception& error) {
             started_ = false;
@@ -474,7 +497,7 @@ public:
         return RT_RC_OK;
     }
 
-    int32_t step() {
+    int32_t step(bool wait_media = true) {
         std::unique_lock<std::mutex> lock(control_mutex_);
         if (!started_) {
             return fail(RT_RC_ERR_STATE, "engine is not started");
@@ -485,6 +508,7 @@ public:
         if (ended_) {
             return RT_RC_ENDED;
         }
+        step_wait_media_.push_back(wait_media);
         const std::uint64_t target = ++step_requests_;
         worker_queue_high_water_ = std::max(worker_queue_high_water_, step_requests_ - step_started_);
         control_cv_.notify_all();
@@ -549,11 +573,31 @@ public:
         return RT_RC_OK;
     }
 
+    int32_t configure_p13(int simd, int async, int port) {
+        std::lock_guard lifecycle(lifecycle_mutex_);
+        std::lock_guard control(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P13");
+        if ((simd != 0 && simd != 1) || (async != 0 && async != 1) || port < 0 || port > 65535)
+            return fail(RT_RC_ERR_ARGUMENT, "invalid P13 configuration");
+        simd_enabled_ = simd != 0;
+        async_media_ = async != 0;
+        rtcp_port_ = port;
+        osd_.set_simd_enabled(simd_enabled_);
+        return RT_RC_OK;
+    }
+
     const char* health() {
         thread_local std::string result;
         std::lock_guard control(control_mutex_);
         std::lock_guard publish(publish_mutex_);
-        auto snapshot = latest_p12_;
+        auto p13 = latest_p13_;
+        auto& snapshot = p13.p12;
+        if (media_output_) {
+            const auto queue = media_output_->stats();
+            p13.encode_queue_depth = queue.queue_depth;
+            p13.encode_dropped_frames = queue.dropped_frames;
+            p13.async_encode_ms = queue.async_encode_ms;
+        }
         snapshot.working_set_mb = rt::process_working_set_mb();
         snapshot.worker_busy = processing_;
         snapshot.worker_queue_depth = step_requests_ - step_started_;
@@ -563,7 +607,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(snapshot, state);
+        result = rt::health_json(p13, state);
         return result.c_str();
     }
 
@@ -682,7 +726,7 @@ public:
             return fail(RT_RC_ERR_RUNTIME, error.what());
         }
         std::lock_guard<std::mutex> publish_lock(publish_mutex_);
-        last_packet_version_ = publish_version_;
+        last_packet_version_ = packet_publish_version_;
         keyframe_requested_.store(true, std::memory_order_release);
         return RT_RC_OK;
     }
@@ -757,13 +801,13 @@ public:
         }
         std::lock_guard<std::mutex> lock(control_mutex_);
         std::lock_guard<std::mutex> publish_lock(publish_mutex_);
-        if (last_packet_version_ == publish_version_) {
+        if (last_packet_version_ == packet_publish_version_) {
             if (errored_) return RT_RC_ERR_RUNTIME;
             return ended_ ? RT_RC_ENDED : RT_RC_OK;
         }
         std::swap(latest_packet_, borrowed_packet_);
         *packet = borrowed_packet_.view();
-        last_packet_version_ = publish_version_;
+        last_packet_version_ = packet_publish_version_;
         return RT_RC_NEW_FRAME;
     }
 
@@ -777,7 +821,8 @@ public:
                         RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr,
                         RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr,
                         RtTelemetryP9* p9 = nullptr, RtTelemetryP10* p10 = nullptr,
-                        RtTelemetryP11* p11 = nullptr, RtTelemetryP12* p12 = nullptr) {
+                        RtTelemetryP11* p11 = nullptr, RtTelemetryP12* p12 = nullptr,
+                        RtTelemetryP13* p13 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -791,12 +836,13 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if ((ended_ || errored_) && p12) *p12 = latest_p12_;
+            if ((ended_ || errored_) && p13) *p13 = latest_p13_;
+            else if ((ended_ || errored_) && p12) *p12 = latest_p12_;
             else if ((ended_ || errored_) && p11) *p11 = latest_p11_;
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -805,7 +851,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p12) *p12 = latest_p12_;
+        if (p13) *p13 = latest_p13_;
+        else if (p12) *p12 = latest_p12_;
         else if (p11) *p11 = latest_p11_;
         else if (p10) *p10 = latest_p10_;
         else if (p9) *p9 = latest_p9_;
@@ -894,10 +941,21 @@ private:
     bool finish_media() {
         if (media_finished_) return !mp4_recorder_ || mp4_recorder_->error().empty();
         media_finished_ = true;
+        bool output_ok = true;
+        if (media_output_) {
+            media_output_->close();
+            try { media_output_->rethrow_if_failed(); }
+            catch (const std::exception& e) { set_error(std::string("media output: ") + e.what()); output_ok = false; }
+            const auto queue = media_output_->stats();
+            std::lock_guard lock(publish_mutex_);
+            latest_p13_.encode_queue_depth = queue.queue_depth;
+            latest_p13_.encode_dropped_frames = queue.dropped_frames;
+            latest_p13_.async_encode_ms = queue.async_encode_ms;
+        }
         audio_.stop();
         media_reader_.close();
         capture_.release();
-        if (!mp4_recorder_) return true;
+        if (!mp4_recorder_) return output_ok;
         mp4_recorder_->close();
         {
             std::lock_guard lock(publish_mutex_);
@@ -908,6 +966,7 @@ private:
             latest_p10_.p9 = latest_p9_;
             latest_p11_.p10 = latest_p10_;
             latest_p12_.p11 = latest_p11_;
+            latest_p13_.p12 = latest_p12_;
         }
         const auto error = mp4_recorder_->error();
         if (!error.empty()) {
@@ -915,7 +974,7 @@ private:
             set_error(previous.empty() ? "MP4 recorder: " + error : previous + "; MP4 recorder: " + error);
             return false;
         }
-        return true;
+        return output_ok;
     }
 
     void stop_worker() {
@@ -958,6 +1017,8 @@ private:
             bool single_step = false;
             if (step_requests_ > step_started_) {
                 ++step_started_;
+                processing_wait_media_ = step_wait_media_.front();
+                step_wait_media_.pop_front();
                 single_step = true;
             } else {
                 if (!(running_ && !ended_ && !errored_)) {
@@ -1028,6 +1089,243 @@ private:
         return !control_cv_.wait_for(lock, std::chrono::milliseconds(100), [this] {
             return stop_requested_ || (!running_ && !processing_step_);
         });
+    }
+
+    struct MediaJob {
+        RtTelemetryP13 telemetry{};
+        cv::Mat output, recording;
+        std::vector<RtTrackInfo> tracks;
+        std::vector<RtFlowVec> flows;
+        std::vector<std::int64_t> markers;
+        std::vector<std::int16_t> cues;
+        std::vector<float> pcm;
+        std::string active_ep;
+        bool io_binding = false;
+        int dropped = 0;
+        std::uint64_t capture_ns = 0;
+    };
+
+    void encode_output(MediaJob job) {
+        auto& p13 = job.telemetry;
+        auto& p12 = p13.p12;
+        auto& p11 = p12.p11;
+        auto& p10 = p11.p10;
+        auto& p9 = p10.p9;
+        auto& output_frame = job.output;
+        auto& record_frame = job.recording;
+        const auto& track_snapshot = job.tracks;
+        const auto& flow_snapshot = job.flows;
+        const auto total_start_ns = job.capture_ns;
+        const auto stream_start = steady_now_ns();
+        const auto generation = stream_control_.load(std::memory_order_acquire);
+        if (stream_generation_ != generation) {
+            stream_encoder_.reset();
+            stream_failed_ = false;
+            stream_generation_ = generation;
+            stream_rfc6381_.clear();
+        }
+        bool force_idr = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
+        {
+            std::lock_guard lock(publish_mutex_);
+            // Publish-latest may discard an unconsumed AU. Its successor must
+            // not reference that discarded picture, including for BGR-only callers.
+            force_idr = force_idr || last_packet_version_ != packet_publish_version_;
+        }
+        bool h264 = !(generation & 1) && !stream_failed_;
+        rt::EncodedAccessUnit unit;
+        if (rtp_streamer_) {
+            rtp_streamer_->poll_rtcp();
+            p13.abr_target_bitrate_kbps = rtp_streamer_->stats().abr_target_bitrate_kbps;
+        }
+        if (h264) {
+            try {
+                if (!stream_encoder_) {
+                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                    stream_encoder_->open(width_, height_, fps_);
+                }
+                stream_encoder_->set_bitrate_kbps(p13.abr_target_bitrate_kbps);
+                if (force_idr) stream_encoder_->request_keyframe();
+                unit = stream_encoder_->encode(output_frame, p9.p8.pts_us);
+                if (force_idr && !unit.keyframe) {
+                    // Some hardware ignores an intra request. Reopening makes
+                    // the first picture independent rather than sending corrupt P frames.
+                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                    stream_encoder_->open(width_, height_, fps_);
+                    unit = stream_encoder_->encode(output_frame, p9.p8.pts_us);
+                    if (!unit.keyframe) throw std::runtime_error("encoder did not emit an IDR");
+                }
+                if (unit.pts_us != p9.p8.pts_us || unit.annexb.empty()) {
+                    throw std::runtime_error("stream encoder returned a delayed access unit");
+                }
+                for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
+                    if ((nal[0] & 31) == 7 && nal.size() >= 4) {
+                        stream_rfc6381_ = std::format("avc1.{:02X}{:02X}{:02X}", nal[1], nal[2], nal[3]);
+                    }
+                }
+                if (stream_rfc6381_.empty()) throw std::runtime_error("stream is missing SPS");
+            } catch (const std::exception&) {
+                // Real encoder unavailability is a controlled RTFR fallback,
+                // never an H264 label on JPEG bytes or a synthetic media stream.
+                stream_encoder_.reset();
+                stream_failed_ = true;
+                h264 = false;
+            }
+        }
+        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
+        p9.stream_keyframe = h264 ? unit.keyframe : 1;
+        const std::string stream_label = h264 ? stream_encoder_->backend() : "mjpeg";
+        std::copy_n(stream_label.c_str(), std::min(stream_label.size(), sizeof(p9.stream_codec_label) - 1),
+                    p9.stream_codec_label);
+        p9.sei_packets_injected = sei_packets_injected_ + (h264 ? 1 : 0);
+        double encode_ms = ms_between(stream_start, steady_now_ns());
+        if (!h264) {
+            const auto jpeg_start = steady_now_ns();
+            ScopedTraceEvent jpeg_trace(&profiler_, "jpeg_encode", "pipeline", p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
+            if (!jpeg_encoder_.encode(output_frame, jpeg_, jpeg_quality_.load(std::memory_order_relaxed))) {
+                throw std::runtime_error("JPEG encoding failed");
+            }
+            const auto jpeg_ms = ms_between(jpeg_start, steady_now_ns());
+            
+            p9.p8.p7.p6.p5.p4.p2.qc.jpeg_encode_ms = jpeg_ms;
+            encode_ms = ms_between(stream_start, steady_now_ns());
+        }
+        // One immutable same-frame schema for the live SEI and recorder. The
+        // embedded rate is the preceding completed envelope, avoiding a recursive
+        // byte-size dependency; the outer rate and P9 are updated below.
+        if (rtp_streamer_) {
+            const auto network = rtp_streamer_->stats();
+            p13.rtcp_fraction_lost = network.rtcp_fraction_lost;
+            p13.rtcp_jitter_ms = network.rtcp_jitter_ms;
+            p13.rtcp_rr_received = network.rtcp_rr_received;
+            p13.abr_target_bitrate_kbps = network.abr_target_bitrate_kbps;
+            p9.rtp_packets_sent = network.packets_sent;
+            p12.rtp_bytes_sent = network.bytes_sent;
+            p12.rtp_packets_dropped = network.packets_dropped;
+            p12.rtp_send_errors = network.send_errors;
+        }
+        p12.stream_encode_ms = encode_ms;
+        p13.async_encode_ms = encode_ms;
+        if (media_output_) {
+            const auto queue = media_output_->stats();
+            p13.encode_queue_depth = queue.queue_depth;
+            p13.encode_dropped_frames = queue.dropped_frames;
+        }
+        const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
+        std::string_view metadata;
+        if (h264 || mp4_recorder_ || rtp_streamer_) {
+            metadata_packet_.pack(p13, track_snapshot, flow_snapshot, job.active_ep.c_str(),
+                job.io_binding, job.dropped, {}, encode_ms, total_start_ns, codec, h264,
+                job.markers);
+            metadata = metadata_packet_.metadata_json();
+        }
+        if (h264) {
+            const auto sei = rt::H264SeiCodec::encode(metadata);
+            bool inserted = false;
+            for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
+                const auto type = nal[0] & 31;
+                if (type >= 1 && type <= 5) {
+                    auto offset = static_cast<std::size_t>(nal.data() - unit.annexb.data());
+                    offset -= offset >= 4 && unit.annexb[offset - 4] == 0 ? 4 : 3;
+                    unit.annexb.insert(unit.annexb.begin() + offset, sei.begin(), sei.end());
+                    inserted = true;
+                    break;
+                }
+            }
+            if (!inserted) throw std::runtime_error("H264 stream is missing a picture");
+            ++sei_packets_injected_;
+        }
+        if (rtp_streamer_) {
+            if (h264) {
+                rtp_streamer_->send(unit.annexb, p9.p8.pts_us);
+            } else {
+                // RTP remains H264 even if the independent WebSocket consumer selects JPEG.
+                if (!rtp_encoder_) {
+                    rtp_encoder_ = std::make_unique<rt::H264StreamEncoder>();
+                    rtp_encoder_->open(width_, height_, fps_);
+                }
+                rtp_encoder_->set_bitrate_kbps(p13.abr_target_bitrate_kbps);
+                auto network_unit = rtp_encoder_->encode(output_frame, p9.p8.pts_us);
+                if (network_unit.pts_us != p9.p8.pts_us || network_unit.annexb.empty())
+                    throw std::runtime_error("RTP encoder returned a delayed access unit");
+                const auto sei = rt::H264SeiCodec::encode(metadata);
+                network_unit.annexb.insert(network_unit.annexb.begin(), sei.begin(), sei.end());
+                rtp_streamer_->send(network_unit.annexb, p9.p8.pts_us);
+            }
+            const auto network = rtp_streamer_->stats();
+            p13.rtcp_fraction_lost = network.rtcp_fraction_lost;
+            p13.rtcp_jitter_ms = network.rtcp_jitter_ms;
+            p13.rtcp_rr_received = network.rtcp_rr_received;
+            p13.abr_target_bitrate_kbps = network.abr_target_bitrate_kbps;
+            p9.rtp_packets_sent = network.packets_sent;
+            p12.rtp_bytes_sent = network.bytes_sent;
+            p12.rtp_packets_dropped = network.packets_dropped;
+            p12.rtp_send_errors = network.send_errors;
+        }
+        encode_ms = ms_between(stream_start, steady_now_ns());
+        p12.stream_encode_ms = encode_ms;
+        p13.async_encode_ms = encode_ms;
+        if (media_output_) {
+            const auto queue = media_output_->stats();
+            p13.encode_queue_depth = queue.queue_depth;
+            p13.encode_dropped_frames = queue.dropped_frames;
+        }
+        pending_packet_.pack(p13, track_snapshot, flow_snapshot, job.active_ep.c_str(),
+            job.io_binding, job.dropped, h264 ? std::span<const uint8_t>(unit.annexb) :
+            std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
+            codec, h264, job.markers, job.cues);
+        stream_bitrate_kbps_ = pending_packet_.data.size() * fps_ * 8.0 / 1000.0;
+        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
+        pending_packet_.set_stream_bitrate(stream_bitrate_kbps_);
+        if (mp4_recorder_) {
+            mp4_recorder_->append(record_frame, p9.p8.pts_us, metadata, job.pcm, p10.audio_pts_us);
+            const auto error = mp4_recorder_->error();
+            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+        }
+        p13.async_encode_ms = ms_between(stream_start, steady_now_ns());
+        if (media_output_) {
+            const auto queue = media_output_->stats();
+            p13.encode_queue_depth = queue.queue_depth;
+            p13.encode_dropped_frames = queue.dropped_frames;
+        }
+        std::lock_guard lock(publish_mutex_);
+        std::swap(pending_packet_, latest_packet_);
+        ++packet_publish_version_;
+        // Inference may already have published a newer frame. Merge only media
+        // fields, never roll back its frame index, track snapshot or raw view.
+        copy_media_fields(latest_p13_, p13);
+        latest_p12_ = latest_p13_.p12;
+        latest_p11_ = latest_p12_.p11;
+        latest_p10_ = latest_p11_.p10;
+        latest_p9_ = latest_p10_.p9;
+        latest_telemetry_ = latest_p9_.p8;
+    }
+
+    static void copy_media_fields(RtTelemetryP13& dst, const RtTelemetryP13& src) {
+        dst.abr_target_bitrate_kbps = src.abr_target_bitrate_kbps;
+        dst.rtcp_fraction_lost = src.rtcp_fraction_lost;
+        dst.rtcp_jitter_ms = src.rtcp_jitter_ms;
+        dst.rtcp_rr_received = src.rtcp_rr_received;
+        dst.encode_queue_depth = src.encode_queue_depth;
+        dst.encode_dropped_frames = src.encode_dropped_frames;
+        dst.async_encode_ms = src.async_encode_ms;
+        auto& d = dst.p12;
+        const auto& s = src.p12;
+        d.stream_encode_ms = s.stream_encode_ms;
+        d.rtp_bytes_sent = s.rtp_bytes_sent;
+        d.rtp_packets_dropped = s.rtp_packets_dropped;
+        d.rtp_send_errors = s.rtp_send_errors;
+        auto& dp = d.p11.p10.p9;
+        const auto& sp = s.p11.p10.p9;
+        std::copy_n(sp.stream_codec_label, 32, dp.stream_codec_label);
+        dp.stream_bitrate_kbps = sp.stream_bitrate_kbps;
+        dp.sei_packets_injected = sp.sei_packets_injected;
+        dp.rtp_packets_sent = sp.rtp_packets_sent;
+        dp.stream_keyframe = sp.stream_keyframe;
+        std::copy_n(sp.p8.video_encoder_backend, 32, dp.p8.video_encoder_backend);
+        dp.p8.video_record_dropped = sp.p8.video_record_dropped;
+        dp.p8.video_record_encoded = sp.p8.video_record_encoded;
+        dp.p8.video_encode_ms = sp.p8.video_encode_ms;
+        dp.p8.p7.p6.p5.p4.p2.qc.jpeg_encode_ms = sp.p8.p7.p6.p5.p4.p2.qc.jpeg_encode_ms;
     }
 
     ProcessResult process_one() {
@@ -1270,7 +1568,11 @@ private:
             p8.video_record_encoded = mp4_recorder_->encoded();
             p8.video_encode_ms = mp4_recorder_->encode_ms();
         }
-        RtTelemetryP12 p12{};
+        RtTelemetryP13 p13{};
+        p13.abr_target_bitrate_kbps = 1200;
+        p13.osd_simd_active = osd_.simd_active();
+        { std::lock_guard lock(publish_mutex_); copy_media_fields(p13, latest_p13_); }
+        auto& p12 = p13.p12;
         auto& p11 = p12.p11;
         auto& p10 = p11.p10;
         p12.working_set_mb = rt::process_working_set_mb();
@@ -1303,153 +1605,27 @@ private:
         if (render_annotations_) draw_annotations(output_frame, tracked, width_, height_);
         const cv::Mat& record_frame = (burn_osd_ || pip_enabled()) ? output_frame : clean_frame;
 
-        const auto stream_start = steady_now_ns();
-        const auto generation = stream_control_.load(std::memory_order_acquire);
-        if (stream_generation_ != generation) {
-            stream_encoder_.reset();
-            stream_failed_ = false;
-            stream_generation_ = generation;
-            stream_rfc6381_.clear();
-        }
-        bool force_idr = keyframe_requested_.exchange(false, std::memory_order_acq_rel);
-        {
-            std::lock_guard lock(publish_mutex_);
-            // Publish-latest may discard an unconsumed AU. Its successor must
-            // not reference that discarded picture, including for BGR-only callers.
-            force_idr = force_idr || last_packet_version_ != publish_version_;
-        }
-        bool h264 = !(generation & 1) && !stream_failed_;
-        rt::EncodedAccessUnit unit;
-        if (h264) {
-            try {
-                if (!stream_encoder_) {
-                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
-                    stream_encoder_->open(width_, height_, fps_);
-                }
-                if (force_idr) stream_encoder_->request_keyframe();
-                unit = stream_encoder_->encode(output_frame, media.pts_us);
-                if (force_idr && !unit.keyframe) {
-                    // Some hardware ignores an intra request. Reopening makes
-                    // the first picture independent rather than sending corrupt P frames.
-                    stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
-                    stream_encoder_->open(width_, height_, fps_);
-                    unit = stream_encoder_->encode(output_frame, media.pts_us);
-                    if (!unit.keyframe) throw std::runtime_error("encoder did not emit an IDR");
-                }
-                if (unit.pts_us != media.pts_us || unit.annexb.empty()) {
-                    throw std::runtime_error("stream encoder returned a delayed access unit");
-                }
-                for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
-                    if ((nal[0] & 31) == 7 && nal.size() >= 4) {
-                        stream_rfc6381_ = std::format("avc1.{:02X}{:02X}{:02X}", nal[1], nal[2], nal[3]);
-                    }
-                }
-                if (stream_rfc6381_.empty()) throw std::runtime_error("stream is missing SPS");
-            } catch (const std::exception&) {
-                // Real encoder unavailability is a controlled RTFR fallback,
-                // never an H264 label on JPEG bytes or a synthetic media stream.
-                stream_encoder_.reset();
-                stream_failed_ = true;
-                h264 = false;
-            }
-        }
-        auto& p9 = p10.p9;
-        p9.p8 = p8;
-        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
-        p9.stream_keyframe = h264 ? unit.keyframe : 1;
-        const std::string stream_label = h264 ? stream_encoder_->backend() : "mjpeg";
-        std::copy_n(stream_label.c_str(), std::min(stream_label.size(), sizeof(p9.stream_codec_label) - 1),
-                    p9.stream_codec_label);
-        p9.sei_packets_injected = sei_packets_injected_ + (h264 ? 1 : 0);
-        double encode_ms = ms_between(stream_start, steady_now_ns());
-        if (!h264) {
-            const auto jpeg_start = steady_now_ns();
-            ScopedTraceEvent jpeg_trace(&profiler_, "jpeg_encode", "pipeline", frame_index_);
-            if (!jpeg_encoder_.encode(output_frame, jpeg_, jpeg_quality_.load(std::memory_order_relaxed))) {
-                throw std::runtime_error("JPEG encoding failed");
-            }
-            const auto jpeg_ms = ms_between(jpeg_start, steady_now_ns());
-            current_.jpeg_encode_ms = jpeg_ms;
-            p9.p8.p7.p6.p5.p4.p2.qc.jpeg_encode_ms = jpeg_ms;
-            encode_ms = ms_between(stream_start, steady_now_ns());
-        }
-        // One immutable same-frame schema for the live SEI and recorder. The
-        // embedded rate is the preceding completed envelope, avoiding a recursive
-        // byte-size dependency; the outer rate and P9 are updated below.
-        if (rtp_streamer_) {
-            const auto network = rtp_streamer_->stats();
-            p9.rtp_packets_sent = network.packets_sent;
-            p12.rtp_bytes_sent = network.bytes_sent;
-            p12.rtp_packets_dropped = network.packets_dropped;
-            p12.rtp_send_errors = network.send_errors;
-        }
-        p12.stream_encode_ms = encode_ms;
-        const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
-        std::string_view metadata;
-        if (h264 || mp4_recorder_ || rtp_streamer_) {
-            metadata_packet_.pack(p12, track_snapshot, flow_snapshot, runtime.active_ep,
-                model_->binding != nullptr, dropped_, {}, encode_ms, total_start_ns, codec, h264,
-                audio_.markers());
-            metadata = metadata_packet_.metadata_json();
-        }
-        if (h264) {
-            const auto sei = rt::H264SeiCodec::encode(metadata);
-            bool inserted = false;
-            for (const auto nal : rt::split_h264_annexb(unit.annexb)) {
-                const auto type = nal[0] & 31;
-                if (type >= 1 && type <= 5) {
-                    auto offset = static_cast<std::size_t>(nal.data() - unit.annexb.data());
-                    offset -= offset >= 4 && unit.annexb[offset - 4] == 0 ? 4 : 3;
-                    unit.annexb.insert(unit.annexb.begin() + offset, sei.begin(), sei.end());
-                    inserted = true;
-                    break;
-                }
-            }
-            if (!inserted) throw std::runtime_error("H264 stream is missing a picture");
-            ++sei_packets_injected_;
-        }
-        if (rtp_streamer_) {
-            if (h264) {
-                rtp_streamer_->send(unit.annexb, media.pts_us);
-            } else {
-                // RTP remains H264 even if the independent WebSocket consumer selects JPEG.
-                if (!rtp_encoder_) {
-                    rtp_encoder_ = std::make_unique<rt::H264StreamEncoder>();
-                    rtp_encoder_->open(width_, height_, fps_);
-                }
-                auto network_unit = rtp_encoder_->encode(output_frame, media.pts_us);
-                if (network_unit.pts_us != media.pts_us || network_unit.annexb.empty())
-                    throw std::runtime_error("RTP encoder returned a delayed access unit");
-                const auto sei = rt::H264SeiCodec::encode(metadata);
-                network_unit.annexb.insert(network_unit.annexb.begin(), sei.begin(), sei.end());
-                rtp_streamer_->send(network_unit.annexb, media.pts_us);
-            }
-            const auto network = rtp_streamer_->stats();
-            p9.rtp_packets_sent = network.packets_sent;
-            p12.rtp_bytes_sent = network.bytes_sent;
-            p12.rtp_packets_dropped = network.packets_dropped;
-            p12.rtp_send_errors = network.send_errors;
-        }
-        encode_ms = ms_between(stream_start, steady_now_ns());
-        p12.stream_encode_ms = encode_ms;
-        pending_packet_.pack(p12, track_snapshot, flow_snapshot, runtime.active_ep,
-            model_->binding != nullptr, dropped_, h264 ? std::span<const uint8_t>(unit.annexb) :
-            std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
-            codec, h264, audio_.markers(), audio_.cue_pcm());
-        stream_bitrate_kbps_ = pending_packet_.data.size() * fps_ * 8.0 / 1000.0;
-        p9.stream_bitrate_kbps = stream_bitrate_kbps_;
-        pending_packet_.set_stream_bitrate(stream_bitrate_kbps_);
-        if (mp4_recorder_) {
-            mp4_recorder_->append(record_frame, media.pts_us, metadata, audio_.pcm(), p10.audio_pts_us);
-            const auto error = mp4_recorder_->error();
-            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
-        }
+        MediaJob media_job;
+        media_job.telemetry = p13;
+        media_job.output = output_frame.clone();
+        media_job.recording = record_frame.data == output_frame.data ? media_job.output : record_frame.clone();
+        media_job.tracks = track_snapshot;
+        media_job.flows = flow_snapshot;
+        media_job.markers.assign(audio_.markers().begin(), audio_.markers().end());
+        media_job.cues.assign(audio_.cue_pcm().begin(), audio_.cue_pcm().end());
+        media_job.pcm.assign(audio_.pcm().begin(), audio_.pcm().end());
+        media_job.active_ep = runtime.active_ep;
+        media_job.io_binding = model_->binding != nullptr;
+        media_job.dropped = dropped_;
+        media_job.capture_ns = total_start_ns;
         {
             std::lock_guard<std::mutex> lock(publish_mutex_);
             // Legacy annotation views remain opt-in; burn-osd affects encoded
             // output only, never the raw BGR view used by inference consumers.
             if (render_annotations_) frame = output_frame;
-            std::swap(pending_packet_, latest_packet_);
+            copy_media_fields(p13, latest_p13_);
+            auto& p9 = p10.p9;
+            latest_p13_ = p13;
             latest_telemetry_ = p9.p8;
             latest_p9_ = p9;
             latest_p10_ = p10;
@@ -1466,6 +1642,9 @@ private:
             latest_slot_ = render_slot;
             ++publish_version_;
         }
+        if (!media_output_->submit([this, job = std::move(media_job)]() mutable { encode_output(std::move(job)); }))
+            throw std::runtime_error("media output is closed");
+        if (!async_media_ || (processing_step_ && processing_wait_media_)) media_output_->drain();
         ++frame_index_;
         return ProcessResult::Ok;
     }
@@ -1490,6 +1669,10 @@ private:
     std::unique_ptr<rt::RtpUdpStreamer> rtp_streamer_;
     rt::OsdCompositor osd_;
     int pip_zoom_ = -1;
+    bool simd_enabled_ = true, async_media_ = true;
+    int rtcp_port_ = 0;
+    std::unique_ptr<rt::MediaOutputWorker> media_output_;
+    std::uint64_t packet_publish_version_ = 0;
     std::string rtp_dst_, sdp_out_;
     std::atomic<std::uint64_t> stream_control_{0};  // bit zero: MJPEG; upper bits: generation.
     std::atomic<bool> keyframe_requested_{true};
@@ -1531,6 +1714,8 @@ private:
     bool running_ = false;
     bool processing_ = false;
     bool processing_step_ = false;
+    bool processing_wait_media_ = true;
+    std::deque<bool> step_wait_media_;
     bool stop_requested_ = false;
     bool ended_ = false;
     bool errored_ = false;
@@ -1553,6 +1738,7 @@ private:
     RtTelemetryP10 latest_p10_{};
     RtTelemetryP11 latest_p11_{};
     RtTelemetryP12 latest_p12_{};
+    RtTelemetryP13 latest_p13_{};
     cv::Mat export_frame_;
     RtTelemetryP10 export_telemetry_{};
     std::vector<RtTrackInfo> export_tracks_;
@@ -2032,13 +2218,14 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p12(
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
     try {
         if (engine) return static_cast<Engine*>(engine)->health();
-        RtTelemetryP12 idle{};
-        idle.working_set_mb = rt::process_working_set_mb();
-        idle.bandpass_rms_dbfs = -120;
+        RtTelemetryP13 idle{};
+        idle.p12.working_set_mb = rt::process_working_set_mb();
+        idle.p12.bandpass_rms_dbfs = -120;
+        idle.abr_target_bitrate_kbps = 1200;
         thread_local std::string json;
         json = rt::health_json(idle, "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":12,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":13,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -2051,6 +2238,31 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
             &telemetry->p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count,
             flow_vectors, flow_capacity, flow_count, nullptr, 0, view,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_step_async(void* engine) {
+    try { return engine ? static_cast<Engine*>(engine)->step(false) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p13(
+    void* engine, int32_t simd, int32_t async_media, int32_t rtcp_port) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p13(simd, async_media, rtcp_port) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p13(
+    void* engine, RtTelemetryP13* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

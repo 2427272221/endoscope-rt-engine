@@ -4,6 +4,7 @@
 #include "rtp_udp_streamer.hpp"
 #include "runtime_health.hpp"
 #include "h264_sei_codec.hpp"
+#include "media_output_worker.hpp"
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
@@ -45,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <span>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -158,7 +160,7 @@ struct FrameRow {
     int clock_domain = 0;
     bool osd_enabled = false;
     double osd_compose_ms = 0;
-    RtTelemetryP12 health{};
+    RtTelemetryP13 health{};
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
     int phi_masked_regions = 0, gallery_recoveries = 0;
@@ -299,7 +301,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "audio_backend_label,av_sync_offset_ms,av_sync_state,audio_rms_dbfs,"
               "acoustic_alerts_played,voice_markers_count,audio_sample_rate,audio_muted,"
               "voice_activity_active,audio_pts_us,av_sync_corrections,cue_response_latency_ms,"
-              "clock_domain,osd_enabled,osd_compose_ms\n";
+              "clock_domain,osd_enabled,osd_compose_ms,osd_simd_active,"
+              "abr_target_bitrate_kbps,rtcp_fraction_lost,rtcp_jitter_ms,rtcp_rr_received,"
+              "encode_queue_depth,encode_dropped_frames,async_encode_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -368,7 +372,11 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.audio.voice_activity_active << ',' << row.audio.audio_pts_us
                << ',' << row.audio.av_sync_corrections << ',' << row.audio.cue_response_latency_ms
                << ',' << (row.clock_domain ? "LIVE_MASTER" : "FILE_PTS")
-               << ',' << row.osd_enabled << ',' << row.osd_compose_ms << '\n';
+               << ',' << row.osd_enabled << ',' << row.osd_compose_ms
+               << ',' << row.health.osd_simd_active << ',' << row.health.abr_target_bitrate_kbps
+               << ',' << row.health.rtcp_fraction_lost << ',' << row.health.rtcp_jitter_ms
+               << ',' << row.health.rtcp_rr_received << ',' << row.health.encode_queue_depth
+               << ',' << row.health.encode_dropped_frames << ',' << row.health.async_encode_ms << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -394,6 +402,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
     if (config.stream_codec != "h264" && config.stream_codec != "mjpeg") {
         throw std::invalid_argument("stream codec must be h264 or mjpeg");
+    }
+    if (config.rtcp_port < 0 || config.rtcp_port > 65535) {
+        throw std::invalid_argument("RTCP port must be in [0, 65535]");
     }
     const auto& source = config.replay_path.empty() ? config.video : config.replay_path;
     for (const auto& output : {config.record_path, config.record_mp4_path}) {
@@ -622,16 +633,70 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
 
     OsdCompositor compositor;
+    compositor.set_simd_enabled(config.osd_simd);
     const bool pip_enabled = config.pip_zoom < 0 ? config.burn_osd : config.pip_zoom != 0;
     if (config.rtp_dst.empty() && !config.sdp_out.empty())
         throw std::invalid_argument("--sdp-out requires --rtp-dst");
     std::unique_ptr<RtpUdpStreamer> rtp;
     H264StreamEncoder rtp_encoder;
     if (!config.rtp_dst.empty()) {
-        rtp = std::make_unique<RtpUdpStreamer>(RtpUdpConfig{config.rtp_dst,
-            config.sdp_out.empty() ? "stream.sdp" : config.sdp_out});
+        RtpUdpConfig rtp_config;
+        rtp_config.destination = config.rtp_dst;
+        rtp_config.sdp_path = config.sdp_out.empty() ? "stream.sdp" : config.sdp_out;
+        rtp_config.rtcp_port = static_cast<std::uint16_t>(config.rtcp_port);
+        rtp = std::make_unique<RtpUdpStreamer>(std::move(rtp_config));
         rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     }
+    FramePacket recording_metadata;
+    std::atomic<double> stream_encode_ms{0};
+    int applied_bitrate_kbps = 1200;
+    const auto poll_rtcp = [&] {
+        if (!rtp) return;
+        rtp->poll_rtcp();
+        const int target = rtp->stats().abr_target_bitrate_kbps;
+        if (target > 0 && target != applied_bitrate_kbps) {
+            rtp_encoder.set_bitrate_kbps(target);
+            applied_bitrate_kbps = target;
+        }
+    };
+    // Declared after every resource used by a job so exceptional unwinding also
+    // joins the worker before the encoder, recorder or metadata buffer dies.
+    std::unique_ptr<MediaOutputWorker> media_worker;
+    if (config.async_media && (rtp || mp4_recorder)) {
+        media_worker = std::make_unique<MediaOutputWorker>(poll_rtcp);
+    }
+    const auto fill_media_stats = [&](RtTelemetryP13& p13) {
+        auto& p12 = p13.p12;
+        auto& p9 = p12.p11.p10.p9;
+        auto& p8 = p9.p8;
+        p13.osd_simd_active = (config.burn_osd || pip_enabled) && compositor.simd_active();
+        if (mp4_recorder) {
+            const auto backend = mp4_recorder->backend();
+            std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
+                        p8.video_encoder_backend);
+            p8.video_record_dropped = mp4_recorder->dropped();
+            p8.video_record_encoded = mp4_recorder->encoded();
+            p8.video_encode_ms = mp4_recorder->encode_ms();
+        }
+        if (rtp) {
+            const auto net = rtp->stats();
+            p9.rtp_packets_sent = net.packets_sent;
+            p12.rtp_bytes_sent = net.bytes_sent;
+            p12.rtp_packets_dropped = net.packets_dropped;
+            p12.rtp_send_errors = net.send_errors;
+            p12.stream_encode_ms = stream_encode_ms.load(std::memory_order_relaxed);
+            p13.abr_target_bitrate_kbps = net.abr_target_bitrate_kbps;
+            p13.rtcp_fraction_lost = net.rtcp_fraction_lost;
+            p13.rtcp_jitter_ms = net.rtcp_jitter_ms;
+            p13.rtcp_rr_received = net.rtcp_rr_received;
+        }
+        if (media_worker) {
+            const auto stats = media_worker->stats();
+            p13.encode_queue_depth = stats.queue_depth;
+            p13.encode_dropped_frames = stats.dropped_frames;
+            p13.async_encode_ms = stats.async_encode_ms;
+        }
+    };
 
     int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
@@ -974,7 +1039,6 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::thread postprocess_thread([&] {
         trace.register_thread(2, "T2_Postprocess");
         DetectionScratch scratch;
-        FramePacket recording_metadata;
         int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
         FrameSlot* slot = nullptr;
         try {
@@ -1014,6 +1078,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
 
                 try {
+                    if (media_worker) media_worker->rethrow_if_failed();
                     const std::uint64_t postprocess_start_ns = steady_now_ns();
                     const std::size_t detections = decode_detections(
                         slot->output,
@@ -1136,7 +1201,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
                     row.osd_enabled = config.burn_osd;
                     if (mp4_recorder || config.burn_osd || pip_enabled || rtp) {
-                        auto& p12 = row.health;
+                        auto& p12 = row.health.p12;
                         auto& p11 = p12.p11;
                         p12.working_set_mb = process_working_set_mb();
                         p12.pip_enabled = pip_enabled;
@@ -1237,16 +1302,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         p8.demux_ms = slot->demux_ms;
                         p8.media_decode_ms = slot->media_decode_ms;
                         p8.sws_ms = slot->sws_ms;
-                        if (mp4_recorder) {
-                            const auto backend = mp4_recorder->backend();
-                            std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
-                                        p8.video_encoder_backend);
-                            p8.video_record_dropped = mp4_recorder->dropped();
-                            p8.video_record_encoded = mp4_recorder->encoded();
-                            p8.video_encode_ms = mp4_recorder->encode_ms();
-                        }
-                        const auto tracks = snapshot_tracks(tracked);
-                        const auto flows = snapshot_flows(tracked);
+                        auto tracks = snapshot_tracks(tracked);
+                        auto flows = snapshot_flows(tracked);
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
                         cv::Mat rendered;
@@ -1256,33 +1313,64 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             p11.osd_compose_ms = row.osd_compose_ms =
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                         }
-                        const cv::Mat& output = (config.burn_osd || pip_enabled) ? rendered : bgr;
-                        if (rtp) {
-                            const auto encode_start = steady_now_ns();
-                            auto unit = rtp_encoder.encode(output, slot->pts_us);
-                            if (unit.pts_us != slot->pts_us || unit.annexb.empty())
-                                throw std::runtime_error("RTP encoder returned a delayed access unit");
-                            recording_metadata.pack(p12, tracks, flows, session_bundle.active_ep,
-                                io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
-                                {}, 0, slot->capture_ns, {}, true, audio.markers());
-                            const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
-                            unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
-                            rtp->send(unit.annexb, slot->pts_us);
-                            const auto net = rtp->stats();
-                            p9.rtp_packets_sent = net.packets_sent;
-                            p12.rtp_bytes_sent = net.bytes_sent;
-                            p12.rtp_packets_dropped = net.packets_dropped;
-                            p12.rtp_send_errors = net.send_errors;
-                            p12.stream_encode_ms = static_cast<double>(steady_now_ns() - encode_start) / 1e6;
-                        }
-                        if (mp4_recorder) {
-                            recording_metadata.pack(p12, tracks, flows, session_bundle.active_ep,
-                                io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
-                                {}, 0, slot->capture_ns, {}, false, audio.markers());
-                            mp4_recorder->append(output, slot->pts_us,
-                                recording_metadata.metadata_json(), audio.pcm(), p10.audio_pts_us);
-                            const auto error = mp4_recorder->error();
-                            if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+                        fill_media_stats(row.health);
+                        if (rtp || mp4_recorder) {
+                            // Rendered images already own their pixels; arena views must
+                            // be cloned before the slot is returned to the producer.
+                            cv::Mat output = !rendered.empty() ? std::move(rendered) :
+                                (media_worker ? bgr.clone() : bgr);
+                            const auto pcm = audio.pcm();
+                            const auto markers = audio.markers();
+                            auto output_media = [&, output = std::move(output), telemetry = row.health,
+                                tracks = std::move(tracks), flows = std::move(flows),
+                                pcm_view = pcm, markers_view = markers,
+                                pcm = media_worker && mp4_recorder ? std::vector<float>(pcm.begin(), pcm.end()) : std::vector<float>{},
+                                markers = media_worker ? std::vector<std::int64_t>(markers.begin(), markers.end()) : std::vector<std::int64_t>{},
+                                pts_us = slot->pts_us, capture_ns = slot->capture_ns,
+                                dropped = static_cast<int>(slot->frame_index - rows.size()),
+                                binding = io_binding_enabled.load()]() mutable {
+                                poll_rtcp();
+                                const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
+                                const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
+                                auto& health = telemetry.p12;
+                                if (rtp) {
+                                    const auto encode_start = steady_now_ns();
+                                    auto unit = rtp_encoder.encode(output, pts_us);
+                                    if (unit.pts_us != pts_us || unit.annexb.empty())
+                                        throw std::runtime_error("RTP encoder returned a delayed access unit");
+                                    recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
+                                        binding, dropped, {}, 0, capture_ns, {}, true, frame_markers);
+                                    const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
+                                    unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
+                                    rtp->send(unit.annexb, pts_us);
+                                    const auto net = rtp->stats();
+                                    health.p11.p10.p9.rtp_packets_sent = net.packets_sent;
+                                    health.rtp_bytes_sent = net.bytes_sent;
+                                    health.rtp_packets_dropped = net.packets_dropped;
+                                    health.rtp_send_errors = net.send_errors;
+                                    health.stream_encode_ms = static_cast<double>(steady_now_ns() - encode_start) / 1e6;
+                                    stream_encode_ms.store(health.stream_encode_ms, std::memory_order_relaxed);
+                                }
+                                if (mp4_recorder) {
+                                    recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
+                                        binding, dropped, {}, 0, capture_ns, {}, false, frame_markers);
+                                    mp4_recorder->append(output, pts_us, recording_metadata.metadata_json(),
+                                        frame_pcm, health.p11.p10.audio_pts_us);
+                                    const auto error = mp4_recorder->error();
+                                    if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
+                                }
+                            };
+                            if (media_worker) {
+                                if (!media_worker->submit(std::move(output_media))) {
+                                    media_worker->rethrow_if_failed();
+                                    throw std::runtime_error("media output worker is closed");
+                                }
+                            } else {
+                                output_media();
+                            }
+                            // Rows are producer-owned. Worker jobs only mutate their
+                            // private telemetry and publish thread-safe media counters.
+                            fill_media_stats(row.health);
                         }
                     }
                     rows.push_back(row);
@@ -1310,6 +1398,19 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (replay_thread.joinable()) replay_thread.join();
     infer_thread.join();
     postprocess_thread.join();
+    if (media_worker) {
+        try {
+            media_worker->drain();
+        } catch (...) {
+            state.fail(std::current_exception());
+        }
+        media_worker->close();
+        try {
+            media_worker->rethrow_if_failed();
+        } catch (...) {
+            state.fail(std::current_exception());
+        }
+    }
     miner.finish();
     if (recorder) {
         recorder->close();
@@ -1353,6 +1454,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.rtp_bytes_sent = rtp ? rtp->stats().bytes_sent : 0;
     summary.rtp_packets_dropped = rtp ? rtp->stats().packets_dropped : 0;
     summary.rtp_send_errors = rtp ? rtp->stats().send_errors : 0;
+    RtTelemetryP13 final_media{};
+    fill_media_stats(final_media);
+    summary.osd_simd_active = final_media.osd_simd_active;
+    summary.abr_target_bitrate_kbps = final_media.abr_target_bitrate_kbps;
+    summary.rtcp_fraction_lost = final_media.rtcp_fraction_lost;
+    summary.rtcp_jitter_ms = final_media.rtcp_jitter_ms;
+    summary.rtcp_rr_received = final_media.rtcp_rr_received;
+    summary.encode_queue_depth = final_media.encode_queue_depth;
+    summary.encode_dropped_frames = final_media.encode_dropped_frames;
+    summary.async_encode_ms = final_media.async_encode_ms;
     for (const auto& row : rows) summary.osd_compose_ms += row.osd_compose_ms;
     summary.osd_compose_ms /= rows.size();
     summary.audio_backend_label = rows.back().audio.audio_backend_label;

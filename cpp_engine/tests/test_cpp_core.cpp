@@ -1758,6 +1758,9 @@ void run_av5_osd_tests();
 void run_av5_rtp_tests();
 void run_av5_audio_tests();
 void run_av5_health_tests();
+void test_av6_osd();
+void run_av6_rtcp_tests();
+void test_av6_media_worker();
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--av5-native-fault") {
@@ -1774,6 +1777,9 @@ int main(int argc, char** argv) {
         {"av5_udp_rtp_and_sdp", run_av5_rtp_tests},
         {"av5_bandpass_zcr_vad", run_av5_audio_tests},
         {"av5_health_abi_and_fault_boundary", run_av5_health_tests},
+        {"av6_simd_osd", test_av6_osd},
+        {"av6_rtcp_abr", run_av6_rtcp_tests},
+        {"av6_async_media_worker", test_av6_media_worker},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

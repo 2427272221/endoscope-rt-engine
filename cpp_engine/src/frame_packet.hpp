@@ -98,6 +98,18 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP13& p13,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        const auto& p12 = p13.p12;
+        pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12, &p13);
+    }
+
     void pack(const RtTelemetryP12& p12,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
@@ -138,7 +150,7 @@ struct FramePacket {
               bool h264 = false, const RtTelemetryP10* audio = nullptr,
               std::span<const std::int64_t> markers = {},
               std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr,
-              const RtTelemetryP12* p12 = nullptr) {
+              const RtTelemetryP12* p12 = nullptr, const RtTelemetryP13* p13 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -229,6 +241,15 @@ struct FramePacket {
                 p12->worker_busy != 0, p12->worker_queue_depth, p12->worker_queue_high_water,
                 p12->audio_capture_depth, p12->audio_capture_high_water, p12->audio_cue_depth, p12->audio_cue_high_water,
                 p12->audio_marker_depth, p12->audio_marker_high_water, p12->stream_encode_ms);
+        }
+        if (p13) {
+            std::format_to(out,
+                R"("osd_simd_active":{},"abr_target_bitrate_kbps":{},)"
+                R"("rtcp_fraction_lost":{},"rtcp_jitter_ms":{},"rtcp_rr_received":{},)"
+                R"("encode_queue_depth":{},"encode_dropped_frames":{},"async_encode_ms":{},)",
+                p13->osd_simd_active != 0, p13->abr_target_bitrate_kbps,
+                p13->rtcp_fraction_lost, p13->rtcp_jitter_ms, p13->rtcp_rr_received,
+                p13->encode_queue_depth, p13->encode_dropped_frames, p13->async_encode_ms);
         }
         if (audio) {
             std::format_to(out,

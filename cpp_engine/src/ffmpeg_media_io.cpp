@@ -312,7 +312,8 @@ AVPixelFormat encoder_pixel_format(const AVCodec* codec) {
 }
 
 void open_h264_encoder(Output& output, int width, int height, double fps,
-                       bool global_header, bool streaming, std::string& backend) {
+                       bool global_header, bool streaming, std::string& backend,
+                       int bitrate_kbps = 1200) {
     // Probe actual opens, not codec enumeration. Stream encoding deliberately
     // limits candidates to the two backends whose low-delay setup we control.
     const char* stream_names[]{"h264_qsv", "libx264"};
@@ -328,11 +329,20 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
             candidate->width = width;
             candidate->height = height;
             candidate->pix_fmt = encoder_pixel_format(encoder);
-            candidate->time_base = kMicroseconds;
+            // QSV timestamps traverse the Media SDK's 90 kHz clock. A
+            // microsecond codec time base cannot round-trip arbitrary source
+            // PTS through it (e.g. 1,066,666us returns 1,066,667us). Keep the
+            // streaming codec clock native; source microseconds remain on the
+            // EncodedAccessUnit used by RTP and are never reconstructed from it.
+            candidate->time_base = streaming ? AVRational{1, 90000} : kMicroseconds;
             candidate->framerate = av_d2q(fps, 1001000);
             candidate->gop_size = std::max(1, static_cast<int>(std::ceil(fps)));
             candidate->max_b_frames = 0;
-            candidate->bit_rate = 4000000;
+            candidate->bit_rate = streaming ? std::int64_t(bitrate_kbps) * 1000 : 4000000;
+            if (streaming) {
+                candidate->rc_max_rate = candidate->bit_rate;
+                candidate->rc_buffer_size = bitrate_kbps * 1000;
+            }
             candidate->thread_count = streaming ? 1 : 0;
             if (global_header) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             if (streaming) candidate->flags |= AV_CODEC_FLAG_LOW_DELAY;
@@ -340,7 +350,9 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
             if (std::string_view(name) == "libx264") {
                 av_dict_set(&options, "preset", streaming ? "ultrafast" : "veryfast", 0);
                 av_dict_set(&options, "tune", "zerolatency", 0);
-                av_dict_set(&options, "crf", "23", 0);
+                // CRF overrides bit_rate in libx264. Streaming must use real
+                // bitrate-controlled encoding so RTCP feedback changes output.
+                if (!streaming) av_dict_set(&options, "crf", "23", 0);
                 av_dict_set(&options, "forced-idr", "1", 0);
                 av_dict_set(&options, "x264-params", streaming
                     ? "bframes=0:rc-lookahead=0:sync-lookahead=0:repeat-headers=1:annexb=1"
@@ -825,13 +837,42 @@ struct H264StreamEncoder::Impl {
     std::vector<std::uint8_t> sps;
     std::vector<std::uint8_t> pps;
     std::int64_t last_pts_us = -1;
+    std::int64_t last_codec_pts = 0;
+    int bitrate_kbps = 1200;
+    int active_bitrate_kbps = 1200;
     bool force_idr = true;
+    bool output_is_new = true;
     bool failed = false;
 
     EncodedAccessUnit encode(const cv::Mat& bgr, std::int64_t pts_us) {
+        if (active_bitrate_kbps != bitrate_kbps) {
+            // QSV runtime rate reset support varies by driver/FFmpeg version.
+            // Reopen at the frame boundary for both supported backends rather
+            // than silently changing an unused AVCodecContext field. The old
+            // synchronous zero-delay context has no pending frames to discard.
+            auto next = std::make_unique<Output>();
+            std::string next_backend;
+            const auto& codec = *output->codec;
+            open_h264_encoder(*next, codec.width, codec.height,
+                av_q2d(codec.framerate), false, true, next_backend, bitrate_kbps);
+            std::vector<std::uint8_t> next_sps, next_pps;
+            cache_extradata(*next->codec, next_sps, next_pps);
+            output = std::move(next);
+            backend = std::move(next_backend);
+            sps = std::move(next_sps);
+            pps = std::move(next_pps);
+            active_bitrate_kbps = bitrate_kbps;
+            force_idr = true;
+            output_is_new = true;
+        }
         auto& state = *output;
         auto* frame = convert_bgr(state, bgr);
-        frame->pts = av_rescale_q(pts_us, kMicroseconds, state.codec->time_base);
+        auto codec_pts = av_rescale_q(pts_us, kMicroseconds, state.codec->time_base);
+        // Source timestamps may differ by less than one native codec tick.
+        // Keep a unique monotonically ordered codec token for strict synchronous
+        // output matching, without changing the source timestamp returned below.
+        if (!output_is_new && codec_pts <= last_codec_pts) codec_pts = last_codec_pts + 1;
+        frame->pts = codec_pts;
         frame->duration = av_rescale_q(1, av_inv_q(state.codec->framerate), state.codec->time_base);
         const bool requested_idr = force_idr;
         frame->pict_type = requested_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -849,8 +890,7 @@ struct H264StreamEncoder::Impl {
             if (status == AVERROR(EAGAIN)) break;
             check_av(status, "receive synchronous H.264 packet");
             const auto& packet = *state.packet;
-            if (packet.pts == AV_NOPTS_VALUE ||
-                av_rescale_q(packet.pts, state.codec->time_base, kMicroseconds) != pts_us) {
+            if (packet.pts == AV_NOPTS_VALUE || packet.pts != codec_pts) {
                 throw std::runtime_error("synchronous H.264 encoder returned delayed/mismatched PTS");
             }
             const auto layout = packet_layout(packet, *state.codec);
@@ -866,7 +906,7 @@ struct H264StreamEncoder::Impl {
             av_packet_unref(state.packet.get());
         }
         if (!has_vcl) throw std::runtime_error("synchronous H.264 encoder delayed its output");
-        if (last_pts_us < 0 && !result.keyframe) {
+        if (output_is_new && !result.keyframe) {
             throw std::runtime_error("synchronous H.264 encoder did not start with an IDR");
         }
         if (result.keyframe && (!has_sps || !has_pps)) {
@@ -882,6 +922,8 @@ struct H264StreamEncoder::Impl {
             if (!nals.empty() && (nals.front()[0] & 0x1f) == 9) insert = 4 + nals.front().size();
             result.annexb.insert(result.annexb.begin() + insert, headers.begin(), headers.end());
         }
+        output_is_new = false;
+        last_codec_pts = codec_pts;
         last_pts_us = pts_us;
         return result;
     }
@@ -919,6 +961,12 @@ EncodedAccessUnit H264StreamEncoder::encode(const cv::Mat& bgr, std::int64_t pts
 }
 
 void H264StreamEncoder::request_keyframe() noexcept { if (impl_) impl_->force_idr = true; }
+void H264StreamEncoder::set_bitrate_kbps(int bitrate_kbps) {
+    if (bitrate_kbps <= 0 || bitrate_kbps > std::numeric_limits<int>::max() / 1000)
+        throw std::invalid_argument("invalid H.264 stream bitrate");
+    if (!impl_ || impl_->failed) throw std::logic_error("H.264 stream encoder is not usable");
+    impl_->bitrate_kbps = bitrate_kbps;
+}
 std::string H264StreamEncoder::backend() const { return impl_ ? impl_->backend : ""; }
 
 struct FMP4VideoRecorder::Impl {

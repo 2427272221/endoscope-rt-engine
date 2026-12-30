@@ -331,11 +331,32 @@ class RtTelemetryP12(RtTelemetryP11):
 
     def av5_dict(self):
         """Flat P12 frame metrics, including optional RTP and bounded queue counters."""
-        values = {name: getattr(self, name) for name, _ in self._fields_}
+        values = {name: getattr(self, name) for name, _ in RtTelemetryP12._fields_}
         values["pip_enabled"] = bool(self.pip_enabled)
         values["worker_busy"] = bool(self.worker_busy)
         values["rtp_packets_sent"] = int(self.rtp_packets_sent)
         return values
+
+
+class RtTelemetryP13(RtTelemetryP12):
+    _fields_ = [
+        ("osd_simd_active", c_int32), ("abr_target_bitrate_kbps", c_int32),
+        ("rtcp_fraction_lost", c_double), ("rtcp_jitter_ms", c_double),
+        ("rtcp_rr_received", c_uint64), ("encode_queue_depth", c_uint64),
+        ("encode_dropped_frames", c_uint64), ("async_encode_ms", c_double),
+    ]
+
+    def av6_dict(self):
+        values = {name: getattr(self, name) for name, _ in RtTelemetryP13._fields_}
+        values["osd_simd_active"] = bool(self.osd_simd_active)
+        return values
+
+
+def _validate_av6_config(simd_enabled, async_media, rtcp_port):
+    if not isinstance(simd_enabled, bool) or not isinstance(async_media, bool):
+        raise ValueError("simd_enabled and async_media must be booleans")
+    if isinstance(rtcp_port, bool) or not isinstance(rtcp_port, int) or not 0 <= rtcp_port <= 65535:
+        raise ValueError("rtcp_port must be an integer in 0..65535")
 
 
 def _validate_av5_config(pip_zoom, rtp_dst, sdp_out):
@@ -442,6 +463,9 @@ class _CoreLibrary:
         lib.rt_engine_resume.restype = c_int32
         lib.rt_engine_step.argtypes = [c_void_p]
         lib.rt_engine_step.restype = c_int32
+        if hasattr(lib, "rt_engine_step_async"):
+            lib.rt_engine_step_async.argtypes = [c_void_p]
+            lib.rt_engine_step_async.restype = c_int32
         lib.rt_engine_stop.argtypes = [c_void_p]
         lib.rt_engine_stop.restype = c_int32
         lib.rt_engine_poll_latest_view.argtypes = [
@@ -461,6 +485,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p13"):
+            lib.rt_engine_poll_latest_view_p13.argtypes = [
+                c_void_p, POINTER(RtTelemetryP13), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p13.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p13"):
+            lib.rt_engine_configure_p13.argtypes = [c_void_p, c_int32, c_int32, c_int32]
+            lib.rt_engine_configure_p13.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p12"):
             lib.rt_engine_poll_latest_view_p12.argtypes = [
                 c_void_p, POINTER(RtTelemetryP12), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -634,13 +666,17 @@ class CppCoreEngine:
         pip_zoom=None,
         rtp_dst="",
         sdp_out="",
+        simd_enabled=True,
+        async_media=True,
+        rtcp_port=0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
         _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
-        for suffix, telemetry in (("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
+        _validate_av6_config(simd_enabled, async_media, rtcp_port)
+        for suffix, telemetry in (("_p13", RtTelemetryP13), ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
@@ -683,6 +719,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP13):
+                self.configure_p13(simd_enabled, async_media, rtcp_port)
+            elif (simd_enabled, async_media, rtcp_port) != (True, True, 0):
+                raise CppCoreError("AV6 configuration requires the P13 DLL")
             if isinstance(self._telemetry, RtTelemetryP12):
                 self.configure_p12(pip_zoom, rtp_dst, sdp_out)
             elif pip_zoom is not None or rtp_dst or sdp_out:
@@ -752,12 +792,33 @@ class CppCoreEngine:
         pip_zoom=None,
         rtp_dst="",
         sdp_out="",
+        simd_enabled=True,
+        async_media=True,
+        rtcp_port=0,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
-                   clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out)
+                   clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
+                   simd_enabled, async_media, rtcp_port)
+
+    def configure_p13(self, simd_enabled=True, async_media=True, rtcp_port=0):
+        """Configure SIMD OSD, asynchronous media and RTCP feedback while stopped."""
+        _validate_av6_config(simd_enabled, async_media, rtcp_port)
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP13):
+                raise CppCoreError("AV6 configuration requires the P13 DLL")
+            return self._check(self._lib.rt_engine_configure_p13(
+                self._require_handle(), int(simd_enabled), int(async_media), rtcp_port),
+                "rt_engine_configure_p13")
+
+    def av6_telemetry(self):
+        """Return the last P13 snapshot without consuming a frame or packet."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP13):
+                raise CppCoreError("AV6 telemetry requires the P13 DLL")
+            return self._telemetry.av6_dict()
 
     def configure_p12(self, pip_zoom=None, rtp_dst="", sdp_out=""):
         """Configure PiP and optional RTP/SDP output while stopped."""
@@ -1032,6 +1093,14 @@ class CppCoreEngine:
             return self._check(
                 self._lib.rt_engine_step(self._require_handle()), "rt_engine_step"
             )
+
+    def step_async(self):
+        """Step a paused engine, waiting for inference publication but not media."""
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_step_async", None)
+            if function is None:
+                raise CppCoreError("Asynchronous stepping requires the P13 DLL")
+            return self._check(function(self._require_handle()), "rt_engine_step_async")
 
     def stop(self):
         with self._lock:

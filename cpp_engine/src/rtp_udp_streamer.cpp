@@ -20,8 +20,10 @@
 #include "h264_sei_codec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -68,6 +70,63 @@ struct SocketOwner {
 #endif
     }
 };
+
+bool make_nonblocking(NativeSocket socket) {
+#ifdef _WIN32
+    u_long enabled = 1;
+    return ioctlsocket(socket, FIONBIO, &enabled) == 0;
+#else
+    const int flags = fcntl(socket, F_GETFL, 0);
+    return flags >= 0 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+std::uint32_t read_be32(const std::uint8_t* data) noexcept {
+    return (std::uint32_t(data[0]) << 24) | (std::uint32_t(data[1]) << 16) |
+        (std::uint32_t(data[2]) << 8) | data[3];
+}
+void append_be32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> 24));
+    bytes.push_back(static_cast<std::uint8_t>(value >> 16));
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8));
+    bytes.push_back(static_cast<std::uint8_t>(value));
+}
+
+bool valid_sdes(std::span<const std::uint8_t> packet, unsigned chunks) noexcept {
+    std::size_t offset = 4;
+    for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+        if (packet.size() - offset < 4) return false;
+        offset += 4;  // Chunk SSRC/CSRC.
+        bool ended = false;
+        while (offset < packet.size()) {
+            const auto type = packet[offset++];
+            if (type == 0) { ended = true; break; }
+            if (offset == packet.size()) return false;
+            const auto length = packet[offset++];
+            if (length > packet.size() - offset || (type == 1 && length == 0)) return false;
+            offset += length;
+        }
+        if (!ended) return false;
+        while (offset % 4) {
+            if (offset == packet.size() || packet[offset++] != 0) return false;
+        }
+    }
+    return offset == packet.size();
+}
+
+bool same_endpoint(const sockaddr_storage& first, const sockaddr_storage& second) noexcept {
+    if (first.ss_family != second.ss_family) return false;
+    if (first.ss_family == AF_INET) {
+        const auto& a = reinterpret_cast<const sockaddr_in&>(first);
+        const auto& b = reinterpret_cast<const sockaddr_in&>(second);
+        return a.sin_port == b.sin_port && a.sin_addr.s_addr == b.sin_addr.s_addr;
+    }
+    const auto& a = reinterpret_cast<const sockaddr_in6&>(first);
+    const auto& b = reinterpret_cast<const sockaddr_in6&>(second);
+    return a.sin6_port == b.sin6_port && a.sin6_scope_id == b.sin6_scope_id &&
+        std::equal(std::begin(a.sin6_addr.s6_addr), std::end(a.sin6_addr.s6_addr),
+                   std::begin(b.sin6_addr.s6_addr));
+}
 
 struct PendingSdp {
     std::filesystem::path path;
@@ -176,13 +235,110 @@ void prepare_sdp(const std::filesystem::path& target, PendingSdp& pending) {
 }
 }  // namespace
 
+std::uint64_t rtcp_ntp_timestamp(std::int64_t unix_time_us) noexcept {
+    auto seconds = unix_time_us / 1000000;
+    auto fraction_us = unix_time_us % 1000000;
+    if (fraction_us < 0) { --seconds; fraction_us += 1000000; }
+    const auto ntp_seconds = static_cast<std::uint32_t>(seconds + 2208988800LL);
+    const auto fraction = (static_cast<std::uint64_t>(fraction_us) << 32) / 1000000;
+    return (std::uint64_t(ntp_seconds) << 32) | fraction;
+}
+
+std::vector<std::uint8_t> build_rtcp_sender_report(
+    const RtcpSenderReport& report, std::string_view cname) {
+    if (cname.empty() || cname.size() > 255 || cname.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("RTCP CNAME must contain 1..255 non-NUL bytes");
+    const auto sdes_bytes = (4 + 4 + 2 + cname.size() + 1 + 3) & ~std::size_t(3);
+    std::vector<std::uint8_t> result;
+    result.reserve(28 + sdes_bytes);
+    result.insert(result.end(), {0x80, 200, 0, 6});
+    append_be32(result, report.ssrc);
+    append_be32(result, static_cast<std::uint32_t>(report.ntp_timestamp >> 32));
+    append_be32(result, static_cast<std::uint32_t>(report.ntp_timestamp));
+    append_be32(result, report.rtp_timestamp);
+    append_be32(result, report.packet_count);
+    append_be32(result, report.payload_octet_count);
+    const auto words_minus_one = static_cast<std::uint16_t>(sdes_bytes / 4 - 1);
+    result.insert(result.end(), {0x81, 202, static_cast<std::uint8_t>(words_minus_one >> 8),
+        static_cast<std::uint8_t>(words_minus_one)});
+    append_be32(result, report.ssrc);
+    result.push_back(1);  // CNAME item.
+    result.push_back(static_cast<std::uint8_t>(cname.size()));
+    result.insert(result.end(), cname.begin(), cname.end());
+    result.resize(28 + sdes_bytes, 0);  // END item and 32-bit chunk alignment.
+    return result;
+}
+
+std::optional<RtcpReceiverReport> parse_rtcp_receiver_report(
+    std::span<const std::uint8_t> datagram, std::uint32_t report_ssrc) noexcept {
+    if (datagram.size() < 8 || datagram.size() % 4) return std::nullopt;
+    std::optional<RtcpReceiverReport> found;
+    std::size_t offset = 0;
+    while (offset < datagram.size()) {
+        if (datagram.size() - offset < 4) return std::nullopt;
+        const auto* bytes = datagram.data() + offset;
+        const auto count = static_cast<unsigned>(bytes[0] & 31);
+        const auto type = bytes[1];
+        const auto size = (std::size_t(bytes[2]) * 256 + bytes[3] + 1) * 4;
+        if ((bytes[0] >> 6) != 2 || size > datagram.size() - offset ||
+            type < 192 || type > 223 || (offset == 0 && type != 200 && type != 201))
+            return std::nullopt;
+        auto content_size = size;
+        if (bytes[0] & 0x20) {
+            const auto padding = bytes[size - 1];
+            if (offset + size != datagram.size() || padding == 0 || padding > size - 4)
+                return std::nullopt;
+            content_size -= padding;
+        }
+        if (type == 200 || type == 201) {
+            const std::size_t base = type == 200 ? 28 : 8;
+            if (content_size != base + std::size_t(count) * 24) return std::nullopt;
+            if (type == 201) {
+                for (unsigned block = 0; block < count; ++block) {
+                    const auto* report = bytes + base + block * 24;
+                    if (read_be32(report) != report_ssrc) continue;
+                    const auto lost = (std::uint32_t(report[5]) << 16) |
+                        (std::uint32_t(report[6]) << 8) | report[7];
+                    found = RtcpReceiverReport{read_be32(bytes + 4), report_ssrc,
+                        double(report[4]) / 256.0,
+                        lost & 0x800000 ? static_cast<std::int32_t>(lost) - 0x1000000 :
+                                         static_cast<std::int32_t>(lost),
+                        read_be32(report + 8), read_be32(report + 12),
+                        read_be32(report + 16), read_be32(report + 20)};
+                }
+            }
+        } else if (type == 202) {
+            if (!valid_sdes({bytes, content_size}, count)) return std::nullopt;
+        } else if (type == 203) {
+            const auto base = 4 + std::size_t(count) * 4;
+            if (content_size < base) return std::nullopt;
+            if (content_size != base) {
+                const auto end = base + 1 + bytes[base];
+                if (end > content_size || ((end + 3) & ~std::size_t(3)) != content_size)
+                    return std::nullopt;
+                for (auto index = end; index < content_size; ++index)
+                    if (bytes[index] != 0) return std::nullopt;
+            }
+        } else if ((type == 204 || type == 205 || type == 206) && content_size < 12) {
+            return std::nullopt;
+        } else if (content_size < 4) {
+            return std::nullopt;
+        }
+        offset += size;
+    }
+    return found;
+}
+
 struct RtpUdpStreamer::Impl {
     SocketRuntime runtime;
     SocketOwner socket;
+    SocketOwner rtcp_socket;
     RtpUdpConfig config;
     RtpH264Packetizer packetizer;
     sockaddr_storage address{};
     int address_size = 0;
+    sockaddr_storage rtcp_address{};
+    std::string cname;
     std::string numeric_host;
     std::string port;
     bool ipv6 = false;
@@ -190,6 +346,14 @@ struct RtpUdpStreamer::Impl {
     PendingSdp pending;
     std::vector<std::uint8_t> sps, pps;
     std::atomic<std::uint64_t> packets_sent{0}, bytes_sent{0}, packets_dropped{0}, send_errors{0};
+    std::uint64_t payload_octets_sent = 0;
+    std::atomic<double> rtcp_fraction_lost{0}, rtcp_jitter_ms{0};
+    std::atomic<std::uint64_t> rtcp_rr_received{0};
+    std::atomic<int> abr_target_bitrate_kbps{1200};
+    unsigned congested_reports = 0, stable_reports = 0;
+    bool have_rtp_clock = false;
+    std::uint32_t last_rtp_timestamp = 0;
+    std::chrono::steady_clock::time_point last_rtp_time{}, next_rtcp_time{};
 
     explicit Impl(RtpUdpConfig settings)
         : config(std::move(settings)), packetizer(config.packetizer) {
@@ -245,9 +409,99 @@ struct RtpUdpStreamer::Impl {
         if (socket.value == invalid_socket)
             throw std::runtime_error("cannot open nonblocking RTP UDP socket: " + std::to_string(last_error));
         port = destination.port;
+        const auto rtp_port = std::stoul(port);
+        if (rtp_port == 65535)
+            throw std::invalid_argument("RTP destination has no adjacent RTCP port");
+        const auto receiver_port = static_cast<std::uint16_t>(rtp_port + 1);
+        const auto local_port = config.rtcp_port ? config.rtcp_port : receiver_port;
+        rtcp_address = address;
+        sockaddr_storage local{};
+        if (ipv6) {
+            reinterpret_cast<sockaddr_in6&>(rtcp_address).sin6_port = htons(receiver_port);
+            auto& bind_address = reinterpret_cast<sockaddr_in6&>(local);
+            bind_address.sin6_family = AF_INET6;
+            bind_address.sin6_port = htons(local_port);
+            bind_address.sin6_addr = in6addr_any;
+        } else {
+            reinterpret_cast<sockaddr_in&>(rtcp_address).sin_port = htons(receiver_port);
+            auto& bind_address = reinterpret_cast<sockaddr_in&>(local);
+            bind_address.sin_family = AF_INET;
+            bind_address.sin_port = htons(local_port);
+            bind_address.sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+        rtcp_socket.value = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (rtcp_socket.value == invalid_socket || !make_nonblocking(rtcp_socket.value))
+            throw std::runtime_error("cannot open nonblocking RTCP socket: " + std::to_string(socket_error()));
+        if (bind(rtcp_socket.value, reinterpret_cast<const sockaddr*>(&local), address_size) != 0)
+            throw std::runtime_error("cannot bind RTCP port " + std::to_string(local_port) +
+                                     ": " + std::to_string(socket_error()));
+        cname = "endoscope-" + std::to_string(config.packetizer.ssrc);
         if (config.sdp_path.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid NUL in RTP SDP output path");
         if (!config.sdp_path.empty()) prepare_sdp(std::filesystem::path(config.sdp_path), pending);
+    }
+
+    bool ingest_rtcp(std::span<const std::uint8_t> datagram) noexcept {
+        const auto report = parse_rtcp_receiver_report(datagram, config.packetizer.ssrc);
+        if (!report) return false;
+        const auto loss = report->fraction_lost;
+        const auto jitter = report->jitter_ms();
+        rtcp_fraction_lost.store(loss, std::memory_order_relaxed);
+        rtcp_jitter_ms.store(jitter, std::memory_order_relaxed);
+        rtcp_rr_received.fetch_add(1, std::memory_order_relaxed);
+        auto target = abr_target_bitrate_kbps.load(std::memory_order_relaxed);
+        if (loss > 0.05 || jitter >= 50.0) {
+            stable_reports = 0;
+            if (++congested_reports >= 2) {
+                target = target > 750 ? 750 : 450;
+                congested_reports = 0;
+            }
+        } else if (loss <= 0.01 && jitter < 20.0) {
+            congested_reports = 0;
+            if (++stable_reports >= 8) {
+                target = std::min(1200, target + 50);
+                stable_reports = 0;
+            }
+        } else {
+            congested_reports = stable_reports = 0;
+        }
+        abr_target_bitrate_kbps.store(target, std::memory_order_relaxed);
+        return true;
+    }
+
+    void poll_rtcp() {
+        std::array<std::uint8_t, 65536> datagram;
+        // Bound work even if the receiver continuously sends feedback.
+        for (int received = 0; received < 64; ++received) {
+            sockaddr_storage source{};
+#ifdef _WIN32
+            int source_size = sizeof(source);
+#else
+            socklen_t source_size = sizeof(source);
+#endif
+            const auto size = recvfrom(rtcp_socket.value, reinterpret_cast<char*>(datagram.data()),
+                static_cast<int>(datagram.size()), 0, reinterpret_cast<sockaddr*>(&source), &source_size);
+            if (size < 0) break;  // Nonblocking, including malformed oversized UDP.
+            if (same_endpoint(source, rtcp_address))
+                ingest_rtcp({datagram.data(), static_cast<std::size_t>(size)});
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!have_rtp_clock || now < next_rtcp_time) return;
+        const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_rtp_time).count();
+        const auto elapsed_ticks = (elapsed_us / 1000000) * 90000 + (elapsed_us % 1000000) * 9 / 100;
+        const RtcpSenderReport report{config.packetizer.ssrc, rtcp_ntp_timestamp(wall_us),
+            last_rtp_timestamp + static_cast<std::uint32_t>(elapsed_ticks),
+            static_cast<std::uint32_t>(packets_sent.load(std::memory_order_relaxed)),
+            static_cast<std::uint32_t>(payload_octets_sent)};
+        const auto compound = build_rtcp_sender_report(report, cname);
+        // RTCP does not contaminate RTP packet/octet/error accounting. Never
+        // retry a UDP datagram or spin if the feedback socket is saturated.
+        sendto(rtcp_socket.value, reinterpret_cast<const char*>(compound.data()),
+            static_cast<int>(compound.size()), 0,
+            reinterpret_cast<const sockaddr*>(&rtcp_address), address_size);
+        next_rtcp_time = now + std::chrono::seconds(5);
     }
 
     void observe_parameter_sets(std::span<const std::uint8_t> annexb) {
@@ -300,6 +554,8 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
         (pts_us / 1000000) * 90000 + (pts_us % 1000000) * 9 / 100);
     auto packets = impl_->packetizer.packetize(annexb, timestamp);
     impl_->observe_parameter_sets(annexb);
+    const auto sent_time = std::chrono::steady_clock::now();
+    bool sent_any = false;
     for (const auto& packet : packets) {
         const auto sent = sendto(impl_->socket.value,
             reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
@@ -307,6 +563,8 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
         if (sent >= 0 && static_cast<std::size_t>(sent) == packet.size()) {
             impl_->packets_sent.fetch_add(1, std::memory_order_relaxed);
             impl_->bytes_sent.fetch_add(packet.size(), std::memory_order_relaxed);
+            impl_->payload_octets_sent += packet.size() - 12;
+            sent_any = true;
         } else {
             const int error = sent < 0 ? socket_error() : 0;
             impl_->packets_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -314,13 +572,28 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
                 impl_->send_errors.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (sent_any) {
+        impl_->last_rtp_timestamp = timestamp;
+        impl_->last_rtp_time = sent_time;
+        impl_->have_rtp_clock = true;
+    }
+    impl_->poll_rtcp();
+}
+
+void RtpUdpStreamer::poll_rtcp() { impl_->poll_rtcp(); }
+bool RtpUdpStreamer::ingest_rtcp(std::span<const std::uint8_t> datagram) {
+    return impl_->ingest_rtcp(datagram);
 }
 
 RtpUdpStats RtpUdpStreamer::stats() const noexcept {
     return {impl_->packets_sent.load(std::memory_order_relaxed),
         impl_->bytes_sent.load(std::memory_order_relaxed),
         impl_->packets_dropped.load(std::memory_order_relaxed),
-        impl_->send_errors.load(std::memory_order_relaxed)};
+        impl_->send_errors.load(std::memory_order_relaxed),
+        impl_->rtcp_fraction_lost.load(std::memory_order_relaxed),
+        impl_->rtcp_jitter_ms.load(std::memory_order_relaxed),
+        impl_->rtcp_rr_received.load(std::memory_order_relaxed),
+        impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed)};
 }
 
 }  // namespace rt

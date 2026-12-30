@@ -2,6 +2,7 @@
 
 #include "rt_c_api.h"
 #include <format>
+#include <iterator>
 #include <string>
 #include <string_view>
 #ifdef _WIN32
@@ -25,11 +26,11 @@ inline double process_working_set_mb() noexcept {
     return -1; // Unavailable, never a fabricated zero working set.
 }
 
-inline std::string health_json(const RtTelemetryP12& p, std::string_view state) {
+inline std::string health_json_base(const RtTelemetryP12& p, std::string_view state, int schema) {
     const auto& t = p.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base;
     const auto& m = p.p11.p10.p9.p8;
     return std::format(
-        R"({{"schema_version":12,"state":"{}","healthy":{},"working_set_mb":{},)"
+        R"({{"schema_version":{},"state":"{}","healthy":{},"working_set_mb":{},)"
         R"("queues":{{"worker":{{"current":{},"high_water":{}}},)"
         R"("audio_capture":{{"current":{},"high_water":{}}},)"
         R"("audio_cue":{{"current":{},"high_water":{}}},)"
@@ -38,7 +39,7 @@ inline std::string health_json(const RtTelemetryP12& p, std::string_view state) 
         R"("infer":{},"postprocess":{},"tracker":{},"osd":{},"stream_encode":{},"total":{}}},)"
         R"("rtp":{{"packets_sent":{},"bytes_sent":{},"packets_dropped":{},"send_errors":{}}},)"
         R"("vad":{{"bandpass_rms_dbfs":{},"zero_crossing_rate":{},"noise_suppressed":{}}},"pip_enabled":{}}})",
-        state, state != "error", p.working_set_mb,
+        schema, state, state != "error", p.working_set_mb,
         p.worker_queue_depth, p.worker_queue_high_water,
         p.audio_capture_depth, p.audio_capture_high_water,
         p.audio_cue_depth, p.audio_cue_high_water,
@@ -48,5 +49,25 @@ inline std::string health_json(const RtTelemetryP12& p, std::string_view state) 
         p.stream_encode_ms, t.last_total_ms,
         p.p11.p10.p9.rtp_packets_sent, p.rtp_bytes_sent, p.rtp_packets_dropped, p.rtp_send_errors,
         p.bandpass_rms_dbfs, p.zero_crossing_rate, p.vad_noise_suppressed, p.pip_enabled != 0);
+}
+inline std::string health_json(const RtTelemetryP12& p, std::string_view state) {
+    return health_json_base(p, state, 12);
+}
+
+inline std::string health_json(const RtTelemetryP13& p, std::string_view state) {
+    auto json = health_json_base(p.p12, state, 13);
+    json.pop_back();
+    std::format_to(std::back_inserter(json),
+        R"(,"osd_simd_active":{},"abr_target_bitrate_kbps":{},)"
+        R"("rtcp_fraction_lost":{},"rtcp_jitter_ms":{},"rtcp_rr_received":{},)"
+        R"("encode_queue_depth":{},"encode_dropped_frames":{},"async_encode_ms":{},)"
+        R"("rtcp":{{"fraction_lost":{},"jitter_ms":{},"rr_received":{}}},)"
+        R"("async_encode":{{"queue_depth":{},"dropped_frames":{},"encode_ms":{}}}}})",
+        p.osd_simd_active != 0, p.abr_target_bitrate_kbps,
+        p.rtcp_fraction_lost, p.rtcp_jitter_ms, p.rtcp_rr_received,
+        p.encode_queue_depth, p.encode_dropped_frames, p.async_encode_ms,
+        p.rtcp_fraction_lost, p.rtcp_jitter_ms, p.rtcp_rr_received,
+        p.encode_queue_depth, p.encode_dropped_frames, p.async_encode_ms);
+    return json;
 }
 } // namespace rt

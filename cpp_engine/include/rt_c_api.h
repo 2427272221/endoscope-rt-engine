@@ -477,6 +477,30 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_ex(
     int32_t* flow_count,
     RtFrameView* view);
 
+/* Paused step waiting for inference publication only, not media completion. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_step_async(void* engine);
+
+/* P13 is append-only; legacy caller-owned buffers retain their original sizes. */
+typedef struct RtTelemetryP13 {
+    RtTelemetryP12 p12;
+    int32_t osd_simd_active;
+    int32_t abr_target_bitrate_kbps;
+    double rtcp_fraction_lost; /* receiver-reported fraction, normalized to [0, 1] */
+    double rtcp_jitter_ms;
+    uint64_t rtcp_rr_received;
+    uint64_t encode_queue_depth;
+    uint64_t encode_dropped_frames;
+    double async_encode_ms;
+} RtTelemetryP13;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p13(
+    void* engine, RtTelemetryP13* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Flags are 0 or 1; rtcp_port=0 disables feedback reception. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p13(
+    void* engine, int32_t simd_enabled, int32_t async_media, int32_t rtcp_port);
+
 #ifdef __cplusplus
 }
 #endif

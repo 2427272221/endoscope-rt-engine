@@ -4,8 +4,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace rt {
 
@@ -13,13 +16,51 @@ struct RtpUdpConfig {
     std::string destination;
     std::string sdp_path;
     RtpH264Config packetizer;
+    // Local feedback bind port. Zero selects destination RTP port + 1.
+    // SR/SDES always goes to the receiver's RTP port + 1. Set a distinct local
+    // port when sender and receiver share a host; receivers can reply to SR source.
+    std::uint16_t rtcp_port = 0;
 };
+
+struct RtcpSenderReport {
+    std::uint32_t ssrc = 0;
+    std::uint64_t ntp_timestamp = 0;
+    std::uint32_t rtp_timestamp = 0;
+    std::uint32_t packet_count = 0;
+    std::uint32_t payload_octet_count = 0;
+};
+
+struct RtcpReceiverReport {
+    std::uint32_t receiver_ssrc = 0;
+    std::uint32_t report_ssrc = 0;
+    double fraction_lost = 0;
+    std::int32_t cumulative_lost = 0;
+    std::uint32_t extended_sequence = 0;
+    std::uint32_t jitter = 0;  // RTP clock ticks (90 kHz for this stream).
+    std::uint32_t last_sr = 0;
+    std::uint32_t delay_since_last_sr = 0;
+    double jitter_ms() const noexcept { return static_cast<double>(jitter) / 90.0; }
+};
+
+// Pure wire interfaces: no sockets or clocks, suitable for deterministic tests.
+std::uint64_t rtcp_ntp_timestamp(std::int64_t unix_time_us) noexcept;
+std::vector<std::uint8_t> build_rtcp_sender_report(
+    const RtcpSenderReport& report, std::string_view cname);
+// Validate the entire datagram before returning its final matching RR block.
+// Accepts standalone RR and compound SR/RR packets; mismatched report SSRC,
+// malformed/truncated packets, invalid SDES and invalid padding return nullopt.
+std::optional<RtcpReceiverReport> parse_rtcp_receiver_report(
+    std::span<const std::uint8_t> datagram, std::uint32_t report_ssrc) noexcept;
 
 struct RtpUdpStats {
     std::uint64_t packets_sent = 0;
     std::uint64_t bytes_sent = 0;
     std::uint64_t packets_dropped = 0;
     std::uint64_t send_errors = 0;
+    double rtcp_fraction_lost = 0;
+    double rtcp_jitter_ms = 0;
+    std::uint64_t rtcp_rr_received = 0;
+    int abr_target_bitrate_kbps = 1200;
 };
 
 // Single-producer UDP sender. Construction resolves host:port (or [IPv6]:port),
@@ -37,6 +78,13 @@ public:
     // Every failed datagram counts as dropped; non-transient failures also
     // count as send_errors. bytes_sent includes RTP headers, not UDP/IP headers.
     void send(std::span<const std::uint8_t> annexb, std::int64_t pts_us);
+    // Nonblocking; call on the same producer thread even during frame gaps.
+    // Sends periodic compound SR+SDES after the first successful RTP packet.
+    void poll_rtcp();
+    // Explicit injection shares exactly the receive parser and ABR path. Returns
+    // false without changing stats/ABR if the whole datagram is not valid or no
+    // RR block names this sender. Serialized with send()/poll_rtcp().
+    bool ingest_rtcp(std::span<const std::uint8_t> datagram);
     // Individual counters can be observed concurrently with the producer.
     RtpUdpStats stats() const noexcept;
 

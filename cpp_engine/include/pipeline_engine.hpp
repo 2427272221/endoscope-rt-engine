@@ -31,7 +31,10 @@ struct PipelineConfig {
     bool audio_mute = false;
     std::string clock_domain = "auto";
     bool burn_osd = false;
+    bool osd_simd = true;
+    bool async_media = true;
     int pip_zoom = -1;
+    int rtcp_port = 0;
     std::string rtp_dst;
     std::string sdp_out;
     bool live_loop = false;
@@ -118,6 +121,12 @@ struct PipelineSummary {
     std::uint64_t acoustic_alerts_played = 0, voice_markers_count = 0;
     std::uint64_t rtp_packets_sent = 0, rtp_bytes_sent = 0;
     std::uint64_t rtp_packets_dropped = 0, rtp_send_errors = 0;
+    bool osd_simd_active = false;
+    int abr_target_bitrate_kbps = 0;
+    double rtcp_fraction_lost = 0, rtcp_jitter_ms = 0;
+    std::uint64_t rtcp_rr_received = 0;
+    std::uint64_t encode_queue_depth = 0, encode_dropped_frames = 0;
+    double async_encode_ms = 0;
     std::string active_ep = "unknown";
     std::string ep_device_label;
     bool ep_fallback = false;

@@ -578,6 +578,35 @@ P12 is a separate 1080-byte C ABI extension; P9/P10/P11 remain 832/936/952 bytes
 
 Real Chromium acceptance verifies P12 inspector values, live health JSON, actual decoded canvas pixels, downloaded offline HTML with numeric memory and interactive embedded charts. Live and offline network violations and console/script errors are all zero. All legacy DOM IDs and local-only assets are retained. Release compilation and **58/58 C++ plus 176/176 Python tests passed, 234/234 total without skips**. Old ABI canaries, native and Python health lifecycles, independent JPEG-WebSocket/H264-RTP selection, automatic SDP, socket delivery and fatal-fault child termination are covered. The original 167 CSV rows retain every original field value; six new AV-5 rows bring the archive to 173. Temporary SDP/media, browser profiles, downloads and child processes are cleaned up.
 
+## 18. AV-6 / P13 paired SIMD OSD, asynchronous media and RTCP ABR
+
+Source: [`av6_20261230T044856026648Z.json`](av6_20261230T044856026648Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av6.py`; use `--frames N` only for narrow checks. The formal pass uses all 242 frames of `102.mp4` at 560 × 480. Both OSD paths receive identical real decoded BGR and deterministic diagnostic tracks/telemetry, with full HUD, contour, radar and PiP actually visible on 242 frames. These overlays are explicitly not detector predictions. Scalar/SIMD order alternates per frame; timing includes independent output cloning and first-use cache construction, excludes decode, comparison and encoding. No historical timing is treated as a paired baseline.
+
+| Paired OSD measurement | Scalar | SIMD |
+|---|---:|---:|
+| Mean, ms/frame | 0.912717 | 0.755619 |
+| P95, ms/frame | 1.294185 | 1.111200 |
+| Scalar/SIMD time ratio, mean / P95 | — | 1.207906 / 1.164673 |
+
+Different pixels / channels: **0 / 0** across 195148800 compared channels; maximum channel error **0**, mean absolute channel error **0.000000**. Actual SIMD dispatch: **True**. SIMD mean below 1 ms: **True**. This is a measured host result, not a worst-case deadline.
+
+| Actual QDQ inference + H264, CPU two threads, HUD/PiP | Synchronous | Asynchronous |
+|---|---:|---:|
+| Frames inferred | 242 | 242 |
+| Inference publication FPS | 17.310253 | 20.509999 |
+| Input FPS including media drain | 17.301931 | 20.495598 |
+| Publication wall / stop-drain wall, ms | 13980.153800 / 6.724300 | 11799.122700 / 8.291000 |
+| Final pending queue / overwritten media frames | 0 / 0 | 0 / 16 |
+| Actual encoder | h264_qsv | h264_qsv |
+
+Async/sync publication throughput ratio **1.184847**, drained input throughput ratio **1.184584**. Model construction/startup excluded. `step()` preserves output-drained legacy behavior; `step_async()` waits for inference publication only. Media jobs own cloned pixels and same-frame metadata; a fixed four-pending-job overwrite queue favors freshness and stop/EOF drains accepted work. Publication FPS is not delivered encode FPS; discarded media is not silently counted as output. One sync-then-async sequential pair cannot isolate host-load/order effects or prove a statistical speedup.
+
+The separate network pass uses actual production H264 encoding and localhost UDP SR + SDES/CNAME / RR + SDES/CNAME. First eight AUs deliberately discard three of every twenty arriving RTP packets at the receiver; later AUs accept every datagram. RR loss and RFC3550 arrival jitter are computed from the actual receiver, not injected statistics. Measured impaired-phase application loss: **15.894040%**. Physical UDP missing packets: **0**; application-discarded packets: **24**. Sender reports received / receiver reports sent / consumed: **4 / 242 / 242**. Production target: **1200 → 450 → 1200 kbps**; full recovery: **True**. RR loss is quantized to 1/256. Every per-frame applied/target bitrate, report loss/jitter, SR NTP/RTP mapping and RR is archived.
+
+Observed target-change timeline: f1@67.6ms: 1200→750; f3@710.2ms: 750→450; f14@1621.1ms: 450→500; f22@2582.3ms: 500→550; f30@3460.3ms: 550→600; f38@4338.6ms: 600→650; f46@5133.2ms: 650→700; f54@5898.3ms: 700→750; f62@6639.3ms: 750→800; f70@7380.4ms: 800→850; f78@8122.0ms: 850→900; f86@8878.9ms: 900→950; f94@9614.5ms: 950→1000; f102@10335.2ms: 1000→1050; f110@11062.4ms: 1050→1100; f118@11831.6ms: 1100→1150; f126@12599.2ms: 1150→1200.
+
+The encoder applies each changed target to the next frame using a safe zero-delay reopen/IDR. This is local application-level controlled impairment, not WAN congestion-control validation or physical network-loss emulation. Objective acceptance flags are retained in JSON; no browser, medical-device, clinical, remote capacity or hard-real-time claim follows from these timings. All 173 pre-AV6 CSV rows remain unchanged; each new archive adds six independent AV6 rows and republishing the same archive is idempotent.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

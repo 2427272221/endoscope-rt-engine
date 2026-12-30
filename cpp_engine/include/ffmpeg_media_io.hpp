@@ -81,6 +81,10 @@ public:
     // Request an IDR without reopening. keyframe reports the actual NAL type;
     // callers can reopen if a backend does not honor the request.
     void request_keyframe() noexcept;
+    // Serialized with open/encode. Starts at 1200 kbps. A changed target takes
+    // effect on the next frame through a safe zero-delay encoder reopen/IDR;
+    // source PTS and pending keyframe requests are preserved. Must be open.
+    void set_bitrate_kbps(int bitrate_kbps);
     std::string backend() const;
 
 private:
