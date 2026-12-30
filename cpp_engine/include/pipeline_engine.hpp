@@ -28,6 +28,7 @@ struct PipelineConfig {
     std::string demuxer = "ffmpeg";
     std::string stream_codec = "h264";
     std::string enhance_vascular = "auto";
+    std::string gpu_preprocess = "auto";
     std::string audio_source = "auto";
     bool audio_mute = false;
     std::string clock_domain = "auto";
@@ -135,6 +136,10 @@ struct PipelineSummary {
     int abr_target_bitrate_kbps = 0;
     double rtcp_fraction_lost = 0, rtcp_jitter_ms = 0;
     std::uint64_t rtcp_rr_received = 0;
+    std::uint64_t srtcp_protected_packets = 0, srtcp_auth_failures = 0;
+    bool gpu_preprocess_active = false;
+    std::string gpu_adapter_name;
+    double eqi_score = 0;
     std::uint64_t encode_queue_depth = 0, encode_dropped_frames = 0;
     double async_encode_ms = 0;
     std::string active_ep = "unknown";

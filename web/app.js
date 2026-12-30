@@ -573,6 +573,19 @@
     vascularEnhanceSelect: document.getElementById("vascularEnhanceSelect"),
     hlsSegments: document.getElementById("hlsSegments"),
     hlsVariantCount: document.getElementById("hlsVariantCount"),
+    qualityHealthBadge: document.getElementById("qualityHealthBadge"),
+    gpuPreprocess: document.getElementById("gpuPreprocess"),
+    gpuAdapterName: document.getElementById("gpuAdapterName"),
+    srtcpStatus: document.getElementById("srtcpStatus"),
+    srtcpProtectedPackets: document.getElementById("srtcpProtectedPackets"),
+    srtcpAuthFailures: document.getElementById("srtcpAuthFailures"),
+    eqiScore: document.getElementById("eqiScore"),
+    eqiStabilityScore: document.getElementById("eqiStabilityScore"),
+    eqiCoverageScore: document.getElementById("eqiCoverageScore"),
+    eqiDurationScore: document.getElementById("eqiDurationScore"),
+    eqiModalityScore: document.getElementById("eqiModalityScore"),
+    eqiMeasurementScore: document.getElementById("eqiMeasurementScore"),
+    eqiEffectiveSeconds: document.getElementById("eqiEffectiveSeconds"),
     srtpActive: document.getElementById("srtpActive"),
     srtpProtectedPackets: document.getElementById("srtpProtectedPackets"),
     srtpAuthFailures: document.getElementById("srtpAuthFailures"),
@@ -1618,6 +1631,48 @@
   let vascularMode = "auto";
   let vascularPending = false;
 
+  const EQI_COMPONENTS = ["stability", "coverage", "duration", "modality", "measurement"];
+
+  function av12Snapshot(right) {
+    const data = {};
+    for (const key of ["srtcp_protected_packets", "srtcp_auth_failures"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    const active = right?.gpu_preprocess_active;
+    data.gpu_preprocess_active = typeof active === "boolean" ? active : active === 0 ? false : active === 1 ? true : null;
+    data.gpu_adapter_name = typeof right?.gpu_adapter_name === "string" && right.gpu_adapter_name.length <= 128
+      ? right.gpu_adapter_name : null;
+    for (const key of ["eqi_score", ...EQI_COMPONENTS.map(name => `eqi_${name}_score`), "eqi_effective_seconds"]) {
+      const value = right?.[key];
+      data[key] = isFiniteNumber(value) && value >= 0 && (key === "eqi_effective_seconds" || value <= 100) ? value : null;
+    }
+    return data;
+  }
+
+  function av12Readout(right) {
+    const data = av12Snapshot(right);
+    const active = av11Snapshot(right).srtp_active;
+    return {
+      gpuPreprocess: data.gpu_preprocess_active === null ? "--" : data.gpu_preprocess_active ? "D3D11" : "CPU",
+      gpuAdapterName: data.gpu_adapter_name || "--",
+      srtcpStatus: data.srtcp_protected_packets === null || data.srtcp_auth_failures === null || active === null ? "--" : active ? "ON" : "OFF",
+      srtcpProtectedPackets: formatInteger(data.srtcp_protected_packets),
+      srtcpAuthFailures: formatInteger(data.srtcp_auth_failures),
+      eqiScore: formatFixed(data.eqi_score, 1),
+      ...Object.fromEntries(EQI_COMPONENTS.map(name => [
+        `eqi${name[0].toUpperCase()}${name.slice(1)}Score`, formatFixed(data[`eqi_${name}_score`], 1)])),
+      eqiEffectiveSeconds: `${formatFixed(data.eqi_effective_seconds, 1)} s`,
+    };
+  }
+
+  function eqiDecomposition(data) {
+    return { score: data.eqi_score,
+      ...Object.fromEntries(EQI_COMPONENTS.map(name => [`${name}_score`, data[`eqi_${name}_score`]])),
+      effective_seconds: data.eqi_effective_seconds, heuristic: true, validated_clinical_index: false,
+      measurement_note: "No-lesion measurement is neutral and excluded from the weighted denominator.",
+      disclaimer: "Research heuristic only; not a validated clinical index or procedure adequacy assessment." };
+  }
+
   function av11Snapshot(right) {
     const data = {};
     for (const key of ["srtp_protected_packets", "srtp_auth_failures", "hls_variant_count"]) {
@@ -1821,7 +1876,7 @@
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
-        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health));
+        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health), av12Snapshot(health));
         const rtsp = av7Snapshot(health);
         for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
           if (rtsp[key] !== null) latest.right[key] = rtsp[key];
@@ -2006,6 +2061,9 @@
     for (const [key, value] of Object.entries(av9Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av10Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av11Readout(right))) dom[key].textContent = value;
+    const health = av12Readout(right);
+    for (const [key, value] of Object.entries(health)) dom[key].textContent = value;
+    dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending || av10Snapshot(right).vascular_enhance_active === null;
@@ -3034,6 +3092,7 @@
         av9: av9Snapshot(right),
         av10: av10Snapshot(right),
         av11: av11Snapshot(right),
+        av12: av12Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -3258,6 +3317,7 @@
     const media = av6Snapshot(r);
     const diagnostics = av7Snapshot(r);
     const reliability = av9Snapshot(r);
+    const quality = av12Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3296,6 +3356,8 @@
       NativeTransportReliability: reliability,
       NativeLiveReviewEnhancement: av10Snapshot(r),
       NativeSecureTransport: av11Snapshot(r),
+      ...quality,
+      EQI: eqiDecomposition(quality),
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -3352,6 +3414,11 @@
             num("HLS media sequence", av10Snapshot(r).hls_sequence, "1"),
             num("Vascular enhancement active", av10Snapshot(r).vascular_enhance_active === null ? null : Number(av10Snapshot(r).vascular_enhance_active), "1"),
             num("Native first codec-produced packet", av10Snapshot(r).cold_start_first_frame_ms, "ms"),
+          ]),
+          group("Endoscopic Quality Index (unvalidated research heuristic)", [
+            num("EQI", quality.eqi_score, "1"),
+            ...EQI_COMPONENTS.map(name => num(`EQI ${name}`, quality[`eqi_${name}_score`], "1")),
+            num("EQI effective duration", quality.eqi_effective_seconds, "s"),
           ]), ...lesions,
         ], "DCM:126010"),
       ], "DCM:126000"),
@@ -3480,6 +3547,58 @@
       <p>Native SRTP counters do not establish receiver consumption. No transport key is included in this report.</p>`;
   }
 
+  function buildAv12Report(right, samples) {
+    const data = av12Snapshot(right), view = av12Readout(right);
+    const escape = value => String(value ?? "--").replace(/[&<>"']/g, char => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[char]);
+    const points = samples.filter(sample => isFiniteNumber(sample.pts) && sample.pts >= 0 &&
+      av12Snapshot(sample.av12).eqi_score !== null);
+    let curve = "<p>EQI time curve unavailable: no received native EQI and media PTS pairs.</p>";
+    if (points.length) {
+      let first = Infinity, last = -Infinity;
+      for (const point of points) { first = Math.min(first, point.pts); last = Math.max(last, point.pts); }
+      const span = last - first;
+      // Received points only: never interpolate unavailable snapshots or invent timestamps.
+      const segments = [];
+      let segment = [];
+      for (const sample of samples) {
+        const score = av12Snapshot(sample.av12).eqi_score;
+        if (!isFiniteNumber(sample.pts) || sample.pts < 0 || score === null) {
+          if (segment.length) segments.push(segment.join(" "));
+          segment = [];
+        } else {
+          const x = 36 + (span ? (sample.pts - first) / span * 628 : 0);
+          const y = 154 - score * 1.32;
+          segment.push(`${x.toFixed(2)},${y.toFixed(2)}`);
+        }
+      }
+      if (segment.length) segments.push(segment.join(" "));
+      curve = `<svg viewBox="0 0 700 190" role="img" aria-label="EQI time curve from received media PTS and native scores" style="width:100%;height:auto;max-height:260px;background:var(--inset);stroke:none;fill:var(--muted)">
+        <path d="M36 22V154H664" stroke="currentColor" fill="none"/>
+        <text x="0" y="26" font-size="11">100</text><text x="18" y="158" font-size="11">0</text>
+        ${segments.map(line => {
+          const [x, y] = line.split(",");
+          return line.includes(" ") ? `<polyline points="${line}" fill="none" stroke="#2DD4BF" stroke-width="2" stroke-linecap="round"/>`
+            : `<circle cx="${x}" cy="${y}" r="3" fill="#2DD4BF"/>`;
+        }).join("")}
+        <text x="36" y="180" font-size="11">${(first / 1e6).toFixed(3)} s</text>
+        <text x="590" y="180" font-size="11">${(last / 1e6).toFixed(3)} s</text></svg>`;
+    }
+    const rows = points.map(sample => {
+      const snapshot = av12Snapshot(sample.av12);
+      return `<tr>${[sample.pts / 1e6, snapshot.eqi_score, ...EQI_COMPONENTS.map(name => snapshot[`eqi_${name}_score`]), snapshot.eqi_effective_seconds]
+        .map(value => `<td>${isFiniteNumber(value) ? String(value) : "--"}</td>`).join("")}</tr>`;
+    }).join("");
+    return `<h2>Endoscopic Quality Index / GPU / SRTCP</h2>
+      <p>eqi_score: ${view.eqiScore} / 100 · ${EQI_COMPONENTS.map(name => `eqi_${name}_score: ${formatFixed(data[`eqi_${name}_score`], 1)}`).join(" · ")} · eqi_effective_seconds: ${formatFixed(data.eqi_effective_seconds, 1)} s.</p>
+      <p>gpu_preprocess_active: ${data.gpu_preprocess_active === null ? "--" : String(data.gpu_preprocess_active)} (${view.gpuPreprocess}) · gpu_adapter_name: ${escape(data.gpu_adapter_name)} · SRTCP status: ${view.srtcpStatus} · srtcp_protected_packets: ${view.srtcpProtectedPackets} · srtcp_auth_failures: ${view.srtcpAuthFailures}.</p>
+      <p>Research heuristic only. EQI is unvalidated, not a validated clinical index, diagnostic result or procedure adequacy assessment. No-lesion measurement is neutral and excluded from the weighted denominator. Missing values remain unavailable; no transport key is exported.</p>
+      <h3>EQI time curve (actual media PTS, seconds)</h3>${curve}
+      <p>Received native telemetry only; gaps are not interpolated. Effective duration is reported by the native engine, not inferred from browser wall time.</p>
+      ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -3580,7 +3699,7 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}${buildAv9Report(qc)}${buildAv10Report(qc)}<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}${buildAv9Report(qc)}${buildAv10Report(qc)}${buildAv12Report(qc, sessionTelemetry)}<h2>Streaming and SEI verification</h2>
       <p>Active browser path: ${escapeHtml(transport.activePath)} · Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Acceleration: no-preference; hardware decoding is not assumed.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
@@ -3621,7 +3740,7 @@
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>
-      <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry, allowlisted backend labels and the explicitly requested latest local clip path are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
+      <section class="report-card"><h2>Privacy</h2><p>Numeric telemetry, the reported GPU adapter name, allowlisted backend labels and the explicitly requested latest local clip path are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);

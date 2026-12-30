@@ -27,6 +27,8 @@
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
 #include "preprocessor.hpp"
+#include "d3d11_preprocessor.hpp"
+#include "quality_scorer.hpp"
 #include "trace_recorder.hpp"
 
 #include "ort_session.hpp"
@@ -163,6 +165,8 @@ struct SharedState {
 };
 
 struct FrameRow {
+    QualityScore quality_index;
+    bool gpu_preprocess_active = false;
     std::int64_t pts_us = 0;
     RtTelemetryP10 audio{};
     int clock_domain = 0;
@@ -311,7 +315,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "voice_activity_active,audio_pts_us,av_sync_corrections,cue_response_latency_ms,"
               "clock_domain,osd_enabled,osd_compose_ms,osd_simd_active,"
               "abr_target_bitrate_kbps,rtcp_fraction_lost,rtcp_jitter_ms,rtcp_rr_received,"
-              "encode_queue_depth,encode_dropped_frames,async_encode_ms\n";
+              "encode_queue_depth,encode_dropped_frames,async_encode_ms,gpu_preprocess_active,"
+              "eqi_score,eqi_stability_score,eqi_coverage_score,eqi_duration_score,"
+              "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -384,7 +390,11 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.health.osd_simd_active << ',' << row.health.abr_target_bitrate_kbps
                << ',' << row.health.rtcp_fraction_lost << ',' << row.health.rtcp_jitter_ms
                << ',' << row.health.rtcp_rr_received << ',' << row.health.encode_queue_depth
-               << ',' << row.health.encode_dropped_frames << ',' << row.health.async_encode_ms << '\n';
+               << ',' << row.health.encode_dropped_frames << ',' << row.health.async_encode_ms
+               << ',' << row.gpu_preprocess_active << ',' << row.quality_index.score
+               << ',' << row.quality_index.stability_score << ',' << row.quality_index.coverage_score
+               << ',' << row.quality_index.duration_score << ',' << row.quality_index.modality_score
+               << ',' << row.quality_index.measurement_score << ',' << row.quality_index.effective_seconds << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -766,25 +776,29 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
     };
 
+    D3d11Preprocessor gpu_preprocessor(config.gpu_preprocess);
+    const std::string adapter_name = gpu_preprocessor.adapter_name();
     int infer_count = 0;
     auto process_slot = [&](FrameSlot* slot) {
         const std::uint64_t infer_start_ns = steady_now_ns();
         slot->infer_start_ns = infer_start_ns;
 
         const std::uint64_t preprocess_start_ns = steady_now_ns();
-        ScopedTraceEvent preprocess_trace(&profiler, "avx2_prep", "pipeline", slot->frame_index);
-        fused_preprocess_avx2(
-            slot->bgr,
-            kFrameWidth,
-            kFrameHeight,
-            kImageSize,
-            slot->resized,
-            slot->tensor);
+        ScopedTraceEvent preprocess_trace(&profiler, gpu_preprocessor.active() ? "d3d11_prep" : "avx2_prep",
+                                           "pipeline", slot->frame_index);
+        if (gpu_preprocessor.active()) {
+            gpu_preprocessor.process(slot->bgr, kFrameWidth, kFrameHeight, kImageSize, slot->tensor);
+        } else {
+            fused_preprocess_avx2(slot->bgr, kFrameWidth, kFrameHeight, kImageSize,
+                                  slot->resized, slot->tensor);
+        }
+        slot->gpu_preprocess_active = gpu_preprocessor.active();
         const std::uint64_t preprocess_done_ns = steady_now_ns();
         preprocess_trace.end();
         slot->preprocess_done_ns = preprocess_done_ns;
         trace.record(
-            "AVX2_Preprocess", 1, preprocess_start_ns, preprocess_done_ns);
+            slot->gpu_preprocess_active ? "D3D11_Preprocess" : "AVX2_Preprocess",
+            1, preprocess_start_ns, preprocess_done_ns);
 
         const std::uint64_t run_start_ns = steady_now_ns();
         ScopedTraceEvent infer_trace(&profiler, "ort_infer", "pipeline", slot->frame_index);
@@ -1028,7 +1042,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     });
 
     std::thread infer_thread([&] {
-        trace.register_thread(1, "T1_AVX2_ORT");
+        trace.register_thread(1, "T1_Preprocess_ORT");
         FrameSlot* slot = nullptr;
         try {
             if (config.pin_cores) {
@@ -1107,6 +1121,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     std::thread postprocess_thread([&] {
         trace.register_thread(2, "T2_Postprocess");
+        QualityScorer scorer;
         DetectionScratch scratch;
         int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
         FrameSlot* slot = nullptr;
@@ -1220,6 +1235,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                                      optical_modality);
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
+                    row.gpu_preprocess_active = slot->gpu_preprocess_active;
+                    row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps);
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
@@ -1405,8 +1422,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             cv::Mat output = media_worker ?
                                 (!rendered.empty() ? rendered.clone() : display.clone()) :
                                 (!rendered.empty() ? rendered : display);
-                            RtTelemetryP18 p18;
-                            std::memset(&p18, 0, sizeof(p18));
+                            RtTelemetryP19 p19;
+                            std::memset(&p19, 0, sizeof(p19));
+                            write_quality_score(p19, row.quality_index);
+                            p19.gpu_preprocess_active = row.gpu_preprocess_active;
+                            const std::string_view adapter = row.gpu_preprocess_active ? std::string_view(adapter_name) : "cpu";
+                            std::copy_n(adapter.data(), std::min(adapter.size(), sizeof(p19.gpu_adapter_name) - 1),
+                                        p19.gpu_adapter_name);
+                            auto& p18 = p19.p18;
                             auto& p17 = p18.p17;
                             p18.srtp_active = !config.srtp_key.empty() && (rtp || rtsp);
                             p17.vascular_enhance_active = vascular_enhancement_active(enhance_mode, optical_modality);
@@ -1432,7 +1455,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto markers = audio.markers();
                             const auto cues = audio.cue_pcm();
                             const auto submitted_ns = steady_now_ns();
-                            auto output_media = [&, output = std::move(output), telemetry = p18, submitted_ns,
+                            auto output_media = [&, output = std::move(output), telemetry = p19, submitted_ns,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1444,16 +1467,20 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 poll_rtcp();
                                 const auto frame_pcm = media_worker ? std::span<const float>(pcm) : pcm_view;
                                 const auto frame_markers = media_worker ? std::span<const std::int64_t>(markers) : markers_view;
-                                auto& p16 = telemetry.p17.p16;
+                                auto& p16 = telemetry.p18.p17.p16;
                                 if (rtp) {
                                     const auto stats = rtp->stats();
-                                    telemetry.srtp_protected_packets += stats.srtp_protected_packets;
-                                    telemetry.srtp_auth_failures += stats.srtp_auth_failures;
+                                    telemetry.p18.srtp_protected_packets += stats.srtp_protected_packets;
+                                    telemetry.p18.srtp_auth_failures += stats.srtp_auth_failures;
+                                    telemetry.srtcp_protected_packets += stats.srtcp_protected_packets;
+                                    telemetry.srtcp_auth_failures += stats.srtcp_auth_failures;
                                 }
                                 if (rtsp) {
                                     const auto stats = rtsp->stats();
-                                    telemetry.srtp_protected_packets += stats.srtp_protected_packets;
-                                    telemetry.srtp_auth_failures += stats.srtp_auth_failures;
+                                    telemetry.p18.srtp_protected_packets += stats.srtp_protected_packets;
+                                    telemetry.p18.srtp_auth_failures += stats.srtp_auth_failures;
+                                    telemetry.srtcp_protected_packets += stats.srtcp_protected_packets;
+                                    telemetry.srtcp_auth_failures += stats.srtcp_auth_failures;
                                 }
                                 auto& p15 = p16.p15;
                                 auto& health = p15.p14.p13.p12;
@@ -1488,7 +1515,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     double unset = 0;
                                     cold_start_first_frame_ms.compare_exchange_strong(unset,
                                         static_cast<double>(steady_now_ns() - submitted_ns) / 1e6);
-                                    telemetry.p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
+                                    telemetry.p18.p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
                                     recording_metadata.pack(telemetry, tracks, flows, session_bundle.active_ep,
                                         binding, dropped, {}, 0, capture_ns, network_parameters.codec(), true, frame_markers);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
@@ -1641,6 +1668,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.rtp_bytes_sent = rtp ? rtp->stats().bytes_sent : 0;
     summary.rtp_packets_dropped = rtp ? rtp->stats().packets_dropped : 0;
     summary.rtp_send_errors = rtp ? rtp->stats().send_errors : 0;
+    summary.gpu_preprocess_active = rows.back().gpu_preprocess_active;
+    summary.gpu_adapter_name = summary.gpu_preprocess_active ? adapter_name : "cpu";
+    summary.eqi_score = rows.back().quality_index.score;
+    const auto add_control = [&](const auto& stats) {
+        summary.srtcp_protected_packets += stats.srtcp_protected_packets;
+        summary.srtcp_auth_failures += stats.srtcp_auth_failures;
+    };
+    if (rtp) add_control(rtp->stats());
+    if (rtsp) add_control(rtsp->stats());
     RtTelemetryP13 final_media{};
     fill_media_stats(final_media);
     summary.osd_simd_active = final_media.osd_simd_active;

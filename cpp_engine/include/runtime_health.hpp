@@ -132,4 +132,50 @@ inline std::string health_json(const RtTelemetryP18& p, std::string_view state) 
         p.srtp_active != 0, p.srtp_protected_packets, p.srtp_auth_failures, p.hls_variant_count);
     return json;
 }
+// Shared by packet metadata and health, so Python sees identical P19 keys.
+template<class Output>
+inline void append_p19_json(Output out, const RtTelemetryP19& p) {
+    const auto adapter = [&] {
+        *out++ = '"';
+        for (const char c : p.gpu_adapter_name) {
+            if (!c) break;
+            if (c == '"' || c == '\\') { *out++ = '\\'; *out++ = c; }
+            else if (static_cast<unsigned char>(c) < 32)
+                std::format_to(out, "\\u{:04x}", static_cast<unsigned char>(c));
+            else *out++ = c;
+        }
+        *out++ = '"';
+    };
+    std::format_to(out,
+        R"("srtcp_protected_packets":{},"srtcp_auth_failures":{},"gpu_preprocess_active":{},"gpu_adapter_name":)",
+        p.srtcp_protected_packets, p.srtcp_auth_failures, p.gpu_preprocess_active != 0);
+    adapter();
+    std::format_to(out,
+        R"(,"eqi_score":{},"eqi_stability_score":{},"eqi_coverage_score":{},"eqi_duration_score":{},)"
+        R"("eqi_modality_score":{},"eqi_measurement_score":{},"eqi_effective_seconds":{},)"
+        R"("srtcp":{{"active":{},"protected_packets":{},"auth_failures":{}}},)"
+        R"("gpu_preprocess":{{"active":{},"adapter_name":)",
+        p.eqi_score, p.eqi_stability_score, p.eqi_coverage_score, p.eqi_duration_score,
+        p.eqi_modality_score, p.eqi_measurement_score, p.eqi_effective_seconds,
+        p.p18.srtp_active != 0, p.srtcp_protected_packets, p.srtcp_auth_failures,
+        p.gpu_preprocess_active != 0);
+    adapter();
+    std::format_to(out,
+        R"(}},"eqi":{{"score":{},"stability_score":{},"coverage_score":{},"duration_score":{},)"
+        R"("modality_score":{},"measurement_score":{},"effective_seconds":{},)"
+        R"("heuristic":true,"validated_clinical_index":false,)"
+        R"("measurement_note":"Neutral and excluded from total without confirmed lesions; not lesion evidence"}})",
+        p.eqi_score, p.eqi_stability_score, p.eqi_coverage_score, p.eqi_duration_score,
+        p.eqi_modality_score, p.eqi_measurement_score, p.eqi_effective_seconds);
+}
+
+inline std::string health_json(const RtTelemetryP19& p, std::string_view state) {
+    auto json = health_json(p.p18, state);
+    json.replace(json.find("\"schema_version\":18"), 19, "\"schema_version\":19");
+    json.back() = ',';
+    append_p19_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
 } // namespace rt

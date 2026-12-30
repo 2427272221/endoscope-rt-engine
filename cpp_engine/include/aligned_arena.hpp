@@ -82,6 +82,7 @@ struct FrameSlot {
     std::int64_t pts_us = 0;
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
+    bool gpu_preprocess_active = false;
     bool yuv_simd_active = false;
     double quality_ms = 0.0;
     std::size_t detections = 0;

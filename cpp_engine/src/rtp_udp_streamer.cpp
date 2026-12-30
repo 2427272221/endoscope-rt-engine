@@ -347,6 +347,8 @@ struct RtpUdpStreamer::Impl {
     RtpH264Packetizer packetizer;
     std::unique_ptr<SrtpCipher> srtp;
     std::atomic<std::uint64_t> srtp_protected_packets{0};
+    std::atomic<std::uint64_t> srtcp_protected_packets{0}, srtcp_auth_failures{0};
+    std::vector<std::uint8_t> rtcp_plain;
     sockaddr_storage address{};
     int address_size = 0;
     sockaddr_storage rtcp_address{};
@@ -459,7 +461,15 @@ struct RtpUdpStreamer::Impl {
         if (!config.sdp_path.empty()) prepare_sdp(std::filesystem::path(config.sdp_path), pending);
     }
 
-    bool ingest_rtcp(std::span<const std::uint8_t> datagram) noexcept {
+    bool ingest_rtcp(std::span<const std::uint8_t> datagram) {
+        if (srtp) {
+            rtcp_plain.assign(datagram.begin(), datagram.end());
+            if (!srtp->unprotect_rtcp(rtcp_plain)) {
+                srtcp_auth_failures.store(srtp->srtcp_auth_failures(), std::memory_order_relaxed);
+                return false;
+            }
+            datagram = rtcp_plain;
+        }
         const auto report = parse_rtcp_receiver_report(datagram, config.packetizer.ssrc);
         if (!report) return false;
         const auto loss = report->fraction_lost;
@@ -513,7 +523,12 @@ struct RtpUdpStreamer::Impl {
             last_rtp_timestamp + static_cast<std::uint32_t>(elapsed_ticks),
             static_cast<std::uint32_t>(packets_sent.load(std::memory_order_relaxed)),
             static_cast<std::uint32_t>(payload_octets_sent)};
-        const auto compound = build_rtcp_sender_report(report, cname);
+        auto compound = build_rtcp_sender_report(report, cname);
+        if (srtp) {
+            if (!srtp->protect_rtcp(compound))
+                throw std::runtime_error("SRTCP rejected outgoing sender report");
+            srtcp_protected_packets.fetch_add(1, std::memory_order_relaxed);
+        }
         // RTCP does not contaminate RTP packet/octet/error accounting. Never
         // retry a UDP datagram or spin if the feedback socket is saturated.
         sendto(rtcp_socket.value, reinterpret_cast<const char*>(compound.data()),
@@ -630,7 +645,9 @@ RtpUdpStats RtpUdpStreamer::stats() const noexcept {
         impl_->rtcp_jitter_ms.load(std::memory_order_relaxed),
         impl_->rtcp_rr_received.load(std::memory_order_relaxed),
         impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed),
-        impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0};
+        impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0,
+        impl_->srtcp_protected_packets.load(std::memory_order_relaxed),
+        impl_->srtcp_auth_failures.load(std::memory_order_relaxed)};
 }
 
 }  // namespace rt

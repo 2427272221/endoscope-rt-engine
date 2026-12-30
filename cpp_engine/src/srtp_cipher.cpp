@@ -57,7 +57,8 @@ struct MasterKeyStorage : SrtpMasterKey {
     ~MasterKeyStorage() { erase_bytes(data(), size()); }
 };
 struct SessionKeyStorage : SrtpSessionKeys {
-    explicit SessionKeyStorage(const SrtpMasterKey& master) : SrtpSessionKeys(derive_srtp_session_keys(master)) {}
+    explicit SessionKeyStorage(const SrtpMasterKey& master, bool control = false)
+        : SrtpSessionKeys(control ? derive_srtcp_session_keys(master) : derive_srtp_session_keys(master)) {}
     ~SessionKeyStorage() { erase_bytes(this, sizeof(*this)); }
 };
 
@@ -125,12 +126,15 @@ struct Hmac {
         if (hash) BCryptDestroyHash(hash);
         erase_bytes(object.data(), object.size());
     }
-    std::array<std::uint8_t, 20> sign(std::span<const std::uint8_t> bytes, std::uint32_t roc) {
-        std::array<std::uint8_t, 4> suffix{static_cast<std::uint8_t>(roc >> 24),
-            static_cast<std::uint8_t>(roc >> 16), static_cast<std::uint8_t>(roc >> 8),
-            static_cast<std::uint8_t>(roc)};
+    std::array<std::uint8_t, 20> sign(std::span<const std::uint8_t> bytes,
+                                      std::optional<std::uint32_t> roc = std::nullopt) {
         check(BCryptHashData(hash, const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0));
-        check(BCryptHashData(hash, suffix.data(), static_cast<ULONG>(suffix.size()), 0));
+        if (roc) {
+            std::array<std::uint8_t, 4> suffix{static_cast<std::uint8_t>(*roc >> 24),
+                static_cast<std::uint8_t>(*roc >> 16), static_cast<std::uint8_t>(*roc >> 8),
+                static_cast<std::uint8_t>(*roc)};
+            check(BCryptHashData(hash, suffix.data(), static_cast<ULONG>(suffix.size()), 0));
+        }
         std::array<std::uint8_t, 20> result{};
         check(BCryptFinishHash(hash, result.data(), static_cast<ULONG>(result.size()), 0));
         return result;
@@ -171,6 +175,24 @@ std::optional<std::size_t> header_size(std::span<const std::uint8_t> packet) noe
 bool valid_padding(std::span<const std::uint8_t> packet, std::size_t header) noexcept {
     return !(packet[0] & 0x20) || (packet.size() > header && packet.back() != 0 &&
         packet.back() <= packet.size() - header);
+}
+// Validate compound framing before sending and after authenticated decryption.
+// Semantic report/feedback validation remains with the consuming RTCP parser.
+bool valid_rtcp(std::span<const std::uint8_t> packet) noexcept {
+    if (packet.size() < 8 || packet.size() > 65521 || packet.size() % 4) return false;
+    for (std::size_t offset = 0; offset < packet.size();) {
+        if (packet.size() - offset < 4) return false;
+        const auto* bytes = packet.data() + offset;
+        const auto size = (std::size_t(be16(bytes + 2)) + 1) * 4;
+        if ((bytes[0] >> 6) != 2 || bytes[1] < 192 || bytes[1] > 223 ||
+            size > packet.size() - offset || (offset == 0 && size < 8)) return false;
+        if (bytes[0] & 0x20) {
+            const auto padding = bytes[size - 1];
+            if (offset + size != packet.size() || !padding || padding > size - 4) return false;
+        }
+        offset += size;
+    }
+    return true;
 }
 struct StreamState {
     std::uint64_t highest = 0, seen = 0;
@@ -252,20 +274,38 @@ SrtpSessionKeys derive_srtp_session_keys(const SrtpMasterKey& master) {
 #endif
 }
 
+SrtpSessionKeys derive_srtcp_session_keys(const SrtpMasterKey& master) {
+#ifdef _WIN32
+    Aes aes{std::span<const std::uint8_t, 16>(master.data(), 16)};
+    SrtpSessionKeys result;
+    derive(aes, master, 3, result.encryption);
+    derive(aes, master, 4, result.authentication);
+    derive(aes, master, 5, result.salt);
+    return result;
+#else
+    (void)master;
+    throw std::runtime_error("SRTCP requires Windows native CNG");
+#endif
+}
+
 struct SrtpCipher::Impl {
     MasterKeyStorage master;
-    std::uint64_t auth_failures = 0;
+    std::uint64_t auth_failures = 0, srtcp_auth_failures = 0;
 #ifdef _WIN32
-    SessionKeyStorage keys;
-    Aes aes;
-    Hmac hmac;
+    SessionKeyStorage keys, rtcp_keys;
+    Aes aes, rtcp_aes;
+    Hmac hmac, rtcp_hmac;
     std::unordered_map<std::uint32_t, StreamState> senders, receivers;
+    std::unordered_map<std::uint32_t, std::uint32_t> rtcp_senders, rtcp_receivers;
     explicit Impl(std::string_view text)
-        : master(text), keys(master), aes(keys.encryption), hmac(keys.authentication) {}
-    void crypt(std::span<std::uint8_t> payload, std::uint32_t ssrc, std::uint64_t index) {
+        : master(text), keys(master), rtcp_keys(master, true), aes(keys.encryption),
+          rtcp_aes(rtcp_keys.encryption), hmac(keys.authentication), rtcp_hmac(rtcp_keys.authentication) {}
+    void crypt(std::span<std::uint8_t> payload, std::uint32_t ssrc, std::uint64_t index,
+               bool control = false) {
         std::array<std::uint8_t, 16> iv{};
         EraseOnExit iv_guard{iv};
-        std::copy(keys.salt.begin(), keys.salt.end(), iv.begin());
+        const auto& salt = control ? rtcp_keys.salt : keys.salt;
+        std::copy(salt.begin(), salt.end(), iv.begin());
         // RFC 3711 4.1.1: salt*2^16 XOR SSRC*2^64 XOR index*2^16.
         for (unsigned i = 0; i < 4; ++i) iv[7 - i] ^= static_cast<std::uint8_t>(ssrc >> (i * 8));
         for (unsigned i = 0; i < 6; ++i) iv[13 - i] ^= static_cast<std::uint8_t>(index >> (i * 8));
@@ -280,7 +320,7 @@ struct SrtpCipher::Impl {
                 blocks[offset + 14] = static_cast<std::uint8_t>(counter >> 8);
                 blocks[offset + 15] = static_cast<std::uint8_t>(counter);
             }
-            aes.encrypt({blocks.data(), padded});
+            (control ? rtcp_aes : aes).encrypt({blocks.data(), padded});
             for (std::size_t i = 0; i < count; ++i) payload[i] ^= blocks[i];
             payload = payload.subspan(count);
         }
@@ -295,10 +335,13 @@ SrtpCipher::SrtpCipher(std::string_view master_key) : impl_(std::make_unique<Imp
 SrtpCipher::~SrtpCipher() = default;
 std::string SrtpCipher::inline_key() const { return "inline:" + encode_key(impl_->master); }
 std::uint64_t SrtpCipher::auth_failures() const noexcept { return impl_->auth_failures; }
+std::uint64_t SrtpCipher::srtcp_auth_failures() const noexcept { return impl_->srtcp_auth_failures; }
 void SrtpCipher::retire_ssrc(std::uint32_t ssrc) noexcept {
 #ifdef _WIN32
     impl_->senders.erase(ssrc);
     impl_->receivers.erase(ssrc);
+    impl_->rtcp_senders.erase(ssrc);
+    impl_->rtcp_receivers.erase(ssrc);
 #else
     (void)ssrc;
 #endif
@@ -353,6 +396,65 @@ bool SrtpCipher::unprotect_rtp(std::vector<std::uint8_t>& packet) {
     }
     impl_->receivers[ssrc].commit(*index);
     packet.swap(plain);
+    return true;
+#else
+    (void)packet;
+    return false;
+#endif
+}
+
+bool SrtpCipher::protect_rtcp(std::vector<std::uint8_t>& packet) {
+#ifdef _WIN32
+    if (!valid_rtcp(packet)) return false;
+    const auto ssrc = be32(packet.data() + 4);
+    auto& next_index = impl_->rtcp_senders[ssrc];
+    // Keep the exhausted sentinel rather than rolling over the 31-bit index.
+    if (next_index > 0x7fffffffu) return false;
+    packet.reserve(packet.size() + 14);
+    // Consume before provider calls so even a provider failure cannot permit a
+    // retry to encrypt different plaintext under this SSRC/index nonce.
+    const auto index = next_index++;
+    impl_->crypt(std::span(packet).subspan(8), ssrc, index, true);
+    const auto trailer = index | 0x80000000u;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        packet.push_back(static_cast<std::uint8_t>(trailer >> shift));
+    auto tag = impl_->rtcp_hmac.sign(packet);  // SRTCP has no RTP ROC suffix.
+    EraseOnExit guard{tag};
+    packet.insert(packet.end(), tag.begin(), tag.begin() + 10);
+    return true;
+#else
+    (void)packet;
+    return false;
+#endif
+}
+
+bool SrtpCipher::unprotect_rtcp(std::vector<std::uint8_t>& packet) {
+#ifdef _WIN32
+    const auto reject = [this] { ++impl_->srtcp_auth_failures; return false; };
+    if (packet.size() < 22 || packet.size() > 65535 || (packet.size() - 14) % 4 ||
+        (packet[0] >> 6) != 2 || packet[1] < 192 || packet[1] > 223) return reject();
+    const auto plain_size = packet.size() - 14;
+    const auto authenticated = std::span<const std::uint8_t>(packet).first(plain_size + 4);
+    auto expected = impl_->rtcp_hmac.sign(authenticated);
+    EraseOnExit guard{expected};
+    volatile std::uint8_t difference = 0;
+    for (std::size_t i = 0; i < 10; ++i)
+        difference = static_cast<std::uint8_t>(difference | (expected[i] ^ packet[authenticated.size() + i]));
+    if (difference) return reject();
+    const auto ssrc = be32(packet.data() + 4);
+    const auto trailer = be32(packet.data() + plain_size);
+    const auto index = trailer & 0x7fffffffu;
+    if (!(trailer & 0x80000000u)) return reject();
+    const auto found = impl_->rtcp_receivers.find(ssrc);
+    if (found != impl_->rtcp_receivers.end() && index <= found->second) return reject();
+    auto plain = std::span(packet).first(plain_size);
+    impl_->crypt(plain.subspan(8), ssrc, index, true);
+    if (!valid_rtcp(plain)) {
+        impl_->crypt(plain.subspan(8), ssrc, index, true);
+        return reject();
+    }
+    impl_->rtcp_receivers[ssrc] = index;
+    packet.resize(plain_size);
     return true;
 #else
     (void)packet;

@@ -21,6 +21,7 @@
         <div class="session-state"><span class="state-pill" id="statePill" data-state="idle" role="status">IDLE</span></div>
         <span class="backend-badge mono" id="backendBadge">EP: -- | --</span>
         <span class="backend-badge media-badge mono" id="mediaBackendBadge" title="Actual per-frame media decoder">Decoder: --</span>
+        <span class="backend-badge mono" id="qualityHealthBadge" title="Research EQI, preprocessing and control protection">EQI -- | Prep -- | SRTCP --</span>
       </div>
       <div class="selectors">
         <div class="control-group">
@@ -201,6 +202,17 @@
           </div>
           <p class="research-note">Latest saved clip: <span id="latestClipPath" class="mono">--</span></p>
         </section>
+        <section class="native-health-card panel" aria-label="GPU preprocessing and secure control health">
+          <header class="chart-head"><h2>Native Health</h2><span class="research-tag">LOCAL ENGINE</span></header>
+          <div class="qc-readout stream-readout resource-readout">
+            <div>GPU preprocessing <strong id="gpuPreprocess">--</strong></div>
+            <div>SRTCP status <strong id="srtcpStatus">--</strong></div>
+            <div class="stream-active-path">Adapter <strong id="gpuAdapterName">--</strong></div>
+            <div>SRTCP protected packets <strong id="srtcpProtectedPackets">--</strong></div>
+            <div>SRTCP authentication failures <strong id="srtcpAuthFailures">--</strong></div>
+          </div>
+          <p class="research-note">Actual preprocessing path, independent of inference EP. SRTCP counters describe authenticated native control traffic, not browser delivery or current receiver connectivity.</p>
+        </section>
         <section class="bento-grid" aria-label="Right engine metrics">
           <article class="metric-card panel">
             <h2>E2E Freshness</h2>
@@ -303,7 +315,7 @@
           <div class="waterfall" id="waterfall">
             <div class="waterfall-row" data-stage="decode"><span>Decode</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="quality"><span>Quality</span><div class="waterfall-track"><i></i></div><b>--</b></div>
-            <div class="waterfall-row" data-stage="preprocess"><span>AVX2 Prep</span><div class="waterfall-track"><i></i></div><b>--</b></div>
+            <div class="waterfall-row" data-stage="preprocess"><span>Preprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="infer"><span>ORT Infer</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="tracker"><span>Tracker</span><div class="waterfall-track"><i></i></div><b>--</b></div>
             <div class="waterfall-row" data-stage="postprocess"><span>Postprocess</span><div class="waterfall-track"><i></i></div><b>--</b></div>
@@ -316,6 +328,16 @@
 
         <section class="quality-card panel">
           <header class="chart-head"><h2>Clinical Morphology &amp; QC</h2></header>
+          <div class="eqi-heading"><div><span class="readout-label">Endoscopic Quality Index</span><strong id="eqiScore" class="mono">--</strong><span class="eqi-unit"> / 100</span></div><span class="research-tag">UNVALIDATED</span></div>
+          <div class="qc-readout refinement eqi-readout">
+            <div>Stability <strong id="eqiStabilityScore">--</strong></div>
+            <div>Coverage <strong id="eqiCoverageScore">--</strong></div>
+            <div>Duration <strong id="eqiDurationScore">--</strong></div>
+            <div>Modality <strong id="eqiModalityScore">--</strong></div>
+            <div>Measurement <strong id="eqiMeasurementScore">--</strong></div>
+            <div>Effective time <strong id="eqiEffectiveSeconds">-- s</strong></div>
+          </div>
+          <p class="research-note eqi-disclaimer">Research heuristic only. EQI is an unvalidated quality proxy, not a validated clinical index, diagnostic result or procedure adequacy assessment. No-lesion measurement is neutral and excluded from the weighted denominator. Missing native telemetry remains unavailable.</p>
           <div class="qc-readout">
             <div class="scan-qc" title="Relative image motion, not physical withdrawal speed">
               Scan Speed QC <strong id="scanStatus" role="status">--</strong>

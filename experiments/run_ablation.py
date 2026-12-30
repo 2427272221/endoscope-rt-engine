@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1413,6 +1413,9 @@ def refresh_av11(archive_path):
             (PROJECT_ROOT / "README.md", "### 2.16 AV-11 / P18 SRTP、多码率 HLS 与录像 SEI 同步回放", "## 3. 消融实验与传输实测")):
         document = path.read_text(encoding="utf-8")
         prefix = "## 23. AV-11" if path == REPORT_PATH else "### 2.16 AV-11"
+        next_section = "## 24. AV-12" if path == REPORT_PATH else "### 2.17 AV-12"
+        if next_section in document:
+            marker = next_section
         start = document.find(prefix)
         end = document.index(marker, max(start, 0))
         link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
@@ -1421,6 +1424,110 @@ def refresh_av11(archive_path):
                    "\nAll197 pre-AV11 CSV rows and original field strings remain preserved; each unique formal archive appends three rows idempotently.\n\n")
         path.write_text(document[:end if start < 0 else start] + section + document[end:], encoding="utf-8")
     print(f"Published AV11 observations from {source}", flush=True)
+
+
+AV12_SCORES = ("eqi_score", "eqi_stability_score", "eqi_coverage_score", "eqi_duration_score",
+               "eqi_modality_score", "eqi_measurement_score")
+
+
+def validate_av12(result):
+    """Reject partial passes, CPU fallback and inconsistent numeric observations."""
+    n, curve = result["native"], result["curve"]
+    if (result.get("experiment") != "av12" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or n["frames"] != 242 or len(curve) != 242
+            or result.get("smoke_only_no_archive") or not n["adapter"] or n["adapter"].lower() == "cpu"
+            or not 0 <= n["max_abs_error"] < 1e-3
+            or not all(math.isfinite(n[key]) and n[key] > 0 for key in
+                       ("cpu_ms", "gpu_ms", "upload_ms", "compute_ms", "readback_ms"))):
+        raise ValueError("AV12 requires a complete GPU/CPU comparison on 242 actual frames")
+    if (n["sr"] != 242 or n["nack"] != 242 or n["rr"] != 244
+            or n["rejected"] != 726 or n["srtcp_auth_failures"] != n["rejected"]
+            or n["abr_initial"] != n["abr_after_invalid"] or not 0 < n["abr_after_valid_loss"] < n["abr_initial"]):
+        raise ValueError("AV12 SRTCP negative or authenticated positive control failed")
+    previous_pts, effective = -1, 0
+    for index, sample in enumerate(curve):
+        if (sample["frame_index"] != index or sample["pts_us"] <= previous_pts
+                or not all(0 <= sample[key] <= 100 for key in AV12_SCORES)
+                or not math.isfinite(sample["eqi_effective_seconds"])
+                or sample["eqi_effective_seconds"] < effective):
+            raise ValueError("AV12 EQI trajectory is incomplete or invalid")
+        previous_pts, effective = sample["pts_us"], sample["eqi_effective_seconds"]
+    if (not math.isclose(result["dicom_eqi"], curve[-1]["eqi_score"], abs_tol=0.001)
+            or result["ui"]["external_requests"] or result["ui"]["console_errors"]
+            or not result["ui"]["exports_verified"] or not result["ui"]["gpu_active"]):
+        raise ValueError("AV12 requires matching Part 10 and verified local cockpit exports")
+
+
+def refresh_av12(archive_path):
+    """Publish paired observations and the full source-time EQI curve, preserving old fields."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    validate_av12(result)
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    n, curve = result["native"], result["curve"]
+    final = curve[-1]
+    common = {"experiment": "av12", "phase": "P19", "video": "102.mp4", "source": source,
+              "frames_captured": 242, "frames_inferred": 242}
+    limits = result["boundaries"]
+    rows = [
+        {**common, "variant": "Paired AVX2 / D3D11 cs_5_0", "scope": "packed-bgr-to-host-nchw",
+         "gpu_adapter_name": n["adapter"], **{key: n[key] for key in
+             ("cpu_ms", "gpu_ms", "upload_ms", "compute_ms", "readback_ms", "max_abs_error")},
+         "limitations": limits["gpu"]},
+        {**common, "variant": "SRTCP SR RR NACK and ABR controls", "scope": "controlled-feedback",
+         **{key: n[key] for key in ("sr", "rr", "nack", "rejected", "srtcp_auth_failures",
+                                   "abr_initial", "abr_after_invalid", "abr_after_valid_loss")},
+         "srtcp_protected_packets": n["sr"] + n["rr"] + n["nack"], "limitations": limits["control"]},
+        {**common, "variant": "Endoscopy Quality Index", "scope": "stepped-native-source-pts",
+         **{key: final[key] for key in (*AV12_SCORES, "eqi_effective_seconds")},
+         "eqi_curve": json.dumps([[s["pts_us"], s["eqi_score"]] for s in curve], separators=(",", ":")),
+         "dicom_eqi": result["dicom_eqi"], "limitations": limits["eqi"]},
+    ]
+    prior = read_csv_rows(SUMMARY_PATH)
+    existing = {(r["experiment"], r["source"], r["scope"]) for r in prior}
+    additions = [row for row in rows if ("av12", source, row["scope"]) not in existing]
+    table = markdown_table(["Measurement", "AV-12 / P19"], [
+        ["Adapter / source / RGB NCHW FP32", f"{n['adapter']} / {n['width']} x {n['height']} / 3 x {n['side']} x {n['side']}"],
+        ["CPU AVX2 / D3D11 mean wall, ms/frame", f"{n['cpu_ms']:.6f} / {n['gpu_ms']:.6f}"],
+        ["Upload host / dispatch GPU / readback host, ms", f"{n['upload_ms']:.6f} / {n['compute_ms']:.6f} / {n['readback_ms']:.6f}"],
+        ["Maximum absolute tensor error", f"{n['max_abs_error']:.9g}"],
+        ["Protected SR / RR / NACK; rejected clear, tampered or replayed RR", f"{n['sr']} / {n['rr']} / {n['nack']}; {n['rejected']}"],
+        ["ABR initial / after invalid / after authenticated loss, kbit/s", f"{n['abr_initial']} / {n['abr_after_invalid']} / {n['abr_after_valid_loss']}"],
+        ["EQI at frames 1 / 61 / 121 / 181 / 242", " / ".join(f"{curve[i]['eqi_score']:.3f}" for i in (0, 60, 120, 180, 241))],
+        ["Stability / coverage / duration / modality / measurement", " / ".join(f"{final[k]:.3f}" for k in AV12_SCORES[1:])],
+        ["Effective observation, s / DICOM SC EQI", f"{final['eqi_effective_seconds']:.3f} / {result['dicom_eqi']:.3f}"],
+    ])
+    usage = ("`--srtp-key` now requires encrypted, authenticated SRTCP for feedback. RFC 3711 labels 03/04/05 "
+             "select encryption/authentication/salt. SR, RR and NACK retain eight clear bytes, then ciphertext, "
+             "E + 31-bit index and HMAC-SHA1-80. This profile requires E=1 and strictly increasing indices per SSRC; "
+             "`srtcp_auth_failures` counts all rejected control packets including replays. Use fresh key material for each session; "
+             "never reuse an SSRC/index under the same key. SDES signaling is not confidential by itself.\n\n"
+             "`--gpu-preprocess auto|d3d11|cpu` defaults to hardware with CPU fallback. This is independent of the detector EP. "
+             "`rt_engine_poll_latest_view_p19` preserves the 1824-byte P18 prefix; `/api/health`, the local cockpit, "
+             "research DICOM-SR JSON and offline HTML expose the new fields. Binary Part 10 remains Secondary Capture; "
+             "private creator `(0011,0010)` is `RT_RESEARCH_EQI` and `(0011,1001)` contains the session EQI JSON, "
+             "which can be newer than the cached lesion image.\n\n"
+             "EQI weights: non-RAPID stability 30, four-quadrant coverage 25, effective duration 25, WLI/NBI 10, "
+             "confirmed-lesion measurement completeness 10. Without confirmed lesions the measurement weight is excluded. "
+             "Duration saturates at 360 s; modality targets are 5 s WLI and 2 s NBI. These are demonstration parameters, not clinical thresholds.\n\n")
+    documents = []
+    for path, heading, marker in (
+            (REPORT_PATH, "## 24. AV-12 / P19 control protection, GPU preprocessing and EQI", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.17 AV-12 / P19 控制面保护、GPU 预处理与 EQI", "## 3. 消融实验与传输实测")):
+        document = path.read_text(encoding="utf-8")
+        end = document.index(marker)
+        start = document.find(heading, 0, end)
+        link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
+        section = (f"{heading}\n\n[242-frame archive and EQI curve]({link})\n\n" + usage + table + "\n\n" +
+                   "\n\n".join(limits.values()) + "\n\n```bash\n.venv/Scripts/python.exe experiments/benchmark_av12.py\n"
+                   f".venv/Scripts/python.exe experiments/run_ablation.py --av12-archive {source}\n```\n\n"
+                   "The 200 pre-AV12 rows are retained. Each distinct AV12 archive adds three rows once.\n\n")
+        documents.append((path, document[:end if start < 0 else start] + section + document[end:]))
+    if additions:
+        write_summary_rows(prior + additions)
+    for path, text in documents:
+        path.write_text(text, encoding="utf-8")
+    print(f"Published AV12 observations from {source}; {len(prior) + len(additions)} rows", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1800,6 +1907,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av12-archive":
+        refresh_av12(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av11-archive":

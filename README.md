@@ -429,6 +429,41 @@ Separate full-source production CLI/UI run with actual model inference, triggere
 
 All197 pre-AV11 CSV rows and original field strings remain preserved; each unique formal archive appends three rows idempotently.
 
+### 2.17 AV-12 / P19 控制面保护、GPU 预处理与 EQI
+
+[242-frame archive and EQI curve](experiments/av12_20261230T125801839369Z.json)
+
+`--srtp-key` now requires encrypted, authenticated SRTCP for feedback. RFC 3711 labels 03/04/05 select encryption/authentication/salt. SR, RR and NACK retain eight clear bytes, then ciphertext, E + 31-bit index and HMAC-SHA1-80. This profile requires E=1 and strictly increasing indices per SSRC; `srtcp_auth_failures` counts all rejected control packets including replays. Use fresh key material for each session; never reuse an SSRC/index under the same key. SDES signaling is not confidential by itself.
+
+`--gpu-preprocess auto|d3d11|cpu` defaults to hardware with CPU fallback. This is independent of the detector EP. `rt_engine_poll_latest_view_p19` preserves the 1824-byte P18 prefix; `/api/health`, the local cockpit, research DICOM-SR JSON and offline HTML expose the new fields. Binary Part 10 remains Secondary Capture; private creator `(0011,0010)` is `RT_RESEARCH_EQI` and `(0011,1001)` contains the session EQI JSON, which can be newer than the cached lesion image.
+
+EQI weights: non-RAPID stability 30, four-quadrant coverage 25, effective duration 25, WLI/NBI 10, confirmed-lesion measurement completeness 10. Without confirmed lesions the measurement weight is excluded. Duration saturates at 360 s; modality targets are 5 s WLI and 2 s NBI. These are demonstration parameters, not clinical thresholds.
+
+| Measurement | AV-12 / P19 |
+| --- | --- |
+| Adapter / source / RGB NCHW FP32 | Intel(R) Iris(R) Xe Graphics / 560 x 480 / 3 x 416 x 416 |
+| CPU AVX2 / D3D11 mean wall, ms/frame | 1.841245 / 4.202276 |
+| Upload host / dispatch GPU / readback host, ms | 0.277972 / 0.148539 / 3.837096 |
+| Maximum absolute tensor error | 5.96046448e-08 |
+| Protected SR / RR / NACK; rejected clear, tampered or replayed RR | 242 / 244 / 242; 726 |
+| ABR initial / after invalid / after authenticated loss, kbit/s | 1200 / 1200 / 750 |
+| EQI at frames 1 / 61 / 121 / 181 / 242 | 0.000 / 53.694 / 58.302 / 53.669 / 59.283 |
+| Stability / coverage / duration / modality / measurement | 100.000 / 54.455 / 2.678 / 50.000 / 100.000 |
+| Effective observation, s / DICOM SC EQI | 9.640 / 59.283 |
+
+Paired packed BGR24 frames; alternate CPU/GPU order, include first allocation, exclude device creation, decode and comparison. Host upload and synchronized readback overlap GPU execution; do not add GPU timestamps to host durations. The existing detector uses RGB/255 with zero mean and unit standard deviation. This is not zero-copy inference.
+
+Controlled source-linked stress schedule, not natural network traffic: one SR+SDES and one NACK roundtrip per actual encoded frame; one authenticated RR and three rejected RR cases (clear, bad tag, replay) via the production ABR ingress, then two authenticated loss reports. No signaling or WAN security claim.
+
+Sequential native DLL steps on 102.mp4, CPU detector with two threads and D3D11 preprocessing. EQI is a research heuristic, not a validated clinical index. Coverage is an image-motion proxy, not anatomical completeness. A separate local browser run checks live display, research JSON and offline HTML without external requests.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av12.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av12-archive experiments/av12_20261230T125801839369Z.json
+```
+
+The 200 pre-AV12 rows are retained. Each distinct AV12 archive adds three rows once.
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

@@ -161,8 +161,9 @@ class P7Contracts(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_sr_download_and_missing_measurements(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|buildDicomSr|exportDicomSr'
-        source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|eqiDecomposition|buildDicomSr|exportDicomSr'
+        source = re.search(r'  const EQI_COMPONENTS = .*?;', js).group() + '\n'
+        source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(',js))
         source += """
 const r={primary_track_id:7,mask_track_id:7,frame_index:9,mask_frame_index:8,primary_track_measured:true,
@@ -213,8 +214,9 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
     @unittest.skipUnless(shutil.which('node'), 'JS behavior requires Node')
     def test_measurement_and_unknown_value_boundaries(self):
         js = (ROOT/'web/app.js').read_text('utf8')
-        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|buildDicomSr'
-        source = '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
+        names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|eqiDecomposition|buildDicomSr'
+        source = re.search(r'  const EQI_COMPONENTS = .*?;', js).group() + '\n'
+        source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(', js))
         source += r'''
 const r={primary_track_id:7,mask_track_id:7,frame_index:9,mask_frame_index:8,primary_track_measured:1,

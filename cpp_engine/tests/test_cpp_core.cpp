@@ -1788,6 +1788,9 @@ void test_av11_hls_validation();
 void test_av11_hls_audio();
 void test_av11_http();
 void test_av11_p18();
+void test_av12_srtcp();
+void test_av12_gpu();
+void test_av12_eqi();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1830,6 +1833,9 @@ int main(int argc, char** argv) {
         {"test_av11_hls_audio", test_av11_hls_audio},
         {"av11_sei_http_timeline", test_av11_http},
         {"av11_p18_abi", test_av11_p18},
+        {"av12_srtcp_control_auth_and_replay", test_av12_srtcp},
+        {"av12_gpu_preprocess_parity_and_fallback", test_av12_gpu},
+        {"av12_eqi_bounds_and_p19_abi", test_av12_eqi},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

@@ -431,6 +431,8 @@ struct RtspLiteServer::Impl {
     std::atomic<std::uint64_t> packets_sent{0}, audio_packets_sent{0};
     std::atomic<std::uint64_t> rtsp_sessions_reaped{0}, rtcp_nack_received{0}, rtp_retransmitted_packets{0};
     std::atomic<std::uint64_t> srtp_protected_packets{0};
+    std::atomic<std::uint64_t> srtcp_protected_packets{0}, srtcp_auth_failures{0};
+    std::vector<std::uint8_t> rtcp_plain;
 
     Impl(std::uint16_t requested_port, int w, int h, double rate, std::string auth,
          bool audio, std::string config, double timeout_sec, std::string srtp_key)
@@ -728,6 +730,14 @@ struct RtspLiteServer::Impl {
         track.octet_count += static_cast<std::uint32_t>(packet.size() - 12 - (srtp ? 10 : 0));
     }
     void feedback(Client& client, Track& track, std::span<const std::uint8_t> bytes) {
+        if (srtp) {
+            rtcp_plain.assign(bytes.begin(), bytes.end());
+            if (!srtp->unprotect_rtcp(rtcp_plain)) {
+                srtcp_auth_failures.store(srtp->srtcp_auth_failures(), std::memory_order_relaxed);
+                return;
+            }
+            bytes = rtcp_plain;
+        }
         if (!valid_feedback(bytes)) return;
         for (std::size_t offset = 0; offset < bytes.size() && client.tcp.value != no_socket;) {
             const auto* packet = bytes.data() + offset;
@@ -766,7 +776,7 @@ struct RtspLiteServer::Impl {
                     [channel](const Track& track) {
                         return track.setup && track.tcp && track.rtcp_channel == channel;
                     });
-                if (feedback_track == client.tracks.end() || size < 4) { malformed(client); return; }
+                if (feedback_track == client.tracks.end() || (!srtp && size < 4)) { malformed(client); return; }
                 if (client.input.size() < size + 4) return;
                 feedback(client, *feedback_track,
                     {reinterpret_cast<const std::uint8_t*>(client.input.data() + 4), size});
@@ -855,9 +865,14 @@ struct RtspLiteServer::Impl {
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - track.rtp_time).count();
         const auto elapsed_ticks = (elapsed_us / 1000000) * clock_rate +
                                    (elapsed_us % 1000000) * clock_rate / 1000000;
-        const auto report = build_rtcp_sender_report({track.ssrc, rtcp_ntp_timestamp(wall_us),
+        auto report = build_rtcp_sender_report({track.ssrc, rtcp_ntp_timestamp(wall_us),
             track.last_timestamp + static_cast<std::uint32_t>(elapsed_ticks),
             track.packet_count, track.octet_count}, "endoscope-rtsp");
+        if (srtp) {
+            if (!srtp->protect_rtcp(report))
+                throw std::runtime_error("SRTCP rejected outgoing RTSP sender report");
+            srtcp_protected_packets.fetch_add(1, std::memory_order_relaxed);
+        }
         // Advance before interleave(), which may reset the track on overflow.
         track.next_report = now + std::chrono::seconds(5);
         if (track.tcp) interleave(client, track.rtcp_channel, report);
@@ -1046,7 +1061,9 @@ RtspServerStats RtspLiteServer::stats() const noexcept {
         impl_->rtsp_sessions_reaped.load(std::memory_order_relaxed),
         impl_->rtcp_nack_received.load(std::memory_order_relaxed),
         impl_->rtp_retransmitted_packets.load(std::memory_order_relaxed),
-        impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0};
+        impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0,
+        impl_->srtcp_protected_packets.load(std::memory_order_relaxed),
+        impl_->srtcp_auth_failures.load(std::memory_order_relaxed)};
 }
 
 }  // namespace rt

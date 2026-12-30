@@ -114,8 +114,8 @@ std::string summary(const RtTelemetryP10& telemetry) {
 }
 }  // namespace
 
-std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
-                                             const RtTelemetryP10& telemetry) {
+static std::vector<std::uint8_t> encode_sc(const cv::Mat& osd_bgr,
+    const RtTelemetryP10& telemetry, const RtTelemetryP19* p19) {
     if (osd_bgr.empty() || osd_bgr.dims != 2 || osd_bgr.type() != CV_8UC3 ||
         osd_bgr.rows > 65535 || osd_bgr.cols > 65535)
         throw std::invalid_argument("DICOM SC requires nonempty CV_8UC3 with dimensions at most 65535");
@@ -168,6 +168,20 @@ std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
     text(out, 0x0010, 0x0020, "LO", "RESEARCH");
     text(out, 0x0010, 0x0030, "DA", "");
     text(out, 0x0010, 0x0040, "CS", "");
+    if (p19) {
+        // Private creator reserves (0011,10xx); no standard clinical meaning is claimed.
+        text(out, 0x0011, 0x0010, "LO", "RT_RESEARCH_EQI");
+        text(out, 0x0011, 0x1001, "UT", std::format(
+            R"({{"eqi_score":{},"eqi_stability_score":{},"eqi_coverage_score":{},)"
+            R"("eqi_duration_score":{},"eqi_modality_score":{},"eqi_measurement_score":{},)"
+            R"("eqi_effective_seconds":{},"heuristic":true,"validated_clinical_index":false,)"
+            R"("measurement_note":"Neutral and excluded without confirmed lesions; not lesion evidence"}})",
+            bounded(p19->eqi_score, 100), bounded(p19->eqi_stability_score, 100),
+            bounded(p19->eqi_coverage_score, 100), bounded(p19->eqi_duration_score, 100),
+            bounded(p19->eqi_modality_score, 100), bounded(p19->eqi_measurement_score, 100),
+            bounded(p19->eqi_effective_seconds, 1e12)));
+        text(out, 0x0011, 0x1002, "LO", "Heuristic research EQI; not a validated clinical index");
+    }
     text(out, 0x0012, 0x0062, "CS", "YES");
     text(out, 0x0012, 0x0063, "LO", "No patient metadata collected; caller supplies redacted pixels");
     text(out, 0x0020, 0x000d, "UI", unique_uid());
@@ -200,6 +214,16 @@ std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
         }
     }
     return out;
+}
+
+std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
+                                             const RtTelemetryP10& telemetry) {
+    return encode_sc(osd_bgr, telemetry, nullptr);
+}
+
+std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
+                                             const RtTelemetryP19& telemetry) {
+    return encode_sc(osd_bgr, telemetry.p18.p17.p16.p15.p14.p13.p12.p11.p10, &telemetry);
 }
 
 }  // namespace rt

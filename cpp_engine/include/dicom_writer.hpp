@@ -16,6 +16,8 @@ public:
     // Throws std::invalid_argument for invalid images, std::length_error on overflow.
     static std::vector<std::uint8_t> encode(const cv::Mat& osd_bgr,
                                              const RtTelemetryP10& telemetry);
+    static std::vector<std::uint8_t> encode(const cv::Mat& osd_bgr,
+                                             const RtTelemetryP19& telemetry);
 };
 
 }  // namespace rt

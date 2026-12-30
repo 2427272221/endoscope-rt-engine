@@ -15,6 +15,7 @@ from ctypes import (
     POINTER,
     Structure,
     byref,
+    c_char,
     c_char_p,
     c_double,
     c_float,
@@ -436,6 +437,32 @@ class RtTelemetryP18(RtTelemetryP17):
                 "srtp_auth_failures": int(self.srtp_auth_failures)}
 
 
+class RtTelemetryP19(RtTelemetryP18):
+    _fields_ = [
+        ("srtcp_protected_packets", c_uint64), ("srtcp_auth_failures", c_uint64),
+        ("gpu_preprocess_active", c_int32), ("gpu_adapter_name", c_char * 128),
+        ("eqi_score", c_double), ("eqi_stability_score", c_double),
+        ("eqi_coverage_score", c_double), ("eqi_duration_score", c_double),
+        ("eqi_modality_score", c_double), ("eqi_measurement_score", c_double),
+        ("eqi_effective_seconds", c_double),
+    ]
+
+    def av12_dict(self):
+        return {"srtcp_protected_packets": int(self.srtcp_protected_packets),
+                "srtcp_auth_failures": int(self.srtcp_auth_failures),
+                "gpu_preprocess_active": bool(self.gpu_preprocess_active),
+                "gpu_adapter_name": bytes(self.gpu_adapter_name).decode("utf-8", errors="replace"),
+                **{name: float(getattr(self, name)) for name, _ in self._fields_ if name.startswith("eqi_")}}
+
+
+AV12_FIELDS = tuple(name for name, _ in RtTelemetryP19._fields_)
+
+
+def _validate_gpu_preprocess(mode):
+    if not isinstance(mode, str) or mode not in {"auto", "d3d11", "cpu"}:
+        raise ValueError("gpu_preprocess must be auto, d3d11 or cpu")
+
+
 def _validate_srtp_key(key):
     if not isinstance(key, str):
         raise ValueError("SRTP key must be a 30-byte hex or base64 string")
@@ -645,6 +672,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p19"):
+            lib.rt_engine_poll_latest_view_p19.argtypes = [
+                c_void_p, POINTER(RtTelemetryP19), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p19.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_gpu_preprocess"):
+            lib.rt_engine_configure_gpu_preprocess.argtypes = [c_void_p, c_char_p]
+            lib.rt_engine_configure_gpu_preprocess.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p18"):
             lib.rt_engine_poll_latest_view_p18.argtypes = [
                 c_void_p, POINTER(RtTelemetryP18), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -888,6 +923,7 @@ class CppCoreEngine:
         shm_sink="",
         enhance_vascular="auto",
         srtp_key="",
+        gpu_preprocess="auto",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -900,7 +936,8 @@ class CppCoreEngine:
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
         _validate_enhance_vascular(enhance_vascular)
         _validate_srtp_key(srtp_key)
-        for suffix, telemetry in (("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_gpu_preprocess(gpu_preprocess)
+        for suffix, telemetry in (("_p19", RtTelemetryP19), ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -944,6 +981,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if self.supports_gpu_preprocess:
+                self.configure_gpu_preprocess(gpu_preprocess)
+            elif gpu_preprocess != "auto":
+                raise CppCoreUnsupportedError("GPU preprocessing configuration requires the P19 DLL")
             if srtp_key:
                 self.configure_srtp(srtp_key)
             if hasattr(self._lib, "rt_engine_set_vascular_enhancement"):
@@ -1048,6 +1089,7 @@ class CppCoreEngine:
         shm_sink="",
         enhance_vascular="auto",
         srtp_key="",
+        gpu_preprocess="auto",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1055,7 +1097,30 @@ class CppCoreEngine:
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
-                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key)
+                   rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
+                   gpu_preprocess)
+
+    @property
+    def supports_gpu_preprocess(self):
+        return hasattr(self._lib, "rt_engine_configure_gpu_preprocess")
+
+    def configure_gpu_preprocess(self, mode="auto"):
+        """Configure preprocessing while stopped; auto tolerates legacy DLLs."""
+        _validate_gpu_preprocess(mode)
+        with self._lock:
+            handle = self._require_handle()
+            function = getattr(self._lib, "rt_engine_configure_gpu_preprocess", None)
+            if function is None:
+                if mode == "auto":
+                    return RT_RC_OK
+                raise CppCoreUnsupportedError("GPU preprocessing configuration requires the P19 DLL")
+            return self._check(function(handle, mode.encode("ascii")), "rt_engine_configure_gpu_preprocess")
+
+    def av12_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP19):
+                raise CppCoreUnsupportedError("AV12 telemetry requires the P19 DLL")
+            return self._telemetry.av12_dict()
 
     def configure_srtp(self, key=""):
         """Set the RTP key while stopped; never log or echo key material."""

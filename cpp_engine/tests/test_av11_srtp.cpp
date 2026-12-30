@@ -540,21 +540,36 @@ void test_rtsp11(bool tcp) {
     nack[0] = 0x81; nack[1] = 205; nack[3] = 3;
     put32_11(nack, 4, 0xabcdef01); put32_11(nack, 8, video_ssrc); put16_11(nack, 12, sequence);
     const auto protected_before = server.stats().srtp_protected_packets;
-    if (tcp) {
-        const char header[]{'$', 1, 0, 16};
-        std::string frame(header, 4);
-        frame.append(reinterpret_cast<const char*>(nack.data()), nack.size());
-        client.send(frame);
-    } else {
-        sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = htons(server_feedback11(setup));
-        require11(sendto(video_udp.rtcp.value, reinterpret_cast<const char*>(nack.data()), static_cast<int>(nack.size()),
-            0, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == static_cast<int>(nack.size()),
-            "AV11 NACK fixture send failed");
+    const auto send_feedback = [&](const std::vector<std::uint8_t>& bytes) {
+        if (tcp) {
+            const char header[]{'$', 1, static_cast<char>(bytes.size() >> 8), static_cast<char>(bytes.size())};
+            std::string frame(header, 4);
+            frame.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            client.send(frame);
+        } else {
+            sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            address.sin_port = htons(server_feedback11(setup));
+            require11(sendto(video_udp.rtcp.value, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
+                0, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == static_cast<int>(bytes.size()),
+                "AV11 NACK fixture send failed");
+        }
+    };
+    const auto rejected_before = server.stats().srtcp_auth_failures;
+    send_feedback(nack);
+    const auto rejection_deadline = Clock11::now() + std::chrono::seconds(2);
+    while (server.stats().srtcp_auth_failures == rejected_before) {
+        server.poll();
+        require11(Clock11::now() < rejection_deadline, "AV11 plaintext NACK rejection timed out");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    require11(server.stats().rtcp_nack_received == 0 && server.stats().rtp_retransmitted_packets == 0,
+              "AV11 plaintext feedback triggered secure retransmission");
+    require11(decoder.protect_rtcp(nack), "AV11 authenticated NACK fixture protection failed");
+    send_feedback(nack);
     const auto retransmitted = tcp ? client.packet(0) : receive11(video_udp.rtp, &server);
     require11(retransmitted == wire && server.stats().rtp_retransmitted_packets == 1 &&
-              server.stats().srtp_protected_packets == protected_before && server.stats().srtp_auth_failures == 0,
+              server.stats().srtp_protected_packets == protected_before && server.stats().srtp_auth_failures == 0 &&
+              server.stats().srtcp_auth_failures == rejected_before + 1,
               "AV11 NACK re-protected or modified the original SRTP datagram");
     auto replay = retransmitted;
     require11(!decoder.unprotect_rtp(replay), "AV11 retransmitted SRTP escaped replay protection");

@@ -1,0 +1,353 @@
+#include "quality_scorer.hpp"
+#include "dicom_writer.hpp"
+#include "optical_flow_tracker.hpp"
+#include "runtime_health.hpp"
+#include "../src/frame_packet.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+void require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+void require_close(double actual, double expected, const char* message) {
+    require(std::abs(actual - expected) < 1e-8, message);
+}
+void finite_score(const rt::QualityScore& score) {
+    for (const auto value : {score.score, score.stability_score, score.coverage_score,
+             score.duration_score, score.modality_score, score.measurement_score})
+        require(std::isfinite(value) && value >= 0 && value <= 100, "EQI must be finite and bounded");
+    require(std::isfinite(score.effective_seconds) && score.effective_seconds >= 0,
+            "effective time must be finite and nonnegative");
+}
+rt::QualityObservation observation(int frame, int modality = 0) {
+    rt::QualityObservation o;
+    o.frame_index = frame;
+    o.pts_us = static_cast<std::int64_t>(frame) * 1000000;
+    o.frame_seconds = 1;
+    o.optical_modality = modality;
+    return o;
+}
+void test_duration_and_no_lesion() {
+    rt::QualityScorer scorer;
+    finite_score(scorer.score());
+    require_close(scorer.score().score, 0, "empty observation cannot earn EQI");
+    double prior = 0;
+    for (int frame = 0; frame <= 370; ++frame) {
+        auto o = observation(frame, frame < 365 ? 0 : 1);
+        o.quadrant_coverage = {100, 100, 100, 100};
+        const auto& s = scorer.observe(o);
+        finite_score(s);
+        require(s.score >= prior, "more stable complete observation must not reduce EQI");
+        prior = s.score;
+    }
+    const auto final = scorer.score();
+    require_close(final.duration_score, 100, "duration must saturate at its heuristic target");
+    require_close(final.modality_score, 100, "WLI and NBI observations must both contribute");
+    require_close(final.score, 100, "no-lesion complete observation must not lose measurement points");
+    require(final.confirmed_lesions == 0 && final.measured_lesions == 0,
+            "no-lesion score must not invent lesion or measurement evidence");
+    require_close(final.measurement_score, 100, "no-lesion measurement component must be neutral");
+    require_close(final.effective_seconds, 370, "effective duration must follow media PTS");
+    scorer.reset();
+    require_close(scorer.score().score, 0, "restart must reset EQI");
+    require_close(scorer.score().effective_seconds, 0, "restart must reset duration");
+    require(scorer.score().confirmed_lesions == 0 && scorer.score().measured_lesions == 0,
+            "restart must reset lesion evidence");
+    scorer.observe(observation(0));
+    scorer.observe(observation(1));
+    require_close(scorer.score().effective_seconds, 1, "reset must accept a fresh source timeline");
+}
+void test_duplicates_gaps_and_quality() {
+    rt::QualityScorer scorer;
+    scorer.observe(observation(0));
+    auto o = observation(1);
+    scorer.observe(o);
+    const auto first = scorer.score();
+    std::array<rt::QualityLesionObservation, 1> evidence{{{9, true, true, true}}};
+    o.lesions = evidence;
+    o.quadrant_coverage = {100, 100, 100, 100};
+    scorer.observe(o);
+    o.frame_index = 2; // New frame index alone is not new media evidence.
+    scorer.observe(o);
+    o.pts_us = 500000;
+    scorer.observe(o);
+    require_close(scorer.score().score, first.score, "duplicates and backward PTS cannot change score");
+    require(scorer.score().confirmed_lesions == 0, "duplicates cannot inject lesion evidence");
+    o = observation(100);
+    scorer.observe(o);
+    require_close(scorer.score().effective_seconds, 2, "large media gaps must not earn unseen observation time");
+    o = observation(101);
+    o.degraded = true;
+    scorer.observe(o);
+    scorer.observe(observation(102));
+    require_close(scorer.score().effective_seconds, 2, "degraded intervals must not earn effective observation");
+    o = observation(103);
+    o.rapid = true;
+    scorer.observe(o);
+    require(scorer.score().stability_score < 100, "RAPID frames must reduce stability");
+    const auto before_degraded_rapid = scorer.score();
+    o = observation(104);
+    o.rapid = true;
+    o.degraded = true;
+    scorer.observe(o);
+    require(scorer.score().stability_score < before_degraded_rapid.stability_score,
+            "degraded RAPID frames must still lower the non-RAPID frame fraction");
+    require_close(scorer.score().effective_seconds, before_degraded_rapid.effective_seconds,
+         "degraded RAPID frames must not earn effective observation time");
+    rt::QualityScorer rapid, stable;
+    for (int i = 0; i < 20; ++i) {
+        auto good = observation(i);
+        auto bad = good;
+        bad.rapid = true;
+        stable.observe(good);
+        rapid.observe(bad);
+    }
+    require_close(stable.score().stability_score, 100, "non-RAPID ratio must reach 100");
+    require_close(rapid.score().stability_score, 0, "all-RAPID observation must have zero stability");
+    require(stable.score().score > rapid.score().score, "stability must contribute to total EQI");
+    rt::QualityScorer malformed;
+    o = observation(0);
+    o.quadrant_coverage = {-1, 1000, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()};
+    o.frame_seconds = std::numeric_limits<double>::infinity();
+    malformed.observe(o);
+    o.frame_index = 1;
+    o.pts_us = 1000000;
+    malformed.observe(o);
+    finite_score(malformed.score());
+    require_close(malformed.score().coverage_score, 25, "coverage must clamp invalid values without NaN propagation");
+    require_close(malformed.score().effective_seconds, 0, "invalid frame durations cannot earn time");
+}
+void test_coverage_modality_and_pairing() {
+    rt::QualityScorer covered, blind, dual, wli;
+    for (int i = 0; i < 20; ++i) {
+        auto o = observation(i);
+        blind.observe(o);
+        wli.observe(o);
+        o.quadrant_coverage = {100, 80, 60, 40};
+        covered.observe(o);
+        o.optical_modality = i >= 10;
+        dual.observe(o);
+    }
+    require_close(covered.score().coverage_score, 70, "coverage must use all four quadrants");
+    require(covered.score().score > blind.score().score, "coverage must improve EQI");
+    require_close(wli.score().modality_score, 50, "WLI alone must not invent NBI observation");
+    require_close(dual.score().modality_score, 100, "observed WLI/NBI must improve modality score");
+    rt::QualityScorer scorer;
+    rt::TrackerFrame tracked;
+    tracked.frame_index = 0;
+    tracked.primary_track_id = 7;
+    tracked.primary_track_measured = true;
+    rt::TrackInfo track;
+    track.id = 7;
+    track.state = rt::TrackState::Confirmed;
+    track.observed = true;
+    tracked.tracks.push_back(track);
+    RtRefinement mask{};
+    mask.mask_track_id = 8; // Wrong lesion ID cannot earn paired measurement.
+    mask.mask_frame_index = 0;
+    mask.contour_count = 3;
+    mask.mask_area_pct = mask.mask_raw_area_pct = 2;
+    mask.mask_eq_diameter_pct = 3;
+    scorer.observe_frame(tracked, mask, 0, 0, 1);
+    require(scorer.score().confirmed_lesions == 1 && scorer.score().measured_lesions == 0,
+            "confirmation without a matching mask cannot earn measurement evidence");
+    require_close(scorer.score().measurement_score, 0, "confirmed unmeasured lesion must be represented");
+    tracked.frame_index = 1;
+    mask.mask_track_id = 7;
+    mask.mask_frame_index = 2; // Future source mask is not paired.
+    scorer.observe_frame(tracked, mask, 0, 1000000, 1);
+    require(scorer.score().measured_lesions == 0, "future mask cannot be accepted");
+    tracked.frame_index = 2;
+    mask.mask_frame_index = 1;
+    mask.contour_x[0] = std::numeric_limits<float>::quiet_NaN();
+    scorer.observe_frame(tracked, mask, 0, 2000000, 1);
+    require(scorer.score().measured_lesions == 0, "nonfinite mask geometry cannot be accepted");
+    tracked.frame_index = 3;
+    mask.contour_x[0] = 0;
+    const double unmeasured = scorer.score().score;
+    scorer.observe_frame(tracked, mask, 0, 3000000, 1);
+    require(scorer.score().measured_lesions == 1 && scorer.score().confirmed_lesions == 1 &&
+            scorer.score().score > unmeasured, "valid source-paired measurements must improve EQI");
+    require_close(scorer.score().measurement_score, 100, "paired confirmed lesion must earn measurement score");
+    tracked.frame_index = 4;
+    scorer.observe_frame(tracked, mask, 0, 4000000, 1);
+    require(scorer.score().confirmed_lesions == 1 && scorer.score().measured_lesions == 1,
+            "repeated masks and track IDs cannot duplicate lesion counts");
+    tracked.frame_index = 5;
+    tracked.primary_track_id = tracked.tracks[0].id = mask.mask_track_id = 8;
+    tracked.tracks[0].state = rt::TrackState::Tentative;
+    mask.mask_frame_index = 5;
+    scorer.observe_frame(tracked, mask, 1, 5000000, 1);
+    require(scorer.score().confirmed_lesions == 1 && scorer.score().measured_lesions == 1,
+            "tentative detections cannot invent confirmed lesion evidence");
+    tracked.frame_index = 6;
+    tracked.tracks[0].state = rt::TrackState::Confirmed;
+    tracked.tracks[0].observed = false;
+    scorer.observe_frame(tracked, mask, 1, 6000000, 1);
+    require(scorer.score().confirmed_lesions == 1 && scorer.score().measured_lesions == 1,
+            "unobserved predictions cannot invent confirmed measurement evidence");
+    tracked.frame_index = 20;
+    tracked.tracks[0].observed = true;
+    scorer.observe_frame(tracked, mask, 1, 20000000, 1);
+    require(scorer.score().confirmed_lesions == 2 && scorer.score().measured_lesions == 1,
+            "expired masks cannot measure a newly confirmed lesion");
+}
+std::string_view dicom_value(const std::vector<std::uint8_t>& data, unsigned group, unsigned element) {
+    const auto u16 = [&](std::size_t i) { return unsigned(data.at(i)) | unsigned(data.at(i + 1)) << 8; };
+    require(data.size() > 132 && std::memcmp(data.data() + 128, "DICM", 4) == 0,
+            "SC must retain a DICOM Part10 preamble");
+    for (std::size_t i = 132; i + 8 <= data.size();) {
+        const auto g = u16(i), e = u16(i + 2);
+        const std::string_view vr(reinterpret_cast<const char*>(data.data() + i + 4), 2);
+        std::size_t header = 8, length = u16(i + 6);
+        if (vr == "OB" || vr == "UT") {
+            header = 12;
+            length = u16(i + 8) | std::size_t(u16(i + 10)) << 16;
+        }
+        require(header <= data.size() - i && length <= data.size() - i - header,
+                "DICOM value exceeds Part10 dataset bounds");
+        if (g == group && e == element)
+            return {reinterpret_cast<const char*>(data.data() + i + header), length};
+        i += header + length;
+    }
+    return {};
+}
+void test_serialization_and_dicom() {
+    RtTelemetryP19 p;
+    std::memset(&p, 0, sizeof(p));
+    rt::QualityScore score;
+    score.score = 72.5;
+    score.stability_score = 80;
+    score.coverage_score = 75;
+    score.duration_score = 50;
+    score.modality_score = 100;
+    score.measurement_score = 100;
+    score.effective_seconds = 180;
+    rt::write_quality_score(p, score);
+    p.srtcp_protected_packets = (1ull << 40) + 3;
+    p.srtcp_auth_failures = 9;
+    p.gpu_preprocess_active = 1;
+    std::strcpy(p.gpu_adapter_name, "GPU \"adapter\"\\test");
+    const auto health = rt::health_json(p, "paused");
+    rt::FramePacket packet;
+    packet.pack(p, {}, {}, "CPU", false, 0, {}, 0, 0, "avc1.42c01e", true);
+    for (const auto text : {"\"eqi_score\":72.5", "\"eqi_stability_score\":80",
+             "\"eqi_coverage_score\":75", "\"eqi_duration_score\":50", "\"eqi_modality_score\":100",
+             "\"eqi_measurement_score\":100", "\"eqi_effective_seconds\":180",
+             "\"srtcp_protected_packets\":1099511627779", "\"srtcp_auth_failures\":9",
+             "\"gpu_preprocess_active\":true", "GPU \\\"adapter\\\"\\\\test",
+             "\"heuristic\":true", "\"validated_clinical_index\":false"}) {
+        require(health.find(text) != std::string::npos, "health schema19 lost a P19 value");
+        require(packet.metadata_json().find(text) != std::string_view::npos, "RTAV metadata lost a P19 value");
+    }
+    require(health.find("\"schema_version\":19") != std::string::npos, "health must advertise schema19");
+    const cv::Mat pixels(1, 2, CV_8UC3, cv::Scalar(11, 22, 33));
+    const auto sc = rt::DicomWriter::encode(pixels, p);
+    require(dicom_value(sc, 0x0011, 0x0010) == "RT_RESEARCH_EQI ", "private EQI creator must be reserved");
+    const auto json = dicom_value(sc, 0x0011, 0x1001);
+    require(json.find("\"eqi_score\":72.5") != std::string_view::npos &&
+            json.find("\"eqi_effective_seconds\":180") != std::string_view::npos &&
+            json.find("\"validated_clinical_index\":false") != std::string_view::npos,
+            "SC private UT JSON must preserve actual EQI and its research qualification");
+    require(dicom_value(sc, 0x0011, 0x1002).find("not a validated clinical index") != std::string_view::npos,
+            "SC must explicitly disavow clinical validation");
+    const auto rgb = dicom_value(sc, 0x7fe0, 0x0010);
+    require(rgb.size() == 6 && rgb[0] == 33 && rgb[1] == 22 && rgb[2] == 11,
+            "P19 metadata must not alter SC pixel rendering");
+    const auto legacy = rt::DicomWriter::encode(pixels, p.p18.p17.p16.p15.p14.p13.p12.p11.p10);
+    require(dicom_value(legacy, 0x0011, 0x1001).empty(), "old SC overload must not invent EQI metadata");
+}
+template<class T> struct Guard {
+    std::uint64_t before;
+    T value;
+    std::uint64_t after;
+    Guard() {
+        std::memset(this, 0, sizeof(*this));
+        before = 0x9182736455463728ull;
+        after = 0x1029384756abcdefull;
+    }
+    void check() const {
+        require(before == 0x9182736455463728ull && after == 0x1029384756abcdefull,
+                "telemetry poll overwrote an ABI canary");
+    }
+};
+void test_poll_canaries_and_restart() {
+    std::unique_ptr<void, decltype(&rt_engine_destroy)> engine(
+        rt_engine_create_p6("models/polyp_best.onnx", 560, 480, 4, 0, "cpu", 0, 0, 1, ""),
+        rt_engine_destroy);
+    require(engine != nullptr, "P19 fixture model must be available");
+    require(rt_engine_configure_gpu_preprocess(engine.get(), "invalid") == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_gpu_preprocess(engine.get(), nullptr) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_gpu_preprocess(engine.get(), "cpu") == RT_RC_OK,
+            "GPU mode must validate stopped-only configuration");
+    require(rt_engine_set_stream_codec(engine.get(), "mjpeg") == RT_RC_OK &&
+            rt_engine_configure_audio(engine.get(), "off", 1) == RT_RC_OK &&
+            rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
+            "P19 engine fixture must start");
+    require(rt_engine_configure_gpu_preprocess(engine.get(), "auto") == RT_RC_ERR_STATE,
+            "GPU preprocessing cannot be reconfigured while started");
+    Guard<RtTelemetryP18> old;
+    Guard<RtTelemetryP19> latest;
+    RtFrameView view{};
+    require(rt_engine_step(engine.get()) == RT_RC_OK, "first P19 fixture step failed");
+    require(rt_engine_poll_latest_view_p18(engine.get(), &old.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_NEW_FRAME, "P18 poll must retain its ABI");
+    old.check();
+    require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_OK, "P19 must share the BGR cursor");
+    latest.check();
+    require_close(latest.value.eqi_effective_seconds, 0, "first frame has no observed media interval");
+    require(latest.value.gpu_preprocess_active == 0 && std::string(latest.value.gpu_adapter_name) == "cpu",
+            "CPU preprocessing telemetry must reflect actual execution");
+    require(rt_engine_step(engine.get()) == RT_RC_OK, "second P19 fixture step failed");
+    require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_NEW_FRAME, "P19 poll must return real publication");
+    latest.check();
+    require(std::isfinite(latest.value.eqi_score) && latest.value.eqi_score >= 0 && latest.value.eqi_score <= 100,
+            "engine EQI must remain bounded");
+    const auto prior_time = latest.value.eqi_effective_seconds;
+    require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_OK, "repeat poll must not publish a duplicate");
+    require_close(latest.value.eqi_effective_seconds, prior_time, "polling cannot advance observation duration");
+    require(rt_engine_stop(engine.get()) == RT_RC_OK &&
+            rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
+            "P19 engine fixture must restart");
+    require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_OK, "restart must not retain a stale frame");
+    latest.check();
+    require_close(latest.value.eqi_score, 0, "engine restart must clear EQI");
+    require_close(latest.value.eqi_effective_seconds, 0, "engine restart must clear observation time");
+    require(rt_engine_stop(engine.get()) == RT_RC_OK, "P19 engine fixture must stop");
+}
+} // namespace
+
+void test_av12_eqi() {
+    static_assert(sizeof(RtTelemetryP17) == 1800 && sizeof(RtTelemetryP18) == 1824 && sizeof(RtTelemetryP19) == 2032);
+    static_assert(offsetof(RtTelemetryP19, p18) == 0 && offsetof(RtTelemetryP19, srtcp_protected_packets) == 1824 &&
+                  offsetof(RtTelemetryP19, srtcp_auth_failures) == 1832 && offsetof(RtTelemetryP19, gpu_preprocess_active) == 1840 &&
+                  offsetof(RtTelemetryP19, gpu_adapter_name) == 1844 && offsetof(RtTelemetryP19, eqi_score) == 1976 &&
+                  offsetof(RtTelemetryP19, eqi_stability_score) == 1984 && offsetof(RtTelemetryP19, eqi_coverage_score) == 1992 &&
+                  offsetof(RtTelemetryP19, eqi_duration_score) == 2000 && offsetof(RtTelemetryP19, eqi_modality_score) == 2008 &&
+                  offsetof(RtTelemetryP19, eqi_measurement_score) == 2016 && offsetof(RtTelemetryP19, eqi_effective_seconds) == 2024);
+    test_duration_and_no_lesion();
+    test_duplicates_gaps_and_quality();
+    test_coverage_modality_and_pairing();
+    test_serialization_and_dicom();
+    test_poll_canaries_and_restart();
+    RtTelemetryP19 telemetry;
+    RtFrameView view{};
+    require(rt_engine_poll_latest_view_p19(nullptr, &telemetry, nullptr, 0, nullptr, nullptr, 0, nullptr, &view)
+                == RT_RC_ERR_ARGUMENT && rt_engine_configure_gpu_preprocess(nullptr, "cpu") == RT_RC_ERR_ARGUMENT,
+            "P19 API must reject null handles");
+}

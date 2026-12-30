@@ -19,6 +19,8 @@ struct RtspServerStats {
     std::uint64_t rtp_retransmitted_packets = 0;
     std::uint64_t srtp_protected_packets = 0;
     std::uint64_t srtp_auth_failures = 0;
+    std::uint64_t srtcp_protected_packets = 0;
+    std::uint64_t srtcp_auth_failures = 0;
 };
 
 // IPv4 RTSP/1.0 server for /live (H264/PT96, optional mono AAC/PT97).

@@ -46,6 +46,7 @@ from engine.cpp_bridge import (
     CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
+    _validate_gpu_preprocess, AV12_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -528,7 +529,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 18, "state": state, "healthy": False,
+        "schema_version": 19, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -548,6 +549,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "srtp_active": None, "srtp_protected_packets": None, "srtp_auth_failures": None,
         "hls_variant_count": None,
         "vascular_enhance_active": None, "cold_start_first_frame_ms": None,
+        **dict.fromkeys(AV12_FIELDS),
     }
 
 
@@ -636,12 +638,15 @@ class CompareEngine:
         shm_sink="",
         enhance_vascular="auto",
         srtp_key="",
+        gpu_preprocess="auto",
     ):
         if enhance_vascular not in {"auto", "on", "off"}:
             raise ValueError("enhance_vascular must be auto, on or off")
         self.enhance_vascular = enhance_vascular
         _validate_srtp_key(srtp_key)
         self.srtp_key = srtp_key
+        _validate_gpu_preprocess(gpu_preprocess)
+        self.gpu_preprocess = gpu_preprocess
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
@@ -1050,7 +1055,9 @@ class CompareEngine:
                         "cold_start_first_frame_ms", "srtp_active", "srtp_protected_packets",
                         "srtp_auth_failures", "hls_variant_count"):
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=18, available=True, native=True, backend="cpp")
+            for key in AV12_FIELDS:
+                snapshot.setdefault(key, None)
+            snapshot.update(schema_version=19, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -1171,6 +1178,7 @@ class CompareEngine:
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
                         enhance_vascular=self.enhance_vascular,
                         srtp_key=self.srtp_key,
+                        gpu_preprocess=self.gpu_preprocess,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1187,6 +1195,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.gpu_preprocess != "auto":
+                    raise CppCoreUnsupportedError("GPU preprocessing configuration requires the native P19 engine")
                 if self.srtp_key:
                     raise CppCoreUnsupportedError("SRTP requires the native P18 engine")
                 if self.enhance_vascular != "auto":
@@ -1535,6 +1545,7 @@ class CompareEngine:
                     "nice_confidence": 0.0,
                     "jpeg_encode_ms": jpeg_encode_ms,
                     "jpeg_base64": jpeg_base64,
+                    **dict.fromkeys(AV12_FIELDS),
                 }
                 with ctx.condition:
                     if session is ctx.right_session[0]:
@@ -1676,6 +1687,7 @@ def create_app(
     shm_sink="",
     enhance_vascular="auto",
     srtp_key="",
+    gpu_preprocess="auto",
 ):
     if enhance_vascular not in ("auto", "on", "off"):
         raise ValueError("enhance_vascular must be auto, on or off")
@@ -1685,6 +1697,7 @@ def create_app(
     _validate_av8_config(rtsp_auth, clip_dir)
     _validate_av9_config(rtsp_timeout_sec, shm_sink)
     _validate_srtp_key(srtp_key)
+    _validate_gpu_preprocess(gpu_preprocess)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1712,6 +1725,7 @@ def create_app(
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 enhance_vascular=enhance_vascular,
                 srtp_key=srtp_key,
+                gpu_preprocess=gpu_preprocess,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -2083,6 +2097,7 @@ if __name__ == "__main__":
     parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
     parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
+    parser.add_argument("--gpu-preprocess", choices=("auto", "d3d11", "cpu"), default="auto")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -2110,7 +2125,7 @@ if __name__ == "__main__":
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
-                     srtp_key=args.srtp_key)
+                     srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

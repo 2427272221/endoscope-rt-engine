@@ -66,6 +66,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--srtp-key hex_or_base64_master_key_and_salt]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
                 << "  [--enhance-vascular auto|on|off]\n"
+                << "  [--gpu-preprocess auto|d3d11|cpu]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -142,6 +143,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--enhance-vascular") {
             rt::parse_vascular_enhancement_mode(value.c_str());
             config.enhance_vascular = value;
+        } else if (flag == "--gpu-preprocess") {
+            if (value != "auto" && value != "d3d11" && value != "cpu")
+                throw std::invalid_argument("--gpu-preprocess must be auto, d3d11 or cpu");
+            config.gpu_preprocess = value;
         } else if (flag == "--aux-video") {
             config.aux_video = value;
         } else if (flag == "--log-file") {
@@ -324,6 +329,8 @@ int main_impl(int argc, char** argv) {
             server_config.demuxer = config.demuxer;
             server_config.stream_codec = config.stream_codec;
             server_config.enhance_vascular = config.enhance_vascular;
+            server_config.gpu_preprocess = config.gpu_preprocess;
+            server_config.srtp_key = config.srtp_key;
             server_config.audio_source = config.audio_source;
             server_config.audio_mute = config.audio_mute;
             server_config.clock_domain = config.clock_domain;
@@ -408,6 +415,11 @@ int main_impl(int argc, char** argv) {
                   << " audio_rms_dbfs=" << summary.audio_rms_dbfs
                   << " acoustic_alerts_played=" << summary.acoustic_alerts_played
                   << " voice_markers_count=" << summary.voice_markers_count << '\n';
+        std::cout << "gpu_preprocess_active=" << summary.gpu_preprocess_active
+                  << " gpu_adapter_name=" << summary.gpu_adapter_name
+                  << " srtcp_protected_packets=" << summary.srtcp_protected_packets
+                  << " srtcp_auth_failures=" << summary.srtcp_auth_failures
+                  << " eqi_score=" << summary.eqi_score << '\n';
         std::cout << "active_ep=" << summary.active_ep
                   << " ep_device_label=" << summary.ep_device_label
                   << " ep_fallback=" << summary.ep_fallback

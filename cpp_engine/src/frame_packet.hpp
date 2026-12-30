@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rt_c_api.h"
+#include "runtime_health.hpp"
 #include "scale_calibrator.hpp"
 #include "optical_flow_tracker.hpp"
 
@@ -96,6 +97,25 @@ struct FramePacket {
     std::string_view metadata_json() const {
         return {reinterpret_cast<const char*>(data.data() + 8),
                 static_cast<std::size_t>(header_bytes)};
+    }
+
+    void pack(const RtTelemetryP19& p19,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        const auto& p18 = p19.p18;
+        const auto& p17 = p18.p17;
+        const auto& p16 = p17.p16;
+        const auto& p15 = p16.p15;
+        const auto& p14 = p15.p14;
+        const auto& p13 = p14.p13;
+        const auto& p12 = p13.p12;
+        pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12,
+             &p13, &p14, &p15, &p16, &p17, &p18, &p19);
     }
 
     void pack(const RtTelemetryP18& p18,
@@ -230,7 +250,7 @@ struct FramePacket {
               const RtTelemetryP12* p12 = nullptr, const RtTelemetryP13* p13 = nullptr,
               const RtTelemetryP14* p14 = nullptr, const RtTelemetryP15* p15 = nullptr,
               const RtTelemetryP16* p16 = nullptr, const RtTelemetryP17* p17 = nullptr,
-              const RtTelemetryP18* p18 = nullptr) {
+              const RtTelemetryP18* p18 = nullptr, const RtTelemetryP19* p19 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -253,6 +273,10 @@ struct FramePacket {
         std::format_to(out,
             R"("video_bytes":{},"audio_bytes":{},"audio_sample_rate":{},"audio_channels":1,"audio_format":"pcm_s16le","audio_pts_us":{},)",
             jpeg.size(), audio_bytes, audio_bytes ? 48000 : 0, p8.pts_us);
+        if (p19) {
+            append_p19_json(out, *p19);
+            data.push_back(',');
+        }
         if (p18) {
             std::format_to(out,
                 R"("srtp_active":{},"srtp_protected_packets":{},"srtp_auth_failures":{},"hls_variant_count":{},)",

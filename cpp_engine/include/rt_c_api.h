@@ -581,6 +581,32 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p18(
     void* engine, RtTelemetryP18* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P19 appends to the unchanged 1824-byte P18 prefix. Natural padding before
+ * eqi_score; sizeof 2032. EQI is a heuristic research score, not a validated
+ * clinical index. No-lesion measurement score is neutral, not lesion evidence. */
+typedef struct RtTelemetryP19 {
+    RtTelemetryP18 p18;
+    uint64_t srtcp_protected_packets;
+    uint64_t srtcp_auth_failures;
+    int32_t gpu_preprocess_active;
+    char gpu_adapter_name[128];
+    double eqi_score;
+    double eqi_stability_score;
+    double eqi_coverage_score;
+    double eqi_duration_score;
+    double eqi_modality_score;
+    double eqi_measurement_score;
+    double eqi_effective_seconds;
+} RtTelemetryP19;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p19(
+    void* engine, RtTelemetryP19* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. auto|d3d11|cpu; unsupported/failed hardware uses CPU. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_gpu_preprocess(
+    void* engine, const char* mode);
+
 /* Stopped only. Empty disables SRTP; otherwise 30-byte hex or base64 key+salt.
  * Key provisioning and SDP confidentiality are the caller's responsibility. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_srtp(void* engine, const char* key);

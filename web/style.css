@@ -410,6 +410,22 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #clipsSavedCount { color: var(--teal-bright); border-left: 1px solid var(--line); padding-left: 6px; }
 
 /* Clinical inspector */
+.native-health-card { order: -1; border-top: 2px solid var(--teal); background: linear-gradient(120deg, var(--bg-surface), var(--bg-inset)); }
+.native-health-card .qc-readout strong::before { display: none; }
+.native-health-card .chart-head { gap: 8px; flex-wrap: wrap; }
+.research-tag { border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; color: var(--muted); font: 9px var(--font-mono); letter-spacing: .08em; }
+.eqi-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 0 8px; }
+.eqi-heading .readout-label { display: block; margin-bottom: 5px; }
+#eqiScore { font-size: 32px; line-height: 1; letter-spacing: -.04em; color: var(--teal-bright); }
+.eqi-unit { font: 11px var(--font-mono); color: var(--muted); }
+.eqi-readout { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.eqi-readout strong { color: var(--teal-bright); }
+.eqi-disclaimer { border-left: 2px solid #B98935; padding-left: 8px; line-height: 1.5; }
+#gpuPreprocess, #srtcpStatus { color: var(--teal-bright); }
+#gpuAdapterName { font-size: 10px; }
+#qualityHealthBadge { color: var(--teal-bright); line-height: 1.4; }
+@media (max-width: 1100px) { .brand { flex-wrap: wrap; } }
+@media (max-width: 365px) { .eqi-readout { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .telemetry-inspector, .event-stream, .chart-table > div { scrollbar-color: #344258 transparent; scrollbar-width: thin; }
 .telemetry-inspector { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; }
 .telemetry-inspector > * { flex-shrink: 0; }

@@ -65,6 +65,8 @@ struct RtpUdpStats {
     int abr_target_bitrate_kbps = 1200;
     std::uint64_t srtp_protected_packets = 0;
     std::uint64_t srtp_auth_failures = 0;
+    std::uint64_t srtcp_protected_packets = 0;
+    std::uint64_t srtcp_auth_failures = 0;
 };
 
 // Single-producer UDP sender. Construction resolves host:port (or [IPv6]:port),
@@ -88,9 +90,10 @@ public:
     // Producer-thread hot update; clamps the current target immediately.
     // Invalid bounds (outside 64..100000 kbps or min > max) leave state intact.
     void set_bitrate_bounds(int min_kbps, int max_kbps);
-    // Explicit injection shares exactly the receive parser and ABR path. Returns
-    // false without changing stats/ABR if the whole datagram is not valid or no
-    // RR block names this sender. Serialized with send()/poll_rtcp().
+    // Explicit injection shares exactly the receive parser and ABR path. Secure
+    // mode requires authenticated SRTCP, including here. Rejected input never
+    // changes RR/ABR state; SRTCP rejection (including replay) increments srtcp_auth_failures.
+    // Serialized with send()/poll_rtcp(). Provider/allocator failures throw.
     bool ingest_rtcp(std::span<const std::uint8_t> datagram);
     // Individual counters can be observed concurrently with the producer.
     RtpUdpStats stats() const noexcept;
