@@ -317,6 +317,17 @@
     modalitySelect: document.getElementById("modalitySelect"),
     backendBadge: document.getElementById("backendBadge"),
     mediaBackendBadge: document.getElementById("mediaBackendBadge"),
+    audioMuteBtn: document.getElementById("audioMuteBtn"),
+    audioCueState: document.getElementById("audioCueState"),
+    audioRmsMeter: document.getElementById("audioRmsMeter"),
+    audioRmsValue: document.getElementById("audioRmsValue"),
+    avSyncState: document.getElementById("avSyncState"),
+    avSyncOffset: document.getElementById("avSyncOffset"),
+    audioBackend: document.getElementById("audioBackend"),
+    audioFormat: document.getElementById("audioFormat"),
+    audioAlerts: document.getElementById("audioAlerts"),
+    audioMarkers: document.getElementById("audioMarkers"),
+    audioCorrections: document.getElementById("audioCorrections"),
     streamCodecSelect: document.getElementById("streamCodecSelect"),
     streamProtocol: document.getElementById("streamProtocol"),
     streamBitrate: document.getElementById("streamBitrate"),
@@ -445,6 +456,7 @@
   let actualEngine = null;
   let modelPrecision = null;
   let opticalModalityMode = "auto";
+  let audioMuted = false;
   let rightDone = false;
   const fpsWindow = { left: [], right: [] };
   let elapsedMs = 0;
@@ -484,6 +496,41 @@
     dom.streamDecoder.textContent = stats.protocol === "RTAV" ? `WebCodecs ${stats.codec}` : stats.protocol === "RTFR" ? "Browser JPEG" : "--";
     dom.streamRecovery.textContent = `${stats.recoveries} / ${stats.dropped}`;
     dom.streamProtocol.title = stats.protocol === "RTAV" ? "H.264 Annex-B over WebSocket, not RTP/WebRTC" : "MJPEG over WebSocket";
+  }
+
+  function setAudioMuted(muted) {
+    if (typeof muted !== "boolean") return;
+    audioMuted = muted;
+    dom.audioCueState.textContent = muted ? "Mute" : "On";
+    dom.audioMuteBtn.setAttribute("aria-pressed", String(muted));
+    dom.audioMuteBtn.setAttribute("aria-label", `${muted ? "Enable" : "Mute"} server-local audio cues`);
+  }
+
+  function updateAudioReadout(right) {
+    const backend = ["off", "synthetic", "wasapi"].includes(right?.audio_backend_label)
+      ? right.audio_backend_label : null;
+    const available = backend !== null && Number.isInteger(right?.av_sync_state) &&
+      right.av_sync_state >= 0 && right.av_sync_state <= 3;
+    const state = available ? ["VIDEO_ONLY", "IN_SYNC", "AUDIO_LEAD", "AUDIO_LAG"][right.av_sync_state] : "UNAVAILABLE";
+    dom.avSyncState.textContent = state;
+    dom.avSyncState.dataset.level = state === "IN_SYNC" ? "good" :
+      state === "AUDIO_LEAD" || state === "AUDIO_LAG" ? "warn" : "unknown";
+    dom.avSyncOffset.textContent = available && right.av_sync_state !== 0 ? formatMs(right.av_sync_offset_ms) : "-- ms";
+    dom.audioBackend.textContent = backend || "--";
+    const rate = Number.isSafeInteger(right?.audio_sample_rate) && right.audio_sample_rate > 0
+      ? right.audio_sample_rate : null;
+    const recording = ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"].includes(right?.video_encoder_backend);
+    dom.audioFormat.textContent = backend && backend !== "off" && rate
+      ? `PCM ${rate / 1000} kHz mono${recording && rate === 48000 ? " / AAC 48 kHz MP4" : ""}` : "--";
+    dom.audioAlerts.textContent = available ? formatInteger(right.acoustic_alerts_played) : "--";
+    const vad = right?.voice_activity_active;
+    dom.audioMarkers.textContent = available ? `${formatInteger(right.voice_markers_count)} / ${vad === true || vad === 1 ? "ACTIVE" : vad === false || vad === 0 ? "quiet" : "--"}` : "--";
+    dom.audioCorrections.textContent = available ? `${formatInteger(right.av_sync_corrections)} / ${formatMs(right.cue_response_latency_ms)}` : "--";
+    const rms = backend && backend !== "off" && isFiniteNumber(right?.audio_rms_dbfs)
+      ? right.audio_rms_dbfs : null;
+    dom.audioRmsMeter.value = rms === null ? -96 : clamp(rms, -96, 0);
+    dom.audioRmsMeter.title = rms === null ? "Native audio RMS unavailable" : `${rms.toFixed(1)} dBFS`;
+    dom.audioRmsValue.textContent = rms === null ? "-- dBFS" : `${rms.toFixed(1)} dBFS`;
   }
 
   function showBackend(ep, binding, protocol, device, stream = {}) {
@@ -982,6 +1029,7 @@
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
     dom.exportBtn.disabled = exportInProgress || sessionTelemetry.length === 0;
     dom.traceExportBtn.disabled = !connected;
+    dom.audioMuteBtn.disabled = !connected || commandPending;
   }
 
   function applyState(state, errorText) {
@@ -1287,6 +1335,7 @@
     latestRightFrame = null;
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
     clearHud();
+    updateAudioReadout(null);
     updateLegends();
     dom.latencyTableBody.replaceChildren();
     dom.areaTableBody.replaceChildren();
@@ -1836,6 +1885,7 @@
       window.clearTimeout(commandTimer);
       commandTimer = null;
     }
+    if (typeof message.audio_muted === "boolean") setAudioMuted(message.audio_muted);
     const action = message.action;
     const state = STATE_LABELS[message.state] ? message.state : null;
     if (action === "reset") {
@@ -1853,6 +1903,9 @@
       setModalityMode(mode);
       setNotice(`Optical modality set to ${mode.toUpperCase()}.`, "info");
       addEvent(`Optical modality routing changed to ${mode.toUpperCase()}.`);
+    } else if (action === "audio_mute") {
+      setNotice(`Server-local audio cues ${audioMuted ? "muted" : "enabled"}. Browser audio is not transported.`, "info");
+      updateButtons();
     } else if (action === "stream_codec") {
       dom.streamCodecSelect.value = message.stream_codec;
       setNotice(`Requested ${message.stream_codec === "h264" ? "H.264 RTAV" : "MJPEG RTFR"}; waiting for actual packets.`, "info");
@@ -1878,6 +1931,7 @@
 
   function handleStatus(message) {
     const previous = appState;
+    if (typeof message.audio_muted === "boolean") setAudioMuted(message.audio_muted);
     rightDone = Boolean(message.right_done);
     if (typeof message.optical_modality_mode === "string") {
       setModalityMode(message.optical_modality_mode.toLowerCase());
@@ -2007,6 +2061,7 @@
     }
 
     updateHud(latest.left, latest.right);
+    updateAudioReadout(latest.right);
 
     if (newLeft || newRight) {
       const current = latest.right;
@@ -2090,6 +2145,9 @@
         runs: number(right.stage2_runs),
         physical: physicalReadout(right),
         device: safeDeviceLabel(right) || "--",
+        audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
+          Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
+          ? number(right.av_sync_offset_ms) : null },
         sweep: sweepReadout(right),
         stages: {
           decode: number(right.decode_ms),
@@ -2318,6 +2376,26 @@
     return {
       TemplateIdentifier: "1500", MappingResource: "DCMR", Modality: "SR",
       Disclaimer: "TID 1500-inspired semantic research JSON only; not a conformant DICOM dataset, DICOM binary SR or clinical assessment.",
+      AudioSynchronization: {
+        backend: ["off", "synthetic", "wasapi"].includes(r.audio_backend_label) ? r.audio_backend_label : null,
+        state: ["off", "synthetic", "wasapi"].includes(r.audio_backend_label) && Number.isInteger(r.av_sync_state)
+          ? ["VIDEO_ONLY", "IN_SYNC", "AUDIO_LEAD", "AUDIO_LAG"][r.av_sync_state] ?? "UNAVAILABLE" : "UNAVAILABLE",
+        offset_ms: r.av_sync_state > 0 && r.av_sync_state <= 3 &&
+          ["synthetic", "wasapi"].includes(r.audio_backend_label) && Number.isFinite(r.av_sync_offset_ms) ? r.av_sync_offset_ms : null,
+        sample_rate_hz: Number.isSafeInteger(r.audio_sample_rate) && r.audio_sample_rate > 0 ? r.audio_sample_rate : null,
+        muted: typeof r.audio_muted === "boolean" ? r.audio_muted : r.audio_muted === 0 ? false : r.audio_muted === 1 ? true : null,
+        voice_activity_active: typeof r.voice_activity_active === "boolean" ? r.voice_activity_active :
+          r.voice_activity_active === 0 ? false : r.voice_activity_active === 1 ? true : null,
+        rms_dbfs: Number.isFinite(r.audio_rms_dbfs) && r.audio_rms_dbfs >= -120 && r.audio_rms_dbfs <= 0 ? r.audio_rms_dbfs : null,
+        recording_format: ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"].includes(r.video_encoder_backend) &&
+          ["synthetic", "wasapi"].includes(r.audio_backend_label) && r.audio_sample_rate === 48000 ? "AAC 48 kHz mono MP4" : null,
+        acoustic_alerts_played: count(r.acoustic_alerts_played), voice_markers_count: count(r.voice_markers_count),
+        corrections: count(r.av_sync_corrections), audio_pts_us: count(r.audio_pts_us),
+        cue_response_latency_ms: Number.isFinite(r.cue_response_latency_ms) && r.cue_response_latency_ms >= 0 ? r.cue_response_latency_ms : null,
+        bounds: { in_sync_offset_ms: [-20, 20], rms_dbfs: [-120, 0], rms_meter_dbfs: [-96, 0] },
+        timing_boundary: "Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift.",
+        transport: "Native server-local capture and cues; RTAV/RTFR carry video + telemetry only, not browser audio.",
+      },
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -2359,6 +2437,26 @@
     anchor.click();
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  function buildAudioReport(audio, samples) {
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : "--";
+    const fixed = value => Number.isFinite(value) ? value.toFixed(1) : "--";
+    let min = null, max = null;
+    for (const sample of samples) {
+      const offset = sample.audio?.offset_ms;
+      if (Number.isFinite(offset)) {
+        min = min === null ? offset : Math.min(min, offset);
+        max = max === null ? offset : Math.max(max, offset);
+      }
+    }
+    const backend = ["off", "synthetic", "wasapi"].includes(audio.backend) ? audio.backend : "--";
+    const state = ["VIDEO_ONLY", "IN_SYNC", "AUDIO_LEAD", "AUDIO_LAG"].includes(audio.state) ? audio.state : "UNAVAILABLE";
+    return `<h2>A/V Sync &amp; Audio</h2>
+      <p>Backend: ${backend} · State: ${state} · Offset (video minus audio): ${fixed(audio.offset_ms)} ms · Observed offset bounds: ${fixed(min)} to ${fixed(max)} ms (received samples only).</p>
+      <p>PCM sample rate: ${count(audio.sample_rate_hz)} Hz mono · Recording: ${audio.recording_format === "AAC 48 kHz mono MP4" ? audio.recording_format : "--"} · Muted: ${audio.muted === true ? "yes" : audio.muted === false ? "no" : "--"} · VAD: ${audio.voice_activity_active === true ? "active" : audio.voice_activity_active === false ? "quiet" : "--"} · RMS: ${fixed(audio.rms_dbfs)} dBFS.</p>
+      <p>Acoustic cues played: ${count(audio.acoustic_alerts_played)} · Voice markers: ${count(audio.voice_markers_count)} · Sync corrections: ${count(audio.corrections)} · Cue response: ${fixed(audio.cue_response_latency_ms)} ms · Audio PTS: ${count(audio.audio_pts_us)} us.</p>
+      <p>IN_SYNC tolerance: ±20 ms; RMS display bounds: -96 to 0 dBFS. Cues are server-local; RTAV/RTFR carry video + telemetry only, not browser audio. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift. VAD marks energy activity, not speech recognition.</p>`;
   }
 
   function buildOfflineCharts(source, samples, coverage, mask) {
@@ -2457,7 +2555,7 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}<h2>Streaming and SEI verification</h2>
       <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
@@ -2639,6 +2737,9 @@
   }
 
   function bindEvents() {
+    dom.audioMuteBtn.addEventListener("click", () => {
+      sendControl({ action: "audio_mute", muted: !audioMuted });
+    });
     dom.streamCodecSelect.addEventListener("change", () => {
       const codec = dom.streamCodecSelect.value;
       av2Stream.reset(codec === "h264");

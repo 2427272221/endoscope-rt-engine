@@ -109,6 +109,11 @@ SUMMARY_FIELDS = (
     "browser_raf_fps", "browser_video_fps", "browser_chart_hz", "browser_console_errors",
     "stream_codec_label", "stream_bitrate_kbps", "bandwidth_saved_pct", "sei_aligned_frames",
     "sei_alignment_pct", "rtp_packets_packetized", "rtp_overhead_pct", "stream_keyframes",
+    "audio_backend_label", "audio_encoder_backend", "audio_sample_rate", "audio_samples",
+    "audio_padding_samples", "audio_packets", "audio_decoded_samples", "audio_encode_ms",
+    "av_sync_offset_mean_ms", "av_sync_abs_p95_ms", "av_sync_abs_max_ms",
+    "cue_response_latency_ms", "acoustic_alerts_played", "voice_markers_count",
+    "record_size_delta_bytes", "record_size_delta_pct", "mux_wall_ms",
 )
 
 
@@ -142,7 +147,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if row.get("experiment") in {"p6", "p7", "av1", "av2", "architecture"}:
+        if row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -1218,7 +1223,7 @@ def main():
     # Keep the measurements collected separately from the scheduling runs.
     if SUMMARY_PATH.exists():
         summary_rows.extend(r for r in read_csv_rows(SUMMARY_PATH)
-                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "av1", "av2", "architecture"})
+                            if r["experiment"] in {"cpp_ring_qdq", "rtfr", "tracking_legacy", "p5", "p6", "p7", "av1", "av2", "av3", "architecture"})
     prior = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
     if prior:
         for start, end in [("### 2.1 Four-video", "## 3. Cross-Frame"),

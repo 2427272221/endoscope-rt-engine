@@ -27,6 +27,8 @@ struct PipelineConfig {
     std::string video = "data/test_videos/102.mp4";
     std::string demuxer = "ffmpeg";
     std::string stream_codec = "h264";
+    std::string audio_source = "auto";
+    bool audio_mute = false;
     std::string record_mp4_path;
     std::string mode = "ring";
     std::string metrics_path;
@@ -99,6 +101,11 @@ struct PipelineSummary {
     std::uint64_t video_record_dropped = 0;
     std::uint64_t video_record_encoded = 0;
     double video_encode_ms = 0;
+    std::string audio_backend_label;
+    double av_sync_offset_ms = 0;
+    int av_sync_state = 0;
+    float audio_rms_dbfs = -120;
+    std::uint64_t acoustic_alerts_played = 0, voice_markers_count = 0;
     std::string active_ep = "unknown";
     std::string ep_device_label;
     bool ep_fallback = false;

@@ -1,4 +1,5 @@
 #include "rt_c_api.h"
+#include "clinical_audio.hpp"
 #include "phi_masker.hpp"
 #include "hard_example_miner.hpp"
 
@@ -60,6 +61,9 @@ static_assert(sizeof(RtTelemetryP8) == 768 &&
 
 static_assert(sizeof(RtTelemetryP9) == 832 &&
               offsetof(RtTelemetryP9, stream_codec_label) == sizeof(RtTelemetryP8));
+
+static_assert(sizeof(RtTelemetryP10) == 936 &&
+              offsetof(RtTelemetryP10, audio_backend_label) == sizeof(RtTelemetryP9));
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -319,14 +323,16 @@ public:
             if (video_width != width_ || video_height != height_) {
                 throw std::invalid_argument("video frame size does not match engine frame size");
             }
+            audio_.start(audio_source_, audio_muted_.load(), fps_);
             if (!record_mp4_path_.empty()) {
                 mp4_recorder_ = std::make_unique<rt::FMP4VideoRecorder>();
-                mp4_recorder_->open(record_mp4_path_, width_, height_, fps_);
+                mp4_recorder_->open(record_mp4_path_, width_, height_, fps_, 8, audio_.enabled());
             }
         } catch (const std::exception& error) {
             capture_.release();
             media_reader_.close();
             mp4_recorder_.reset();
+            audio_.stop();
             return fail(RT_RC_ERR_RUNTIME, std::string("media: ") + error.what());
         }
         last_pts_us_ = -1;
@@ -373,6 +379,7 @@ public:
             last_packet_version_ = 0;
             latest_telemetry_ = {};
             latest_p9_ = {};
+            latest_p10_ = {};
             current_ = {};
             latest_tracks_.clear();
             latest_flows_.clear();
@@ -470,6 +477,25 @@ public:
         }
         demuxer_ = demuxer;
         record_mp4_path_ = record_path;
+        return RT_RC_OK;
+    }
+
+    int32_t configure_audio(const char* source, int muted) {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring audio");
+        if (!source || (std::strcmp(source, "auto") && std::strcmp(source, "wasapi") &&
+                        std::strcmp(source, "synthetic") && std::strcmp(source, "off")) ||
+            (muted != 0 && muted != 1)) {
+            return fail(RT_RC_ERR_ARGUMENT, "invalid audio source or mute flag");
+        }
+        audio_source_ = source;
+        return set_audio_muted(muted);
+    }
+
+    int32_t set_audio_muted(int muted) {
+        if (muted != 0 && muted != 1) return fail(RT_RC_ERR_ARGUMENT, "mute must be 0 or 1");
+        audio_muted_.store(muted != 0);
+        audio_.set_muted(muted != 0);
         return RT_RC_OK;
     }
 
@@ -637,7 +663,7 @@ public:
                         RtRefinement* refinement = nullptr, RtRadar* radar = nullptr,
                         RtPhysicalSize* physical = nullptr, RtTelemetryP6* p6 = nullptr,
                         RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr,
-                        RtTelemetryP9* p9 = nullptr) {
+                        RtTelemetryP9* p9 = nullptr, RtTelemetryP10* p10 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -651,9 +677,10 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if ((ended_ || errored_) && p9) *p9 = latest_p9_;
+            if ((ended_ || errored_) && p10) *p10 = latest_p10_;
+            else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -662,7 +689,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p9) *p9 = latest_p9_;
+        if (p10) *p10 = latest_p10_;
+        else if (p9) *p9 = latest_p9_;
         else if (p8) *p8 = latest_telemetry_;
         else if (p7) *p7 = latest_telemetry_.p7;
         else if (p6) *p6 = latest_telemetry_.p7.p6;
@@ -734,6 +762,7 @@ private:
     bool finish_media() {
         if (media_finished_) return !mp4_recorder_ || mp4_recorder_->error().empty();
         media_finished_ = true;
+        audio_.stop();
         media_reader_.close();
         capture_.release();
         if (!mp4_recorder_) return true;
@@ -744,6 +773,7 @@ private:
             latest_telemetry_.video_record_encoded = mp4_recorder_->encoded();
             latest_telemetry_.video_encode_ms = mp4_recorder_->encode_ms();
             latest_p9_.p8 = latest_telemetry_;
+            latest_p10_.p9 = latest_p9_;
         }
         const auto error = mp4_recorder_->error();
         if (!error.empty()) {
@@ -954,6 +984,8 @@ private:
         }
         const std::uint64_t render_done_ns = steady_now_ns();
 
+        audio_.process(tracked, media.pts_us);
+
         current_.cam_scale = tracked.cam_scale;
         current_.camera_sweep_px_s = tracked.camera_sweep_px_s;
         current_.reid_recoveries = tracked.reid_recoveries;
@@ -1101,7 +1133,9 @@ private:
                 h264 = false;
             }
         }
-        RtTelemetryP9 p9{};
+        RtTelemetryP10 p10{};
+        audio_.fill(p10);
+        auto& p9 = p10.p9;
         p9.p8 = p8;
         p9.stream_bitrate_kbps = stream_bitrate_kbps_;
         p9.stream_keyframe = h264 ? unit.keyframe : 1;
@@ -1127,8 +1161,9 @@ private:
         const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
         std::string_view metadata;
         if (h264 || mp4_recorder_) {
-            metadata_packet_.pack(p9, track_snapshot, flow_snapshot, runtime.active_ep,
-                model_->binding != nullptr, dropped_, {}, encode_ms, total_start_ns, codec, h264);
+            metadata_packet_.pack(p10, track_snapshot, flow_snapshot, runtime.active_ep,
+                model_->binding != nullptr, dropped_, {}, encode_ms, total_start_ns, codec, h264,
+                audio_.markers());
             metadata = metadata_packet_.metadata_json();
         }
         if (h264) {
@@ -1148,15 +1183,15 @@ private:
             ++sei_packets_injected_;
         }
         encode_ms = ms_between(stream_start, steady_now_ns());
-        pending_packet_.pack(p9, track_snapshot, flow_snapshot, runtime.active_ep,
+        pending_packet_.pack(p10, track_snapshot, flow_snapshot, runtime.active_ep,
             model_->binding != nullptr, dropped_, h264 ? std::span<const uint8_t>(unit.annexb) :
             std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
-            codec, h264);
+            codec, h264, audio_.markers());
         stream_bitrate_kbps_ = pending_packet_.data.size() * fps_ * 8.0 / 1000.0;
         p9.stream_bitrate_kbps = stream_bitrate_kbps_;
         pending_packet_.set_stream_bitrate(stream_bitrate_kbps_);
         if (mp4_recorder_) {
-            mp4_recorder_->append(record_frame, media.pts_us, metadata);
+            mp4_recorder_->append(record_frame, media.pts_us, metadata, audio_.pcm(), p10.audio_pts_us);
             const auto error = mp4_recorder_->error();
             if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
         }
@@ -1165,6 +1200,7 @@ private:
             std::swap(pending_packet_, latest_packet_);
             latest_telemetry_ = p9.p8;
             latest_p9_ = p9;
+            latest_p10_ = p10;
             latest_tracks_ = std::move(track_snapshot);
             latest_flows_ = std::move(flow_snapshot);
             latest_slot_ = render_slot;
@@ -1210,6 +1246,9 @@ private:
     std::unique_ptr<rt::FMP4VideoRecorder> mp4_recorder_;
     std::string demuxer_ = "ffmpeg";
     std::string record_mp4_path_;
+    rt::ClinicalAudio audio_;
+    std::string audio_source_ = "auto";
+    std::atomic<bool> audio_muted_{false};
     std::int64_t last_pts_us_ = -1;
     bool media_finished_ = true;
     double fps_ = 25.0;
@@ -1240,6 +1279,7 @@ private:
     std::unique_ptr<rt::AsyncRoiRefiner> refiner_;
     RtTelemetryP8 latest_telemetry_{};
     RtTelemetryP9 latest_p9_{};
+    RtTelemetryP10 latest_p10_{};
     rt::PhiMode phi_mode_ = rt::PhiMode::Auto;
     std::string mine_dir_;
     std::unique_ptr<rt::HardExampleMiner> miner_;
@@ -1648,6 +1688,32 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p9(
             &telemetry->p8.p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
             flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_audio(
+    void* engine, const char* source, int32_t muted) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->configure_audio(source, muted) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_audio_muted(void* engine, int32_t muted) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_audio_muted(muted) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p10(
+    void* engine, RtTelemetryP10* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p9.p8.p7.p6.p5.p4.p2.qc.base, tracks, track_capacity, track_count, flow_vectors,
+            flow_capacity, flow_count, nullptr, 0, view, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

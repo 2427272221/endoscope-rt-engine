@@ -224,6 +224,9 @@ assert.equal(messages.length,2);
 class Av2BridgeGatewayTests(unittest.TestCase):
     def test_p9_poll_and_control_keep_old_abi_and_native_counters(self):
         lib = Mock()
+        lib.rt_engine_poll_latest_view_p10 = None
+        lib.rt_engine_configure_audio = None
+        lib.rt_engine_set_audio_muted = None
         lib.rt_engine_create.return_value = 17
         lib.rt_engine_stop.return_value = 0
         lib.rt_engine_set_stream_codec.return_value = 0

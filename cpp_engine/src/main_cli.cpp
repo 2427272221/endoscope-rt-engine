@@ -53,6 +53,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
                 << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4] [--stream-codec h264|mjpeg]\n"
+                << "  [--audio-source auto|wasapi|synthetic|off] [--audio-mute]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -65,6 +66,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         }
         if (flag == "--pin-cores") {
             config.pin_cores = true;
+            continue;
+        }
+        if (flag == "--audio-mute") {
+            config.audio_mute = true;
             continue;
         }
         if (flag == "--serve") {
@@ -96,6 +101,11 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--phi-mask") {
             rt::parse_phi_mode(value);
             config.phi_mask = value;
+        } else if (flag == "--audio-source") {
+            if (value != "auto" && value != "wasapi" && value != "synthetic" && value != "off") {
+                throw std::invalid_argument("--audio-source must be auto, wasapi, synthetic or off");
+            }
+            config.audio_source = value;
         } else if (flag == "--mine-dir") {
             if (value.empty()) throw std::invalid_argument("empty mining directory");
             config.mine_dir = value;
@@ -211,6 +221,8 @@ int main(int argc, char** argv) {
             server_config.depth_model = config.depth_model;
             server_config.demuxer = config.demuxer;
             server_config.stream_codec = config.stream_codec;
+            server_config.audio_source = config.audio_source;
+            server_config.audio_mute = config.audio_mute;
             server_config.record_mp4_path = config.record_mp4_path;
             server_config.ep = rt::execution_provider_preference_name(config.execution_provider);
             server_config.gpu_id = config.gpu_id;
@@ -254,6 +266,12 @@ int main(int argc, char** argv) {
                   << " video_record_encoded=" << summary.video_record_encoded
                   << " video_record_dropped=" << summary.video_record_dropped
                   << " video_encode_ms=" << summary.video_encode_ms << '\n';
+        std::cout << "audio_backend_label=" << summary.audio_backend_label
+                  << " av_sync_offset_ms=" << summary.av_sync_offset_ms
+                  << " av_sync_state=" << summary.av_sync_state
+                  << " audio_rms_dbfs=" << summary.audio_rms_dbfs
+                  << " acoustic_alerts_played=" << summary.acoustic_alerts_played
+                  << " voice_markers_count=" << summary.voice_markers_count << '\n';
         std::cout << "active_ep=" << summary.active_ep
                   << " ep_device_label=" << summary.ep_device_label
                   << " ep_fallback=" << summary.ep_fallback

@@ -114,6 +114,38 @@ SEI 保留当帧框、轮廓来源、物理尺寸未知值和 QC。浏览器从 
 
 SEI 绑定的是保留下来的 H.264 Access Unit。转封装通常可保留，但转码器可能删除未知 SEI；本项目不保证跨任意转码链路无损保留。尺寸仍受比例尺与同焦平面假设限制，帧级关联正确不等于病灶识别或物理测量准确。
 
+### 2.8 AV-3 音频、声学提示与同步
+
+`--audio-source auto|wasapi|synthetic|off` 默认 `auto`，在 Windows 实际打开 WASAPI 采集/播放设备；无法打开时回退确定性 `synthetic`，遥测发布实际后端而非请求值。显式 `wasapi` 失败会报错，`off` 保留纯视频。`--audio-mute` 或顶部 `Audio Cue` 控制只静音声学提示，不关闭麦克风采集、环境音轨或语音能量打点。提示为首次 CONFIRMED 的 880/1174.66 Hz 双音和按图像退镜速度调制节拍的低频脉冲；不是经临床验证的诊断或防漏诊报警。
+
+`AvSyncController` 共享 `steady_clock` 检查起点并校验两轨 PTS/DTS。偏移为视频 PTS 减音频 PTS，绝对值不大于 20 ms 标记 `IN_SYNC`；负超限为 `AUDIO_LEAD`，正超限为 `AUDIO_LAG`，禁用音频为 `VIDEO_ONLY`。时间戳校正计数不等于设备采样率补偿次数。文件回放按源 PTS 驱动，合成源由连续样本计数生成；这种对齐不能证明长时硬件漂移、声卡输出时延或浏览器扬声器同步。VAD 是自适应短时能量门控，不是语音识别；`voice_activity` 事件带 PCM PTS，不保存转写文本。
+
+启用音频时，`--record-mp4` 写入 H.264 + UUID SEI 与单声道 AAC 48 kHz 双轨，独立样本时间基经 DTS 交织。默认录制队列仍然有界，不能保证所有负载下零丢帧。AAC 的尾部补齐与编码延迟单独计数；截尾验证只针对保留的完整片段，不是抗断电保证。原始麦克风音频可能包含个人信息，只应使用公开样本或本地合成数据；不要提交录制文件。
+
+`RtTelemetryP10` 为独立 936 B 扩展，新增 `rt_engine_poll_latest_view_p10`、停止态 `rt_engine_configure_audio` 与线程安全 `rt_engine_set_audio_muted`。RTAV/RTFR JSON、Python 网关、右侧 `A/V Sync & Audio` 卡片和离线 HTML / research DICOM-SR JSON 同步发布后端、偏移、RMS、静音及计数；语义 JSON 仍非合规 DICOM-SR。实时 RTAV/RTFR 目前只运送视频及遥测，声学提示在原生运行主机播放，AAC 音轨在录制文件中；不声称浏览器已收到音频媒体。
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --serve --audio-source auto
+cpp_engine/build/rt_engine_cli.exe --video data/test_videos/102.mp4 --mode fifo --audio-source synthetic --record-mp4 output.mp4
+.venv/Scripts/python.exe -m engine.web_server --right-only --audio-source synthetic --audio-mute
+.venv/Scripts/python.exe experiments/benchmark_av3.py
+```
+
+AV-3 实测归档：[av3_20261230T024230853510Z.json](experiments/av3_20261230T024230853510Z.json)。`102.mp4` 全 242 帧，实际视频编码器均为 `h264_qsv`，音频源显式选择 `synthetic`，AAC 48 kHz 单声道。配对输入为同一组解码帧和确定性诊断 SEI，不运行检测器，不可把计时直接与 AV-2 的检测/隐私处理/完整追踪快照实验比较。
+
+| 实测项 | 纯视频 H.264 + SEI | 双轨 H.264 + SEI + AAC |
+|---|---:|---:|
+| 文件体积 B | 4753359 | 4831735 |
+| 打开、编码、封装至 drain 总耗时 ms | 3784.9992 | 4094.0327 |
+| 视频编码累计 ms | 1603.2573 | 1508.6799 |
+| AAC 编码累计 ms | 0 | 569.2519 |
+| 视频解码 / SEI 对齐帧 | 242 / 242 | 242 / 242 |
+| 有效音频样本 / 尾部补齐样本 | 不适用 | 464640 / 256 |
+
+双轨体积增加 **78376 B（1.648855%）**，总录制耗时增加 **309.0335 ms（8.164691%）**；一次顺序运行，非重复控制实验。合成源 242 次观测的偏移均值、P95 绝对值和最大绝对值均为 **0 ms**，20 次提示的首个非零 PCM 响应为 **0.021 ms**；AAC 解码提示阈值起点为 **1.291667 ms**，均非真实扬声器时延。共 5 个合成能量上升沿语音标记。截入最后媒体负载后仍解出 242 个视频帧与 463872 个音频样本，不等于任意断电恢复。
+
+**硬件边界：**真实浏览器的 `auto` 路径激活了 `wasapi`，文件源视频 PTS 与实时麦克风检查时钟的单次观测为 **-460.766 ms / AUDIO_LEAD**，未满足 ±20 ms。界面及导出如实保留此状态；合成回放通过不代表实时硬件漂移校正或扬声器同步已经达标。当前无采样率漂移补偿/外设校准的长期临床验证。最终 Release 构建、51 项 C++ 和 145 项 Python 测试全部通过（**196/196，无跳过**）；真实 Chromium 静音控制、两种报告下载、离线 HTML、1440/1280/390 宽度无横向溢出及零外部页面请求均已检查。
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
@@ -518,7 +550,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR 对照、P4 实测章节及 P5、P6、P7 数据和 P0-P7 架构汇总，不会重新执行 P5、P6、P7 专项评测。`--tracking-only` 和 `--p2-only` 同样保留 P7 归档。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 会重写 `experiments/ablation_summary.csv` 和 `experiments/ablation_report.md`，保留单独记录的 QDQ ring、RTFR、P4-P7、AV-1/AV-2/AV-3 数据与架构汇总，不会重新执行这些专项评测。`--tracking-only` 和 `--p2-only` 同样保留归档及原始精度。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

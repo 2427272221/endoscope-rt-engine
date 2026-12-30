@@ -1,4 +1,5 @@
 #include "pipeline_engine.hpp"
+#include "clinical_audio.hpp"
 
 #include "aligned_arena.hpp"
 #include "async_roi_refiner.hpp"
@@ -122,6 +123,7 @@ struct SharedState {
 
 struct FrameRow {
     std::int64_t pts_us = 0;
+    RtTelemetryP10 audio{};
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
     int phi_masked_regions = 0, gallery_recoveries = 0;
@@ -258,7 +260,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "axial_motion_score,depth_ms,raw_withdrawal_status,phi_masked_regions,phi_mask_ms,"
               "hard_cases_mined,hard_cases_dropped,hard_case_errors,gallery_recoveries,"
               "demuxer_backend,hw_decode_active,pts_us,demux_ms,media_decode_ms,sws_ms,"
-              "video_encoder_backend,video_record_dropped,video_record_encoded,video_encode_ms\n";
+              "video_encoder_backend,video_record_dropped,video_record_encoded,video_encode_ms,"
+              "audio_backend_label,av_sync_offset_ms,av_sync_state,audio_rms_dbfs,"
+              "acoustic_alerts_played,voice_markers_count,audio_sample_rate,audio_muted,"
+              "voice_activity_active,audio_pts_us,av_sync_corrections,cue_response_latency_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -319,7 +324,13 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.hw_decode_active << ',' << row.pts_us
                << ',' << row.demux_ms << ',' << row.media_decode_ms << ',' << row.sws_ms
                << ',' << summary.video_encoder_backend << ',' << summary.video_record_dropped
-               << ',' << summary.video_record_encoded << ',' << summary.video_encode_ms << '\n';
+               << ',' << summary.video_record_encoded << ',' << summary.video_encode_ms
+               << ',' << row.audio.audio_backend_label << ',' << row.audio.av_sync_offset_ms
+               << ',' << row.audio.av_sync_state << ',' << row.audio.audio_rms_dbfs
+               << ',' << row.audio.acoustic_alerts_played << ',' << row.audio.voice_markers_count
+               << ',' << row.audio.audio_sample_rate << ',' << row.audio.audio_muted
+               << ',' << row.audio.voice_activity_active << ',' << row.audio.audio_pts_us
+               << ',' << row.audio.av_sync_corrections << ',' << row.audio.cue_response_latency_ms << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -542,10 +553,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                        FlightPayloadEncoding::Bgr);
     }
 
+    ClinicalAudio audio;
+    audio.start(config.audio_source, config.audio_mute, video_fps);
     std::unique_ptr<FMP4VideoRecorder> mp4_recorder;
     if (!config.record_mp4_path.empty()) {
         mp4_recorder = std::make_unique<FMP4VideoRecorder>();
-        mp4_recorder->open(config.record_mp4_path, kFrameWidth, kFrameHeight, video_fps);
+        mp4_recorder->open(config.record_mp4_path, kFrameWidth, kFrameHeight, video_fps, 8, audio.enabled());
     }
 
     int infer_count = 0;
@@ -996,8 +1009,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.blind_spot_mask = tracked.blind_spot_mask;
                     row.withdrawal_status = tracked.withdrawal_status;
                     row.reid_recoveries = tracked.reid_recoveries;
+                    audio.process(tracked, slot->pts_us);
+                    audio.fill(row.audio);
                     if (mp4_recorder) {
-                        RtTelemetryP9 p9{};
+                        auto& p10 = row.audio;
+                        auto& p9 = p10.p9;
                         auto& p8 = p9.p8;
                         auto& p7 = p8.p7;
                         auto& p6 = p7.p6;
@@ -1090,10 +1106,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         const auto flows = snapshot_flows(tracked);
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
-                        recording_metadata.pack(p9, tracks, flows, session_bundle.active_ep,
+                        recording_metadata.pack(p10, tracks, flows, session_bundle.active_ep,
                             io_binding_enabled.load(), static_cast<int>(slot->frame_index - rows.size()),
-                            {}, 0, slot->capture_ns);
-                        mp4_recorder->append(bgr, slot->pts_us, recording_metadata.metadata_json());
+                            {}, 0, slot->capture_ns, {}, false, audio.markers());
+                        mp4_recorder->append(bgr, slot->pts_us, recording_metadata.metadata_json(), audio.pcm(),
+                                             p10.audio_pts_us);
                         const auto error = mp4_recorder->error();
                         if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
                     }
@@ -1158,6 +1175,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     }
 
     PipelineSummary summary;
+    audio.stop();
+    summary.audio_backend_label = rows.back().audio.audio_backend_label;
+    summary.av_sync_offset_ms = rows.back().audio.av_sync_offset_ms;
+    summary.av_sync_state = rows.back().audio.av_sync_state;
+    summary.audio_rms_dbfs = rows.back().audio.audio_rms_dbfs;
+    summary.acoustic_alerts_played = rows.back().audio.acoustic_alerts_played;
+    summary.voice_markers_count = rows.back().audio.voice_markers_count;
     summary.hw_decode_active = rows.back().hw_decode_active;
     summary.pts_us = rows.back().pts_us;
     summary.demuxer_backend = replay ? "RTRC" : (config.demuxer == "opencv" ? "OpenCV" :

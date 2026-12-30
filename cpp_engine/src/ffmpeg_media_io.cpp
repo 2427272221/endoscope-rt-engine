@@ -143,6 +143,10 @@ struct Output {
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
     AVStream* stream = nullptr;
+    AVCodecContext* audio_codec = nullptr;
+    AVStream* audio_stream = nullptr;
+    FramePtr audio_frame;
+    PacketPtr audio_packet;
     SwsContext* bgr_to_yuv = nullptr;
     SwsContext* yuv_to_nv12 = nullptr;
     FramePtr yuv = make_frame();
@@ -154,6 +158,7 @@ struct Output {
         sws_freeContext(bgr_to_yuv);
         sws_freeContext(yuv_to_nv12);
         avcodec_free_context(&codec);
+        avcodec_free_context(&audio_codec);
         if (format) {
             if (!(format->oformat->flags & AVFMT_NOFILE)) avio_closep(&format->pb);
             avformat_free_context(format);
@@ -276,7 +281,7 @@ AVFrame* convert_bgr(Output& output, const cv::Mat& bgr) {
 }
 
 std::unique_ptr<Output> open_output(const std::string& path, int width, int height,
-                                    double fps, std::string& backend) {
+                                    double fps, std::string& backend, bool audio_enabled) {
     auto output = std::make_unique<Output>();
     check_av(avformat_alloc_output_context2(&output->format, nullptr, "mp4", path.c_str()),
              "allocate MP4 muxer");
@@ -290,12 +295,49 @@ std::unique_ptr<Output> open_output(const std::string& path, int width, int heig
     output->stream->avg_frame_rate = output->codec->framerate;
     check_av(avcodec_parameters_from_context(output->stream->codecpar, output->codec),
              "copy encoder parameters");
+    if (audio_enabled) {
+        const auto* encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (!encoder) throw std::runtime_error("AAC encoder unavailable");
+        output->audio_codec = avcodec_alloc_context3(encoder);
+        if (!output->audio_codec) throw std::bad_alloc();
+        auto* codec = output->audio_codec;
+        codec->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        codec->sample_rate = 48000;
+        codec->time_base = AVRational{1, 48000};
+        av_channel_layout_default(&codec->ch_layout, 1);
+        codec->bit_rate = 96000;
+        if (output->format->oformat->flags & AVFMT_GLOBALHEADER)
+            codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        check_av(avcodec_open2(codec, encoder, nullptr), "open mono 48k AAC encoder");
+        if (codec->frame_size <= 0 || codec->sample_fmt != AV_SAMPLE_FMT_FLTP)
+            throw std::runtime_error("AAC encoder requires unsupported PCM format");
+        output->audio_stream = avformat_new_stream(output->format, nullptr);
+        if (!output->audio_stream) throw std::bad_alloc();
+        output->audio_stream->time_base = codec->time_base;
+        check_av(avcodec_parameters_from_context(output->audio_stream->codecpar, codec),
+                 "copy AAC parameters");
+        output->audio_frame = make_frame();
+        output->audio_packet = make_packet();
+        auto* frame = output->audio_frame.get();
+        frame->format = codec->sample_fmt;
+        frame->sample_rate = codec->sample_rate;
+        frame->nb_samples = codec->frame_size;
+        check_av(av_channel_layout_copy(&frame->ch_layout, &codec->ch_layout), "copy mono layout");
+        check_av(av_frame_get_buffer(frame, 0), "allocate AAC PCM frame");
+        // Preserve H.264 PTS zero while an edit list removes AAC encoder priming.
+        // delay_moov is required for meaningful edit lists in fragmented MP4.
+        output->format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+    }
     if (!(output->format->oformat->flags & AVFMT_NOFILE)) {
         check_av(avio_open(&output->format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
     }
     AVDictionary* options = nullptr;
     av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
     av_dict_set(&options, "frag_duration", "1000000", 0);
+    if (audio_enabled) {
+        av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov", 0);
+        av_dict_set(&options, "use_editlist", "1", 0);
+    }
     const int result = avformat_write_header(output->format, &options);
     av_dict_free(&options);
     check_av(result, "write fragmented MP4 header");
@@ -724,6 +766,8 @@ struct FMP4VideoRecorder::Impl {
         cv::Mat bgr;
         std::int64_t pts_us = 0;
         std::string metadata_json;
+        std::vector<float> pcm;
+        std::int64_t pcm_pts_us = -1;
     };
     mutable std::mutex mutex;
     std::condition_variable ready;
@@ -743,6 +787,17 @@ struct FMP4VideoRecorder::Impl {
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> encoded{0};
     std::atomic<double> encode_ms{0};
+    std::atomic<double> audio_encode_ms{0};
+    std::atomic<std::uint64_t> audio_samples{0};
+    std::atomic<std::uint64_t> audio_padding_samples{0};
+    std::atomic<std::uint64_t> audio_gap_samples{0};
+    std::atomic<std::uint64_t> audio_overlap_samples{0};
+    std::string audio_backend;
+    std::int64_t audio_submitted = 0;
+    int audio_fill = 0;
+    bool audio_flushing = false;
+    std::int64_t video_dts = AV_NOPTS_VALUE, video_pts = AV_NOPTS_VALUE;
+    std::int64_t audio_dts = AV_NOPTS_VALUE, audio_pts = AV_NOPTS_VALUE;
     std::int64_t origin_pts = AV_NOPTS_VALUE;
     std::int64_t last_pts = -1;
     // Encoder timestamps, not queue order: hardware codecs can retain packets
@@ -785,6 +840,111 @@ struct FMP4VideoRecorder::Impl {
         size = 0;
     }
 
+    void write_packet(AVPacket* packet, AVCodecContext* codec, AVStream* stream,
+                      std::int64_t& last_dts, std::int64_t& last_pts) {
+        av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
+        if (packet->dts == AV_NOPTS_VALUE || packet->pts == AV_NOPTS_VALUE ||
+            (last_dts != AV_NOPTS_VALUE && packet->dts <= last_dts) ||
+            (last_pts != AV_NOPTS_VALUE && packet->pts <= last_pts))
+            throw std::runtime_error("non-increasing recording stream DTS/PTS");
+        last_dts = packet->dts;
+        last_pts = packet->pts;
+        packet->stream_index = stream->index;
+        check_av(av_interleaved_write_frame(output->format, packet), "interleave recording packet");
+        av_packet_unref(packet);
+    }
+
+    void receive_audio() {
+        auto* packet = output->audio_packet.get();
+        while (true) {
+            const auto start = Clock::now();
+            const int status = avcodec_receive_packet(output->audio_codec, packet);
+            audio_encode_ms.fetch_add(elapsed_ms(start));
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return;
+            check_av(status, "receive AAC packet");
+            // A partial final frame is explicitly padded for the fixed-size codec.
+            // Its packet duration describes only the real timeline samples.
+            const auto valid_end = static_cast<std::int64_t>(audio_samples.load());
+            if (audio_flushing && packet->pts >= 0 && packet->pts + packet->duration > valid_end)
+                packet->duration = std::max<std::int64_t>(1, valid_end - packet->pts);
+            write_packet(packet, output->audio_codec, output->audio_stream, audio_dts, audio_pts);
+        }
+    }
+
+    void send_audio(AVFrame* frame) {
+        while (true) {
+            const auto start = Clock::now();
+            const int status = avcodec_send_frame(output->audio_codec, frame);
+            audio_encode_ms.fetch_add(elapsed_ms(start));
+            if (status == AVERROR(EAGAIN)) { receive_audio(); continue; }
+            if (!frame && status == AVERROR_EOF) return;
+            check_av(status, "submit AAC PCM frame");
+            receive_audio();
+            return;
+        }
+    }
+
+    void feed_audio(std::span<const float> pcm, std::int64_t count) {
+        auto* frame = output->audio_frame.get();
+        while (count > 0) {
+            check_av(av_frame_make_writable(frame), "make AAC frame writable");
+            const auto take = static_cast<int>(std::min<std::int64_t>(count, frame->nb_samples - audio_fill));
+            auto* destination = reinterpret_cast<float*>(frame->data[0]) + audio_fill;
+            if (pcm.empty()) std::fill_n(destination, take, 0.0f);
+            else { std::copy_n(pcm.data(), take, destination); pcm = pcm.subspan(take); }
+            audio_fill += take;
+            audio_samples.fetch_add(take);
+            count -= take;
+            if (audio_fill == frame->nb_samples) {
+                frame->pts = audio_submitted;
+                send_audio(frame);
+                audio_submitted += frame->nb_samples;
+                audio_fill = 0;
+            }
+        }
+    }
+
+    void encode_audio(const Pending& pending) {
+        if (!output->audio_codec) return;
+        const auto pcm_pts = pending.pcm_pts_us >= 0 ? pending.pcm_pts_us : pending.pts_us;
+        const auto start = av_rescale_q(pcm_pts - origin_pts, kMicroseconds, AVRational{1, 48000});
+        auto cursor = static_cast<std::int64_t>(audio_samples.load());
+        if (start > cursor) {
+            audio_gap_samples.fetch_add(static_cast<std::uint64_t>(start - cursor));
+            feed_audio({}, start - cursor);
+        }
+        cursor = static_cast<std::int64_t>(audio_samples.load());
+        const auto skip = std::max<std::int64_t>(0, cursor - start);
+        if (pending.pcm.empty()) {
+            const auto end = av_rescale_q(pcm_pts - origin_pts +
+                av_rescale_q(1, av_inv_q(output->codec->framerate), kMicroseconds),
+                kMicroseconds, AVRational{1, 48000});
+            if (end > cursor) feed_audio({}, end - cursor);
+        } else {
+            const auto trimmed = std::min<std::uint64_t>(pending.pcm.size(), static_cast<std::uint64_t>(skip));
+            audio_overlap_samples.fetch_add(trimmed);
+            const auto remaining = std::span<const float>(pending.pcm).subspan(static_cast<std::size_t>(trimmed));
+            if (!remaining.empty()) feed_audio(remaining, static_cast<std::int64_t>(remaining.size()));
+        }
+    }
+
+    void flush_audio() {
+        if (!output->audio_codec) return;
+        audio_flushing = true;
+        if (audio_fill) {
+            auto* frame = output->audio_frame.get();
+            check_av(av_frame_make_writable(frame), "make AAC tail writable");
+            const int padding = frame->nb_samples - audio_fill;
+            std::fill_n(reinterpret_cast<float*>(frame->data[0]) + audio_fill, padding, 0.0f);
+            audio_padding_samples = padding;
+            frame->pts = audio_submitted;
+            send_audio(frame);
+            audio_submitted += frame->nb_samples;
+            audio_fill = 0;
+        }
+        send_audio(nullptr);
+    }
+
     int receive() {
         while (true) {
             const auto start = Clock::now();
@@ -807,10 +967,7 @@ struct FMP4VideoRecorder::Impl {
                 packet->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
                                                 output->codec->time_base);
             }
-            av_packet_rescale_ts(packet, output->codec->time_base, output->stream->time_base);
-            packet->stream_index = output->stream->index;
-            check_av(av_interleaved_write_frame(output->format, packet), "write H.264 fragment");
-            av_packet_unref(packet);
+            write_packet(packet, output->codec, output->stream, video_dts, video_pts);
             // Flush userspace buffers of completed fragments, not the OS/device cache.
             avio_flush(output->format->pb);
             check_av(output->format->pb->error, "flush H.264 fragment");
@@ -837,6 +994,7 @@ struct FMP4VideoRecorder::Impl {
     void encode(Pending& pending) {
         auto* frame = convert_bgr(*output, pending.bgr);
         if (origin_pts == AV_NOPTS_VALUE) origin_pts = pending.pts_us;
+        encode_audio(pending);
         auto pts = av_rescale_q(pending.pts_us - origin_pts, kMicroseconds,
                                 output->codec->time_base);
         if (pts <= last_pts) {
@@ -869,6 +1027,7 @@ struct FMP4VideoRecorder::Impl {
                 encode(pending);
             }
             send(nullptr);
+            flush_audio();
             if (!metadata_by_pts.empty()) {
                 throw std::runtime_error("H.264 flush left input frames without output packets");
             }
@@ -896,7 +1055,7 @@ FMP4VideoRecorder::FMP4VideoRecorder() = default;
 FMP4VideoRecorder::~FMP4VideoRecorder() { close(); }
 
 void FMP4VideoRecorder::open(const std::string& path, int width, int height,
-                             double fps, std::size_t capacity) {
+                             double fps, std::size_t capacity, bool audio_enabled) {
     close();
     if (path.empty() || width <= 0 || height <= 0 || (width % 2) || (height % 2) ||
         !std::isfinite(fps) || fps <= 0 || fps > 1000 || capacity == 0) {
@@ -906,14 +1065,16 @@ void FMP4VideoRecorder::open(const std::string& path, int width, int height,
     next->width = width;
     next->height = height;
     next->queue.resize(capacity);
-    next->output = open_output(path, width, height, fps, next->backend);
+    next->output = open_output(path, width, height, fps, next->backend, audio_enabled);
+    if (next->output->audio_codec) next->audio_backend = next->output->audio_codec->codec->name;
     next->open = true;
     next->worker = std::thread(&Impl::run, next.get());
     impl_ = std::move(next);
 }
 
 bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
-                              std::string_view metadata_json) {
+                              std::string_view metadata_json, std::span<const float> pcm,
+                              std::int64_t pcm_pts_us) {
     if (!impl_) return false;
     auto& state = *impl_;
     // Serialize only admission/copy, never wait for encoder work or queue space.
@@ -923,7 +1084,7 @@ bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
         return false;
     }
     if (bgr.type() != CV_8UC3 || bgr.cols != state.width || bgr.rows != state.height ||
-        bgr.step > static_cast<std::size_t>(std::numeric_limits<int>::max()) || pts_us < 0) {
+        bgr.step > static_cast<std::size_t>(std::numeric_limits<int>::max()) || pts_us < 0 || pcm_pts_us < -1) {
         state.error = "invalid fragmented MP4 BGR frame or timestamp";
         ++state.dropped;
         return false;
@@ -933,6 +1094,9 @@ bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
         slot.bgr = bgr.clone();
         slot.pts_us = pts_us;
         slot.metadata_json.assign(metadata_json);
+        slot.pcm_pts_us = pcm_pts_us;
+        if (state.output->audio_codec) slot.pcm.assign(pcm.begin(), pcm.end());
+        else slot.pcm.clear();
         state.tail = (state.tail + 1) % state.queue.size();
         ++state.size;
         ++state.admitted;
@@ -956,5 +1120,17 @@ std::string FMP4VideoRecorder::error() const {
 std::uint64_t FMP4VideoRecorder::dropped() const { return impl_ ? impl_->dropped.load() : 0; }
 std::uint64_t FMP4VideoRecorder::encoded() const { return impl_ ? impl_->encoded.load() : 0; }
 double FMP4VideoRecorder::encode_ms() const { return impl_ ? impl_->encode_ms.load() : 0; }
+std::string FMP4VideoRecorder::audio_backend() const { return impl_ ? impl_->audio_backend : ""; }
+double FMP4VideoRecorder::audio_encode_ms() const { return impl_ ? impl_->audio_encode_ms.load() : 0; }
+std::uint64_t FMP4VideoRecorder::audio_samples() const { return impl_ ? impl_->audio_samples.load() : 0; }
+std::uint64_t FMP4VideoRecorder::audio_padding_samples() const {
+    return impl_ ? impl_->audio_padding_samples.load() : 0;
+}
+std::uint64_t FMP4VideoRecorder::audio_gap_samples() const {
+    return impl_ ? impl_->audio_gap_samples.load() : 0;
+}
+std::uint64_t FMP4VideoRecorder::audio_overlap_samples() const {
+    return impl_ ? impl_->audio_overlap_samples.load() : 0;
+}
 
 }  // namespace rt

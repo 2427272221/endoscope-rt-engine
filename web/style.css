@@ -360,6 +360,18 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 [data-stage="media_decode"] { --stage: #188CDA; }
 [data-stage="sws"] { --stage: #A78BFA; }
 
+/* Native server-local audio controls: no browser audio transport. */
+.audio-cue-control { display: grid; grid-template-columns: 1fr auto; gap: 3px 6px; align-items: center; flex: none; }
+.audio-capsule { grid-column: 1 / -1; justify-content: center; border-radius: 999px; min-height: 28px; padding: 4px 9px; font-size: 11px; }
+.audio-capsule[aria-pressed="false"] { color: var(--teal-bright); border-color: rgba(45, 212, 191, .35); }
+.audio-capsule[aria-pressed="true"] { color: #FBBF24; border-color: rgba(251, 191, 36, .35); }
+#audioRmsMeter { width: 65px; height: 6px; accent-color: var(--teal-bright); }
+#audioRmsValue { font-size: 9px; color: var(--muted); }
+.audio-card strong { overflow-wrap: anywhere; }
+.audio-card [data-level="good"] { color: var(--teal-bright); }
+.audio-card [data-level="warn"] { color: #FBBF24; }
+.audio-card .qc-readout strong::before { display: none; }
+
 /* Clinical inspector */
 .telemetry-inspector, .event-stream, .chart-table > div { scrollbar-color: #344258 transparent; scrollbar-width: thin; }
 .telemetry-inspector { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; }

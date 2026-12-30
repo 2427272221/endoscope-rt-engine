@@ -269,6 +269,35 @@ class RtTelemetryP9(RtTelemetryP8):
         }
 
 
+class RtTelemetryP10(RtTelemetryP9):
+    _fields_ = [
+        ("audio_backend_label", ctypes.c_char * 32),
+        ("av_sync_offset_ms", c_double), ("av_sync_state", c_int32),
+        ("audio_rms_dbfs", c_float), ("acoustic_alerts_played", c_uint64),
+        ("voice_markers_count", c_uint64), ("audio_sample_rate", c_int32),
+        ("audio_muted", c_int32), ("voice_activity_active", c_int32),
+        ("audio_reserved", c_int32), ("audio_pts_us", c_int64),
+        ("av_sync_corrections", c_uint64), ("cue_response_latency_ms", c_double),
+    ]
+
+    def audio_dict(self):
+        """Source-media PTS for replay; live capture uses inspection steady-clock t0."""
+        return {
+            "audio_backend_label": self.audio_backend_label.decode("ascii"),
+            "av_sync_offset_ms": float(self.av_sync_offset_ms),
+            "av_sync_state": int(self.av_sync_state),
+            "audio_rms_dbfs": float(self.audio_rms_dbfs),
+            "acoustic_alerts_played": int(self.acoustic_alerts_played),
+            "voice_markers_count": int(self.voice_markers_count),
+            "audio_sample_rate": int(self.audio_sample_rate),
+            "audio_muted": bool(self.audio_muted),
+            "voice_activity_active": bool(self.voice_activity_active),
+            "audio_pts_us": int(self.audio_pts_us),
+            "av_sync_corrections": int(self.av_sync_corrections),
+            "cue_response_latency_ms": float(self.cue_response_latency_ms),
+        }
+
+
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
 
@@ -367,6 +396,15 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p10"):
+            lib.rt_engine_poll_latest_view_p10.argtypes = [
+                c_void_p, POINTER(RtTelemetryP10), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p10.restype = c_int32
+            lib.rt_engine_set_audio_muted.argtypes = [c_void_p, c_int32]
+            lib.rt_engine_set_audio_muted.restype = c_int32
+            lib.rt_engine_configure_audio.argtypes = [c_void_p, c_char_p, c_int32]
+            lib.rt_engine_configure_audio.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p9"):
             lib.rt_engine_poll_latest_view_p9.argtypes = [
                 c_void_p, POINTER(RtTelemetryP9), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -502,12 +540,15 @@ class CppCoreEngine:
         demuxer=None,
         record_mp4_path=None,
         stream_codec=None,
+        audio_source="auto",
+        audio_mute=False,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
         self._lock = threading.RLock()
-        for suffix, telemetry in (("_p9", RtTelemetryP9), ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
+        for suffix, telemetry in (("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
+                                  ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
                                   ("_p6", RtTelemetryP6), ("_p5", RtTelemetryP5),
                                   ("_p4", RtTelemetryP4),
                                   ("_p2", RtTelemetryP2),
@@ -525,6 +566,10 @@ class CppCoreEngine:
         self.packet_ended = False
         self.view_ended = False
         self._borrowed = None
+        if audio_source not in {"auto", "wasapi", "synthetic", "off"}:
+            raise ValueError("audio_source must be auto, wasapi, synthetic or off")
+        if not isinstance(audio_mute, bool):
+            raise ValueError("audio_mute must be a boolean")
         model_bytes = os.fsencode(str(model_path))
         args = (model_bytes, int(width), int(height), int(capacity), int(bool(render_annotations)))
         if not 0 <= gpu_id <= 2**31 - 1 or not 0 <= threads <= 2**31 - 1:
@@ -544,6 +589,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP10):
+                self.configure_audio(audio_source, audio_mute)
+            elif audio_source != "auto" or audio_mute:
+                raise CppCoreError("Audio configuration requires the P10 DLL")
             if stream_codec is not None:
                 self.set_stream_codec(stream_codec)
             if demuxer is not None or record_mp4_path is not None:
@@ -592,11 +641,43 @@ class CppCoreEngine:
         demuxer=None,
         record_mp4_path=None,
         stream_codec=None,
+        audio_source="auto",
+        audio_mute=False,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
-                   demuxer, record_mp4_path, stream_codec)
+                   demuxer, record_mp4_path, stream_codec, audio_source, audio_mute)
+
+    def configure_audio(self, audio_source="auto", audio_mute=False):
+        """Configure native server-local capture/cues while stopped, not browser audio."""
+        if audio_source not in {"auto", "wasapi", "synthetic", "off"}:
+            raise ValueError("audio_source must be auto, wasapi, synthetic or off")
+        if not isinstance(audio_mute, bool):
+            raise ValueError("audio_mute must be a boolean")
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP10):
+                raise CppCoreError("Audio configuration requires the P10 DLL")
+            return self._check(self._lib.rt_engine_configure_audio(
+                self._require_handle(), audio_source.encode("ascii"), int(audio_mute)),
+                "rt_engine_configure_audio")
+
+    def set_audio_muted(self, muted):
+        """Mute native acoustic cues without restarting capture or video."""
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be a boolean")
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP10):
+                raise CppCoreError("Audio mute control requires the P10 DLL")
+            return self._check(self._lib.rt_engine_set_audio_muted(
+                self._require_handle(), int(muted)), "rt_engine_set_audio_muted")
+
+    def audio_telemetry(self):
+        """Return the last P10 snapshot; synthetic replay does not measure hardware drift."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP10):
+                raise CppCoreError("Audio telemetry requires the P10 DLL")
+            return self._telemetry.audio_dict()
 
     def configure_media(self, demuxer="ffmpeg", record_mp4_path=None):
         """Configure while stopped; new native engines default to FFmpeg without a call."""

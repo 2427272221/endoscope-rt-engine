@@ -479,6 +479,49 @@ Actual playback exposed QSV PPS-only repetition on P frames. Parameter sets are 
 
 MSVC Release built successfully. Final regression after the PPS-continuity and stream-badge changes: **49/49 C++ and 128/128 Python, 177/177 total with no skips**. `node --check web/app.js` passed. The complete 242-frame AV-2 experiment and both real browser sessions passed; the Python suite also includes actual browser/offline acceptance. The three archive-preservation tests cover full, tracking-only and P2-only rewrites, including AV-2 precision and unknown values. All prior 156 CSV records retain their original field values; four AV-2 measurement rows and one P9 architecture row bring the total to 161 records.
 
+## 15. AV-3 / P10 audio, sample-clock synchronization and dual-track recording
+
+Source: [`av3_20261230T024230853510Z.json`](av3_20261230T024230853510Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av3.py` after the Release build. Both recording passes use the same 242 decoded frames from `102.mp4`, 560 × 480 at 25 source FPS, and byte-identical deterministic diagnostic frame IDs, PTS and boxes in UUID SEI. The probe exercises the production `AudioEngine` synthetic source and `AvSyncController`; it does not run the detector or claim those boxes are lesion output. It does not repeat AV-2's PHI/inference/full-tracking workload, and cannot establish a speedup over that experiment.
+
+### 15.1 Paired video-only versus dual-track fMP4
+
+Actual video backend: **h264_qsv** in both passes. Actual requested/active audio source: **synthetic**; encoder: native FFmpeg **aac**, 48 kHz mono FLTP. Sequential whole-recorder wall time covers open/probing, admission, conversion, encoding, muxing, flush and close; source decode and cue synthesis occur before the timed passes. Codec send/receive wall times are separately cumulative and do not add up to the entire recorder boundary. One workstation pair is not a repeated controlled performance trial.
+
+| Measurement | H.264 + SEI video-only | H.264 + SEI + AAC |
+|---|---:|---:|
+| File bytes | 4753359 | 4831735 |
+| Open through recorder drain/close, ms | 3784.9992 | 4094.0327 |
+| H.264 codec cumulative ms | 1603.2573 | 1508.6799 |
+| AAC codec cumulative ms | 0 | 569.2519 |
+| Decoded video frames | 242 | 242 |
+| Exact diagnostic SEI / original video PTS matches | 242 | 242 |
+| AAC packets | 0 | 455 |
+| Admitted media-time PCM samples | not applicable | 464640 |
+| Decoded AAC samples including tail padding | not applicable | 464896 |
+| Explicit partial-tail padding samples | not applicable | 256 |
+
+The added track costs **78376 B (1.648855%)** and **309.0335 ms (8.164691%)** whole-recorder wall time in this pair. The apparent reduction in the video codec component is not attributed to AAC; scheduler/probing variation is not isolated. Full effective audio coverage is exactly **464640 samples / 9.68 s**, equal to 242 frames at 25 FPS. PCM gaps and overlap trimming are both zero in the uninterrupted benchmark; separate short regressions exercise leading audio delay, a source timestamp gap, repeated capture timestamps, compatibility silence, and one-frame AAC drain.
+
+Both streams have strictly increasing PTS/DTS within each stream. Interleaving uses each stream's rational time base; equal cross-stream presentation times are valid, not a strict global-order violation. AAC encoder priming is represented with edit lists; `delay_moov` is added while retaining `+frag_keyframe+empty_moov+default_base_moof`. Initialization can therefore be delayed until initial packet timing is known. Neither userspace flush nor a delayed initialization segment proves power-loss durability. PCM and video are admitted as one bounded queue item; production defaults still allow recording drops.
+
+The corruption check removed **580 bytes** from the complete file through the final media payload and trailing index, leaving **242 decodable video frames and 463872 decoded audio samples**. The final audio tail was damaged; no claim of complete audio recovery is made. This validates only the retained prefix for this cut. A very short recording without an earlier complete fragment has no guaranteed recoverable audio/video prefix.
+
+### 15.2 Sample-clock offset and acoustic cues
+
+Across all **242** uninterrupted synthetic replay observations, video-minus-audio offset mean, P95 absolute offset and maximum absolute offset were **0 / 0 / 0 ms**, all within ±20 ms. This is an exact rational sample-clock/source-PTS replay result, not an independent hardware-clock drift measurement. Timestamp monotonic repairs are counted separately from drift; no resampling-based long-term device drift correction is established.
+
+The production synthesizer played **20** scheduled confirmed-lock diagnostic cues, with generated onset mean/P95/max **0.021 / 0.021 / 0.021 ms** after event PTS. A muted twin cancels the deterministic microphone signal when detecting cue onset. The decoded AAC threshold onset mean/P95/max was **1.2916667 ms**; codec smoothing/pre-echo and the chosen amplitude threshold affect this observation. Neither value measures event-to-DAC, speaker-to-ear latency or remote browser playback. Five deterministic microphone energy rises generated five VAD markers; this is energy gating, not speech recognition or clinical language understanding. Physical microphone feedback rejection is not validated.
+
+**Actual WASAPI boundary:** a separate real Chromium smoke run requested `auto`, activated **wasapi**, and reported **-460.766 ms / AUDIO_LEAD** between source-file video PTS and native capture on the inspection steady epoch. That hardware/file-replay observation fails the ±20 ms window; it was not retimed to fabricate `IN_SYNC`. Hardware device capture, file replay, inference-limited presentation, and physical speaker latency remain distinct timing domains. Synthetic replay acceptance must not be advertised as real-hardware synchronization or long-examination drift acceptance. Live microphone PCM was not archived in this experiment.
+
+### 15.3 ABI, cockpit and verification
+
+P10 is a separate **936-byte** structure following the unchanged **832-byte P9** prefix. Earlier caller-owned buffers and shared BGR/independent packet cursors remain compatible. The gateway and native server accept boolean `audio_mute` controls before start and while active; status/ack and telemetry preserve that preference. Mute suppresses cues, not capture, RMS or voice markers. Native endpoint initialization errors fall back only in `auto`; explicit `wasapi` reports them. Runtime device failure disables the backend rather than keeping an active hardware label.
+
+Real Chromium received H.264/SEI video and native audio telemetry, toggled mute before start and during playback, paused, downloaded both actual HTML and research DICOM-SR JSON reports, and opened the downloaded HTML offline without script errors. The JSON retained the actual `wasapi`, `AUDIO_LEAD`, offset and mute state. At **1440, 1280 and 390 CSS px** there was no document horizontal overflow. There were **zero external page requests and zero page script errors**. Existing DOM IDs remain. RTAV/RTFR still carry video plus telemetry, **not browser audio media**; cues play on the native host and AAC is present in recordings only. Research SR JSON is not a conformant DICOM dataset.
+
+Final verification: VS Release build successful; `node --check web/app.js` and Python compilation passed; **51/51 C++ and 145/145 Python tests, 196/196 total, no skips**, in the final default-thread-environment discovery run. The existing asynchronous P2 ROI test remains scheduler-sensitive: one alternate thread-cap run missed its contour window, while isolated and final default-environment runs passed without changing production ROI code or weakening its assertions. Expected FFmpeg diagnostics from deliberately cut final packets are not full-recording failures. All **161** historical CSV records retain their previous field values; two AV-3 measurement rows and one P10 architecture row produce **164 records**. Full, tracking-only and P2-only refresh tests preserve AV-3 precision and unknowns.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

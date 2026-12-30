@@ -100,6 +100,20 @@ std::string json_string(std::string_view json, std::string_view key,
     return fallback;
 }
 
+bool json_bool(std::string_view json, std::string_view key, bool fallback) {
+    const auto at = json.find("\"" + std::string(key) + "\"");
+    if (at == std::string_view::npos) return fallback;
+    const auto colon = json.find(':', at + key.size() + 2);
+    if (colon == std::string_view::npos) throw std::invalid_argument("missing boolean value");
+    const auto start = json.find_first_not_of(" \t\r\n", colon + 1);
+    if (start == std::string_view::npos) throw std::invalid_argument("missing boolean value");
+    const auto end = json.find_first_of(",} \t\r\n", start);
+    const auto value = json.substr(start, end == std::string_view::npos ? end : end - start);
+    if (value == "true") return true;
+    if (value == "false") return false;
+    throw std::invalid_argument("muted must be a JSON boolean");
+}
+
 std::string content_type(const std::filesystem::path& path) {
     const std::string extension = lower(path.extension().string());
     if (extension == ".html") return "text/html; charset=utf-8";
@@ -547,7 +561,8 @@ struct EmbeddedWsServer::Impl {
             ",\"captured_frames\":" + std::to_string(state == "finished" ? total_frames : packets_sent) +
             ",\"right_done\":" + (state == "finished" ? "true" : "false") +
             ",\"available_models\":[" + available + "],\"optical_modality_mode\":\"" + modality +
-            "\",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\"}";
+            "\",\"audio_muted\":" + (config.audio_mute ? "true" : "false") +
+            ",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\"}";
         send_text(client, json);
     }
 
@@ -596,6 +611,7 @@ struct EmbeddedWsServer::Impl {
         active_model = precision;
         modality = mode;
         if (rt_engine_set_stream_codec(engine, config.stream_codec.c_str()) < 0 ||
+            rt_engine_configure_audio(engine, config.audio_source.c_str(), config.audio_mute) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
@@ -655,6 +671,12 @@ struct EmbeddedWsServer::Impl {
         } else if (type == "modality") {
             if (engine) code = rt_engine_set_optical_modality_mode(engine, mode.c_str());
             if (code >= 0) modality = mode;
+        } else if (type == "audio_mute") {
+            bool muted;
+            try { muted = json_bool(json, "muted", config.audio_mute); }
+            catch (const std::invalid_argument& e) { return fail(e.what()); }
+            if (engine) code = rt_engine_set_audio_muted(engine, muted);
+            if (code >= 0) config.audio_mute = muted;
         } else if (type == "stream_codec") {
             if (engine) code = rt_engine_set_stream_codec(engine, stream_codec.c_str());
             if (code >= 0) config.stream_codec = stream_codec;
@@ -688,7 +710,8 @@ struct EmbeddedWsServer::Impl {
         if (code < 0) return fail(rt_engine_last_error(engine));
         if (code == RT_RC_ENDED) state = "finished";
         send_text(client, "{\"type\":\"ack\",\"action\":\"" + type + "\",\"state\":\"" + state +
-                          "\",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\",\"optical_modality\":\"" + modality + "\"}");
+                          "\",\"audio_muted\":" + (config.audio_mute ? "true" : "false") +
+                          ",\"stream_codec\":\"" + config.stream_codec + "\",\"model_precision\":\"" + active_model + "\",\"optical_modality\":\"" + modality + "\"}");
         send_status();
     }
 

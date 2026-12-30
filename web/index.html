@@ -61,6 +61,11 @@
         </div>
       </div>
       <div class="control-actions" role="group" aria-label="Playback controls">
+        <div class="audio-cue-control" title="Native server-local cues only; RTAV/RTFR do not transport browser audio">
+          <button id="audioMuteBtn" class="btn audio-capsule" type="button" aria-pressed="false" aria-label="Mute server-local audio cues" disabled>Audio Cue: <span id="audioCueState">On</span></button>
+          <meter id="audioRmsMeter" min="-96" max="0" value="-96" aria-label="Native audio input RMS in dBFS"></meter>
+          <span id="audioRmsValue" class="mono">-- dBFS</span>
+        </div>
         <button id="startBtn" class="btn btn-primary" type="button" disabled>
           <svg class="btn-dot" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11L13 8Z" fill="currentColor"/></svg>
           <span id="startBtnText">Start</span>
@@ -209,6 +214,19 @@
             <div title="Keyframe recovery resets / discarded access units or pending frames">Recoveries / drops <strong id="streamRecovery">0 / 0</strong></div>
           </div>
           <p class="research-note">H.264 Annex-B over WebSocket, not RTP/WebRTC. Overlays use in-band SEI. Hardware decoding is preferred, not guaranteed. MJPEG remains available.</p>
+        </section>
+
+        <section class="audio-card panel" aria-label="A/V synchronization and native audio">
+          <header class="chart-head"><h2>A/V Sync &amp; Audio</h2><b id="avSyncState" class="mono">UNAVAILABLE</b></header>
+          <div class="qc-readout stream-readout">
+            <div title="Video PTS minus audio PTS; ±20 ms is IN_SYNC">A/V offset <strong id="avSyncOffset">-- ms</strong></div>
+            <div>Actual backend <strong id="audioBackend">--</strong></div>
+            <div>Capture / recording <strong id="audioFormat">--</strong></div>
+            <div>Acoustic cues played <strong id="audioAlerts">--</strong></div>
+            <div>Voice markers / VAD <strong id="audioMarkers">--</strong></div>
+            <div>Corrections / cue response <strong id="audioCorrections">--</strong></div>
+          </div>
+          <p class="research-note">Cues play on the native server, not in this browser. RTAV/RTFR carry video + telemetry only. Replay uses source-media PTS; live capture uses inspection steady-clock t0. Synthetic replay does not establish hardware drift.</p>
         </section>
 
         <section class="pipeline-card panel">

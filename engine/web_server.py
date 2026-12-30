@@ -268,6 +268,7 @@ class _RunContext:
         self.model_precision = None
         self.optical_modality_mode = "auto"
         self.stream_codec = "h264"
+        self.audio_muted = False
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
 
 
@@ -293,6 +294,8 @@ class CompareEngine:
         demuxer="ffmpeg",
         record_mp4_path=None,
         stream_codec="h264",
+        audio_source="auto",
+        audio_mute=False,
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -307,6 +310,12 @@ class CompareEngine:
         if stream_codec not in {"h264", "mjpeg"}:
             raise ValueError("stream_codec must be h264 or mjpeg")
         self.stream_codec = stream_codec
+        if audio_source not in {"auto", "wasapi", "synthetic", "off"}:
+            raise ValueError("audio_source must be auto, wasapi, synthetic or off")
+        if not isinstance(audio_mute, bool):
+            raise ValueError("audio_mute must be a boolean")
+        self.audio_source = audio_source
+        self.audio_muted = audio_mute
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -337,6 +346,7 @@ class CompareEngine:
         ctx.video_path = video_path
         ctx.state = state
         ctx.stream_codec = self.stream_codec
+        ctx.audio_muted = self.audio_muted
         ctx.available_models = [name for name, path in self.models.items() if path.is_file()]
         ctx.model_precision = ctx.available_models[0] if ctx.available_models else None
         return ctx
@@ -462,6 +472,18 @@ class CompareEngine:
             self.stream_codec = stream_codec
             ctx.condition.notify_all()
         return stream_codec
+
+    def set_audio_muted(self, muted):
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be a boolean")
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                if ctx.native_engine is not None:
+                    ctx.native_engine.set_audio_muted(muted)
+                ctx.audio_muted = self.audio_muted = muted
+                ctx.condition.notify_all()
+        return muted
 
     def request_keyframe(self):
         with self._lock:
@@ -602,6 +624,8 @@ class CompareEngine:
                 "available_models": ctx.available_models,
                 "optical_modality_mode": ctx.optical_modality_mode,
                 "stream_codec": ctx.stream_codec,
+                "audio_muted": ctx.audio_muted,
+                "audio_source": self.audio_source,
                 "packet": packet,
                 "right_done": ctx.right_done,
                 "state": ctx.state,
@@ -647,6 +671,7 @@ class CompareEngine:
             fallback_reason = None
             if ctx.requested_engine == "cpp":
                 if cpp_core_available():
+                    configured_audio_muted = ctx.audio_muted
                     native_engine = CppCoreEngine.create(
                         right_model,
                         width,
@@ -658,6 +683,7 @@ class CompareEngine:
                         phi_mask=self.phi_mask, mine_dir=self.mine_dir,
                         demuxer=self.demuxer, record_mp4_path=self.record_mp4_path,
                         stream_codec=ctx.stream_codec,
+                        audio_source=self.audio_source, audio_mute=configured_audio_muted,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -665,6 +691,9 @@ class CompareEngine:
                     with ctx.condition:
                         native_engine.set_optical_modality(ctx.optical_modality_mode)
                         native_engine.set_stream_codec(ctx.stream_codec)
+                        if ctx.audio_muted != configured_audio_muted:
+                            native_engine.set_audio_muted(ctx.audio_muted)
+                            configured_audio_muted = ctx.audio_muted
                         native_engine.start(ctx.video_path)
                         native_engine.resume()
                     active_engine = "cpp"
@@ -692,6 +721,9 @@ class CompareEngine:
                 ctx.fallback_reason = fallback_reason
                 if native_engine is not None:
                     native_engine.set_stream_codec(ctx.stream_codec)
+                    # A pre-start preference may change before ownership transfers.
+                    if ctx.audio_muted != configured_audio_muted:
+                        native_engine.set_audio_muted(ctx.audio_muted)
                 ctx.native_engine = native_engine
                 native_engine = None  # Only the socket polls and closes the handle.
                 if self.right_only:
@@ -1053,6 +1085,9 @@ async def _handle_command(websocket, engine, message):
         elif message_type == "stream_codec":
             codec = await asyncio.to_thread(engine.configure_stream_codec, message.get("stream_codec"))
             await websocket.send_json({"type": "ack", "action": "stream_codec", "stream_codec": codec})
+        elif message_type == "audio_mute":
+            muted = await asyncio.to_thread(engine.set_audio_muted, message.get("muted"))
+            await websocket.send_json({"type": "ack", "action": "audio_mute", "audio_muted": muted})
         elif message_type == "keyframe":
             await asyncio.to_thread(engine.request_keyframe)
             await websocket.send_json({"type": "ack", "action": "keyframe"})
@@ -1116,6 +1151,8 @@ def create_app(
     demuxer="ffmpeg",
     record_mp4_path=None,
     stream_codec="h264",
+    audio_source="auto",
+    audio_mute=False,
 ):
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
@@ -1134,6 +1171,7 @@ def create_app(
                 phi_mask=phi_mask, mine_dir=mine_dir,
                 demuxer=demuxer, record_mp4_path=record_mp4_path,
                 stream_codec=stream_codec,
+                audio_source=audio_source, audio_mute=audio_mute,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1204,7 +1242,8 @@ def create_app(
                 error = snapshot.get("error")
                 status = (state, error, snapshot.get("model_precision"),
                           snapshot.get("active_ep"), snapshot.get("ep_device_label"), snapshot.get("right_done"),
-                          snapshot.get("optical_modality_mode"), snapshot.get("stream_codec"))
+                          snapshot.get("optical_modality_mode"), snapshot.get("stream_codec"),
+                          snapshot.get("audio_muted"))
                 if status != last_status:
                     await websocket.send_json(
                         {
@@ -1213,6 +1252,7 @@ def create_app(
                             "available_models": snapshot.get("available_models", []),
                             "optical_modality_mode": snapshot.get("optical_modality_mode", "auto"),
                             "stream_codec": snapshot.get("stream_codec", "h264"),
+                            "audio_muted": snapshot.get("audio_muted", False),
                             "active_ep": snapshot.get("active_ep"),
                             "ep_device_label": snapshot.get("ep_device_label"),
                             "right_done": snapshot.get("right_done", False),
@@ -1290,6 +1330,8 @@ if __name__ == "__main__":
     parser.add_argument("--mine-dir", type=Path, help="Enable local native hard-example capture")
     parser.add_argument("--demuxer", choices=("ffmpeg", "opencv"), default="ffmpeg")
     parser.add_argument("--stream-codec", choices=("h264", "mjpeg"), default="h264")
+    parser.add_argument("--audio-source", choices=("auto", "wasapi", "synthetic", "off"), default="auto")
+    parser.add_argument("--audio-mute", action="store_true", help="Mute native server-local acoustic cues (not browser audio)")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1305,7 +1347,8 @@ if __name__ == "__main__":
                      depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
                      phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding,
                      demuxer=args.demuxer, record_mp4_path=args.record_mp4,
-                     stream_codec=args.stream_codec)
+                     stream_codec=args.stream_codec, audio_source=args.audio_source,
+                     audio_mute=args.audio_mute)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

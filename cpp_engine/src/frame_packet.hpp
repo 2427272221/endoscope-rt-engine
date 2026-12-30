@@ -98,12 +98,23 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP10& p10,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {}) {
+        pack(p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p10, markers);
+    }
+
     void pack(const RtTelemetryP9& p9,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
               int dropped, std::span<const uint8_t> jpeg, double encode_ms,
               std::uint64_t capture_ns = 0, std::string_view codec = {},
-              bool h264 = false) {
+              bool h264 = false, const RtTelemetryP10* audio = nullptr,
+              std::span<const std::int64_t> markers = {}) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -170,6 +181,17 @@ struct FramePacket {
         std::format_to(out,
             R"(,"sei_packets_injected":{},"rtp_packets_sent":{},"stream_keyframe":{},)",
             p9.sei_packets_injected, p9.rtp_packets_sent, p9.stream_keyframe != 0);
+        if (audio) {
+            std::format_to(out,
+                R"("audio_backend_label":"{}","av_sync_offset_ms":{},"av_sync_state":{},)"
+                R"("audio_rms_dbfs":{},"acoustic_alerts_played":{},"voice_markers_count":{},)"
+                R"("audio_sample_rate":{},"audio_muted":{},"voice_activity_active":{},)"
+                R"("audio_pts_us":{},"av_sync_corrections":{},"cue_response_latency_ms":{},)",
+                audio->audio_backend_label, audio->av_sync_offset_ms, audio->av_sync_state,
+                audio->audio_rms_dbfs, audio->acoustic_alerts_played, audio->voice_markers_count,
+                audio->audio_sample_rate, audio->audio_muted != 0, audio->voice_activity_active != 0,
+                audio->audio_pts_us, audio->av_sync_corrections, audio->cue_response_latency_ms);
+        }
         std::format_to(out, R"("governor_level":{},"stage2_runs":{},)",
                        mask.governor_level, mask.stage2_runs);
         std::format_to(out,
@@ -240,6 +262,11 @@ struct FramePacket {
             if (&flow != &flows.front()) data.push_back(',');
             std::format_to(out, R"({{"x":{:.2f},"y":{:.2f},"dx":{:.3f},"dy":{:.3f}}})",
                            flow.x, flow.y, flow.dx, flow.dy);
+        }
+        std::format_to(out, R"(],"events":[)");
+        for (std::size_t i = 0; i < markers.size(); ++i) {
+            if (i) data.push_back(',');
+            std::format_to(out, R"({{"type":"voice_activity","pts_us":{}}})", markers[i]);
         }
         std::format_to(out, R"(],"pack_ms":)");
         const auto timing_offset = data.size();

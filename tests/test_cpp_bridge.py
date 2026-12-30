@@ -182,6 +182,9 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p10 = None
+        self.lib.rt_engine_configure_audio = None
+        self.lib.rt_engine_set_audio_muted = None
         self.lib.rt_engine_poll_latest_view_p9 = None
         self.lib.rt_engine_poll_latest_view_p8 = None
         self.lib.rt_engine_poll_latest_view_p7 = None

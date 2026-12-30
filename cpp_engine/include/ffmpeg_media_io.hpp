@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,10 +70,19 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// append never waits for queue space and owns frame/metadata after admission.
+// append never waits for queue space and owns frame/metadata/PCM after admission.
+// PCM is mono 48 kHz float on the video's source-media timeline (not wall time).
+// Empty PCM supplies one nominal video interval of silence for legacy callers;
+// enabled live/replay engines must provide their actual captured/generated PCM.
+// Rejected admission drops the whole interval; later PTS gaps become silence.
+// pcm_pts_us >= 0 places captured PCM on its own source clock, relative to the
+// first admitted video's origin. -1 uses video PTS for compatibility. Overlapping
+// PCM is trimmed, never retimestamped; leading/discontinuity gaps become silence.
 // Metadata is matched to encoder PTS, including delayed/flush output, then
 // inserted as our UUID SEI before the first VCL NAL. Empty metadata adds no SEI.
 // close drains admitted frames and flushes codec/muxer; it is not an fsync.
+// AAC uses delayed moov initialization so edit lists retain video PTS zero and
+// remove audio priming; init bytes need not be readable before the first fragment.
 class FMP4VideoRecorder {
 public:
     FMP4VideoRecorder();
@@ -81,9 +91,10 @@ public:
     FMP4VideoRecorder& operator=(const FMP4VideoRecorder&) = delete;
 
     void open(const std::string& path, int width, int height, double fps,
-              std::size_t capacity = 8);
+              std::size_t capacity = 8, bool audio_enabled = true);
     bool append(const cv::Mat& bgr, std::int64_t pts_us,
-                std::string_view metadata_json = {});
+                std::string_view metadata_json = {}, std::span<const float> pcm = {},
+                std::int64_t pcm_pts_us = -1);
     void close() noexcept;
     std::string backend() const;
     std::string error() const;
@@ -92,6 +103,13 @@ public:
     // Cumulative wall time in avcodec_send_frame/receive_packet, including flush;
     // excludes BGR conversion, queue waiting, and mux/file I/O.
     double encode_ms() const;
+    std::string audio_backend() const;
+    double audio_encode_ms() const;
+    // Timeline samples include discontinuity silence, but exclude AAC tail padding.
+    std::uint64_t audio_samples() const;
+    std::uint64_t audio_padding_samples() const;
+    std::uint64_t audio_gap_samples() const;
+    std::uint64_t audio_overlap_samples() const;
 
 private:
     struct Impl;

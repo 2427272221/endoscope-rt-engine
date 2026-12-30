@@ -1,4 +1,5 @@
 #include "aligned_arena.hpp"
+#include "clinical_audio.hpp"
 #include "h264_sei_codec.hpp"
 #include "rtp_h264_packetizer.hpp"
 #include "phi_masker.hpp"
@@ -46,6 +47,8 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+void run_av3_audio_tests();
 
 namespace {
 
@@ -1682,6 +1685,45 @@ void test_flight_recorder_round_trip() {
     std::filesystem::remove(path);
 }
 
+void test_clinical_audio_frame_events() {
+    rt::ClinicalAudio audio;
+    audio.start("synthetic", false, 25);
+    rt::TrackerFrame tracked;
+    rt::TrackInfo lesion;
+    lesion.id = 7;
+    lesion.state = rt::TrackState::Confirmed;
+    tracked.tracks.push_back(lesion);
+    audio.process(tracked, 0);
+    RtTelemetryP10 state{};
+    audio.fill(state);
+    check(state.acoustic_alerts_played == 1, "first confirmed lesion starts one acoustic cue");
+    check(audio.pcm().size() == 1920 && state.av_sync_state == 1,
+          "source video interval produces aligned mono48k PCM");
+    audio.process(tracked, 40000);
+    audio.fill(state);
+    check(state.acoustic_alerts_played == 1, "persistent confirmation must not retrigger");
+    audio.process(tracked, 240000);
+    audio.fill(state);
+    check(state.audio_pts_us == 240000 && state.av_sync_offset_ms == 0,
+          "source frame gaps advance replay samples without independent timestamp retiming");
+    tracked.withdrawal_status = 2;
+    tracked.calibrated_sweep_speed = 450;
+    audio.process(tracked, 280000);
+    audio.fill(state);
+    check(state.acoustic_alerts_played == 2, "rapid transition starts pulse cue");
+    audio.set_muted(true);
+    audio.process(tracked, 320000);
+    audio.fill(state);
+    check(state.audio_muted == 1 && state.audio_sample_rate == 48000,
+          "mute does not disable sampling");
+    audio.stop();
+    audio.start("off", false, 25);
+    audio.process(tracked, 0);
+    audio.fill(state);
+    check(state.av_sync_state == 0 && state.audio_sample_rate == 0 && audio.pcm().empty(),
+          "off preserves video-only telemetry and no PCM");
+}
+
 void test_mucosal_coverage_radar() {
     rt::OpticalFlowTracker tracker(320, 240);
     rt::TrackerFrame result;
@@ -1710,6 +1752,8 @@ void test_mucosal_coverage_radar() {
 
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
+        {"av3_audio_and_clock", run_av3_audio_tests},
+        {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},
         {"rtp_h264_single_and_fu_a", test_rtp_h264_single_and_fu_a},

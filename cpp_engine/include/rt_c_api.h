@@ -282,6 +282,34 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p9(
     void* engine, RtTelemetryP9* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P10 preserves every preceding caller-owned buffer. Source replay uses the
+ * media timeline; WASAPI capture is timestamped against the monotonic epoch. */
+typedef struct RtTelemetryP10 {
+    RtTelemetryP9 p9;
+    char audio_backend_label[32];
+    double av_sync_offset_ms; /* video - audio; positive means audio lags */
+    int32_t av_sync_state; /* 0 VIDEO_ONLY, 1 IN_SYNC, 2 AUDIO_LEAD, 3 AUDIO_LAG */
+    float audio_rms_dbfs;
+    uint64_t acoustic_alerts_played;
+    uint64_t voice_markers_count;
+    int32_t audio_sample_rate;
+    int32_t audio_muted;
+    int32_t voice_activity_active;
+    int32_t audio_reserved;
+    int64_t audio_pts_us;
+    uint64_t av_sync_corrections;
+    double cue_response_latency_ms; /* synthesis onset, not speaker latency */
+} RtTelemetryP10;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p10(
+    void* engine, RtTelemetryP10* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only; auto falls back to synthetic, explicit wasapi reports failure. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_audio(
+    void* engine, const char* source, int32_t muted);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_audio_muted(void* engine, int32_t muted);
+
 /* Thread-safe while running; applied at the next frame boundary. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_stream_codec(void* engine, const char* codec);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_request_keyframe(void* engine);
