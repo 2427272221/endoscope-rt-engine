@@ -96,6 +96,51 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct EncodedAudioPacket {
+    std::vector<std::uint8_t> data;  // Raw AAC access unit, without ADTS.
+    std::int64_t pts_us = 0;
+    int duration_samples = 0;
+};
+
+// Serialized, reusable mono 48 kHz AAC encoder. Source PTS are preserved;
+// discontinuities insert silence and overlapping samples are trimmed. AAC
+// priming retains its real (possibly negative) PTS, never shifted onto video.
+class AACStreamEncoder {
+public:
+    AACStreamEncoder();
+    ~AACStreamEncoder();
+    AACStreamEncoder(const AACStreamEncoder&) = delete;
+    AACStreamEncoder& operator=(const AACStreamEncoder&) = delete;
+    void open();
+    std::vector<EncodedAudioPacket> encode(std::span<const float> pcm, std::int64_t pts_us);
+    std::vector<EncodedAudioPacket> flush();
+    std::string config_hex() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Synchronous encoded-packet counterpart of FMP4VideoRecorder, for callers
+// already owning a file-I/O worker. No encoder is opened. Video starts at an
+// SPS/PPS-bearing IDR; packet PTS are rebased against that IDR, not wall time.
+// finish reports trailer/close failures; destruction only releases resources.
+class FMP4EncodedMuxer {
+public:
+    FMP4EncodedMuxer();
+    ~FMP4EncodedMuxer();
+    FMP4EncodedMuxer(const FMP4EncodedMuxer&) = delete;
+    FMP4EncodedMuxer& operator=(const FMP4EncodedMuxer&) = delete;
+    void open(const std::string& path, int width, int height, double fps,
+              const EncodedAccessUnit& first_video, bool audio_enabled = true,
+              std::string_view audio_config = "1188");
+    void append_video(const EncodedAccessUnit& packet);
+    void append_audio(const EncodedAudioPacket& packet);
+    void finish();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // append never waits for queue space and owns frame/metadata/PCM after admission.
 // PCM is mono 48 kHz float on the video's source-media timeline (not wall time).
 // Empty PCM supplies one nominal video interval of silence for legacy callers;

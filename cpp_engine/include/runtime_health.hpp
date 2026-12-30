@@ -83,4 +83,23 @@ inline std::string health_json(const RtTelemetryP14& p, std::string_view state) 
         p.log_queue_high_water, p.log_queue_depth, p.log_queue_high_water, p.log_dropped_entries);
     return json;
 }
+inline std::string health_json(const RtTelemetryP15& p, std::string_view state) {
+    auto json = health_json(p.p14, state);
+    json.replace(json.find("\"schema_version\":14"), 19, "\"schema_version\":15");
+    json.pop_back();
+    std::format_to(std::back_inserter(json),
+        R"(,"rtsp_tcp_sessions":{},"rtsp_udp_sessions":{},"rtsp_audio_packets_sent":{},)"
+        R"("clips_saved_count":{},"active_conf_threshold":{},"latest_clip_path":")",
+        p.rtsp_tcp_sessions, p.rtsp_udp_sessions, p.rtsp_audio_packets_sent,
+        p.clips_saved_count, p.active_conf_threshold);
+    for (const char c : p.latest_clip_path) {
+        if (!c) break;
+        if (c == '"' || c == '\\') { json += '\\'; json += c; }
+        else if (static_cast<unsigned char>(c) < 32)
+            std::format_to(std::back_inserter(json), "\\u{:04x}", static_cast<unsigned char>(c));
+        else json += c;
+    }
+    json += "\"}";
+    return json;
+}
 } // namespace rt

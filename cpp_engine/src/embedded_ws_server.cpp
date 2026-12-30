@@ -16,6 +16,7 @@
 #include "ffmpeg_media_io.hpp"
 #include "av_sync_controller.hpp"
 #include "runtime_health.hpp"
+#include "runtime_config.hpp"
 #include "native_fault_guard.hpp"
 
 #include <opencv2/videoio.hpp>
@@ -242,6 +243,7 @@ std::string request_header(std::string_view request, std::string_view name) {
         const auto line_end = request.find("\r\n", line_start);
         if (line_end == std::string_view::npos) break;
         const auto line = request.substr(line_start, line_end - line_start);
+        if (line.empty()) break;
         const auto colon = line.find(':');
         if (colon != std::string_view::npos &&
             lower(std::string(line.substr(0, colon))) == lower(std::string(name))) {
@@ -272,10 +274,10 @@ std::string request_path(std::string_view request) {
     std::istringstream line(std::string(request.substr(0, line_end)));
     std::string method, target, version;
     line >> method >> target >> version;
-    if (method != "GET" && !(method == "POST" &&
-        (target == "/api/webrtc/offer" || target.starts_with("/api/webrtc/offer?")))) return {};
     const auto query = target.find('?');
     if (query != std::string::npos) target.resize(query);
+    const bool control = target == "/api/config" || target == "/api/clip/trigger";
+    if (control ? method != "POST" : (method != "GET" && !(method == "POST" && target == "/api/webrtc/offer"))) return {};
     return target;
 }
 
@@ -478,10 +480,25 @@ struct EmbeddedWsServer::Impl {
         return trace ? trace : "{\"traceEvents\":[],\"displayTimeUnit\":\"ms\"}";
     }
 
+    std::string native_health_json() const {
+        std::string json;
+        if (state == "error" && !engine) {
+            RtTelemetryP15 snapshot{};
+            snapshot.p14.p13.p12.working_set_mb = process_working_set_mb();
+            snapshot.p14.p13.p12.bandpass_rms_dbfs = -120;
+            snapshot.p14.p13.abr_target_bitrate_kbps = 1200;
+            snapshot.active_conf_threshold = 0.15f;
+            json = health_json(snapshot, "error");
+        } else json = rt_engine_get_health_json(engine);
+        json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
+        return json;
+    }
+
     bool send_http(SOCKET socket, int status, std::string_view type,
                    const std::string& body, std::string_view extra = {}) {
-        const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" :
-                             status == 409 ? "Conflict" : status == 500 ? "Internal Server Error" :
+        const char* reason = status == 200 ? "OK" : status == 202 ? "Accepted" : status == 404 ? "Not Found" :
+                             status == 409 ? "Conflict" : status == 422 ? "Unprocessable Entity" :
+                             status == 500 ? "Internal Server Error" : status == 503 ? "Service Unavailable" :
                              status == 501 ? "Not Implemented" : "Bad Request";
         std::ostringstream headers;
         headers << "HTTP/1.1 " << status << ' ' << reason << "\r\n"
@@ -522,23 +539,35 @@ struct EmbeddedWsServer::Impl {
             send_status();
             return true;
         }
+        if (path == "/api/config" || path == "/api/clip/trigger") {
+            if (!engine || (state != "running" && state != "paused"))
+                return send_http(socket, 409, "application/json", R"({"detail":"engine is not active"})");
+            int32_t code = RT_RC_ERR_ARGUMENT;
+            std::string_view body;
+            try {
+                if (path == "/api/config") {
+                    body = request.substr(request.find("\r\n\r\n") + 4);
+                    const auto patch = parse_runtime_config_json(body);
+                    if (!patch.mask) throw std::invalid_argument("empty runtime configuration");
+                    code = rt_engine_update_runtime_config(engine, &patch);
+                } else code = rt_engine_trigger_event_clip(engine);
+            } catch (const std::invalid_argument&) {
+                return send_http(socket, 422, "application/json", R"({"detail":"invalid runtime configuration JSON"})");
+            }
+            if (code < 0) return send_http(socket, code == RT_RC_ERR_ARGUMENT ? 422 : code == RT_RC_ERR_STATE ? 409 : 503,
+                "application/json", "{\"detail\":\"" + json_escape(rt_engine_last_error(engine)) + "\"}");
+            if (path == "/api/clip/trigger")
+                return send_http(socket, 202, "application/json", R"({"status":"queued","accepted":true})");
+            return send_http(socket, 200, "application/json", "{\"status\":\"applied\",\"updated\":" +
+                std::string(body) + ",\"health\":" + native_health_json() + "}");
+        }
         if (path == "/api/webrtc/offer") {
             return send_http(socket, 501, "application/json; charset=utf-8",
                 R"({"available":false,"webrtc":false,"transport":"websocket","protocols":["RTAV","RTFR"],"rtp_transport":false,"reason":"No local libdatachannel WebRTC transport is installed; use RTAV H264 over WebSocket or MJPEG fallback."})");
         }
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
-        if (path == "/api/health") {
-            std::string json;
-            if (state == "error" && !engine) {
-                RtTelemetryP14 snapshot{};
-                snapshot.p13.p12.working_set_mb = process_working_set_mb();
-                snapshot.p13.p12.bandpass_rms_dbfs = -120;
-                snapshot.p13.abr_target_bitrate_kbps = 1200;
-                json = health_json(snapshot, "error");
-            } else json = rt_engine_get_health_json(engine);
-            return send_http(socket, 200, "application/json; charset=utf-8", json,
-                             "Cache-Control: no-store\r\n");
-        }
+        if (path == "/api/health")
+            return send_http(socket, 200, "application/json; charset=utf-8", native_health_json());
         if (path == "/api/export/dicom") {
             if (!engine) return send_http(socket, 409, "text/plain", "DICOM export requires a frame\n");
             std::array<wchar_t, MAX_PATH + 1> directory{}, filename{};
@@ -664,6 +693,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p13(engine, config.osd_simd, config.async_media, config.rtcp_port) < 0 ||
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
+            rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
@@ -900,7 +930,22 @@ struct EmbeddedWsServer::Impl {
         if (peer.request.size() > kMaxHttpRequest) return close_socket(peer.socket);
         const auto end = peer.request.find("\r\n\r\n");
         if (end == std::string::npos) return;
-        handle_http(peer.socket, std::string_view(peer.request).substr(0, end + 4));
+        std::size_t body_size = 0;
+        const auto length = request_header(peer.request, "Content-Length");
+        if (!length.empty()) {
+            const auto [ptr, error] = std::from_chars(length.data(), length.data() + length.size(), body_size);
+            if (error != std::errc{} || ptr != length.data() + length.size() ||
+                body_size > kMaxHttpRequest - (end + 4)) {
+                send_http(peer.socket, 400, "text/plain", "Invalid Content-Length\n");
+                return close_socket(peer.socket);
+            }
+        }
+        if (!request_header(peer.request, "Transfer-Encoding").empty()) {
+            send_http(peer.socket, 400, "text/plain", "Transfer-Encoding is unsupported\n");
+            return close_socket(peer.socket);
+        }
+        if (peer.request.size() < end + 4 + body_size) return;
+        handle_http(peer.socket, std::string_view(peer.request).substr(0, end + 4 + body_size));
         if (client != peer.socket) return close_socket(peer.socket);
         peer.socket = INVALID_SOCKET;
         receive_buffer.assign(peer.request.begin() + end + 4, peer.request.end());

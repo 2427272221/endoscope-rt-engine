@@ -522,6 +522,52 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p14(
     void* engine, int32_t rtsp_port, int32_t yuv_simd,
     const char* aux_video, const char* log_file);
 
+/* P15 is append-only and naturally aligned (sizeof 1720 on the supported ABI).
+ * P14 prefix 0; TCP 1176; UDP 1180; AAC packets 1184; clips 1192;
+ * confidence 1200; UTF-8 NUL-terminated path 1204; four bytes tail padding. */
+typedef struct RtTelemetryP15 {
+    RtTelemetryP14 p14;
+    int32_t rtsp_tcp_sessions;
+    int32_t rtsp_udp_sessions;
+    uint64_t rtsp_audio_packets_sent;
+    uint64_t clips_saved_count;
+    float active_conf_threshold;
+    char latest_clip_path[512];
+} RtTelemetryP15;
+
+#define RT_CONFIG_CONF_THRESHOLD 1u
+#define RT_CONFIG_ABR_MIN_KBPS 2u
+#define RT_CONFIG_ABR_MAX_KBPS 4u
+#define RT_CONFIG_BURN_OSD 8u
+#define RT_CONFIG_PIP_ENABLED 16u
+/* Exact layout: uint32 mask @0, float confidence @4, four int32 @8/12/16/20;
+ * sizeof 24. Unknown mask bits are rejected. Unselected fields are ignored.
+ * ABR bounds: 64 <= min <= max <= 100000 kbps; confidence finite [0,1];
+ * burn/PiP flags 0 or 1. Validation merges old values atomically before commit. */
+typedef struct RtRuntimeConfig {
+    uint32_t mask;
+    float conf_threshold;
+    int32_t abr_min_kbps;
+    int32_t abr_max_kbps;
+    int32_t burn_osd;
+    int32_t pip_enabled;
+} RtRuntimeConfig;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p15(
+    void* engine, RtTelemetryP15* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Empty auth disables authentication; otherwise user:password.
+ * Empty directory disables the bounded five-second-pre/two-second-post DVR. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p15(
+    void* engine, const char* rtsp_auth, const char* clip_dir);
+/* Thread-safe, all-or-nothing; snapshots are applied at frame boundaries. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_update_runtime_config(
+    void* engine, const RtRuntimeConfig* config);
+/* Queues a media-worker trigger, including while paused. Requires enabled DVR
+ * and a started, nonterminal engine. Stop/EOF finalizes a partial post window. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_trigger_event_clip(void* engine);
+
 #ifdef __cplusplus
 }
 #endif

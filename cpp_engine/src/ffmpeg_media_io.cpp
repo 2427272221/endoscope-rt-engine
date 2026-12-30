@@ -8,6 +8,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
@@ -272,9 +273,9 @@ struct Output {
     PacketPtr audio_packet;
     SwsContext* bgr_to_yuv = nullptr;
     SwsContext* yuv_to_nv12 = nullptr;
-    FramePtr yuv = make_frame();
-    FramePtr nv12 = make_frame();
-    PacketPtr packet = make_packet();
+    FramePtr yuv;
+    FramePtr nv12;
+    PacketPtr packet;
     bool header_written = false;
 
     ~Output() {
@@ -315,9 +316,10 @@ AVPixelFormat encoder_pixel_format(const AVCodec* codec) {
 void open_h264_encoder(Output& output, int width, int height, double fps,
                        bool global_header, bool streaming, std::string& backend,
                        int bitrate_kbps = 1200) {
-    // Probe actual opens, not codec enumeration. Stream encoding deliberately
-    // limits candidates to the two backends whose low-delay setup we control.
-    const char* stream_names[]{"h264_qsv", "libx264"};
+    // Keep synchronous live startup off the hardware-driver probe path when
+    // software encoding is available. QSV remains a fallback; recording still
+    // prefers hardware. Backend telemetry always reports the actual encoder.
+    const char* stream_names[]{"libx264", "h264_qsv"};
     const char* recorder_names[]{"h264_nvenc", "h264_qsv", "h264_amf", "libx264"};
     const auto names = streaming ? std::span<const char* const>(stream_names)
                                  : std::span<const char* const>(recorder_names);
@@ -382,11 +384,14 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
         }
     }
     if (!output.codec) throw std::runtime_error("no H.264 encoder could be opened");
+    output.yuv = make_frame();
+    output.packet = make_packet();
     allocate_video_frame(output.yuv.get(), AV_PIX_FMT_YUV420P, width, height);
     output.bgr_to_yuv = sws_getContext(width, height, AV_PIX_FMT_BGR24,
         width, height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!output.bgr_to_yuv) throw std::runtime_error("create BGR to YUV420P converter");
     if (output.codec->pix_fmt == AV_PIX_FMT_NV12) {
+        output.nv12 = make_frame();
         allocate_video_frame(output.nv12.get(), AV_PIX_FMT_NV12, width, height);
         output.yuv_to_nv12 = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
             width, height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr, nullptr);
@@ -415,6 +420,49 @@ AVFrame* convert_bgr(Output& output, const cv::Mat& bgr) {
     return frame;
 }
 
+void open_aac_encoder(Output& output) {
+    const auto* encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!encoder) throw std::runtime_error("AAC encoder unavailable");
+    output.audio_codec = avcodec_alloc_context3(encoder);
+    if (!output.audio_codec) throw std::bad_alloc();
+    auto* codec = output.audio_codec;
+    codec->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    codec->sample_rate = 48000;
+    codec->time_base = AVRational{1, 48000};
+    av_channel_layout_default(&codec->ch_layout, 1);
+    codec->bit_rate = 96000;
+    codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    check_av(avcodec_open2(codec, encoder, nullptr), "open mono 48k AAC encoder");
+    if (codec->frame_size <= 0 || codec->sample_fmt != AV_SAMPLE_FMT_FLTP)
+        throw std::runtime_error("AAC encoder requires unsupported PCM format");
+    output.audio_frame = make_frame();
+    output.audio_packet = make_packet();
+    auto* frame = output.audio_frame.get();
+    frame->format = codec->sample_fmt;
+    frame->sample_rate = codec->sample_rate;
+    frame->nb_samples = codec->frame_size;
+    check_av(av_channel_layout_copy(&frame->ch_layout, &codec->ch_layout), "copy mono layout");
+    check_av(av_frame_get_buffer(frame, 0), "allocate AAC PCM frame");
+}
+
+void write_output_header(Output& output, const std::string& path, bool audio_enabled) {
+    if (audio_enabled) output.format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+    if (!(output.format->oformat->flags & AVFMT_NOFILE))
+        check_av(avio_open(&output.format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "movflags", audio_enabled
+        ? "+frag_keyframe+empty_moov+default_base_moof+delay_moov"
+        : "+frag_keyframe+empty_moov+default_base_moof", 0);
+    av_dict_set(&options, "frag_duration", "1000000", 0);
+    if (audio_enabled) av_dict_set(&options, "use_editlist", "1", 0);
+    const int result = avformat_write_header(output.format, &options);
+    av_dict_free(&options);
+    check_av(result, "write fragmented MP4 header");
+    output.header_written = true;
+    avio_flush(output.format->pb);
+    check_av(output.format->pb->error, "flush fragmented MP4 header");
+}
+
 std::unique_ptr<Output> open_output(const std::string& path, int width, int height,
                                     double fps, std::string& backend, bool audio_enabled) {
     auto output = std::make_unique<Output>();
@@ -431,53 +479,14 @@ std::unique_ptr<Output> open_output(const std::string& path, int width, int heig
     check_av(avcodec_parameters_from_context(output->stream->codecpar, output->codec),
              "copy encoder parameters");
     if (audio_enabled) {
-        const auto* encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
-        if (!encoder) throw std::runtime_error("AAC encoder unavailable");
-        output->audio_codec = avcodec_alloc_context3(encoder);
-        if (!output->audio_codec) throw std::bad_alloc();
-        auto* codec = output->audio_codec;
-        codec->sample_fmt = AV_SAMPLE_FMT_FLTP;
-        codec->sample_rate = 48000;
-        codec->time_base = AVRational{1, 48000};
-        av_channel_layout_default(&codec->ch_layout, 1);
-        codec->bit_rate = 96000;
-        if (output->format->oformat->flags & AVFMT_GLOBALHEADER)
-            codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        check_av(avcodec_open2(codec, encoder, nullptr), "open mono 48k AAC encoder");
-        if (codec->frame_size <= 0 || codec->sample_fmt != AV_SAMPLE_FMT_FLTP)
-            throw std::runtime_error("AAC encoder requires unsupported PCM format");
+        open_aac_encoder(*output);
         output->audio_stream = avformat_new_stream(output->format, nullptr);
         if (!output->audio_stream) throw std::bad_alloc();
-        output->audio_stream->time_base = codec->time_base;
-        check_av(avcodec_parameters_from_context(output->audio_stream->codecpar, codec),
+        output->audio_stream->time_base = output->audio_codec->time_base;
+        check_av(avcodec_parameters_from_context(output->audio_stream->codecpar, output->audio_codec),
                  "copy AAC parameters");
-        output->audio_frame = make_frame();
-        output->audio_packet = make_packet();
-        auto* frame = output->audio_frame.get();
-        frame->format = codec->sample_fmt;
-        frame->sample_rate = codec->sample_rate;
-        frame->nb_samples = codec->frame_size;
-        check_av(av_channel_layout_copy(&frame->ch_layout, &codec->ch_layout), "copy mono layout");
-        check_av(av_frame_get_buffer(frame, 0), "allocate AAC PCM frame");
-        // Preserve H.264 PTS zero while an edit list removes AAC encoder priming.
-        // delay_moov is required for meaningful edit lists in fragmented MP4.
-        output->format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
     }
-    if (!(output->format->oformat->flags & AVFMT_NOFILE)) {
-        check_av(avio_open(&output->format->pb, path.c_str(), AVIO_FLAG_WRITE), "open MP4 output");
-    }
-    AVDictionary* options = nullptr;
-    av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
-    av_dict_set(&options, "frag_duration", "1000000", 0);
-    if (audio_enabled) {
-        av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov", 0);
-        av_dict_set(&options, "use_editlist", "1", 0);
-    }
-    const int result = avformat_write_header(output->format, &options);
-    av_dict_free(&options);
-    check_av(result, "write fragmented MP4 header");
-    output->header_written = true;
-    avio_flush(output->format->pb);
+    write_output_header(*output, path, audio_enabled);
     return output;
 }
 
@@ -1003,6 +1012,240 @@ void H264StreamEncoder::set_bitrate_kbps(int bitrate_kbps) {
     impl_->bitrate_kbps = bitrate_kbps;
 }
 std::string H264StreamEncoder::backend() const { return impl_ ? impl_->backend : ""; }
+
+struct AACStreamEncoder::Impl {
+    Output output;
+    std::int64_t origin = AV_NOPTS_VALUE;
+    std::int64_t samples = 0;
+    std::int64_t submitted = 0;
+    int fill = 0;
+    bool flushed = false;
+    bool failed = false;
+
+    void receive(std::vector<EncodedAudioPacket>& packets) {
+        auto* packet = output.audio_packet.get();
+        while (true) {
+            const int status = avcodec_receive_packet(output.audio_codec, packet);
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return;
+            check_av(status, "receive live AAC packet");
+            if (packet->pts == AV_NOPTS_VALUE) throw std::runtime_error("AAC packet has no source PTS");
+            const auto duration = flushed && packet->pts >= 0
+                ? std::min<std::int64_t>(packet->duration, samples - packet->pts) : packet->duration;
+            if (duration > 0) {
+                EncodedAudioPacket result;
+                result.data.assign(packet->data, packet->data + packet->size);
+                result.pts_us = origin + av_rescale_q(packet->pts, AVRational{1, 48000}, kMicroseconds);
+                result.duration_samples = static_cast<int>(duration);
+                packets.push_back(std::move(result));
+            }
+            av_packet_unref(packet);
+        }
+    }
+    void send(AVFrame* frame, std::vector<EncodedAudioPacket>& packets) {
+        while (true) {
+            const int status = avcodec_send_frame(output.audio_codec, frame);
+            if (status == AVERROR(EAGAIN)) { receive(packets); continue; }
+            if (!frame && status == AVERROR_EOF) return;
+            check_av(status, "submit live AAC PCM");
+            receive(packets);
+            return;
+        }
+    }
+    void feed(std::span<const float> pcm, std::int64_t count,
+              std::vector<EncodedAudioPacket>& packets) {
+        auto* frame = output.audio_frame.get();
+        while (count > 0) {
+            check_av(av_frame_make_writable(frame), "make live AAC PCM writable");
+            const int take = static_cast<int>(std::min<std::int64_t>(count, frame->nb_samples - fill));
+            auto* destination = reinterpret_cast<float*>(frame->data[0]) + fill;
+            if (pcm.empty()) std::fill_n(destination, take, 0.0f);
+            else { std::copy_n(pcm.data(), take, destination); pcm = pcm.subspan(take); }
+            fill += take;
+            samples += take;
+            count -= take;
+            if (fill == frame->nb_samples) {
+                frame->pts = submitted;
+                send(frame, packets);
+                submitted += frame->nb_samples;
+                fill = 0;
+            }
+        }
+    }
+};
+
+AACStreamEncoder::AACStreamEncoder() = default;
+AACStreamEncoder::~AACStreamEncoder() = default;
+void AACStreamEncoder::open() {
+    auto next = std::make_unique<Impl>();
+    open_aac_encoder(next->output);
+    impl_ = std::move(next);
+}
+std::vector<EncodedAudioPacket> AACStreamEncoder::encode(std::span<const float> pcm,
+                                                        std::int64_t pts_us) {
+    if (!impl_ || impl_->flushed || impl_->failed) throw std::logic_error("AAC stream encoder is not usable");
+    if (pts_us < 0) throw std::invalid_argument("negative PCM source timestamp");
+    std::vector<EncodedAudioPacket> result;
+    if (pcm.empty()) return result;
+    auto& state = *impl_;
+    try {
+        if (state.origin == AV_NOPTS_VALUE) state.origin = pts_us;
+        const auto start = av_rescale_q(pts_us - state.origin, kMicroseconds, AVRational{1, 48000});
+        if (start > state.samples) state.feed({}, start - state.samples, result);
+        const auto skip = static_cast<std::size_t>(std::min<std::int64_t>(
+            static_cast<std::int64_t>(pcm.size()), std::max<std::int64_t>(0, state.samples - start)));
+        const auto remaining = pcm.subspan(skip);
+        state.feed(remaining, static_cast<std::int64_t>(remaining.size()), result);
+        return result;
+    } catch (...) { state.failed = true; throw; }
+}
+std::vector<EncodedAudioPacket> AACStreamEncoder::flush() {
+    if (!impl_ || impl_->failed) throw std::logic_error("AAC stream encoder is not usable");
+    std::vector<EncodedAudioPacket> result;
+    auto& state = *impl_;
+    if (state.flushed) return result;
+    state.flushed = true;
+    if (state.origin == AV_NOPTS_VALUE) return result;
+    try {
+        if (state.fill) {
+            auto* frame = state.output.audio_frame.get();
+            check_av(av_frame_make_writable(frame), "make live AAC tail writable");
+            std::fill_n(reinterpret_cast<float*>(frame->data[0]) + state.fill,
+                        frame->nb_samples - state.fill, 0.0f);
+            frame->pts = state.submitted;
+            state.send(frame, result);
+            state.fill = 0;
+        }
+        state.send(nullptr, result);
+        return result;
+    } catch (...) { state.failed = true; throw; }
+}
+std::string AACStreamEncoder::config_hex() const {
+    if (!impl_) throw std::logic_error("AAC stream encoder is not open");
+    constexpr char hex[] = "0123456789abcdef";
+    const auto& codec = *impl_->output.audio_codec;
+    std::string result;
+    result.reserve(static_cast<std::size_t>(codec.extradata_size) * 2);
+    for (int i = 0; i < codec.extradata_size; ++i) {
+        result += hex[codec.extradata[i] >> 4];
+        result += hex[codec.extradata[i] & 15];
+    }
+    return result;
+}
+
+struct FMP4EncodedMuxer::Impl {
+    Output output;
+    std::int64_t origin = 0;
+    std::int64_t video_pts = AV_NOPTS_VALUE;
+    std::int64_t audio_pts = AV_NOPTS_VALUE;
+    std::int64_t video_duration = 0;
+    void write(std::span<const std::uint8_t> bytes, std::int64_t pts_us,
+               std::int64_t duration, AVRational duration_base, AVStream* stream,
+               std::int64_t& last_pts, bool keyframe) {
+        if (!output.header_written) throw std::logic_error("encoded MP4 muxer is not open");
+        if (bytes.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::invalid_argument("invalid encoded MP4 packet size");
+        auto* packet = output.packet.get();
+        av_packet_unref(packet);
+        check_av(av_new_packet(packet, static_cast<int>(bytes.size())), "allocate remux packet");
+        std::copy(bytes.begin(), bytes.end(), packet->data);
+        packet->pts = packet->dts = av_rescale_q(pts_us - origin, kMicroseconds, stream->time_base);
+        packet->duration = std::max<std::int64_t>(1, av_rescale_q(duration, duration_base, stream->time_base));
+        if (last_pts != AV_NOPTS_VALUE && packet->pts <= last_pts)
+            throw std::runtime_error("non-increasing encoded clip PTS");
+        last_pts = packet->pts;
+        packet->stream_index = stream->index;
+        if (keyframe) packet->flags |= AV_PKT_FLAG_KEY;
+        check_av(av_interleaved_write_frame(output.format, packet), "remux event packet");
+        check_av(output.format->pb->error, "write event fragment");
+    }
+};
+FMP4EncodedMuxer::FMP4EncodedMuxer() = default;
+FMP4EncodedMuxer::~FMP4EncodedMuxer() = default;
+void FMP4EncodedMuxer::open(const std::string& path, int width, int height, double fps,
+                           const EncodedAccessUnit& first_video, bool audio_enabled,
+                           std::string_view audio_config) {
+    if (path.empty() || width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0 || fps > 1000)
+        throw std::invalid_argument("invalid encoded MP4 configuration");
+    const auto nals = split_h264_annexb(first_video.annexb);
+    bool idr = false;
+    std::vector<std::uint8_t> sps, pps;
+    for (const auto nal : nals) {
+        idr = idr || (nal[0] & 31) == 5;
+        cache_parameter_set(nal, sps, pps);
+    }
+    if (!idr || sps.empty() || pps.empty()) throw std::invalid_argument("event clip must start at SPS/PPS-bearing IDR");
+    auto next = std::make_unique<Impl>();
+    auto& output = next->output;
+    check_av(avformat_alloc_output_context2(&output.format, nullptr, "mp4", path.c_str()), "allocate clip MP4 muxer");
+    if (!output.format) throw std::bad_alloc();
+    output.stream = avformat_new_stream(output.format, nullptr);
+    if (!output.stream) throw std::bad_alloc();
+    output.stream->time_base = kMicroseconds;
+    output.stream->avg_frame_rate = av_d2q(fps, 1001000);
+    auto* video = output.stream->codecpar;
+    video->codec_type = AVMEDIA_TYPE_VIDEO;
+    video->codec_id = AV_CODEC_ID_H264;
+    video->width = width;
+    video->height = height;
+    video->format = AV_PIX_FMT_YUV420P;
+    std::vector<std::uint8_t> extra;
+    append_annexb(extra, sps);
+    append_annexb(extra, pps);
+    video->extradata = static_cast<std::uint8_t*>(av_mallocz(extra.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (!video->extradata) throw std::bad_alloc();
+    std::copy(extra.begin(), extra.end(), video->extradata);
+    video->extradata_size = static_cast<int>(extra.size());
+    if (audio_enabled) {
+        if (audio_config.size() < 4 || audio_config.size() % 2 || audio_config.size() > 128)
+            throw std::invalid_argument("invalid AAC AudioSpecificConfig");
+        output.audio_stream = avformat_new_stream(output.format, nullptr);
+        if (!output.audio_stream) throw std::bad_alloc();
+        output.audio_stream->time_base = AVRational{1, 48000};
+        auto* audio = output.audio_stream->codecpar;
+        audio->codec_type = AVMEDIA_TYPE_AUDIO;
+        audio->codec_id = AV_CODEC_ID_AAC;
+        audio->sample_rate = 48000;
+        av_channel_layout_default(&audio->ch_layout, 1);
+        audio->frame_size = 1024;
+        audio->extradata_size = static_cast<int>(audio_config.size() / 2);
+        audio->extradata = static_cast<std::uint8_t*>(av_mallocz(audio->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!audio->extradata) throw std::bad_alloc();
+        const auto digit = [](char c) -> unsigned {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            throw std::invalid_argument("non-hex AAC AudioSpecificConfig");
+        };
+        for (int i = 0; i < audio->extradata_size; ++i)
+            audio->extradata[i] = static_cast<std::uint8_t>((digit(audio_config[i * 2]) << 4) | digit(audio_config[i * 2 + 1]));
+    }
+    output.packet = make_packet();
+    next->origin = first_video.pts_us;
+    next->video_duration = static_cast<std::int64_t>(std::llround(1000000.0 / fps));
+    write_output_header(output, path, audio_enabled);
+    impl_ = std::move(next);
+}
+void FMP4EncodedMuxer::append_video(const EncodedAccessUnit& packet) {
+    if (!impl_) throw std::logic_error("encoded MP4 muxer is not open");
+    impl_->write(packet.annexb, packet.pts_us, impl_->video_duration, kMicroseconds,
+                 impl_->output.stream, impl_->video_pts, packet.keyframe);
+}
+void FMP4EncodedMuxer::append_audio(const EncodedAudioPacket& packet) {
+    if (!impl_ || !impl_->output.audio_stream) throw std::logic_error("encoded MP4 audio is not open");
+    if (packet.duration_samples <= 0) throw std::invalid_argument("invalid encoded AAC duration");
+    impl_->write(packet.data, packet.pts_us, packet.duration_samples, AVRational{1, 48000},
+                 impl_->output.audio_stream, impl_->audio_pts, true);
+}
+void FMP4EncodedMuxer::finish() {
+    if (!impl_ || !impl_->output.header_written) return;
+    auto& output = impl_->output;
+    const int trailer = av_write_trailer(output.format);
+    output.header_written = false;
+    check_av(trailer, "finalize encoded clip");
+    avio_flush(output.format->pb);
+    check_av(output.format->pb->error, "flush encoded clip trailer");
+    check_av(avio_closep(&output.format->pb), "close encoded clip");
+}
 
 struct FMP4VideoRecorder::Impl {
     struct Pending {

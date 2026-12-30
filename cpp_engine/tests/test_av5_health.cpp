@@ -86,7 +86,7 @@ void test_native_health_http() {
     server.stop();
     require_health(response.starts_with("HTTP/1.1 200"), "native health HTTP did not return 200");
     require_health(response.find("\"state\":\"idle\"") != std::string::npos &&
-                   response.find("\"schema_version\":14") != std::string::npos &&
+                   response.find("\"schema_version\":15") != std::string::npos &&
                    response.find("Cache-Control: no-store") != std::string::npos,
                    "native idle health HTTP snapshot missing state/version/cache policy");
 }

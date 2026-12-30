@@ -350,6 +350,7 @@ struct RtpUdpStreamer::Impl {
     std::atomic<double> rtcp_fraction_lost{0}, rtcp_jitter_ms{0};
     std::atomic<std::uint64_t> rtcp_rr_received{0};
     std::atomic<int> abr_target_bitrate_kbps{1200};
+    int abr_min_kbps = 450, abr_max_kbps = 1200;
     unsigned congested_reports = 0, stable_reports = 0;
     bool have_rtp_clock = false;
     std::uint32_t last_rtp_timestamp = 0;
@@ -459,13 +460,13 @@ struct RtpUdpStreamer::Impl {
         } else if (loss <= 0.01 && jitter < 20.0) {
             congested_reports = 0;
             if (++stable_reports >= 8) {
-                target = std::min(1200, target + 50);
+                target = std::min(abr_max_kbps, target + 50);
                 stable_reports = 0;
             }
         } else {
             congested_reports = stable_reports = 0;
         }
-        abr_target_bitrate_kbps.store(target, std::memory_order_relaxed);
+        abr_target_bitrate_kbps.store(std::clamp(target, abr_min_kbps, abr_max_kbps), std::memory_order_relaxed);
         return true;
     }
 
@@ -581,6 +582,16 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
 }
 
 void RtpUdpStreamer::poll_rtcp() { impl_->poll_rtcp(); }
+void RtpUdpStreamer::set_bitrate_bounds(int min_kbps, int max_kbps) {
+    if (min_kbps < 64 || max_kbps > 100000 || min_kbps > max_kbps)
+        throw std::invalid_argument("ABR bounds require 64 <= min <= max <= 100000 kbps");
+    if (min_kbps == impl_->abr_min_kbps && max_kbps == impl_->abr_max_kbps) return;
+    impl_->abr_min_kbps = min_kbps;
+    impl_->abr_max_kbps = max_kbps;
+    impl_->congested_reports = impl_->stable_reports = 0;
+    const auto target = impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed);
+    impl_->abr_target_bitrate_kbps.store(std::clamp(target, min_kbps, max_kbps), std::memory_order_relaxed);
+}
 bool RtpUdpStreamer::ingest_rtcp(std::span<const std::uint8_t> datagram) {
     return impl_->ingest_rtcp(datagram);
 }

@@ -1,4 +1,4 @@
-"""P14 ctypes negotiation, schema-14 health and offline cockpit reports."""
+"""P14 ctypes negotiation, legacy health and offline cockpit reports."""
 import ctypes
 import json
 import shutil
@@ -154,7 +154,7 @@ class Av7BridgeTests(unittest.TestCase):
 
 
 class Av7GatewayTests(unittest.TestCase):
-    def test_live_health_schema14_legacy_nulls_and_cached_final_measurements(self):
+    def test_live_health_legacy_nulls_and_cached_final_measurements(self):
         engine = CompareEngine()
         ctx = engine._ctx
         ctx.state, ctx.active_engine = "running", "cpp"
@@ -166,7 +166,7 @@ class Av7GatewayTests(unittest.TestCase):
         with TestClient(app) as client:
             first = client.get("/api/health")
             self.assertEqual(first.headers["cache-control"], "no-store")
-            self.assertEqual(first.json()["schema_version"], 14)
+            self.assertEqual(first.json()["schema_version"], 15)
             for key, expected in {**P13_METRICS, **METRICS}.items():
                 self.assertEqual(first.json()[key], expected, key)
             value.update(rtsp_active_sessions=1, log_dropped_entries=6)
@@ -181,21 +181,21 @@ class Av7GatewayTests(unittest.TestCase):
             ctx.native_engine = Mock(health=Mock(return_value={
                 "schema_version": 13, "state": "running", "healthy": True, **P13_METRICS}))
             legacy = client.get("/api/health").json()
-            self.assertEqual(legacy["schema_version"], 14)
+            self.assertEqual(legacy["schema_version"], 15)
             self.assertTrue(legacy["available"])
             self.assertEqual(legacy["rtcp_rr_received"], 3)
             for key in METRICS:
                 self.assertIsNone(legacy[key], key)
             app.state.active_engine = None
             unknown = client.get("/api/health").json()
-            self.assertEqual(unknown["schema_version"], 14)
+            self.assertEqual(unknown["schema_version"], 15)
             self.assertFalse(unknown["available"])
             for key in METRICS:
                 self.assertIsNone(unknown[key], key)
             ctx.native_engine, ctx.health_snapshot, ctx.active_engine = None, None, "python"
             app.state.active_engine = engine
             python = client.get("/api/health").json()
-            self.assertEqual(python["schema_version"], 14)
+            self.assertEqual(python["schema_version"], 15)
             self.assertFalse(python["native"])
             for key in METRICS:
                 self.assertIsNone(python[key], key)
@@ -334,14 +334,14 @@ class Av7NativeIntegrationTests(unittest.TestCase):
                 stream_codec="mjpeg", audio_source="off", async_media=False,
                 rtsp_port=port, yuv_simd=True, aux_video=auxiliary, log_file=log_file,
             ) as core:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP14)
+                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP15)
                 core.start(source)
                 auxiliary_seen, p14_frames, published = False, 0, 0
                 for index in range(10):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     published += 1
                     # Legacy entry points share a view cursor, so exercise each
-                    # on its own frame before using the negotiated P14 poll.
+                    # on its own frame before using the latest negotiated poll.
                     if index < 2:
                         buffer_type, function = (
                             (P12Buffer, core._lib.rt_engine_poll_latest_view_p12)
@@ -371,7 +371,7 @@ class Av7NativeIntegrationTests(unittest.TestCase):
                     self.assertEqual(len(audio), 0)
                     self.assertEqual(header["frame_index"], index)
                     telemetry, health = header["telemetry"], core.health()
-                    self.assertEqual(health["schema_version"], 14)
+                    self.assertEqual(health["schema_version"], 15)
                     self.assertEqual(health["state"], "paused")
                     for snapshot in (telemetry, health):
                         self.assertEqual(snapshot["rtsp_port"], port)

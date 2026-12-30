@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import json
+import math
 import os
 import threading
 import tempfile
@@ -17,6 +18,7 @@ from ctypes import (
     c_float,
     c_int32,
     c_int64,
+    c_uint32,
     c_uint64,
     c_uint8,
     c_void_p,
@@ -367,6 +369,55 @@ class RtTelemetryP14(RtTelemetryP13):
         return values
 
 
+class RtTelemetryP15(RtTelemetryP14):
+    _fields_ = [
+        ("rtsp_tcp_sessions", c_int32), ("rtsp_udp_sessions", c_int32),
+        ("rtsp_audio_packets_sent", c_uint64), ("clips_saved_count", c_uint64),
+        ("active_conf_threshold", c_float), ("latest_clip_path", ctypes.c_char * 512),
+    ]
+
+    def av8_dict(self):
+        values = {name: getattr(self, name) for name, _ in RtTelemetryP15._fields_}
+        values["latest_clip_path"] = self.latest_clip_path.decode("utf-8", errors="replace")
+        return values
+
+
+class RtRuntimeConfig(Structure):
+    _fields_ = [("mask", c_uint32), ("conf_threshold", c_float),
+                ("abr_min_kbps", c_int32), ("abr_max_kbps", c_int32),
+                ("burn_osd", c_int32), ("pip_enabled", c_int32)]
+
+
+RUNTIME_CONFIG_BITS = {"conf_threshold": 1, "abr_min_kbps": 2, "abr_max_kbps": 4,
+                       "burn_osd": 8, "pip_enabled": 16}
+
+
+def _validate_runtime_config(values):
+    if not isinstance(values, dict) or not values or values.keys() - RUNTIME_CONFIG_BITS.keys():
+        raise ValueError("config requires only conf_threshold, abr_min_kbps, abr_max_kbps, burn_osd or pip_enabled")
+    for name, value in values.items():
+        if name == "conf_threshold":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1 or not math.isfinite(value):
+                raise ValueError("conf_threshold must be a finite number in 0..1")
+        elif name in {"abr_min_kbps", "abr_max_kbps"}:
+            if isinstance(value, bool) or not isinstance(value, int) or not 64 <= value <= 100000:
+                raise ValueError(f"{name} must be an integer in 64..100000 kbps")
+        elif not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean")
+    if values.get("abr_min_kbps", 1) > values.get("abr_max_kbps", 2**31 - 1):
+        raise ValueError("abr_min_kbps must not exceed abr_max_kbps")
+
+
+def _validate_av8_config(rtsp_auth, clip_dir):
+    if not isinstance(rtsp_auth, str) or "\x00" in rtsp_auth or any(ord(char) < 32 or ord(char) == 127 for char in rtsp_auth):
+        raise ValueError("rtsp_auth must be a username:password string without control characters")
+    if rtsp_auth and (":" not in rtsp_auth or not all(rtsp_auth.split(":", 1))):
+        raise ValueError("rtsp_auth requires a nonempty username and password")
+    if (not isinstance(clip_dir, (str, os.PathLike))
+            or not isinstance(os.fspath(clip_dir), str) or "\x00" in os.fspath(clip_dir)):
+        raise ValueError("clip_dir must be a local path without NUL characters")
+
+
 def _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file):
     if isinstance(rtsp_port, bool) or not isinstance(rtsp_port, int) or not 0 <= rtsp_port <= 65535:
         raise ValueError("rtsp_port must be an integer in 0..65535")
@@ -412,6 +463,18 @@ def _validate_av5_config(pip_zoom, rtp_dst, sdp_out):
 
 class CppCoreError(RuntimeError):
     """Raised when the C-ABI engine reports an error."""
+
+
+class CppCoreUnsupportedError(CppCoreError):
+    """The loaded DLL does not expose the requested optional feature."""
+
+
+class CppCoreArgumentError(CppCoreError, ValueError):
+    """Native validation rejected the complete requested update."""
+
+
+class CppCoreStateError(CppCoreError):
+    """The requested operation is not valid in the current engine state."""
 
 
 class BorrowedFrame:
@@ -511,6 +574,19 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p15"):
+            lib.rt_engine_poll_latest_view_p15.argtypes = [
+                c_void_p, POINTER(RtTelemetryP15), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p15.restype = c_int32
+        for name, arguments in (
+                ("rt_engine_configure_p15", [c_void_p, c_char_p, c_char_p]),
+                ("rt_engine_update_runtime_config", [c_void_p, POINTER(RtRuntimeConfig)]),
+                ("rt_engine_trigger_event_clip", [c_void_p])):
+            function = getattr(lib, name, None)
+            if function is not None:
+                function.argtypes = arguments
+                function.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p14"):
             lib.rt_engine_poll_latest_view_p14.argtypes = [
                 c_void_p, POINTER(RtTelemetryP14), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -707,6 +783,8 @@ class CppCoreEngine:
         yuv_simd=True,
         aux_video="",
         log_file="",
+        rtsp_auth="",
+        clip_dir="",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -715,7 +793,8 @@ class CppCoreEngine:
         _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
-        for suffix, telemetry in (("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_av8_config(rtsp_auth, clip_dir)
+        for suffix, telemetry in (("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -759,6 +838,10 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            if isinstance(self._telemetry, RtTelemetryP15):
+                self.configure_av8(rtsp_auth, clip_dir)
+            elif rtsp_auth or clip_dir:
+                raise CppCoreUnsupportedError("AV8 configuration requires the P15 DLL")
             if isinstance(self._telemetry, RtTelemetryP14):
                 self.configure_p14(rtsp_port, yuv_simd, aux_video, log_file)
             elif rtsp_port or not yuv_simd or aux_video or log_file:
@@ -843,13 +926,51 @@ class CppCoreEngine:
         yuv_simd=True,
         aux_video="",
         log_file="",
+        rtsp_auth="",
+        clip_dir="",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
                    depth_model, ep, gpu_id, io_binding, threads, phi_mask, mine_dir,
                    demuxer, record_mp4_path, stream_codec, audio_source, audio_mute,
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
-                   simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file)
+                   simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
+                   rtsp_auth, clip_dir)
+
+    def _av8_function(self, name):
+        function = getattr(self._lib, name, None)
+        if function is None:
+            raise CppCoreUnsupportedError("AV8 control requires the P15 DLL")
+        return function
+
+    def configure_av8(self, rtsp_auth="", clip_dir=""):
+        """Configure optional RTSP authentication and local event clips while stopped."""
+        _validate_av8_config(rtsp_auth, clip_dir)
+        with self._lock:
+            return self._check(self._av8_function("rt_engine_configure_p15")(
+                self._require_handle(), rtsp_auth.encode("utf-8"), os.fsencode(clip_dir)),
+                "rt_engine_configure_p15")
+
+    def update_runtime_config(self, **values):
+        """Apply one complete validated masked update, without restarting the engine."""
+        _validate_runtime_config(values)
+        config = RtRuntimeConfig(mask=sum(RUNTIME_CONFIG_BITS[name] for name in values), **values)
+        with self._lock:
+            return self._check(self._av8_function("rt_engine_update_runtime_config")(
+                self._require_handle(), byref(config)), "rt_engine_update_runtime_config")
+
+    def trigger_event_clip(self):
+        """Queue an event clip request; completion is reported by telemetry."""
+        with self._lock:
+            self._check(self._av8_function("rt_engine_trigger_event_clip")(
+                self._require_handle()), "rt_engine_trigger_event_clip")
+            return True
+
+    def av8_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP15):
+                raise CppCoreUnsupportedError("AV8 telemetry requires the P15 DLL")
+            return self._telemetry.av8_dict()
 
     def configure_p14(self, rtsp_port=0, yuv_simd=True, aux_video="", log_file=""):
         """Configure RTSP, YUV SIMD, auxiliary video and local logging while stopped."""
@@ -1058,9 +1179,8 @@ class CppCoreEngine:
 
     def _check(self, rc, action):
         if rc < 0:
-            raise CppCoreError(
-                f"{action} failed ({rc}): {self._last_error(self._handle)}"
-            )
+            error = CppCoreArgumentError if rc == RT_RC_ERR_ARGUMENT else CppCoreStateError if rc == RT_RC_ERR_STATE else CppCoreError
+            raise error(f"{action} failed ({rc}): {self._last_error(self._handle)}")
         return rc
 
     @property

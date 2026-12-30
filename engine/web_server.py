@@ -16,7 +16,8 @@ import onnxruntime as ort
 import uvicorn
 
 cv2.setNumThreads(1)
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -33,8 +34,9 @@ from engine.pipeline import (
     probe_video,
 )
 from engine.cpp_bridge import (
-    CppCoreEngine, CppCoreError, cpp_core_available,
+    CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
+    _validate_av8_config, _validate_runtime_config,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -240,7 +242,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 14, "state": state, "healthy": False,
+        "schema_version": 15, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -251,6 +253,9 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "rtsp_port": None, "rtsp_active_sessions": None, "yuv_simd_active": None,
         "aux_stream_active": None, "log_dropped_entries": None,
         "log_queue_depth": None, "log_queue_high_water": None,
+        "rtsp_tcp_sessions": None, "rtsp_udp_sessions": None,
+        "rtsp_audio_packets_sent": None, "clips_saved_count": None,
+        "active_conf_threshold": None, "latest_clip_path": None,
     }
 
 
@@ -333,6 +338,8 @@ class CompareEngine:
         yuv_simd=True,
         aux_video="",
         log_file="",
+        rtsp_auth="",
+        clip_dir="",
     ):
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
@@ -370,6 +377,9 @@ class CompareEngine:
         self.yuv_simd = yuv_simd
         self.aux_video = aux_video
         self.log_file = log_file
+        _validate_av8_config(rtsp_auth, clip_dir)
+        self.rtsp_auth = rtsp_auth
+        self.clip_dir = clip_dir
         self.ep = ep
         self.gpu_id = gpu_id
         self.io_binding = io_binding
@@ -646,9 +656,17 @@ class CompareEngine:
             try:
                 # EOF health must be captured before stop changes the core state.
                 self._health_locked(ctx)
+                ended_health = ctx.health_snapshot if ctx.health_snapshot.get("state") == "ended" else None
                 ctx.native_engine.stop()
-                if ctx.health_snapshot is None or ctx.health_snapshot.get("state") != "ended":
-                    self._health_locked(ctx)
+                self._health_locked(ctx)
+                if ended_health is not None:
+                    # Preserve EOF resource measurements; clip completion can occur during stop's drain.
+                    for key in ("rtsp_active_sessions", "rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent",
+                                "clips_saved_count", "active_conf_threshold", "latest_clip_path"):
+                        value = ctx.health_snapshot.get(key)
+                        if value is not None:
+                            ended_health[key] = value
+                    ctx.health_snapshot = ended_health
             except Exception as exc:
                 self._fail_context(ctx, exc)
             finally:
@@ -719,9 +737,11 @@ class CompareEngine:
                         "rtcp_jitter_ms", "rtcp_rr_received", "encode_queue_depth",
                         "encode_dropped_frames", "async_encode_ms", "rtcp", "async_encode",
                         "rtsp_port", "rtsp_active_sessions", "yuv_simd_active", "aux_stream_active",
-                        "log_dropped_entries", "log_queue_depth", "log_queue_high_water"):
+                        "log_dropped_entries", "log_queue_depth", "log_queue_high_water",
+                        "rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent",
+                        "clips_saved_count", "active_conf_threshold", "latest_clip_path"):
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=14, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=15, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -741,6 +761,25 @@ class CompareEngine:
             ctx = self._ctx
             with ctx.condition:
                 return self._health_locked(ctx)
+
+    def update_runtime_config(self, **values):
+        """Serialize the whole update with session transitions and native polling."""
+        _validate_runtime_config(values)
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                if ctx.native_engine is None or ctx.stop_requested or ctx.state not in {"running", "paused"}:
+                    raise CppCoreStateError("Runtime configuration requires an active native session")
+                ctx.native_engine.update_runtime_config(**values)
+                return self._health_locked(ctx)
+
+    def trigger_event_clip(self):
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                if ctx.native_engine is None or ctx.stop_requested or ctx.state not in {"running", "paused"}:
+                    raise CppCoreStateError("Event clips require an active native session")
+                return ctx.native_engine.trigger_event_clip()
 
     def export_perfetto_trace(self):
         with self._lock:
@@ -798,6 +837,7 @@ class CompareEngine:
                         simd_enabled=self.simd_enabled, async_media=self.async_media, rtcp_port=self.rtcp_port,
                         rtsp_port=self.rtsp_port, yuv_simd=self.yuv_simd,
                         aux_video=self.aux_video, log_file=self.log_file,
+                        rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -820,6 +860,8 @@ class CompareEngine:
                     raise RuntimeError("Hard example mining requires the native P7 engine")
                 if self.record_mp4_path:
                     raise RuntimeError("MP4 recording requires the native P8 engine")
+                if self.rtsp_auth or self.clip_dir:
+                    raise RuntimeError("RTSP authentication and event clips require the native P15 engine")
                 if self.rtsp_port or not self.yuv_simd or self.aux_video or self.log_file:
                     raise RuntimeError("RTSP, YUV SIMD, auxiliary video and logging configuration require the native P14 engine")
                 if (self.simd_enabled, self.async_media, self.rtcp_port) != (True, True, 0):
@@ -1289,10 +1331,13 @@ def create_app(
     yuv_simd=True,
     aux_video="",
     log_file="",
+    rtsp_auth="",
+    clip_dir="",
 ):
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     _validate_av6_config(simd_enabled, async_media, rtcp_port)
     _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
+    _validate_av8_config(rtsp_auth, clip_dir)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1316,6 +1361,7 @@ def create_app(
                 pip_zoom=pip_zoom, rtp_dst=rtp_dst, sdp_out=sdp_out,
                 simd_enabled=simd_enabled, async_media=async_media, rtcp_port=rtcp_port,
                 rtsp_port=rtsp_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
+                rtsp_auth=rtsp_auth, clip_dir=clip_dir,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1343,6 +1389,41 @@ def create_app(
                 return health()
             return _unavailable_health(reason="Active gateway engine has no native health API")
         return app.state.health_snapshot or _unavailable_health()
+
+    def control_error(exc):
+        status = (422 if isinstance(exc, ValueError) else
+                  501 if isinstance(exc, (CppCoreUnsupportedError, AttributeError)) else
+                  409 if isinstance(exc, CppCoreStateError) else 503)
+        return JSONResponse({"detail": str(exc)}, status_code=status,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/config")
+    async def api_config(request: Request):
+        try:
+            values = await request.json()
+            _validate_runtime_config(values)
+            engine = app.state.active_engine
+            if engine is None:
+                raise CppCoreStateError("Runtime configuration requires an active native session")
+            health = await asyncio.to_thread(engine.update_runtime_config, **values)
+            return JSONResponse({"status": "applied", "updated": values, "health": health},
+                                headers={"Cache-Control": "no-store"})
+        except (ValueError, CppCoreError, AttributeError) as exc:
+            return control_error(exc)
+
+    @app.post("/api/clip/trigger")
+    async def api_trigger_clip():
+        try:
+            engine = app.state.active_engine
+            if engine is None:
+                raise CppCoreStateError("Event clips require an active native session")
+            accepted = await asyncio.to_thread(engine.trigger_event_clip)
+            if accepted is False:
+                raise CppCoreStateError("Event clip request was not accepted")
+            return JSONResponse({"status": "queued", "accepted": True}, status_code=202,
+                                headers={"Cache-Control": "no-store"})
+        except (ValueError, CppCoreError, AttributeError) as exc:
+            return control_error(exc)
 
     @app.get("/api/videos")
     def api_videos():
@@ -1521,6 +1602,8 @@ if __name__ == "__main__":
     parser.add_argument("--yuv-simd", choices=("on", "off"), default="on")
     parser.add_argument("--aux-video", type=Path, help="Local auxiliary video for output-only PiP")
     parser.add_argument("--log-file", type=Path, help="Local native asynchronous diagnostic log")
+    parser.add_argument("--rtsp-auth", default="", help="Optional local RTSP username:password; never logged")
+    parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -1545,7 +1628,8 @@ if __name__ == "__main__":
                      simd_enabled=not args.no_simd, async_media=args.async_media == "on",
                      rtcp_port=args.rtcp_port, rtsp_port=args.rtsp_port,
                      yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
-                     log_file=args.log_file or "")
+                     log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
+                     clip_dir=args.clip_dir or "")
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

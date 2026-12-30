@@ -1438,6 +1438,13 @@ void test_detector_classes() {
           scratch.forceps.front().score == .9f, "independent NMS, ignore unknown winning classes");
     rt::decode_detections(out, 5, 3, 416, 416, 416, scratch);
     check(scratch.kept.size() == 2 && scratch.forceps.empty(), "single-class compatibility");
+    rt::decode_detections(out, 5, 3, 416, 416, 416, scratch, .96f);
+    check(scratch.kept.empty(), "runtime threshold can suppress previously admitted detections");
+    rt::decode_detections(out, 5, 3, 416, 416, 416, scratch, .4f);
+    check(scratch.kept.size() == 2, "runtime threshold decrease restores detections at inclusive boundary");
+    const float weak[] = {100,100,40,30,.1f};
+    rt::decode_detections(weak, 5, 1, 416, 416, 416, scratch, .05f);
+    check(scratch.kept.size() == 1, "runtime threshold may decrease below legacy .15 floor");
     bool rejected = false;
     try { rt::detection_shape({1, 4, -1}); } catch (const std::invalid_argument&) { rejected = true; }
     check(rejected, "reject invalid static detector shape");
@@ -1765,6 +1772,10 @@ void test_av7_rtsp();
 void test_av7_imaging();
 void test_av7_aux_video();
 void test_av7_diag();
+void test_av8_rtsp();
+void test_av8_aac();
+void test_av8_clip();
+void test_av8_control();
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--av5-native-fault") {
@@ -1788,6 +1799,10 @@ int main(int argc, char** argv) {
         {"av7_zero_heap_osd_yuv_and_aux", test_av7_imaging},
         {"av7_auxiliary_pts_and_eof_loop", test_av7_aux_video},
         {"av7_ring_logger_minidump_and_abi", test_av7_diag},
+        {"av8_tcp_udp_fanout_auth_and_dual_track", test_av8_rtsp},
+        {"av8_aac_rfc3640_packetization", test_av8_aac},
+        {"av8_compressed_gop_pretrigger_dvr", test_av8_clip},
+        {"av8_p15_runtime_config_and_control", test_av8_control},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

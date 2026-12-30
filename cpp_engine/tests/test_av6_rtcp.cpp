@@ -310,6 +310,19 @@ void test_abr_loss_jitter_recovery() {
     require_rtcp(sender.stats().abr_target_bitrate_kbps == 1200, "sustained stable reports did not recover1200");
     for (int index = 0; index < 16; ++index) sender.ingest_rtcp(stable);
     require_rtcp(sender.stats().abr_target_bitrate_kbps == 1200, "ABR recovery exceeded1200 cap");
+    sender.set_bitrate_bounds(600, 900);
+    require_rtcp(sender.stats().abr_target_bitrate_kbps == 900, "hot maximum did not clamp target");
+    for (int index = 0; index < 8; ++index) sender.ingest_rtcp(loss);
+    require_rtcp(sender.stats().abr_target_bitrate_kbps == 600, "congestion ignored hot minimum");
+    for (int index = 0; index < 80; ++index) sender.ingest_rtcp(stable);
+    require_rtcp(sender.stats().abr_target_bitrate_kbps == 900, "recovery ignored hot maximum");
+    rejects_rtcp([&] { sender.set_bitrate_bounds(901, 900); }, "inverted ABR bounds accepted");
+    rejects_rtcp([&] { sender.set_bitrate_bounds(63, 900); }, "too-low ABR bound accepted");
+    rejects_rtcp([&] { sender.set_bitrate_bounds(600, 100001); }, "too-high ABR bound accepted");
+    require_rtcp(sender.stats().abr_target_bitrate_kbps == 900, "invalid bounds mutated target");
+    sender.set_bitrate_bounds(1000, 1000);
+    for (int index = 0; index < 16; ++index) sender.ingest_rtcp(loss);
+    require_rtcp(sender.stats().abr_target_bitrate_kbps == 1000, "fixed hot target not respected");
     const auto count = sender.stats().rtcp_rr_received;
     sender.poll_rtcp();
     require_rtcp(sender.stats().rtcp_rr_received == count && sender.stats().packets_sent == 0,

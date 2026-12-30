@@ -224,6 +224,10 @@ assert.equal(messages.length,2);
 class Av2BridgeGatewayTests(unittest.TestCase):
     def test_p9_poll_and_control_keep_old_abi_and_native_counters(self):
         lib = Mock()
+        lib.rt_engine_poll_latest_view_p15 = None
+        lib.rt_engine_configure_p15 = None
+        lib.rt_engine_update_runtime_config = None
+        lib.rt_engine_trigger_event_clip = None
         lib.rt_engine_poll_latest_view_p14 = None
         lib.rt_engine_configure_p14 = None
         lib.rt_engine_poll_latest_view_p13 = None

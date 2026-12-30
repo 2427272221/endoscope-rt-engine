@@ -522,6 +522,15 @@
     asyncEncode: document.getElementById("asyncEncode"),
     rtspState: document.getElementById("rtspState"),
     rtspSessions: document.getElementById("rtspSessions"),
+    saveClipBtn: document.getElementById("saveClipBtn"),
+    clipsSavedCount: document.getElementById("clipsSavedCount"),
+    confidenceRange: document.getElementById("confidenceRange"),
+    confidenceInput: document.getElementById("confidenceInput"),
+    activeConfidence: document.getElementById("activeConfidence"),
+    runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
+    rtspTransportSessions: document.getElementById("rtspTransportSessions"),
+    rtspAudioPackets: document.getElementById("rtspAudioPackets"),
+    latestClipPath: document.getElementById("latestClipPath"),
     yuvSimd: document.getElementById("yuvSimd"),
     auxStream: document.getElementById("auxStream"),
     logDropped: document.getElementById("logDropped"),
@@ -1248,6 +1257,11 @@
     dom.dicomExportBtn.disabled = dicomExportInProgress || !connected || !latest.right;
     // Mute must remain immediate even while a native command is in flight.
     dom.audioMuteBtn.disabled = false;
+    const liveNative = connected && ["running", "paused"].includes(appState) && !rightDone &&
+      av8Snapshot(latest.right).active_conf_threshold !== null;
+    dom.confidenceRange.disabled = !liveNative;
+    dom.confidenceInput.disabled = !liveNative;
+    dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
   }
 
   function applyState(state, errorText) {
@@ -1380,6 +1394,146 @@
     dom.effectiveFpsVal.textContent = dom.rightFpsVal.textContent;
   }
 
+  let confidenceTimer = null;
+  let confidenceRevision = 0;
+  let confidencePending = false;
+  let confidenceQueue = Promise.resolve();
+  let clipTriggerPending = false;
+  let av8HealthRevision = 0;
+  let av8HealthRequest = null;
+
+  function av8Snapshot(right) {
+    const data = {};
+    for (const key of ["rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent", "clips_saved_count"]) {
+      data[key] = Number.isSafeInteger(right?.[key]) && right[key] >= 0 ? right[key] : null;
+    }
+    for (const key of ["rtsp_tcp_sessions", "rtsp_udp_sessions"]) {
+      if (data[key] > 2147483647) data[key] = null;
+    }
+    const threshold = right?.active_conf_threshold;
+    data.active_conf_threshold = isFiniteNumber(threshold) && threshold >= 0 && threshold <= 1 ? threshold : null;
+    const path = right?.latest_clip_path;
+    data.latest_clip_path = typeof path === "string" && path.length <= 511 && !/[\x00-\x1f\x7f]/.test(path) ? path : null;
+    return data;
+  }
+
+  function av8Readout(right) {
+    const data = av8Snapshot(right);
+    return {
+      rtspTransportSessions: `${formatInteger(data.rtsp_tcp_sessions)} / ${formatInteger(data.rtsp_udp_sessions)}`,
+      rtspAudioPackets: formatInteger(data.rtsp_audio_packets_sent),
+      clipsSavedCount: formatInteger(data.clips_saved_count),
+      activeConfidence: formatFixed(data.active_conf_threshold, 2),
+      latestClipPath: data.latest_clip_path || "--",
+    };
+  }
+
+  async function postNativeControl(path, values) {
+    const response = await fetch(`${API_ORIGIN}${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+      ...(values === undefined ? {} : { body: JSON.stringify(values) }),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : `HTTP ${response.status}`);
+    return payload;
+  }
+
+  function refreshAv8Health() {
+    if (!socketConnected || !latest.right || !["running", "paused", "finished"].includes(appState)) return Promise.resolve();
+    if (av8HealthRequest) return av8HealthRequest;
+    const revision = av8HealthRevision;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2000);
+    const request = (async () => {
+      try {
+        const response = await fetch(`${API_ORIGIN}/api/health`, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const health = await response.json();
+        if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
+        const data = av8Snapshot(health);
+        Object.assign(latest.right, data);
+        const rtsp = av7Snapshot(health);
+        for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
+          if (rtsp[key] !== null) latest.right[key] = rtsp[key];
+        }
+        updateInspectorMetrics(latest.right);
+        updateButtons();
+      } catch (error) {
+        if (revision === av8HealthRevision && socketConnected) {
+          runtimeNotice(`Live clip / confidence health refresh failed: ${error.message}`, "error");
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    })();
+    av8HealthRequest = request;
+    request.finally(() => { if (av8HealthRequest === request) av8HealthRequest = null; });
+    return request;
+  }
+
+  function runtimeNotice(text, level) {
+    dom.runtimeConfigStatus.textContent = text;
+    dom.runtimeConfigStatus.dataset.level = level;
+    if (level === "error") setNotice(text, level);
+  }
+
+  function queueConfidenceUpdate(source) {
+    const value = source.value === "" ? NaN : Number(source.value);
+    confidenceRevision += 1;
+    if (confidenceTimer !== null) window.clearTimeout(confidenceTimer);
+    confidenceTimer = null;
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+      confidencePending = false;
+      runtimeNotice("Confidence must be a finite number from 0 to 1.", "error");
+      return;
+    }
+    dom.confidenceRange.value = String(value);
+    dom.confidenceInput.value = String(value);
+    confidencePending = true;
+    runtimeNotice("Confidence update pending...", "info");
+    const revision = confidenceRevision;
+    confidenceTimer = window.setTimeout(() => {
+      confidenceTimer = null;
+      confidenceQueue = confidenceQueue.then(async () => {
+        if (revision !== confidenceRevision) return;
+        try {
+          const result = await postNativeControl("/api/config", { conf_threshold: value });
+          if (revision !== confidenceRevision) return;
+          if (result.status !== "applied") throw new Error("Native update was not applied");
+          const active = av8Snapshot(result.health).active_conf_threshold;
+          dom.activeConfidence.textContent = formatFixed(active, 2);
+          runtimeNotice(`Confidence accepted: ${formatFixed(value, 2)}. Applies at the next frame boundary.`, "good");
+        } catch (error) {
+          if (revision === confidenceRevision) runtimeNotice(`Confidence update failed: ${error.message}`, "error");
+        } finally {
+          if (revision === confidenceRevision) confidencePending = false;
+        }
+      });
+    }, 250);
+  }
+
+  async function requestEventClip() {
+    if (dom.saveClipBtn.disabled || clipTriggerPending) return;
+    const revision = av8HealthRevision;
+    clipTriggerPending = true;
+    updateButtons();
+    try {
+      const result = await postNativeControl("/api/clip/trigger");
+      if (revision !== av8HealthRevision) return;
+      if (result.accepted !== true || result.status !== "queued") throw new Error("Native clip request was not accepted");
+      runtimeNotice("Event clip queued. Saved count and path update only after the file is complete.", "good");
+      addEvent("Event clip queued; waiting for post-event video.", "info");
+    } catch (error) {
+      if (revision === av8HealthRevision) {
+        runtimeNotice(`Save Event Clip failed: ${error.message}`, "error");
+        addEvent("Event clip request failed.", "error");
+      }
+    } finally {
+      if (revision === av8HealthRevision) clipTriggerPending = false;
+      updateButtons();
+    }
+  }
+
   function av7Snapshot(right) {
     const data = {};
     for (const key of ["rtsp_active_sessions", "rtsp_port", "log_dropped_entries", "log_queue_depth", "log_queue_high_water"]) {
@@ -1478,6 +1632,16 @@
     for (const [key, value] of Object.entries(av5Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av6Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av7Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av8Readout(right))) dom[key].textContent = value;
+    const confidence = av8Snapshot(right).active_conf_threshold;
+    const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
+    dom.confidenceRange.disabled = !liveNative;
+    dom.confidenceInput.disabled = !liveNative;
+    dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
+    if (confidence !== null && !confidencePending) {
+      dom.confidenceRange.value = String(confidence);
+      dom.confidenceInput.value = String(confidence);
+    }
     const diagnostics = av7Snapshot(right);
     dom.logDropped.dataset.level = diagnostics.log_dropped_entries === null ? "unavailable"
       : diagnostics.log_dropped_entries > 0 ? "warn" : "good";
@@ -1642,6 +1806,14 @@
   }
 
   function clearTelemetry() {
+    av8HealthRevision += 1;
+    av8HealthRequest = null;
+    clipTriggerPending = false;
+    confidenceRevision += 1;
+    confidencePending = false;
+    if (confidenceTimer !== null) window.clearTimeout(confidenceTimer);
+    confidenceTimer = null;
+    runtimeNotice("Live controls require an active P15 native session.", "info");
     cuePlayer.reset("reset");
     av2Stream.reset();
     latencySamples = [];
@@ -2483,6 +2655,7 @@
         av5: av5Snapshot(right),
         av6: av6Snapshot(right),
         av7: av7Snapshot(right),
+        av8: av8Snapshot(right),
         audio: { offset_ms: ["synthetic", "wasapi"].includes(right.audio_backend_label) &&
           Number.isInteger(right.av_sync_state) && right.av_sync_state > 0 && right.av_sync_state <= 3
           ? number(right.av_sync_offset_ms) : null },
@@ -2740,6 +2913,7 @@
       },
       NativeMedia: media,
       NativeDiagnostics: diagnostics,
+      NativeEventClips: av8Snapshot(r),
       Limitations: [
         "Withdrawal QC and quadrant coverage are image-motion proxies, not physical withdrawal speed or anatomical coverage.",
         "Physical estimates assume fully open forceps jaws in the lesion plane; retained scale and masks may originate from earlier frames.",
@@ -2880,6 +3054,18 @@
       <p>Native RTSP sessions are independent of browser WebSocket delivery. These are received frame snapshots, not a live connectivity check. Missing legacy measurements remain --; unavailable RTSP status is UNAVAILABLE. Local auxiliary and log paths are omitted for privacy.</p>`;
   }
 
+  function buildAv8Report(right) {
+    const view = av8Readout(right);
+    const path = view.latestClipPath.replace(/[&<>"']/g, char => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[char]);
+    return `<h2>Event Clips / Live Confidence / RTSP Audio</h2>
+      <p>RTSP TCP / UDP sessions: ${view.rtspTransportSessions} · AAC RTP packets sent: ${view.rtspAudioPackets}.</p>
+      <p>Event clips saved: ${view.clipsSavedCount} · Active confidence threshold: ${view.activeConfidence}.</p>
+      <p>Latest saved clip: ${path}.</p>
+      <p>Clip requests are asynchronous; the count and path identify completed local files, not queued requests. Paths are included explicitly for local retrieval; inspect them before sharing this report. Transport counters do not establish receiver delivery. Missing legacy measurements remain --.</p>`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -2928,6 +3114,7 @@
     exportInProgress = true;
     dom.exportBtn.disabled = true;
     const chartSource = await echartsSourceReady;
+    if (browserInitialized) await refreshAv8Health();
     // Reset may run while the one-time source request is completing.
     if (!sessionTelemetry.length) {
       exportInProgress = false;
@@ -2968,7 +3155,7 @@
         item.coverage ? blindSpotNames(item.blindSpotMask).join(" / ") || "none" : "--",
         formatMs(item.jpegEncode), Object.values(item.stages).map(formatMs).join(" / "),
         ...Object.values(av5Readout(item.av5)), ...Object.values(av6Readout(item.av6)),
-        ...Object.values(av7Readout(item.av7))];
+        ...Object.values(av7Readout(item.av7)), ...Object.values(av8Readout(item.av8))];
       return `<tr>${values.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`;
     }).join("");
     const physical = sessionTelemetry.at(-1).physical;
@@ -2978,7 +3165,7 @@
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
     const streamEncoder = ["h264_qsv", "libx264", "mjpeg"].includes(qc?.stream_codec_label) ? qc.stream_codec_label : "--";
-    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}<h2>Streaming and SEI verification</h2>
+    const summary = `${buildAudioReport(buildDicomSr(qc || {}, []).AudioSynchronization, sessionTelemetry)}${buildAv5Report(qc)}${buildAv6Report(qc)}${buildAv7Report(qc)}${buildAv8Report(qc)}<h2>Streaming and SEI verification</h2>
       <p>Actual protocol: ${transport.protocol} over WebSocket (not RTP/WebRTC) · Encoder: ${streamEncoder} · Browser codec: ${escapeHtml(transport.codec)} · Hardware preference is not proof of hardware decoding.</p>
       <p>Current envelope bitrate: ${escapeHtml(formatFixed(transport.bitrateKbps, 1))} kbps (complete AU + RTAV bytes at source FPS, not measured link throughput). SEI telemetry rate is the prior-frame rate to avoid recursive encoding.</p>
       <p>Last picture: ${transport.protocol === "RTAV" ? transport.keyframe ? "IDR" : "P" : "--"} · SEI/output timestamp matched: ${transport.seiMatched} · SEI errors: ${transport.seiErrors} · Decoder errors: ${transport.decoderErrors} · Recoveries / drops: ${transport.recoveries} / ${transport.dropped}.</p>
@@ -3018,8 +3205,8 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
-      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th></tr></thead><tbody>${rows}</tbody></table></div></section>
-      <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry and allowlisted backend labels are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
+      <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="report-card"><h2>Privacy</h2><p>Only numeric telemetry, allowlisted backend labels and the explicitly requested latest local clip path are included. Corner masking is a heuristic, not guaranteed de-identification. Research estimates are not clinical assessments.</p></section>
     </main></body></html>`;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -3098,6 +3285,13 @@
       }
       cuePlayer.reset("disconnect");
       av2Stream.close();
+      av8HealthRevision += 1;
+      av8HealthRequest = null;
+      clipTriggerPending = false;
+      confidenceRevision += 1;
+      confidencePending = false;
+      if (confidenceTimer !== null) window.clearTimeout(confidenceTimer);
+      confidenceTimer = null;
       socket = null;
       socketConnected = false;
       commandPending = false;
@@ -3162,6 +3356,9 @@
   }
 
   function bindEvents() {
+    dom.confidenceRange.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceRange));
+    dom.confidenceInput.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceInput));
+    dom.saveClipBtn.addEventListener("click", requestEventClip);
     dom.audioMuteBtn.addEventListener("click", async () => {
       const muted = !cuePlayer.muted;
       const activation = muted ? (cuePlayer.mute(), Promise.resolve(false)) : cuePlayer.activate();
@@ -3194,7 +3391,10 @@
     dom.pauseBtn.addEventListener("click", requestPauseToggle);
     dom.stepBtn.addEventListener("click", requestStep);
     dom.resetBtn.addEventListener("click", requestReset);
-    dom.dicomSrBtn.addEventListener("click", exportDicomSr);
+    dom.dicomSrBtn.addEventListener("click", async () => {
+      if (browserInitialized) await refreshAv8Health();
+      exportDicomSr();
+    });
     dom.dicomExportBtn.addEventListener("click", exportDicom);
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
@@ -3294,6 +3494,7 @@
     leftView = new VideoView(document.getElementById("leftFrameCanvas"), "BASELINE FEED · STANDBY", "left");
     rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY", "right");
     window.setInterval(updateFps, 250);
+    window.setInterval(refreshAv8Health, 1000);
     bindEvents();
     initChartsResize();
     clearTelemetry();

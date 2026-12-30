@@ -1,6 +1,7 @@
 """Exercise archive preservation without decoding video or running inference."""
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -44,12 +45,15 @@ class ArchivePreservationTests(unittest.TestCase):
         rows.append({"experiment": "av7", "variant": "native P14 sentinel",
                      "color_convert_mean_ms": "0.0123456789012345", "log_dropped_entries": "0",
                      "rtsp_active_sessions": "1", "limitations": "historical precision survives reruns"})
+        rows.append({"experiment": "av8", "variant": "native P15 sentinel",
+                     "trigger_call_ms": "0.0123456789012345", "clips_saved_count": "0",
+                     "rtsp_tcp_sessions": "2", "limitations": "bounded queue is not disk latency guarantee"})
         with patch.object(ab, "SUMMARY_PATH", self.summary):
             ab.write_summary_rows(rows)
         self.original_report = ab.REPORT_PATH.read_text(encoding="utf8")
         self.report.write_text(self.original_report, encoding="utf8")
         self.archived = [row for row in ab.read_csv_rows(self.summary)
-                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}]
+                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}]
         self.assertTrue(self.archived, "The fixture must contain the P7 archive")
         sentinel = next(row for row in self.archived if row["variant"] == "native P12 sentinel")
         self.assertEqual(sentinel["osd_historical_mean_ratio"], "7.364917769012345")
@@ -65,7 +69,7 @@ class ArchivePreservationTests(unittest.TestCase):
 
     def assert_archive_preserved(self):
         rows = [row for row in ab.read_csv_rows(self.summary)
-                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}]
+                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}]
         self.assertEqual(rows, self.archived)
         report = self.report.read_text(encoding="utf8")
         self.assertEqual(report.count("## 11. P7"), 1)
@@ -79,8 +83,42 @@ class ArchivePreservationTests(unittest.TestCase):
         current = ab.read_csv_rows(self.summary)
         self.assertEqual([{key: row[key] for key in original}
                           for row, original in zip(current, self.legacy)], self.legacy)
-        self.assertEqual(len(current), len(self.legacy) + 6)
+        self.assertEqual(len(current), len(self.legacy) + 7)
         self.assert_archive_preserved()
+
+    def test_av8_publish_is_idempotent_and_keeps_every_historical_field(self):
+        client = {"decoded_h264_frames": 239, "sei_frames": 239,
+                  "decoded_audio_samples": 450560, "receive_fps_over_send_window": 12.3456789012345,
+                  "file_bytes": 123456, "sei_frame_indices": [1, 2], "first_video_packet_keyframe": True}
+        run = {"clients": {"tcp": dict(client), "udp": dict(client)},
+               "manual_clip": dict(client), "max_tcp_sessions": 1, "max_udp_sessions": 1,
+               "rtsp_audio_packets_sent": 1000, "clips_saved_count": 2,
+               "trigger_call_ms": .0123456789012345, "pre_seconds": 5.12, "post_seconds": 2,
+               "step_mean_ms": 12.3, "step_p95_ms": 15.2, "step_max_ms": 18.3,
+               "encode_dropped_frames": 0, "video_and_sei_equal": True,
+               "audio_sample_payload_equal": True, "boundary": "Deterministic publication fixture"}
+        result = {"experiment": "av8", "source_clip": "102", "requested_frames": 242,
+                  "checks": {"fixture_verified": True}, "rtsp_dvr": run}
+        root = self.summary.parent
+        archive = root / "av8_fixture.json"
+        archive.write_text(json.dumps(result), encoding="utf-8")
+        (root / "README.md").write_text("# Fixture\n\n## 3. 消融实验与传输实测\n", encoding="utf-8")
+        before = ab.read_csv_rows(self.summary)
+        with patch.object(ab, "PROJECT_ROOT", root), patch.object(ab, "EXPERIMENTS", root):
+            ab.refresh_av8(archive)
+            once = ab.read_csv_rows(self.summary)
+            ab.refresh_av8(archive)
+        twice = ab.read_csv_rows(self.summary)
+        self.assertEqual(once, twice)
+        self.assertEqual(len(twice), len(before) + 3)
+        self.assertEqual([{key: row[key] for key in old} for row, old in zip(twice, before)], before)
+        self.assertEqual(twice[-1]["trigger_call_ms"], "0.0123456789012345")
+        self.assertEqual(self.report.read_text(encoding="utf-8").count("## 20. AV-8"), 1)
+        for change in ({"requested_frames": 8}, {"checks": {"decode": False}}, {"checks": {}}):
+            archive.write_text(json.dumps({**result, **change}), encoding="utf-8")
+            with self.assertRaises(ValueError), patch.object(ab, "PROJECT_ROOT", root):
+                ab.refresh_av8(archive)
+        self.assertEqual(ab.read_csv_rows(self.summary), twice)
 
     def test_p2_refresh_keeps_p7_precision_unknowns_and_report(self):
         with patch.object(ab, "p2_report", return_value="## 7. P2 refreshed\n"):

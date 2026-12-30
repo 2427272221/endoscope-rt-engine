@@ -137,6 +137,11 @@ class AV1BrowserTests(unittest.TestCase):
         self.assertLessEqual(result["chart_hz"], 5.3)
         self.assertTrue(result["report_interactive"])
         self.assertTrue(result["canvas_fallback"])
+        self.assertLessEqual(result["first_eight_seconds"], 30)
+        self.assertTrue(result["confidence_applied"])
+        self.assertTrue(result["manual_clip_queued"])
+        self.assertGreater(result["clips_saved_count"], 0)
+        self.assertEqual(result["responsive_widths"], [390, 1280])
 
 
 if __name__ == "__main__":

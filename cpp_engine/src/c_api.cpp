@@ -12,6 +12,8 @@
 #include "dicom_writer.hpp"
 #include "phi_masker.hpp"
 #include "hard_example_miner.hpp"
+#include "event_clip_recorder.hpp"
+#include "runtime_config.hpp"
 
 #include "async_roi_refiner.hpp"
 #include "scale_calibrator.hpp"
@@ -46,6 +48,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -83,6 +86,8 @@ static_assert(sizeof(RtTelemetryP12) == 1080 &&
               offsetof(RtTelemetryP12, working_set_mb) == sizeof(RtTelemetryP11));
 static_assert(sizeof(RtTelemetryP13) == 1136 && offsetof(RtTelemetryP13, osd_simd_active) == 1080);
 static_assert(sizeof(RtTelemetryP14) == 1176 && offsetof(RtTelemetryP14, rtsp_active_sessions) == 1136);
+static_assert(sizeof(RtTelemetryP15) == 1720 && offsetof(RtTelemetryP15, latest_clip_path) == 1204);
+static_assert(sizeof(RtRuntimeConfig) == 24 && offsetof(RtRuntimeConfig, pip_enabled) == 20);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -318,6 +323,8 @@ public:
         media_reader_.close();
         mp4_recorder_.reset();
         media_finished_ = false;
+        clip_control_.store(2u);
+        active_conf_threshold_.store(runtime_snapshot().conf_threshold);
         set_error({});
         try {
             if (!rt::AvSyncController::is_live_input(video_path) &&
@@ -358,8 +365,11 @@ public:
             osd_.reset();
             osd_.set_simd_enabled(simd_enabled_);
             rtsp_server_.reset();
-            if (rtsp_port_) rtsp_server_ = std::make_unique<rt::RtspLiteServer>(
-                static_cast<std::uint16_t>(rtsp_port_), width_, height_, fps_);
+            clip_recorder_.reset();
+            aac_encoder_.reset();
+            confirmed_clip_pts_.store(-1);
+            media_pts_us_ = -1;
+            confirmed_track_ids_.clear();
             aux_source_.close();
             if (!aux_video_.empty()) aux_source_.open(aux_video_, yuv_simd_);
             logger_.reset();
@@ -371,6 +381,24 @@ public:
             aux_stream_active_.store(aux_source_.active());
             const auto domain = rt::AvSyncController::resolve(clock_domain_, network_input_ || live_loop_);
             audio_.start(audio_source_, audio_muted_.load(), fps_, domain);
+            if (audio_.enabled() && (rtsp_port_ || !clip_dir_.empty())) {
+                aac_encoder_ = std::make_unique<rt::AACStreamEncoder>();
+                aac_encoder_->open();
+            }
+            const auto audio_config = aac_encoder_ ? aac_encoder_->config_hex() : "1188";
+            if (rtsp_port_) rtsp_server_ = std::make_unique<rt::RtspLiteServer>(
+                static_cast<std::uint16_t>(rtsp_port_), width_, height_, fps_, rtsp_auth_,
+                aac_encoder_ != nullptr, audio_config);
+            if (!clip_dir_.empty()) {
+                rt::EventClipRecorderConfig clips;
+                clips.directory = clip_dir_;
+                clips.width = width_;
+                clips.height = height_;
+                clips.fps = fps_;
+                clips.audio_config = audio_config;
+                clips.audio_enabled = aac_encoder_ != nullptr;
+                clip_recorder_ = std::make_unique<rt::EventClipRecorder>(clips);
+            }
             rebase_requested_.store(true);
             reopen_requested_.store(false);
             if (!record_mp4_path_.empty()) {
@@ -462,8 +490,10 @@ public:
         worker_queue_high_water_ = 0;
         set_error({});
         started_ = true;
+        clip_control_.store(0u, std::memory_order_release);
         try {
             media_output_ = std::make_unique<rt::MediaOutputWorker>([this] {
+                process_clip_requests();
                 if (rtsp_server_) {
                     rtsp_server_->poll();
                     if (rtsp_server_->take_keyframe_request()) keyframe_requested_.store(true);
@@ -579,7 +609,7 @@ public:
         try { rt::AvSyncController::resolve(domain, false); }
         catch (const std::invalid_argument& e) { return fail(RT_RC_ERR_ARGUMENT, e.what()); }
         clock_domain_ = domain;
-        burn_osd_ = burn != 0;
+        { std::lock_guard runtime(runtime_mutex_); runtime_config_.burn_osd = burn; }
         live_loop_ = loop != 0;
         io_timeout_ms_ = timeout;
         return RT_RC_OK;
@@ -591,7 +621,7 @@ public:
         if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P12");
         if (pip < -1 || pip > 1 || !destination || !sdp || (!*destination && *sdp))
             return fail(RT_RC_ERR_ARGUMENT, "invalid PiP or RTP configuration");
-        pip_zoom_ = pip;
+        { std::lock_guard runtime(runtime_mutex_); runtime_config_.pip_enabled = pip; }
         rtp_dst_ = destination;
         sdp_out_ = *destination && !*sdp ? "stream.sdp" : sdp;
         return RT_RC_OK;
@@ -621,6 +651,65 @@ public:
         aux_video_ = aux;
         log_file_ = log;
         return RT_RC_OK;
+    }
+
+    int32_t configure_p15(const char* auth, const char* directory) {
+        std::lock_guard lifecycle(lifecycle_mutex_);
+        std::lock_guard control(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P15");
+        if (!auth || !directory) return fail(RT_RC_ERR_ARGUMENT, "missing P15 configuration");
+        const std::string_view credentials(auth);
+        const auto colon = credentials.find(':');
+        if ((!credentials.empty() && (colon == 0 || colon == std::string_view::npos || colon + 1 == credentials.size())) ||
+            credentials.find_first_of("\r\n") != std::string_view::npos)
+            return fail(RT_RC_ERR_ARGUMENT, "RTSP authentication requires nonempty user and password");
+        rtsp_auth_ = auth;
+        clip_dir_ = directory;
+        return RT_RC_OK;
+    }
+
+    int32_t update_runtime_config(const RtRuntimeConfig* patch) {
+        if (!patch) return fail(RT_RC_ERR_ARGUMENT, "runtime configuration is null");
+        std::lock_guard runtime(runtime_mutex_);
+        if (!rt::merge_runtime_config(runtime_config_, *patch))
+            return fail(RT_RC_ERR_ARGUMENT, "invalid runtime confidence, ABR bounds or flags");
+        return RT_RC_OK;
+    }
+
+    int32_t trigger_event_clip() {
+        std::lock_guard control(control_mutex_);
+        if (!started_ || ended_ || errored_ || stop_requested_ || clip_dir_.empty())
+            return fail(RT_RC_ERR_STATE, "event clips require an active engine and clip directory");
+        auto request = clip_control_.load(std::memory_order_acquire);
+        while (!(request & 2u)) {
+            if (clip_control_.compare_exchange_weak(request, request | 1u,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) return RT_RC_OK;
+        }
+        return fail(RT_RC_ERR_STATE, "event clip output is closing");
+    }
+
+    RtRuntimeConfig runtime_snapshot() const {
+        std::lock_guard runtime(runtime_mutex_);
+        return runtime_config_;
+    }
+
+    RtTelemetryP15 p15_snapshot(const RtTelemetryP13& p13, float confidence = -1) const {
+        RtTelemetryP15 p15{};
+        p15.p14 = p14_snapshot(p13);
+        p15.active_conf_threshold = confidence >= 0 ? confidence : active_conf_threshold_.load();
+        if (rtsp_server_) {
+            const auto stats = rtsp_server_->stats();
+            p15.rtsp_tcp_sessions = stats.tcp_sessions;
+            p15.rtsp_udp_sessions = stats.udp_sessions;
+            p15.rtsp_audio_packets_sent = stats.audio_packets_sent;
+        }
+        if (clip_recorder_) {
+            const auto stats = clip_recorder_->stats();
+            p15.clips_saved_count = stats.clips_saved_count;
+            std::copy_n(stats.latest_path.c_str(), std::min(stats.latest_path.size(), sizeof(p15.latest_clip_path) - 1),
+                        p15.latest_clip_path);
+        }
+        return p15;
     }
 
     RtTelemetryP14 p14_snapshot(const RtTelemetryP13& p13) const {
@@ -658,12 +747,12 @@ public:
         snapshot.worker_busy = processing_;
         snapshot.worker_queue_depth = step_requests_ - step_started_;
         snapshot.worker_queue_high_water = worker_queue_high_water_;
-        snapshot.pip_enabled = pip_enabled();
+        snapshot.pip_enabled = rt::runtime_pip_enabled(runtime_snapshot());
         const auto a = audio_.stats();
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p14_snapshot(p13), state);
+        result = rt::health_json(p15_snapshot(p13), state);
         return result.c_str();
     }
 
@@ -878,7 +967,8 @@ public:
                         RtTelemetryP7* p7 = nullptr, RtTelemetryP8* p8 = nullptr,
                         RtTelemetryP9* p9 = nullptr, RtTelemetryP10* p10 = nullptr,
                         RtTelemetryP11* p11 = nullptr, RtTelemetryP12* p12 = nullptr,
-                        RtTelemetryP13* p13 = nullptr, RtTelemetryP14* p14 = nullptr) {
+                        RtTelemetryP13* p13 = nullptr, RtTelemetryP14* p14 = nullptr,
+                        RtTelemetryP15* p15 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -892,14 +982,15 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if ((ended_ || errored_) && p14) *p14 = p14_snapshot(latest_p13_);
+            if (p15) *p15 = p15_snapshot(latest_p13_);
+            else if ((ended_ || errored_) && p14) *p14 = p14_snapshot(latest_p13_);
             else if ((ended_ || errored_) && p13) *p13 = latest_p13_;
             else if ((ended_ || errored_) && p12) *p12 = latest_p12_;
             else if ((ended_ || errored_) && p11) *p11 = latest_p11_;
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -908,7 +999,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p14) *p14 = p14_snapshot(latest_p13_);
+        if (p15) *p15 = p15_snapshot(latest_p13_);
+        else if (p14) *p14 = p14_snapshot(latest_p13_);
         else if (p13) *p13 = latest_p13_;
         else if (p12) *p12 = latest_p12_;
         else if (p11) *p11 = latest_p11_;
@@ -955,7 +1047,39 @@ public:
 private:
     enum class ProcessResult { Ok, End, Error, Interrupted };
 
-    bool pip_enabled() const noexcept { return pip_zoom_ < 0 ? burn_osd_ : pip_zoom_ != 0; }
+    void process_clip_requests() {
+        if (!clip_recorder_ || media_pts_us_ < 0) return;
+        auto confirmed = confirmed_clip_pts_.load(std::memory_order_acquire);
+        if (confirmed >= 0 && confirmed <= media_pts_us_ &&
+            confirmed_clip_pts_.compare_exchange_strong(confirmed, -1))
+            clip_recorder_->trigger(confirmed);
+        if ((clip_control_.fetch_and(~1u, std::memory_order_acq_rel) & 1u) &&
+            !clip_recorder_->trigger(media_pts_us_, true))
+            throw std::runtime_error("manual event clip could not be admitted");
+        const auto error = clip_recorder_->stats().error;
+        if (!error.empty()) throw std::runtime_error("event clip: " + error);
+    }
+
+    void send_audio_packets(const std::vector<rt::EncodedAudioPacket>& packets) {
+        for (const auto& packet : packets) {
+            if (rtsp_server_) rtsp_server_->send_audio(packet.data, packet.pts_us);
+            if (clip_recorder_) clip_recorder_->append_audio(packet);
+        }
+    }
+
+    void finalize_stream_outputs() {
+        std::exception_ptr failure;
+        try {
+            if (aac_encoder_) send_audio_packets(aac_encoder_->flush());
+            process_clip_requests();
+        } catch (...) { failure = std::current_exception(); }
+        if (clip_recorder_) {
+            clip_recorder_->close();
+            const auto error = clip_recorder_->stats().error;
+            if (!error.empty()) throw std::runtime_error("event clip: " + error);
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
 
     static void fill_audio_health(RtTelemetryP12& p, const rt::AudioStats& a) {
         p.bandpass_rms_dbfs = a.bandpass_rms_dbfs;
@@ -999,8 +1123,17 @@ private:
     bool finish_media() {
         if (media_finished_) return !mp4_recorder_ || mp4_recorder_->error().empty();
         media_finished_ = true;
+        clip_control_.fetch_or(2u, std::memory_order_acq_rel);
         bool output_ok = true;
+        bool streams_finalized = !aac_encoder_ && !clip_recorder_;
         if (media_output_) {
+            try {
+                media_output_->drain();
+                if (!streams_finalized && !media_output_->submit([this, &streams_finalized] {
+                        streams_finalized = true;
+                        finalize_stream_outputs();
+                    })) throw std::runtime_error("media output is closed");
+            } catch (const std::exception& e) { set_error(std::string("media output: ") + e.what()); output_ok = false; }
             media_output_->close();
             try { media_output_->rethrow_if_failed(); }
             catch (const std::exception& e) { set_error(std::string("media output: ") + e.what()); output_ok = false; }
@@ -1009,6 +1142,12 @@ private:
             latest_p13_.encode_queue_depth = queue.queue_depth;
             latest_p13_.encode_dropped_frames = queue.dropped_frames;
             latest_p13_.async_encode_ms = queue.async_encode_ms;
+        }
+        // A failed worker cannot admit a finalizer. Joining above restores
+        // exclusive ownership so error cleanup still drains partial clips.
+        if (!streams_finalized) {
+            try { finalize_stream_outputs(); }
+            catch (const std::exception& e) { set_error(e.what()); output_ok = false; }
         }
         audio_.stop();
         media_reader_.close();
@@ -1155,6 +1294,7 @@ private:
 
     struct MediaJob {
         RtTelemetryP13 telemetry{};
+        RtRuntimeConfig runtime{};
         cv::Mat output, recording;
         std::vector<RtTrackInfo> tracks;
         std::vector<RtFlowVec> flows;
@@ -1179,6 +1319,9 @@ private:
         const auto& flow_snapshot = job.flows;
         const auto total_start_ns = job.capture_ns;
         const auto stream_start = steady_now_ns();
+        if (rtp_streamer_) rtp_streamer_->set_bitrate_bounds(job.runtime.abr_min_kbps, job.runtime.abr_max_kbps);
+        p13.abr_target_bitrate_kbps = std::clamp(p13.abr_target_bitrate_kbps,
+            job.runtime.abr_min_kbps, job.runtime.abr_max_kbps);
         const auto generation = stream_control_.load(std::memory_order_acquire);
         if (stream_generation_ != generation) {
             stream_encoder_.reset();
@@ -1278,8 +1421,8 @@ private:
         }
         const auto codec = h264 ? std::string_view(stream_rfc6381_) : std::string_view{};
         std::string_view metadata;
-        if (h264 || mp4_recorder_ || rtp_streamer_ || rtsp_server_) {
-            metadata_packet_.pack(p14_snapshot(p13), track_snapshot, flow_snapshot, job.active_ep.c_str(),
+        if (h264 || mp4_recorder_ || rtp_streamer_ || rtsp_server_ || clip_recorder_) {
+            metadata_packet_.pack(p15_snapshot(p13, job.runtime.conf_threshold), track_snapshot, flow_snapshot, job.active_ep.c_str(),
                 job.io_binding, job.dropped, {}, encode_ms, total_start_ns, codec, h264,
                 job.markers);
             metadata = metadata_packet_.metadata_json();
@@ -1300,10 +1443,11 @@ private:
             if (!inserted) throw std::runtime_error("H264 stream is missing a picture");
             ++sei_packets_injected_;
         }
-        if (rtp_streamer_ || rtsp_server_) {
+        if (rtp_streamer_ || rtsp_server_ || clip_recorder_) {
             if (h264) {
                 if (rtp_streamer_) rtp_streamer_->send(unit.annexb, p9.p8.pts_us);
                 if (rtsp_server_) rtsp_server_->send(unit.annexb, p9.p8.pts_us);
+                if (clip_recorder_) clip_recorder_->append_video(unit);
             } else {
                 // RTP remains H264 even if the independent WebSocket consumer selects JPEG.
                 if (!rtp_encoder_) {
@@ -1319,8 +1463,17 @@ private:
                 network_unit.annexb.insert(network_unit.annexb.begin(), sei.begin(), sei.end());
                 if (rtp_streamer_) rtp_streamer_->send(network_unit.annexb, p9.p8.pts_us);
                 if (rtsp_server_) rtsp_server_->send(network_unit.annexb, p9.p8.pts_us);
+                if (clip_recorder_) clip_recorder_->append_video(network_unit);
             }
         }
+        media_pts_us_ = p9.p8.pts_us;
+        if (aac_encoder_ && !job.cues.empty()) {
+            cue_float_.resize(job.cues.size());
+            std::transform(job.cues.begin(), job.cues.end(), cue_float_.begin(),
+                [](std::int16_t sample) { return sample / 32768.0f; });
+            send_audio_packets(aac_encoder_->encode(cue_float_, p9.p8.pts_us));
+        }
+        process_clip_requests();
         if (rtp_streamer_) {
             const auto network = rtp_streamer_->stats();
             p13.rtcp_fraction_lost = network.rtcp_fraction_lost;
@@ -1340,7 +1493,7 @@ private:
             p13.encode_queue_depth = queue.queue_depth;
             p13.encode_dropped_frames = queue.dropped_frames;
         }
-        pending_packet_.pack(p14_snapshot(p13), track_snapshot, flow_snapshot, job.active_ep.c_str(),
+        pending_packet_.pack(p15_snapshot(p13, job.runtime.conf_threshold), track_snapshot, flow_snapshot, job.active_ep.c_str(),
             job.io_binding, job.dropped, h264 ? std::span<const uint8_t>(unit.annexb) :
             std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
             codec, h264, job.markers, job.cues);
@@ -1400,6 +1553,10 @@ private:
     }
 
     ProcessResult process_one() {
+        const auto frame_config = runtime_snapshot();
+        active_conf_threshold_.store(frame_config.conf_threshold);
+        const bool burn_osd = frame_config.burn_osd != 0;
+        const bool pip = rt::runtime_pip_enabled(frame_config);
         const std::uint64_t total_start_ns = steady_now_ns();
         const std::uint64_t decode_start_ns = steady_now_ns();
         ScopedTraceEvent decode_trace(&profiler_, "decode", "pipeline", frame_index_);
@@ -1502,7 +1659,7 @@ private:
         ScopedTraceEvent postprocess_trace(&profiler_, "postprocess", "pipeline", frame_index_);
         rt::DetectionScratch detection_scratch;
         rt::decode_detections(model_->output.data(), model_->shape.channels, model_->shape.boxes,
-                              width_, height_, kModelSize, detection_scratch);
+                              width_, height_, kModelSize, detection_scratch, frame_config.conf_threshold);
         std::vector<rt::TrackDetection> track_detections;
         track_detections.reserve(detection_scratch.kept.size());
         for (const rt::Detection& kept : detection_scratch.kept) {
@@ -1541,6 +1698,13 @@ private:
         const std::uint64_t render_done_ns = steady_now_ns();
 
         audio_.process(tracked, media.pts_us);
+        if (!clip_dir_.empty()) {
+            bool first_lock = false;
+            for (const auto& track : tracked.tracks)
+                if (track.state == rt::TrackState::Confirmed && confirmed_track_ids_.insert(track.id).second)
+                    first_lock = true;
+            if (first_lock) confirmed_clip_pts_.store(media.pts_us, std::memory_order_release);
+        }
 
         current_.cam_scale = tracked.cam_scale;
         current_.camera_sweep_px_s = tracked.camera_sweep_px_s;
@@ -1647,7 +1811,7 @@ private:
         auto& p11 = p12.p11;
         auto& p10 = p11.p10;
         p12.working_set_mb = rt::process_working_set_mb();
-        p12.pip_enabled = pip_enabled();
+        p12.pip_enabled = pip;
         fill_audio_health(p12, audio_.stats());
         {
             std::lock_guard lock(control_mutex_);
@@ -1658,7 +1822,7 @@ private:
         audio_.fill(p10);
         p10.p9.p8 = p8;
         p11.clock_domain = audio_.domain() == rt::ClockDomain::LIVE_MASTER ? 1 : 0;
-        p11.osd_enabled = burn_osd_;
+        p11.osd_enabled = burn_osd;
         cv::Mat export_candidate;
         if (tracked.primary_track_id > 0 || !export_has_lesion_) {
             export_candidate = clean_frame.clone();
@@ -1670,27 +1834,28 @@ private:
         osd_.set_aux_frame(aux_frame);
         aux_stream_active_.store(!aux_frame.empty());
         cv::Mat output_frame = clean_frame;
-        if (burn_osd_ || pip_enabled() || !aux_frame.empty()) {
+        if (burn_osd || pip || !aux_frame.empty()) {
             const auto osd_start = steady_now_ns();
-            osd_.render_into(clean_frame, osd_output_, p10, track_snapshot, burn_osd_, pip_enabled());
+            osd_.render_into(clean_frame, osd_output_, p10, track_snapshot, burn_osd, pip);
             output_frame = osd_output_;
             p11.osd_compose_ms = ms_between(osd_start, steady_now_ns());
         } else if (render_annotations_) {
             output_frame = clean_frame.clone();
         }
         if (render_annotations_) draw_annotations(output_frame, tracked, width_, height_);
-        const cv::Mat& record_frame = (burn_osd_ || pip_enabled() || !aux_frame.empty()) ? output_frame : clean_frame;
+        const cv::Mat& record_frame = (burn_osd || pip || !aux_frame.empty()) ? output_frame : clean_frame;
         if (logger_) logger_->log("info", "frame_published");
 
         MediaJob media_job;
         media_job.telemetry = p13;
+        media_job.runtime = frame_config;
         media_job.output = output_frame.clone();
         media_job.recording = record_frame.data == output_frame.data ? media_job.output : record_frame.clone();
         media_job.tracks = track_snapshot;
         media_job.flows = flow_snapshot;
         media_job.markers.assign(audio_.markers().begin(), audio_.markers().end());
         media_job.cues.assign(audio_.cue_pcm().begin(), audio_.cue_pcm().end());
-        media_job.pcm.assign(audio_.pcm().begin(), audio_.pcm().end());
+        if (mp4_recorder_) media_job.pcm.assign(audio_.pcm().begin(), audio_.pcm().end());
         media_job.active_ep = runtime.active_ep;
         media_job.io_binding = model_->binding != nullptr;
         media_job.dropped = dropped_;
@@ -1753,7 +1918,17 @@ private:
     bool yuv_simd_ = true;
     std::string aux_video_, log_file_;
     std::atomic<bool> yuv_simd_active_{false}, aux_stream_active_{false};
-    int pip_zoom_ = -1;
+    mutable std::mutex runtime_mutex_;
+    RtRuntimeConfig runtime_config_{31u, 0.15f, 450, 1200, 0, -1};
+    std::string rtsp_auth_, clip_dir_;
+    std::unique_ptr<rt::AACStreamEncoder> aac_encoder_;
+    std::unique_ptr<rt::EventClipRecorder> clip_recorder_;
+    std::vector<float> cue_float_;
+    std::atomic<unsigned> clip_control_{2u}; // bit 0: pending manual trigger; bit 1: closed admission.
+    std::atomic<float> active_conf_threshold_{0.15f};
+    std::atomic<std::int64_t> confirmed_clip_pts_{-1};
+    std::int64_t media_pts_us_ = -1;
+    std::set<int> confirmed_track_ids_;
     bool simd_enabled_ = true, async_media_ = true;
     int rtcp_port_ = 0;
     std::unique_ptr<rt::MediaOutputWorker> media_output_;
@@ -1783,7 +1958,7 @@ private:
     std::string audio_source_ = "auto";
     std::atomic<bool> audio_muted_{false};
     std::string clock_domain_ = "auto", video_path_;
-    bool burn_osd_ = false, live_loop_ = false, network_input_ = false;
+    bool live_loop_ = false, network_input_ = false;
     int io_timeout_ms_ = 2000;
     std::atomic<bool> rebase_requested_{true}, reopen_requested_{false};
     std::int64_t last_pts_us_ = -1;
@@ -2303,14 +2478,15 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p12(
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
     try {
         if (engine) return static_cast<Engine*>(engine)->health();
-        RtTelemetryP14 idle{};
-        idle.p13.p12.working_set_mb = rt::process_working_set_mb();
-        idle.p13.p12.bandpass_rms_dbfs = -120;
-        idle.p13.abr_target_bitrate_kbps = 1200;
+        RtTelemetryP15 idle{};
+        idle.p14.p13.p12.working_set_mb = rt::process_working_set_mb();
+        idle.p14.p13.p12.bandpass_rms_dbfs = -120;
+        idle.p14.p13.abr_target_bitrate_kbps = 1200;
+        idle.active_conf_threshold = 0.15f;
         thread_local std::string json;
         json = rt::health_json(idle, "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":14,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":15,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -2368,6 +2544,32 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p14(
             tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p15(void* engine, const char* auth, const char* directory) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p15(auth, directory) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_update_runtime_config(void* engine, const RtRuntimeConfig* config) {
+    try { return engine ? static_cast<Engine*>(engine)->update_runtime_config(config) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_trigger_event_clip(void* engine) {
+    try { return engine ? static_cast<Engine*>(engine)->trigger_event_clip() : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p15(
+    void* engine, RtTelemetryP15* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

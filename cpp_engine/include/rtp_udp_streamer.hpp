@@ -81,6 +81,9 @@ public:
     // Nonblocking; call on the same producer thread even during frame gaps.
     // Sends periodic compound SR+SDES after the first successful RTP packet.
     void poll_rtcp();
+    // Producer-thread hot update; clamps the current target immediately.
+    // Invalid bounds (outside 64..100000 kbps or min > max) leave state intact.
+    void set_bitrate_bounds(int min_kbps, int max_kbps);
     // Explicit injection shares exactly the receive parser and ABR path. Returns
     // false without changing stats/ABR if the whole datagram is not valid or no
     // RR block names this sender. Serialized with send()/poll_rtcp().

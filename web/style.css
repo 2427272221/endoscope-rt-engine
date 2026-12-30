@@ -168,7 +168,7 @@ select {
 select:disabled { color: var(--muted); opacity: 1; }
 option { background: var(--bg-surface); }
 .precision-control select { padding-left: 12px; }
-.control-actions { gap: 6px; flex: none; }
+.control-actions { gap: 6px; flex: none; flex-wrap: wrap; max-width: 100%; }
 .btn {
   font-size: 12px;
   font-weight: 600;
@@ -339,7 +339,7 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 
 /* Local ECharts surfaces never reuse the fallback canvases. */
 [hidden] { display: none !important; }
-.echarts-host { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 6px; }
+.echarts-host { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 6px; overflow: hidden; }
 .chart-wrap { min-height: 135px; }
 .chart-engine { margin-left: 6px; font-size: 9px; font-weight: 400; color: var(--muted); }
 .echarts-only { display: none; }
@@ -377,6 +377,17 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .audio-card [data-level="good"] { color: var(--teal-bright); }
 .audio-card [data-level="warn"] { color: #FBBF24; }
 .audio-card .qc-readout strong::before { display: none; }
+
+/* Atomic live controls and local compressed event clips. */
+.confidence-controls { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.confidence-controls input { font: inherit; color: var(--text); accent-color: var(--teal-bright); }
+.confidence-controls input[type="range"] { flex: 1; min-width: 60px; }
+.confidence-controls input[type="number"] { width: 76px; padding: 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg-inset); }
+#runtimeConfigStatus[data-level="error"] { color: #FB7185; }
+#runtimeConfigStatus[data-level="good"], #activeConfidence { color: var(--teal-bright); }
+#latestClipPath { overflow-wrap: anywhere; }
+#saveClipBtn { white-space: nowrap; }
+#clipsSavedCount { color: var(--teal-bright); border-left: 1px solid var(--line); padding-left: 6px; }
 
 /* Clinical inspector */
 .telemetry-inspector, .event-stream, .chart-table > div { scrollbar-color: #344258 transparent; scrollbar-width: thin; }

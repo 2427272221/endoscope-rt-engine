@@ -73,6 +73,7 @@
         <button id="pauseBtn" class="btn" type="button" title="Pause or resume (Space)" disabled>Pause</button>
         <button id="stepBtn" class="btn" type="button" title="Step one frame (Right arrow)" disabled>Step</button>
         <button id="resetBtn" class="btn btn-quiet" type="button" title="Reset (R)" disabled>Reset</button>
+        <button id="saveClipBtn" class="btn btn-quiet" type="button" title="Save the compressed pre/post-event clip locally; completion is reported by the saved count" disabled>Save Event Clip <span id="clipsSavedCount" class="mono" aria-label="Event clips saved">--</span></button>
         <button id="exportBtn" class="btn btn-quiet" type="button" title="Export Summary HTML" aria-label="Export HTML" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
@@ -183,6 +184,21 @@
       </section>
 
       <aside class="telemetry-grid telemetry-inspector" aria-label="Right engine telemetry and quality inspector">
+        <section class="runtime-config-card panel" aria-label="Live detection confidence control">
+          <header class="chart-head"><h2>Detection Confidence</h2><b id="activeConfidence" class="mono">--</b></header>
+          <div class="confidence-controls">
+            <label class="sr-only" for="confidenceRange">Confidence threshold</label>
+            <input id="confidenceRange" type="range" min="0" max="1" step="0.01" value="0.25" disabled>
+            <label class="sr-only" for="confidenceInput">Confidence threshold numeric value</label>
+            <input id="confidenceInput" class="mono" type="number" min="0" max="1" step="0.01" value="0.25" disabled>
+          </div>
+          <p id="runtimeConfigStatus" class="research-note" role="status" aria-live="polite">Live controls require an active P15 native session.</p>
+          <div class="qc-readout stream-readout">
+            <div>RTSP TCP / UDP sessions <strong id="rtspTransportSessions">-- / --</strong></div>
+            <div>AAC RTP packets sent <strong id="rtspAudioPackets">--</strong></div>
+          </div>
+          <p class="research-note">Latest saved clip: <span id="latestClipPath" class="mono">--</span></p>
+        </section>
         <section class="bento-grid" aria-label="Right engine metrics">
           <article class="metric-card panel">
             <h2>E2E Freshness</h2>

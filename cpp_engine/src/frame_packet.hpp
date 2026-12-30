@@ -98,6 +98,20 @@ struct FramePacket {
                 static_cast<std::size_t>(header_bytes)};
     }
 
+    void pack(const RtTelemetryP15& p15,
+              const std::vector<RtTrackInfo>& tracks,
+              const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
+              int dropped, std::span<const uint8_t> payload, double encode_ms,
+              std::uint64_t capture_ns = 0, std::string_view codec = {},
+              bool h264 = false, std::span<const std::int64_t> markers = {},
+              std::span<const std::int16_t> cues = {}) {
+        const auto& p14 = p15.p14;
+        const auto& p13 = p14.p13;
+        const auto& p12 = p13.p12;
+        pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
+             capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12, &p13, &p14, &p15);
+    }
+
     void pack(const RtTelemetryP14& p14,
               const std::vector<RtTrackInfo>& tracks,
               const std::vector<RtFlowVec>& flows, const char* ep, bool binding,
@@ -164,7 +178,7 @@ struct FramePacket {
               std::span<const std::int64_t> markers = {},
               std::span<const std::int16_t> cues = {}, const RtTelemetryP11* p11 = nullptr,
               const RtTelemetryP12* p12 = nullptr, const RtTelemetryP13* p13 = nullptr,
-              const RtTelemetryP14* p14 = nullptr) {
+              const RtTelemetryP14* p14 = nullptr, const RtTelemetryP15* p15 = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -272,6 +286,20 @@ struct FramePacket {
                 p14->rtsp_active_sessions, p14->rtsp_port, p14->yuv_simd_active != 0,
                 p14->aux_stream_active != 0, p14->log_dropped_entries,
                 p14->log_queue_depth, p14->log_queue_high_water);
+        }
+        if (p15) {
+            std::format_to(out,
+                R"("rtsp_tcp_sessions":{},"rtsp_udp_sessions":{},"rtsp_audio_packets_sent":{},)"
+                R"("clips_saved_count":{},"active_conf_threshold":{},"latest_clip_path":")",
+                p15->rtsp_tcp_sessions, p15->rtsp_udp_sessions, p15->rtsp_audio_packets_sent,
+                p15->clips_saved_count, p15->active_conf_threshold);
+            for (const unsigned char c : p15->latest_clip_path) {
+                if (!c) break;
+                if (c == '"' || c == '\\') { data.push_back('\\'); data.push_back(c); }
+                else if (c < 32) std::format_to(out, "\\u{:04x}", unsigned(c));
+                else data.push_back(c);
+            }
+            std::format_to(out, R"(",)" );
         }
         if (audio) {
             std::format_to(out,

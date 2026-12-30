@@ -386,7 +386,7 @@ void test_transport_and_state_errors() {
     PortPair pair;
     int sequence = 1;
     const std::vector<std::string> transports{
-        "RTP/AVP/TCP;unicast;interleaved=0-1", "RTP/AVP;multicast;client_port=5000-5001",
+        "RTP/AVP/TCP;unicast;interleaved=0-256", "RTP/AVP;multicast;client_port=5000-5001",
         "RTP/AVP;unicast", "RTP/AVP;unicast;client_port=5000-5002",
         "RTP/AVP;unicast;client_port=0-1", "RTP/AVP;unicast;client_port=65535-65536",
         "RTP/AVP;unicast;client_port=-1-0", "RTP/AVP;unicast;client_port=+5000-5001",

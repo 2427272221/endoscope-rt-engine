@@ -8,7 +8,6 @@ namespace rt {
 namespace {
 
 constexpr int kOutputBoxes = 3549;
-constexpr float kConfidenceThreshold = 0.15f;
 constexpr float kIouThreshold = 0.45f;
 
 }  // namespace
@@ -34,9 +33,11 @@ std::size_t decode_detections(const float* output,
                               int frame_width,
                               int frame_height,
                               int model_size,
-                              DetectionScratch& scratch) {
+                              DetectionScratch& scratch,
+                              float confidence_threshold) {
     if (output == nullptr || channels < 5 || boxes <= 0 ||
-        frame_width <= 0 || frame_height <= 0 || model_size <= 0) {
+        frame_width <= 0 || frame_height <= 0 || model_size <= 0 ||
+        !std::isfinite(confidence_threshold) || confidence_threshold < 0 || confidence_threshold > 1) {
         throw std::invalid_argument("invalid detection input");
     }
 
@@ -54,7 +55,7 @@ std::size_t decode_detections(const float* output,
             if (output[c * boxes + index] > output[best * boxes + index]) best = c;
         }
         const float score = output[best * boxes + index];
-        if (best > 5 || !std::isfinite(score) || !(score >= kConfidenceThreshold)) {
+        if (best > 5 || !std::isfinite(score) || !(score >= confidence_threshold)) {
             continue;
         }
         const float center_x = output[index];

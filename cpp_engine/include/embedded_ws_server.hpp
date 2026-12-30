@@ -45,6 +45,8 @@ struct EmbeddedWsServerConfig {
     int pip_zoom = -1;
     int rtcp_port = 0;
     int rtsp_port = 0;
+    std::string rtsp_auth;
+    std::string clip_dir;
     bool yuv_simd = true;
     std::string aux_video;
     std::string log_file;

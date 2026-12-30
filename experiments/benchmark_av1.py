@@ -210,7 +210,7 @@ def browser_benchmark(directory, executable=None):
     origin = f"http://127.0.0.1:{port}"
     model = ROOT / "models/polyp_best_int8_qdq.onnx"
     command = [CLI, "--serve", "--port", port, "--web-dir", "web", "--model", model,
-               "--ep", "cpu", "--threads", "2"]
+               "--ep", "cpu", "--threads", "2", "--clip-dir", directory / "clips"]
     chromium = chrome_executable(executable)
     with child(command) as server:
         wait_http(origin + "/api/videos", server)
@@ -230,15 +230,26 @@ def browser_benchmark(directory, executable=None):
                 cdp.call("Page.navigate", {"url": origin})
                 cdp.until("document.querySelector('#startBtn') && !document.querySelector('#startBtn').disabled")
                 # Select source through its native control, then invoke the button.
+                startup = time.monotonic()
                 cdp.evaluate("(() => {const s=document.querySelector('#videoSelect');s.value='102.mp4';"
                              "s.dispatchEvent(new Event('change',{bubbles:true}));document.querySelector('#startBtn').click();return true})()")
                 cdp.until("window.av1Performance && window.av1Performance().videoFrames >= 8", timeout=30)
+                first_eight_seconds = time.monotonic() - startup
+                cdp.until("!document.querySelector('#confidenceInput').disabled && !document.querySelector('#saveClipBtn').disabled")
+                cdp.evaluate("(() => {const e=document.querySelector('#confidenceInput');e.value='0.10';"
+                             "e.dispatchEvent(new Event('input',{bubbles:true}));return true})()")
+                cdp.until("document.querySelector('#runtimeConfigStatus').textContent.includes('Confidence accepted: 0.10') && "
+                          "document.querySelector('#activeConfidence').textContent === '0.10'")
+                cdp.evaluate("document.querySelector('#saveClipBtn').click()")
+                cdp.until("document.querySelector('#runtimeConfigStatus').textContent.includes('Event clip queued')")
                 baseline = cdp.evaluate("window.av1Performance()")
                 # Sample four seconds in the real browser, not a fabricated FPS or
                 # a sleep standing in for a playback assertion.
                 end = cdp.until(f"window.av1Performance().elapsedMs >= {baseline['elapsedMs'] + 4000} && window.av1Performance()", timeout=15)
                 elapsed = (end["elapsedMs"] - baseline["elapsedMs"]) / 1000
-                result = {"observation_seconds": elapsed, "raf_frames": end["rafFrames"] - baseline["rafFrames"],
+                result = {"first_eight_seconds": first_eight_seconds,
+                          "confidence_applied": True, "manual_clip_queued": True,
+                          "observation_seconds": elapsed, "raf_frames": end["rafFrames"] - baseline["rafFrames"],
                           "video_frames": end["videoFrames"] - baseline["videoFrames"],
                           "chart_refreshes": end["chartRefreshes"] - baseline["chartRefreshes"]}
                 for field, count in (("raf_fps", "raf_frames"), ("video_fps", "video_frames"), ("chart_hz", "chart_refreshes")):
@@ -246,6 +257,19 @@ def browser_benchmark(directory, executable=None):
                 result["echarts_version"] = cdp.evaluate("window.echarts && window.echarts.version")
                 result["decoder_label"] = cdp.evaluate("document.querySelector('#mediaBackendBadge')?.textContent || ''")
                 result["live_interactive"] = zoom_chart(cdp, "latencyChartEcharts")
+                cdp.until("Number(document.querySelector('#clipsSavedCount').textContent) > 0 && "
+                          "document.querySelector('#latestClipPath').textContent.endsWith('.mp4')", timeout=30)
+                cdp.until("document.querySelector('#statePill').textContent.includes('FINISHED')", timeout=60)
+                result["clips_saved_count"] = cdp.evaluate("Number(document.querySelector('#clipsSavedCount').textContent)")
+                if result["clips_saved_count"] != len(list((directory / "clips").glob("*.mp4"))):
+                    raise AssertionError("Displayed final clip count differs from completed files")
+                result["responsive_widths"] = []
+                for width in (390, 1280):
+                    cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900,
+                             "deviceScaleFactor": 1, "mobile": False})
+                    cdp.until("document.documentElement.scrollWidth <= innerWidth")
+                    result["responsive_widths"].append(width)
+                cdp.call("Emulation.clearDeviceMetricsOverride")
                 errors = [event for event in cdp.events if event["method"] == "Runtime.exceptionThrown" or
                           event["method"] == "Runtime.consoleAPICalled" and event["params"].get("type") == "error" or
                           event["method"] == "Log.entryAdded" and event["params"]["entry"].get("level") == "error"]

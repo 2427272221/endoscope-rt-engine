@@ -60,6 +60,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--burn-osd [on|off]] [--pip-zoom [on|off]] [--osd-simd on|off]\n"
                 << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
                 << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
+                << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -137,6 +138,15 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.aux_video = value;
         } else if (flag == "--log-file") {
             config.log_file = value;
+        } else if (flag == "--rtsp-auth") {
+            const auto colon = value.find(':');
+            if (colon == 0 || colon == std::string::npos || colon + 1 == value.size() ||
+                value.find_first_of("\r\n") != std::string::npos)
+                throw std::invalid_argument("--rtsp-auth requires nonempty user:password");
+            config.rtsp_auth = value;
+        } else if (flag == "--clip-dir") {
+            if (value.empty()) throw std::invalid_argument("empty clip directory");
+            config.clip_dir = value;
         } else if (flag == "--rtsp-port") {
             config.rtsp_port = to_int(value, "--rtsp-port");
             if (config.rtsp_port < 0 || config.rtsp_port > 65535)
@@ -303,6 +313,8 @@ int main_impl(int argc, char** argv) {
             server_config.async_media = config.async_media;
             server_config.rtcp_port = config.rtcp_port;
             server_config.rtsp_port = config.rtsp_port;
+            server_config.rtsp_auth = config.rtsp_auth;
+            server_config.clip_dir = config.clip_dir;
             server_config.yuv_simd = config.yuv_simd;
             server_config.aux_video = config.aux_video;
             server_config.log_file = config.log_file;

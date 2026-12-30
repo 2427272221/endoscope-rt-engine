@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -993,11 +993,17 @@ RTSP uses bounded nonblocking TCP control and client-specific RTP/RTCP UDP socke
     report = REPORT_PATH.read_text(encoding="utf-8")
     start = report.find("## 19. AV-7")
     end = report.index("## Engineering Limits", max(0, start))
+    following = report.find("## 20. AV-8", max(0, start))
+    if following >= 0:
+        end = min(end, following)
     REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
     readme_path = PROJECT_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
     start = readme.find("### 2.12 AV-7")
     end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    following = readme.find("### 2.13 AV-8", max(0, start))
+    if following >= 0:
+        end = min(end, following)
     introduction = f"""### 2.12 AV-7 / P14 RTSP 拉流、零分配 OSD、AVX2 色彩与双路 PiP
 
 `--rtsp-port 8554` 开启默认关闭的 `/live` RTSP/1.0 服务，支持 OPTIONS、DESCRIBE、SETUP、PLAY、TEARDOWN；SDP 使用最新真实 SPS/PPS。每个客户端协商独立 RTP/RTCP UDP 端口，首帧等待新 IDR；断连释放会话。最多 16 个客户端、有界请求/响应和非阻塞发送。仅 IPv4 单播 UDP 媒体，不实现 RTP-over-RTSP/TCP、认证、TLS、音频或公网防护；仅在可信网络/本机使用。没有播放器按需鉴权，不能直接暴露至公网。
@@ -1023,6 +1029,87 @@ third_party/ffmpeg/bin/ffplay.exe -rtsp_transport udp rtsp://127.0.0.1:8554/live
 """
     readme_path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
     print(f"Published AV7 observations from {source}", flush=True)
+
+
+def refresh_av8(archive_path):
+    """Publish verified AV8 observations without changing historical values."""
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    if (result.get("experiment") != "av8" or result.get("source_clip") != "102"
+            or result.get("requested_frames") != 242 or not result.get("checks")
+            or any(value is not True for value in result["checks"].values())):
+        raise ValueError("AV8 publication requires the successful formal 242-frame archive")
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    run = result["rtsp_dvr"]
+    common = {"experiment": "av8", "video": "102.mp4", "frames_captured": 242,
+              "frames_inferred": 242, "phase": "AV8", "source": source,
+              "limitations": run["boundary"]}
+    rows = [{**common, "variant": "FFmpeg RTSP " + transport.upper() + " H264 + SEI + AAC",
+             "scope": "concurrent-dual-track-loopback", **client,
+             "rtsp_tcp_sessions": run["max_tcp_sessions"],
+             "rtsp_udp_sessions": run["max_udp_sessions"],
+             "rtsp_audio_packets_sent": run["rtsp_audio_packets_sent"]}
+            for transport, client in run["clients"].items()]
+    # Keep frame arrays in the numeric JSON archive, not stringified CSV cells.
+    for row in rows:
+        row.pop("sei_frame_indices", None)
+    rows.append({**common, "variant": "Compressed GOP pre-trigger fMP4", "scope": "event-dvr",
+                 **{key: run[key] for key in ("clips_saved_count", "trigger_call_ms", "pre_seconds",
+                                            "post_seconds", "step_mean_ms", "step_p95_ms",
+                                            "step_max_ms", "encode_dropped_frames")},
+                 **{key: value for key, value in run["manual_clip"].items() if key != "sei_frame_indices"}})
+    prior = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    identity = lambda row: tuple(str(row.get(key, "")) for key in
+                                 ("experiment", "variant", "scope", "video", "source"))
+    existing = {identity(row) for row in prior}
+    write_summary_rows(prior + [row for row in rows if identity(row) not in existing])
+    tcp, udp = run["clients"]["tcp"], run["clients"]["udp"]
+    table = markdown_table(["Measurement", "TCP client", "UDP client"], [
+        ["Decoded H264 / ordered UUID SEI frames", f"{tcp['decoded_h264_frames']} / {tcp['sei_frames']}",
+         f"{udp['decoded_h264_frames']} / {udp['sei_frames']}"],
+        ["Decoded mono48k AAC samples", tcp["decoded_audio_samples"], udp["decoded_audio_samples"]],
+        ["Receive FPS over common source-send window", f"{tcp['receive_fps_over_send_window']:.6f}",
+         f"{udp['receive_fps_over_send_window']:.6f}"],
+        ["Received container bytes", tcp["file_bytes"], udp["file_bytes"]],
+    ])
+    clip = run["manual_clip"]
+    detail = (f"Concurrent H264 and SEI equality: **{run['video_and_sei_equal']}**; "
+              f"decoded audio payload equality: **{run['audio_sample_payload_equal']}**. "
+              f"Saved clips **{run['clips_saved_count']}**; manual clip decoded video / SEI "
+              f"**{clip['decoded_h264_frames']} / {clip['sei_frames']}**, AAC samples "
+              f"**{clip['decoded_audio_samples']}**. Pre/post history "
+              f"**{run['pre_seconds']:.3f} / {run['post_seconds']:.3f} s**; trigger acceptance "
+              f"**{run['trigger_call_ms']:.6f} ms**. Full inference+media step mean / P95 / max "
+              f"**{run['step_mean_ms']:.6f} / {run['step_p95_ms']:.6f} / {run['step_max_ms']:.6f} ms**; "
+              f"media drops **{run['encode_dropped_frames']}**. {run['boundary']}")
+    protocol = """`--rtsp-port` now accepts independent TCP interleaved or UDP transports per track and up to 16 clients. Audio-enabled sessions advertise H264/90000 and MPEG4-GENERIC/48000/1 AAC-hbr with the actual AudioSpecificConfig. `--rtsp-auth <user:pass>` optionally challenges DESCRIBE/SETUP/PLAY with Basic realm EndoscopeRTSP. Basic is reversible encoding, not encryption: use an isolated trusted network or an authenticated encrypted tunnel; TCP traverses single-port policies, not arbitrary NAT routing or hospital security controls.
+
+`--clip-dir` enables compressed H264+SEI/AAC GOP retention, first-confirmation and manual event triggers, pre5s plus post2s asynchronous remux. A manual event overlapping an active clip extends its post-roll without allocating another job; repeated automatic triggers remain rejected while collecting. The first retained frame is an IDR; history can extend to the preceding GOP, and startup/EOF cannot invent missing history. Retention and pending output are bounded; a slow disk can reject work and errors remain observable. No raw BGR history or video re-encoding is used for clips. Accepted jobs drain on stop; this is not fsync, crash recovery, clinical validation or a hard-real-time guarantee.
+
+P15 appends a new telemetry structure without resizing P14 or older layouts. Both HTTP servers expose POST `/api/config` for confidence, ABR min/max, burn OSD and PiP, and POST `/api/clip/trigger`. Runtime changes are validated as one update and apply at frame/media boundaries without replacing the model or restarting the engine. The local cockpit preserves old IDs, adds Save Event Clip, event count and confidence controls; health and offline reports expose TCP/UDP and DVR counters. No new CDN dependency is introduced.
+"""
+    section = (f"## 20. AV-8 / P15 interleaved dual-track RTSP, GOP DVR and live configuration\n\n"
+               f"Source: [{archive_path.name}]({archive_path.relative_to(EXPERIMENTS).as_posix()}). "
+               "Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av8.py --publish`.\n\n"
+               + table + "\n\n" + detail + "\n\n" + protocol +
+               "\nAll 185 pre-AV8 CSV rows and original field strings are preserved; each unique formal archive adds three rows idempotently.\n")
+    report = REPORT_PATH.read_text(encoding="utf-8")
+    start = report.find("## 20. AV-8")
+    end = report.index("## Engineering Limits", max(0, start))
+    REPORT_PATH.write_text(report[:end if start < 0 else start] + section + "\n" + report[end:], encoding="utf-8")
+    path = PROJECT_ROOT / "README.md"
+    readme = path.read_text(encoding="utf-8")
+    start = readme.find("### 2.13 AV-8")
+    end = readme.index("## 3. 消融实验与传输实测", max(0, start))
+    introduction = ("### 2.13 AV-8 / P15 双轨 RTSP、预触发事件录像与运行时控制\n\n" + protocol +
+                    f"\n实测归档：[{archive_path.name}]({source})。`102.mp4` 全 242 帧，真实生产 DLL 与两个独立 FFmpeg 客户端。\n\n" +
+                    table + "\n\n" + detail + "\n\n" +
+                    "```bash\ncpp_engine/build/rt_engine_cli.exe --serve --rtsp-port 8554 --audio-source synthetic --clip-dir clips\n"
+                    "third_party/ffmpeg/bin/ffplay.exe -rtsp_transport tcp rtsp://127.0.0.1:8554/live\n"
+                    ".venv/Scripts/python.exe experiments/benchmark_av8.py --publish\n```\n\n"
+                    "CSV 原有 185 条记录逐字段保留，新增三条 AV-8 实测记录；重复发布同一归档不增行。\n\n")
+    path.write_text(readme[:end if start < 0 else start] + introduction + readme[end:], encoding="utf-8")
+    print(f"Published AV8 observations from {source}", flush=True)
 
 
 def markdown_table(headers, rows):
@@ -1402,6 +1489,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av8-archive":
+        refresh_av8(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av7-archive":

@@ -23,7 +23,7 @@ FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Pytho
 
 右路模型优先使用 `models/polyp_best_int8_qdq.onnx`，缺失时使用 `models/polyp_best.onnx`。`start` 和 `config` 接受 `model_precision`，取值为 `int8_qdq` 或 `fp32`。运行中切换时先暂停原生工作线程，替换推理会话后恢复；已暂停时保持暂停。视频位置和追踪器不重置。
 
-原生实时流默认优先 `RTAV`：四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头、一个 Annex-B H.264 Access Unit，随后为可选的单声道 PCM16LE 合成提示音。编码器按实际打开与低延迟输出情况选择 QSV 或 libx264，失败自动回退 `RTFR` MJPEG。`--stream-codec mjpeg` 可显式使用旧协议；其布局仍为 `RTFR | uint32_le json_len | UTF-8 JSON | JPEG`。两种协议共享帧号、执行提供方、阶段耗时、跟踪框、轨迹、光流和 `payload_bytes`，浏览器校验长度后分别走 WebCodecs 或 `createImageBitmap`，不是 Base64 图传。
+原生实时流默认优先 `RTAV`：四字节标识、4 字节小端无符号 JSON 长度、UTF-8 JSON 头、一个 Annex-B H.264 Access Unit，随后为可选的单声道 PCM16LE 合成提示音。编码器按实际打开与低延迟输出情况优先选择 libx264、QSV 备用，避免默认首帧等待同步硬件驱动探测；代价是实时流默认使用 CPU 编码（独立 MP4 录制仍硬件优先），失败自动回退 `RTFR` MJPEG。`--stream-codec mjpeg` 可显式使用旧协议；其布局仍为 `RTFR | uint32_le json_len | UTF-8 JSON | JPEG`。两种协议共享帧号、执行提供方、阶段耗时、跟踪框、轨迹、光流和 `payload_bytes`，浏览器校验长度后分别走 WebCodecs 或 `createImageBitmap`，不是 Base64 图传。
 
 `rt_engine_start()` 默认暂停，`rt_engine_resume()` 连续播放，`rt_engine_step()` 等待一帧。`rt_engine_poll_latest_packet()` 返回 `RT_RC_NEW_FRAME` 时，`RtPacketView` 有效至下一次成功取包、重启或销毁。`RT_RC_OK` 表示暂无更新，`RT_RC_ENDED` 表示已读完。Python 用只读 `memoryview` 借用原生内存，等待 `send_bytes` 完成再轮询。零拷贝仅指桥接读取，不包括 WebSocket 协议栈和浏览器。`rt_engine_poll_latest_view()` 的 BGR 游标独立。
 
@@ -267,6 +267,33 @@ third_party/ffmpeg/bin/ffplay.exe -rtsp_transport udp rtsp://127.0.0.1:8554/live
 | Async log records / dropped / high-water | 244 / 0 / 1 |
 
 均值/P95 <1 ms：**True / True**。较 AV6 历史 P95 1.111 ms 降低：**True**；历史 AV6 含首次缓存及独立输出分配，不作为配对加速比。swscale 是优化过的对照，不假设手写内核必然更快。真实本地 FFmpeg 拉流、ffprobe 解码、逐帧 UUID SEI 与辅助流闭环均单独校验，临时文件/进程自动清理。保留全部 179 条历史 CSV，每个新正式归档追加 6 条；详见实验报告第 19 节。
+
+### 2.13 AV-8 / P15 双轨 RTSP、预触发事件录像与运行时控制
+
+`--rtsp-port` now accepts independent TCP interleaved or UDP transports per track and up to 16 clients. Audio-enabled sessions advertise H264/90000 and MPEG4-GENERIC/48000/1 AAC-hbr with the actual AudioSpecificConfig. `--rtsp-auth <user:pass>` optionally challenges DESCRIBE/SETUP/PLAY with Basic realm EndoscopeRTSP. Basic is reversible encoding, not encryption: use an isolated trusted network or an authenticated encrypted tunnel; TCP traverses single-port policies, not arbitrary NAT routing or hospital security controls.
+
+`--clip-dir` enables compressed H264+SEI/AAC GOP retention, first-confirmation and manual event triggers, pre5s plus post2s asynchronous remux. A manual event overlapping an active clip extends its post-roll without allocating another job; repeated automatic triggers remain rejected while collecting. The first retained frame is an IDR; history can extend to the preceding GOP, and startup/EOF cannot invent missing history. Retention and pending output are bounded; a slow disk can reject work and errors remain observable. No raw BGR history or video re-encoding is used for clips. Accepted jobs drain on stop; this is not fsync, crash recovery, clinical validation or a hard-real-time guarantee.
+
+P15 appends a new telemetry structure without resizing P14 or older layouts. Both HTTP servers expose POST `/api/config` for confidence, ABR min/max, burn OSD and PiP, and POST `/api/clip/trigger`. Runtime changes are validated as one update and apply at frame/media boundaries without replacing the model or restarting the engine. The local cockpit preserves old IDs, adds Save Event Clip, event count and confidence controls; health and offline reports expose TCP/UDP and DVR counters. No new CDN dependency is introduced.
+
+实测归档：[av8_20261230T083750872555Z.json](experiments/av8_20261230T083750872555Z.json)。`102.mp4` 全 242 帧，真实生产 DLL 与两个独立 FFmpeg 客户端。
+
+| Measurement | TCP client | UDP client |
+| --- | --- | --- |
+| Decoded H264 / ordered UUID SEI frames | 239 / 239 | 239 / 239 |
+| Decoded mono48k AAC samples | 459776 | 459776 |
+| Receive FPS over common source-send window | 12.057107 | 12.057107 |
+| Received container bytes | 3370835 | 3370835 |
+
+Concurrent H264 and SEI equality: **True**; decoded audio payload equality: **True**. Saved clips **2**; manual clip decoded video / SEI **204 / 204**, AAC samples **390272**. Pre/post history **6.160 / 1.960 s**; trigger acceptance **0.012200 ms**. Full inference+media step mean / P95 / max **81.613473 / 98.125800 / 140.022700 ms**; media drops **0**. One CPU2 QDQ stepped localhost pass. Initial parameter-set frame and client negotiation excluded. Receive FPS uses shared source-send window, not link capacity. Trigger acceptance is timed separately from async mux/drain; no hard-real-time or statistically zero overhead claim. Temporary recordings and child processes cleaned.
+
+```bash
+cpp_engine/build/rt_engine_cli.exe --serve --rtsp-port 8554 --audio-source synthetic --clip-dir clips
+third_party/ffmpeg/bin/ffplay.exe -rtsp_transport tcp rtsp://127.0.0.1:8554/live
+.venv/Scripts/python.exe experiments/benchmark_av8.py --publish
+```
+
+CSV 原有 185 条记录逐字段保留，新增三条 AV-8 实测记录；重复发布同一归档不增行。
 
 ## 3. 消融实验与传输实测
 

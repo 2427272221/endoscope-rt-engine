@@ -38,6 +38,7 @@ std::size_t decode_detections(const float* output,
                               int frame_width,
                               int frame_height,
                               int model_size,
-                              DetectionScratch& scratch);
+                              DetectionScratch& scratch,
+                              float confidence_threshold = 0.15f);
 
 }  // namespace rt

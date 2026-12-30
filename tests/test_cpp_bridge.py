@@ -182,6 +182,10 @@ class TrackingTelemetryTests(unittest.TestCase):
 class CppBridgeTests(unittest.TestCase):
     def setUp(self):
         self.lib = Mock()
+        self.lib.rt_engine_poll_latest_view_p15 = None
+        self.lib.rt_engine_configure_p15 = None
+        self.lib.rt_engine_update_runtime_config = None
+        self.lib.rt_engine_trigger_event_clip = None
         self.lib.rt_engine_poll_latest_view_p14 = None
         self.lib.rt_engine_configure_p14 = None
         self.lib.rt_engine_poll_latest_view_p13 = None

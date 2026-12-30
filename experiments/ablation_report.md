@@ -629,6 +629,27 @@ RTSP uses bounded nonblocking TCP control and client-specific RTP/RTCP UDP socke
 
 `RtTelemetryP14` is 1176 bytes with the unchanged 1136-byte P13 prefix. Native/Python health and online/offline HTML/SR JSON expose RTSP, auxiliary, color dispatch and log counters. JSON SR remains research semantics, not a clinical DICOM-SR conformance claim. MiniDump tests write diagnostics on demand and check MDMP without crashing. Crash dumps may contain process memory: keep them local, access-controlled and out of version control. No WAN, clinical, crash recovery, zero-allocation encoder or full-pipeline allocation claim follows from this experiment. All 179 pre-AV7 CSV rows and original field precision are preserved; each unique formal archive adds six rows idempotently.
 
+## 20. AV-8 / P15 interleaved dual-track RTSP, GOP DVR and live configuration
+
+Source: [av8_20261230T083750872555Z.json](av8_20261230T083750872555Z.json). Reproduce with `.venv/Scripts/python.exe experiments/benchmark_av8.py --publish`.
+
+| Measurement | TCP client | UDP client |
+| --- | --- | --- |
+| Decoded H264 / ordered UUID SEI frames | 239 / 239 | 239 / 239 |
+| Decoded mono48k AAC samples | 459776 | 459776 |
+| Receive FPS over common source-send window | 12.057107 | 12.057107 |
+| Received container bytes | 3370835 | 3370835 |
+
+Concurrent H264 and SEI equality: **True**; decoded audio payload equality: **True**. Saved clips **2**; manual clip decoded video / SEI **204 / 204**, AAC samples **390272**. Pre/post history **6.160 / 1.960 s**; trigger acceptance **0.012200 ms**. Full inference+media step mean / P95 / max **81.613473 / 98.125800 / 140.022700 ms**; media drops **0**. One CPU2 QDQ stepped localhost pass. Initial parameter-set frame and client negotiation excluded. Receive FPS uses shared source-send window, not link capacity. Trigger acceptance is timed separately from async mux/drain; no hard-real-time or statistically zero overhead claim. Temporary recordings and child processes cleaned.
+
+`--rtsp-port` now accepts independent TCP interleaved or UDP transports per track and up to 16 clients. Audio-enabled sessions advertise H264/90000 and MPEG4-GENERIC/48000/1 AAC-hbr with the actual AudioSpecificConfig. `--rtsp-auth <user:pass>` optionally challenges DESCRIBE/SETUP/PLAY with Basic realm EndoscopeRTSP. Basic is reversible encoding, not encryption: use an isolated trusted network or an authenticated encrypted tunnel; TCP traverses single-port policies, not arbitrary NAT routing or hospital security controls.
+
+`--clip-dir` enables compressed H264+SEI/AAC GOP retention, first-confirmation and manual event triggers, pre5s plus post2s asynchronous remux. A manual event overlapping an active clip extends its post-roll without allocating another job; repeated automatic triggers remain rejected while collecting. The first retained frame is an IDR; history can extend to the preceding GOP, and startup/EOF cannot invent missing history. Retention and pending output are bounded; a slow disk can reject work and errors remain observable. No raw BGR history or video re-encoding is used for clips. Accepted jobs drain on stop; this is not fsync, crash recovery, clinical validation or a hard-real-time guarantee.
+
+P15 appends a new telemetry structure without resizing P14 or older layouts. Both HTTP servers expose POST `/api/config` for confidence, ABR min/max, burn OSD and PiP, and POST `/api/clip/trigger`. Runtime changes are validated as one update and apply at frame/media boundaries without replacing the model or restarting the engine. The local cockpit preserves old IDs, adds Save Event Clip, event count and confidence controls; health and offline reports expose TCP/UDP and DVR counters. No new CDN dependency is introduced.
+
+All 185 pre-AV8 CSV rows and original field strings are preserved; each unique formal archive adds three rows idempotently.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.
