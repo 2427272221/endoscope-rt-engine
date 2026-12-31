@@ -1,4 +1,4 @@
-#include "optical_flow_tracker.hpp"
+#include "detection_schedule.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -173,6 +173,101 @@ void rapid_and_residual(const cv::Mat& base) {
             "high residuals must discard even a dense feature cache");
 }
 
+void local_occlusion_and_refresh(const cv::Mat& base) {
+    rt::TrackerOptions options;
+    options.min_hits = 1;
+    rt::OpticalFlowTracker tracker(base.cols, base.rows, options);
+    rt::ExecutionProfiler profiler(8);
+    tracker.set_profiler(&profiler);
+    rt::DetectionSchedule schedule;
+    const rt::TrackDetection lesion{{80, 70, 160, 150}, 0.9f};
+    require(!schedule.skip(0, tracker, base, 0) && !schedule.aborted(), "first frame needs CNN");
+    const auto first = tracker.update({lesion}, 0, base, 500, 0, 0);
+    require(schedule.skip(0, tracker, base, 1), "stable target should start a prediction run");
+    tracker.update({}, 1, base, 500, 0, 0.04, {}, {}, true);
+
+    // Replace only the target texture. Background camera LK still sees a static scene.
+    cv::Mat occluded = base.clone();
+    const cv::Rect roi(80, 70, 80, 80);
+    cv::flip(base(roi), occluded(roi), -1);
+    require(!schedule.skip(0, tracker, occluded, 2) && schedule.aborted() &&
+            tracker.extrapolation_rejection() == rt::ExtrapolationRejection::ForwardBackward,
+            "a non-reciprocal target track must cancel the current auto prediction");
+    const auto refresh = tracker.update({lesion}, 2, occluded, 500, 0, 0.08);
+    require(profiler.event_count() == 3 && refresh.frame_gap == 1 && refresh.primary_track_measured &&
+            refresh.primary_track_id == first.primary_track_id && refresh.tracks.at(0).hits == 2 &&
+            refresh.tracks.at(0).trail_count == 2 && refresh.primary_missed == 0,
+            "CNN fallback must consume the same prepared frame and record exactly one measurement");
+    require(schedule.skip(0, tracker, occluded, 3) && !schedule.aborted(),
+            "a refreshed target must be eligible again on the very next stable frame");
+}
+
+void local_scale_and_support(const cv::Mat& base) {
+    rt::TrackerOptions options;
+    options.min_hits = 1;
+    options.flow_scale = 1.0f;
+    const rt::TrackDetection lesion{{80, 70, 160, 150}, 0.9f};
+    cv::Mat flat = base.clone();
+    flat(cv::Rect(72, 62, 96, 96)).setTo(60);
+    rt::OpticalFlowTracker empty(base.cols, base.rows, options);
+    empty.update({lesion}, 0, flat, 500, 0, 0);
+    require(!empty.prepare_flow(flat, 1) &&
+            empty.extrapolation_rejection() == rt::ExtrapolationRejection::Support,
+            "a static textured background cannot stand in for missing target features");
+
+    const auto grid = [&](int spacing, int dx = 0) {
+        cv::Mat image = flat.clone();
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                cv::circle(image, {120 + dx + x * spacing, 110 + y * spacing}, 3, 210, -1);
+            }
+        }
+        return image;
+    };
+    rt::OpticalFlowTracker zoom(base.cols, base.rows, options);
+    zoom.update({lesion}, 0, grid(24), 500, 0, 0);
+    require(!zoom.prepare_flow(grid(28), 1) &&
+            zoom.extrapolation_rejection() == rt::ExtrapolationRejection::Scale,
+            "a centered local area jump must veto a stationary camera prediction");
+    rt::OpticalFlowTracker slide(base.cols, base.rows, options);
+    slide.update({lesion}, 0, grid(24), 500, 0, 0);
+    require(!slide.prepare_flow(grid(24, 5), 1) &&
+            slide.extrapolation_rejection() == rt::ExtrapolationRejection::Drift,
+            "reciprocal target motion must also agree with the projected box");
+}
+
+void bounded_prediction(const cv::Mat& base) {
+    rt::TrackerOptions options;
+    options.min_hits = 1;
+    rt::OpticalFlowTracker fading(base.cols, base.rows, options);
+    fading.update({target(0, 0, 0.54f)}, 0, base, 500, 0, 0);
+    require(fading.prepare_flow(base, 1), "a recent strong-enough score permits one prediction");
+    const auto first = fading.update({}, 1, base, 500, 0, 0.04, {}, {}, true);
+    require(first.tracks.at(0).confidence == 0.54f && !fading.prepare_flow(base, 2) &&
+            fading.extrapolation_rejection() == rt::ExtrapolationRejection::Confidence,
+            "decay must shorten the run without changing the measured score");
+
+    rt::OpticalFlowTracker drift(base.cols, base.rows, options);
+    drift.update({target()}, 0, base, 500, 0, 0);
+    const auto moved = shift(base, 7, 0);
+    require(drift.prepare_flow(moved, 1), "a small coherent translation should pass local LK");
+    drift.update({}, 1, moved, 500, 0, 0.04, {}, {}, true);
+    require(!drift.prepare_flow(shift(base, 14, 0), 2) &&
+            drift.extrapolation_rejection() == rt::ExtrapolationRejection::Drift,
+            "two safe steps can exceed the displacement bound from the last real box");
+
+    rt::OpticalFlowTracker shrinking(base.cols, base.rows, options);
+    int i = 0;
+    for (float r : {40.0f, 30.0f, 20.0f, 14.0f}) {
+        const rt::TrackDetection box{{120 - r, 110 - r, 120 + r, 110 + r}, 0.9f};
+        shrinking.update({box}, i, base, 500, 0, i / 25.0);
+        ++i;
+    }
+    require(!shrinking.prepare_flow(base, i) &&
+            shrinking.extrapolation_rejection() == rt::ExtrapolationRejection::Scale,
+            "a runaway size rate must not shrink the measured box on a static image");
+}
+
 void sampled_reid(const cv::Mat& base) {
     const cv::Scalar red(30, 40, 210);
     const cv::Mat solid(base.size(), CV_8UC3, red);
@@ -203,5 +298,8 @@ void test_av14_flow() {
     motion_and_recovery(base);
     gate_and_point_floor(base);
     rapid_and_residual(base);
+    local_occlusion_and_refresh(base);
+    local_scale_and_support(base);
+    bounded_prediction(base);
     sampled_reid(base);
 }

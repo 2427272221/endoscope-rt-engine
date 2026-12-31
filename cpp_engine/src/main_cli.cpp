@@ -50,7 +50,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         if (flag == "--help" || flag == "-h") {
             std::cout
                 << "Usage: rt_engine_cli [--model path] [--video path] [--mode ring|fifo]\n"
-                << "  [--capacity N] [--warmup N] [--threads N] [--ep auto|cpu|openvino|dml]\n"
+                << "  [--capacity N] [--warmup N] [--threads N] [--ort-spin 0|1] [--ep auto|cpu|openvino|dml]\n"
                 << "  [--list-eps] [--gpu-id N (DirectML)] [--depth-model path]\n"
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
@@ -145,6 +145,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--enhance-vascular") {
             rt::parse_vascular_enhancement_mode(value.c_str());
             config.enhance_vascular = value;
+        } else if (flag == "--ort-spin") {
+            if (value != "0" && value != "1") throw std::invalid_argument("--ort-spin must be 0 or 1");
+            config.ort_spin = value == "1";
         } else if (flag == "--detect-interval") {
             if (value != "auto" && value != "1" && value != "2" && value != "3")
                 throw std::invalid_argument("--detect-interval must be auto, 1, 2 or 3");
@@ -336,8 +339,8 @@ int main(int argc, char** argv) {
 int main_impl(int argc, char** argv) {
     try {
         const rt::PipelineConfig config = parse_args(argc, argv);
-        // Sparse half-size LK should not wake a machine-wide worker pool while ORT runs.
-        if (config.flow_scale < 1.0f) cv::setNumThreads(1);
+        // ORT owns the compute pool; LK and image transforms run on their calling threads.
+        cv::setNumThreads(1);
         if (config.serve) {
             rt::EmbeddedWsServerConfig server_config;
             server_config.phi_mask = config.phi_mask;
@@ -380,6 +383,7 @@ int main_impl(int argc, char** argv) {
             server_config.gpu_id = config.gpu_id;
             server_config.io_binding = config.io_binding;
             server_config.threads = config.threads;
+            server_config.ort_spin = config.ort_spin;
             server_config.forceps_span_mm = config.forceps_span_mm;
             server_config.latency_target_ms = config.latency_target_ms;
             rt::EmbeddedWsServer server(server_config);
@@ -499,6 +503,7 @@ int main_impl(int argc, char** argv) {
         }
         std::cout << "AV13 " << summary.av13_json << '\n';
         std::cout << "AV14 " << summary.av14_json << '\n';
+        std::cout << "AV15 " << summary.av15_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

@@ -12,7 +12,8 @@ void test_av14_schedule() {
                   sizeof(RtTelemetryP14) == 1176 && sizeof(RtTelemetryP15) == 1720 &&
                   sizeof(RtTelemetryP16) == 1768 && sizeof(RtTelemetryP17) == 1800 &&
                   sizeof(RtTelemetryP18) == 1824 && sizeof(RtTelemetryP19) == 2032 &&
-                  sizeof(RtTelemetryP20) == 2272 && sizeof(RtTelemetryP21) == 2296);
+                  sizeof(RtTelemetryP20) == 2272 && sizeof(RtTelemetryP21) == 2296 &&
+                  sizeof(RtTelemetryP22) == 2328);
     auto p = rt::idle_p21("demo", 1, 0);
     const auto health = rt::health_json(p, "idle");
     if (health.find(R"("schema_version":21)") == std::string::npos ||
@@ -32,7 +33,7 @@ void test_av14_schedule() {
     const std::vector<rt::TrackDetection> lesion{{{220, 180, 280, 240}, .95f}};
     for (int i = 12; i < 25; ++i) {
         const bool prediction = skip(0, i);
-        if (prediction != (i >= 16 && (i - 16) % 3 != 2))
+        if (schedule.aborted() || prediction != (i >= 16 && (i - 16) % 3 != 2))
             throw std::runtime_error("auto must wait for confirmation and cap predictions at two frames");
         const auto frame = tracker.update(prediction || i == 12 ? std::vector<rt::TrackDetection>{} : lesion,
                                           i, gray, 500, 0, i / 25.0, {}, {}, prediction);
@@ -44,5 +45,9 @@ void test_av14_schedule() {
     if (p.p20.latency_ms[2][0] != 0 || p.p20.latency_ms[2][1] != 85)
         throw std::runtime_error("zero-cost prediction missing from inference percentiles");
     cv::RNG(123).fill(gray, cv::RNG::UNIFORM, 0, 255);
-    if (skip(0, 25)) throw std::runtime_error("scene cut must trigger same-frame detection");
+    if (skip(0, 25) || !schedule.aborted())
+        throw std::runtime_error("scene cut must abort an eligible prediction on the same frame");
+    tracker.update(lesion, 25, gray, 500, 0, 1.0);
+    if (skip(2, 26) || schedule.aborted() || !skip(2, 27) || schedule.aborted())
+        throw std::runtime_error("fixed cadence must not inherit an auto rejection");
 }

@@ -255,8 +255,12 @@
                 <tr><th scope="row">Encode</th><td>--</td><td>--</td><td>--</td></tr>
                 <tr><th scope="row">E2E</th><td>--</td><td>--</td><td>--</td></tr>
               </tbody>
+              <tfoot>
+                <tr><th scope="row">Queue Wait</th><td id="queueWaitP50">--</td><td id="queueWaitP95">--</td><td aria-label="Not collected">--</td></tr>
+              </tfoot>
             </table>
           </div>
+          <p class="research-note">Queue Wait includes time in the input and output queues and time blocked on enqueue. It is separate from operator time. Only P50 and P95 are measured.</p>
         </section>
         <section class="acceleration-card panel" aria-labelledby="accelerationTitle">
           <header class="chart-head">
@@ -278,8 +282,10 @@
             <div>Inference skipped <strong id="inferSkippedFrames">--</strong></div>
             <div>Feature reuse frames <strong id="trackFeatureReusedFrames">--</strong></div>
             <div>Feature reuse rate <strong id="trackFeatureReuseRate">--</strong></div>
+            <div>Extrapolation aborted <strong id="extrapolationAbortedFrames">--</strong></div>
+            <div>ORT spinning <strong id="ortSpinningEnabled">--</strong></div>
           </div>
-          <p class="research-note">Skipped frames use flow prediction. Reuse is measured across all processed frames.</p>
+          <p class="research-note">Skipped frames use flow prediction. An aborted extrapolation triggers full inference on that frame. Reuse is measured across all processed frames.</p>
           <p class="research-note" id="detectIntervalStatus" role="status" aria-live="polite"></p>
         </section>
         <section class="bento-grid" aria-label="Right engine metrics">

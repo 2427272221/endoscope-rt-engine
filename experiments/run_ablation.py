@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -512,8 +512,10 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith(("AV13 ", "AV14 ")):
+            if line.startswith(("AV13 ", "AV14 ", "AV15 ")):
                 run[line[:4].lower()] = json.loads(line[5:])
+        if "av15" in run:
+            run["pipeline_wall_s"] = float(re.search(r"\bpipeline_wall_s=([\d.]+)", completed.stdout)[1])
         # The CLI includes a possible dropped prefix before the first result.
         run["effective_fps"] = float(re.search(r"effective_fps=([\d.]+)", completed.stdout)[1])
         run["span_s"] = run["frames_inferred"] / run["effective_fps"]
@@ -1785,6 +1787,200 @@ All 206 historical rows are retained. Each distinct AV14 archive adds three rows
     print(f'Published AV14 from {source}; {count} rows')
 
 
+AV15_VARIANTS = {'A': (1, 1), 'B': (1, 0), 'C': ('auto', 0)}  # detect interval, ORT spin
+
+
+def av15_ranks(samples):
+    """Match the native 256-sample nearest-rank window, not linear interpolation."""
+    ordered = sorted(samples)
+    if not ordered or not 0 <= ordered[0] <= ordered[-1] < math.inf:
+        raise ValueError('Invalid AV15 timing samples')
+    return {f'p{p}': ordered[(len(ordered) * p - 1) // 100] for p in (50, 95, 99)}
+
+
+def av15_comparisons(runs):
+    from experiments.benchmark_av14 import compare
+
+    return {f'{arm}_vs_{ref}': compare(runs[ref]['centers'], runs[arm]['centers'])
+            for arm, ref in (('B', 'A'), ('C', 'A'), ('C', 'B'))}
+
+
+def _validate_av15_run(arm, sample):
+    n = TEST_FRAMES['102.mp4']
+    interval, spin = AV15_VARIANTS[arm]
+    fast = interval == 'auto'
+    if (sample['schema_version'] != 22 or sample['frames_captured'] != n or sample['frames_processed'] != n or
+            sample['frame_indices'] != list(range(n)) or any(sample[k] != 0 for k in (*CPP_COUNTERS, 'encode_dropped_frames')) or
+            sample['active_ep'] != 'CPUExecutionProvider' or sample['decoder'] not in ('FFmpeg-CPU', 'D3D11VA') or
+            sample['detect_interval'] != interval or sample['ort_spinning_enabled'] is not bool(spin) or
+            sample['gpu_transfer_mode'] != ('CPU-YUV-AVX2' if fast else 'D3D11-AsyncPingPong') or
+            sample['yuv_direct_preprocess_active'] is not fast or sample['reuse_features'] is not fast or
+            sample['flow_scale'] != (.5 if fast else 1) or sample['hsv_stride'] != (2 if fast else 1)):
+        raise ValueError(f'AV15 {arm}: unexpected settings, fallback or lost frames')
+    span = sample['decision_span_ns'] / 1e9
+    wall = sample['pipeline_wall_s']
+    # The CLI prints FPS, pipeline seconds and frame timing columns to three decimals.
+    if (not 0 < span <= wall + .000501 < math.inf or not 0 < wall or not 0 < sample['effective_fps'] < math.inf or
+            not math.isclose(n / span, sample['effective_fps'], abs_tol=.000501) or
+            not math.isclose(n / wall, sample['pipeline_wall_fps'])):
+        raise ValueError(f'AV15 {arm}: invalid throughput')
+    for indices, counter in (('skipped_indices', 'infer_skipped_frames'), ('aborted_indices', 'extrapolation_aborted_frames'),
+                             ('reused_indices', 'track_feature_reused_frames')):
+        frames = sample[indices]
+        if (len(frames) != sample[counter] or frames != sorted(set(frames)) or (frames and not fast) or
+                any(type(i) is not int or not 0 < i < n for i in frames)):
+            raise ValueError(f'AV15 {arm}: inconsistent {counter}')
+    skipped = set(sample['skipped_indices'])
+    if (sample['frames_inferred'] != n - len(skipped) or skipped.intersection(sample['aborted_indices']) or
+            any(i - 1 in skipped and i - 2 in skipped for i in skipped)):
+        raise ValueError(f'AV15 {arm}: invalid prediction or abort sequence')
+    infer, wait = sample['infer_ms'], sample['queue_wait_ms']
+    if (len(infer) != n or len(wait) != n or any(not 0 <= ms < math.inf for ms in wait) or
+            any(not 0 <= ms < math.inf or (ms == 0) != (i in skipped) for i, ms in enumerate(infer)) or
+            sample['cnn_infer_ms'] != av15_ranks(ms for ms in infer if ms > 0)):
+        raise ValueError(f'AV15 {arm}: invalid frame or CNN timing')
+    stages = sample['latency_ms']
+    if set(stages) != set(AV13_STAGES):
+        raise ValueError(f'AV15 {arm}: incomplete stage matrix')
+    for stage, values in stages.items():
+        if (set(values) != set(AV13_PERCENTILES) or not 0 <= values['p50'] <= values['p95'] <= values['p99'] < math.inf or
+                (values['p50'] == 0) != (stage in ('preprocess', 'infer') and len(skipped) * 2 >= n)):
+            raise ValueError(f'AV15 {arm}: invalid {stage} percentiles')
+    queue = {'p50': sample['queue_wait_p50_ms'], 'p95': sample['queue_wait_p95_ms']}
+    if not 0 <= queue['p50'] <= queue['p95'] < math.inf:
+        raise ValueError(f'AV15 {arm}: invalid queue wait')
+    for raw, summary in ((infer, stages['infer']), (wait, queue)):
+        ranks = av15_ranks(raw)
+        if any(not math.isclose(ms, ranks[p], abs_tol=.000501) for p, ms in summary.items()):
+            raise ValueError(f'AV15 {arm}: P22 and frame percentiles disagree')
+    centers = sample['centers']
+    primary = {int(key) for key in centers}
+    adjacent = sum(i - 1 in primary for i in primary)
+    matched, observed = sample['matched_frames'], sample['observed_frames']
+    if (len(centers) != len(primary) or len(primary) != sample['primary_frames'] or not skipped <= primary or
+            any(i < 0 or i >= n for i in primary) or any(len(xy) != 2 or not all(map(math.isfinite, xy)) for xy in centers.values()) or
+            sample['positive_frames'] != 29 or not 0 <= observed <= matched <= min(29, len(primary)) or
+            not math.isclose(sample['matched_coverage_pct'], 100 * matched / 29) or
+            not math.isclose(sample['observed_coverage_pct'], 100 * observed / 29) or
+            adjacent != sample['adjacent_primary_pairs'] or not 0 <= sample['same_id_pairs'] <= adjacent or
+            not 0 <= sample['id_switches'] < n or
+            sample['id_retention_pct'] != (100 * sample['same_id_pairs'] / adjacent if adjacent else None)):
+        raise ValueError(f'AV15 {arm}: invalid primary coverage or continuity')
+
+
+def validate_av15(result):
+    """Validate archived measurements before changing any publication target."""
+    try:
+        runs = result['runs']
+        if (result['experiment'] != 'av15' or result['source_clip'] != '102' or result['requested_frames'] != TEST_FRAMES['102.mp4'] or
+                set(runs) != set(AV15_VARIANTS)):
+            raise ValueError('AV15 requires all three full 102.mp4 runs')
+        for arm in AV15_VARIANTS:
+            _validate_av15_run(arm, runs[arm])
+        if runs['A']['decoder'] != runs['B']['decoder'] or result['comparisons'] != av15_comparisons(runs):
+            raise ValueError('AV15 requires matching controls and consistent paired center distances')
+    except (KeyError, TypeError, AttributeError, OverflowError) as error:
+        raise ValueError('Malformed AV15 observations') from error
+
+
+def refresh_av15(archive_path):
+    path = Path(archive_path).resolve()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    validate_av15(result)
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    runs, pairs = result['runs'], result['comparisons']
+    limits = ('Single sequential A/B/C round. Only A vs B isolates spinning; C changes scheduling, flow, HSV and '
+              'tensor path too. Primary-only localization on sparse labels, not clinical sensitivity or a real-time guarantee.')
+    rows = []
+    for arm in AV15_VARIANTS:
+        sample = runs[arm]
+        row = {key: value for key, value in sample.items() if not isinstance(value, (dict, list))}
+        row.update(experiment='av15', phase='P22', source=source, video='102.mp4', variant=arm,
+                   scope='rolling-p22', limitations=limits)
+        for stage, values in {**sample['latency_ms'], 'cnn_infer': sample['cnn_infer_ms']}.items():
+            row.update({f'{p}_{stage}_ms': ms for p, ms in values.items()})
+        for ref in ('A', 'B'):
+            if arm > ref:
+                row.update({f'{key}_vs_{ref.lower()}': value for key, value in pairs[f'{arm}_vs_{ref}'].items()})
+        rows.append(row)
+
+    # Separate executed predictions from full CNN decisions, which can still
+    # publish a coasting track. These are paired output distances, not GT errors.
+    reference, candidate = runs['A']['centers'], runs['C']['centers']
+    skipped = set(runs['C']['skipped_indices'])
+    offsets = []
+    for prediction, label in ((True, 'skip'), (False, 'cnn')):
+        distances = [math.dist(reference[i], candidate[i]) for i in reference.keys() & candidate.keys()
+                     if (int(i) in skipped) == prediction]
+        p95 = av15_ranks(distances)['p95'] if distances else None
+        rows[-1][f'{label}_paired_frames_vs_a'] = len(distances)
+        rows[-1][f'{label}_center_p95_px_vs_a'] = p95
+        offsets.append(f"{label}: {len(distances)} frames, P95 {p95:.3f} px" if distances else f"{label}: no pairs")
+
+    samples = [runs[arm] for arm in AV15_VARIANTS]
+    def triplet(values):
+        return ' / '.join(f'{values[p]:.4f}' for p in AV13_PERCENTILES)
+
+    timing = [[stage, *(triplet(s['latency_ms'][stage]) for s in samples)] for stage in AV13_STAGES]
+    timing.append(['Queue Wait (P50 / P95)', *(f"{s['queue_wait_p50_ms']:.4f} / {s['queue_wait_p95_ms']:.4f}" for s in samples)])
+    timing.append(['Infer (CNN calls only)', *(triplet(s['cnn_infer_ms']) for s in samples)])
+    matrix = markdown_table(['ms: P50 / P95 / P99', 'A: 1, spin 1', 'B: 1, spin 0', 'C: auto, spin 0'], timing)
+    metrics = markdown_table(['102.mp4', 'A', 'B', 'C'], [
+        ['Decoder', *(s['decoder'] for s in samples)],
+        ['Effective FPS', *(f"{s['effective_fps']:.3f}" for s in samples)],
+        ['Pipeline wall FPS', *(f"{s['pipeline_wall_fps']:.3f}" for s in samples)],
+        ['CNN / skipped / aborted', *(f"{s['frames_inferred']} / {s['infer_skipped_frames']} / {s['extrapolation_aborted_frames']}" for s in samples)],
+        ['Reused feature frames', *(s['track_feature_reused_frames'] for s in samples)],
+        ['Matched incl. predictions', *(f"{s['matched_frames']}/29 ({s['matched_coverage_pct']:.2f}%)" for s in samples)],
+        ['Matched and measured', *(f"{s['observed_frames']}/29 ({s['observed_coverage_pct']:.2f}%)" for s in samples)],
+        ['Primary frames / ID switches', *(f"{s['primary_frames']} / {s['id_switches']}" for s in samples)]])
+    paired = markdown_table(['Comparison', 'Common frames', 'Mean px', 'P95 px', 'Max px', 'Effective FPS change', 'Wall FPS change'], [
+        [name.replace('_', ' '), pair['paired_frames'], *(f"{pair[key]:.3f}" for key in ('center_mean_px', 'center_p95_px', 'center_max_px')),
+         *(f"{100 * (runs[name[0]][key] / runs[name[-1]][key] - 1):+.2f}%" for key in ('effective_fps', 'pipeline_wall_fps'))]
+        for name, pair in pairs.items()])
+    ta, tb = (s['latency_ms']['infer'] for s in samples[:2])
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 27. AV-15 / P22 ORT spinning, queue wait and guarded extrapolation', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.20 AV-15 / P22 ORT 自旋、队列等待与外推回退', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 15, marker)
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[Paired 102.mp4 measurements]({link}) · A → B → C, 242 consecutive outputs each, no FIFO or encoder drops. With full detection, disabling ORT spinning changed Infer P95 by **{tb['p95'] - ta['p95']:+.3f} ms** and P99 by **{tb['p99'] - ta['p99']:+.3f} ms** (B − A). {limits}
+
+{matrix}
+
+{metrics}
+
+{paired}
+
+C vs A center distance by C decision ({'; '.join(offsets)}). A CNN call can still yield a coasting track. Guarding skipped frames does not bound differences on all frames. Matched coverage including predictions and coverage from fresh CNN observations are distinct.
+
+All runs: requested FIFO capacity 4, three warmups, QDQ INT8 CPU, ORT 2 threads, OpenCV and codec 1 each, FFmpeg file clock, synthetic audio, SIMD OSD and synchronous H.264 event encoding. Governor, stage 2 and PHI masking off for this public clip. A and B use `--detect-interval 1`, D3D11 async preprocessing, full-scale LK, no reuse and HSV stride 1. Only `--ort-spin` changes (1 → 0, default 0). A reproduces the AV-14 control settings on the new build, not its historical timings. Order and host load are uncontrolled.
+
+C uses `--detect-interval auto --ort-spin 0`, half-scale LK, background point reuse, HSV stride 2 and direct CPU YUV. Auto admits at most one prepared successor, applying backpressure before capture. A rejected extrapolation runs the CNN on that frame: aborts are a subset of calls, not skips. Target LK rejects round trips over 3.5 source pixels, insufficient support, area ratios outside 0.8–1.25, excessive displacement or decayed confidence. These are research thresholds, not validated safety bounds. This comparison cannot isolate individual checks. The detector cannot discover a new target on a skipped frame.
+
+`rt_engine_poll_latest_view_p22` returns 2328 bytes including the unchanged 2296-byte P21 prefix. Schema 22 `/api/health`, the cockpit, offline Summary HTML and research DICOM-SR JSON expose `queue_wait_p50_ms`, `queue_wait_p95_ms`, `extrapolation_aborted_frames` and `ort_spinning_enabled`. The DLL runs inference and tracking inline, so only the media handoff contributes to queue wait there. Older DLLs do not supply these fields.
+
+Nearest ranks over the final 256-sample window (242 frames here). Skips contribute zero to preprocess and Infer. CNN-only ranks use non-skipped CSV samples rounded to 0.001 ms. Queue Wait sums post-capture handoffs including blocked enqueue and media dispatch, excluding decoder read-ahead, pre-capture pacing and operator work. Stages overlap; percentiles cannot be added. E2E includes encoding. Effective FPS counts all outputs through the last inference decision from first capture; wall FPS is 242 / CLI `pipeline_wall_s` including media setup and drain, not display cadence or process startup.
+
+Coverage uses the primary box at IoU ≥ 0.5 on the 29 LDPolypVideo labeled positives; unknown labels are excluded. Predictions can sustain coverage without new observations. Center distance compares 560×480 primary outputs on common frames, including predictions; it is not error against annotations. The 212 historical CSV rows are retained. Each distinct AV-15 archive adds three rows once.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av15.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av15-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV15 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2164,6 +2360,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av15-archive":
+        refresh_av15(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av14-archive":
         refresh_av14(Path(sys.argv[2]))
         return
@@ -2201,7 +2401,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..14)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..15)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

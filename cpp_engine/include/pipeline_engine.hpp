@@ -55,6 +55,7 @@ struct PipelineConfig {
     std::string metrics_path;
     std::string trace_path;
     int threads = 0;
+    bool ort_spin = false;
     int warmup = 3;
     int capacity = 4;
     bool pin_cores = false;
@@ -156,6 +157,7 @@ struct PipelineSummary {
     bool io_binding_fallback = false;
     std::string av13_json;
     std::string av14_json;
+    std::string av15_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

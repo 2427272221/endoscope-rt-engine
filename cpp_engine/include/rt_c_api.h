@@ -631,6 +631,25 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p21(
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_detect_interval(void* engine, int32_t interval);
 
+/* P22, 2328 bytes. Post-capture queue dwell is separate from the seven P20 rows. */
+typedef struct RtTelemetryP22 {
+    RtTelemetryP21 p21;
+    double queue_wait_p50_ms;
+    double queue_wait_p95_ms;
+    uint64_t extrapolation_aborted_frames;
+    int32_t ort_spinning_enabled;
+} RtTelemetryP22;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p22(
+    void* engine, RtTelemetryP22* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Same arguments as P6 plus the immutable ORT intra-op spin flag (0 or 1). */
+RT_CORE_API void* RT_CORE_CALL rt_engine_create_p22(
+    const char* model_path, int32_t width, int32_t height, int32_t capacity,
+    int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
+    int32_t threads, const char* depth_model, int32_t ort_spin);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

@@ -83,6 +83,7 @@ public:
     explicit SegModel(const std::string& path) {
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(1);
+        options.AddConfigEntry("session.intra_op.allow_spinning", "0");
         options.SetInterOpNumThreads(1);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
         // No growing ORT CPU arena. Reuse bounded, caller-owned I/O instead.

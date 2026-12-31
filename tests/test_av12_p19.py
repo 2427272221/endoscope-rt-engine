@@ -12,7 +12,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.eval_segmentation import fixture_detector
 from test_av10_p17 import P17Library
 import test_av4_web
@@ -132,7 +132,7 @@ class P19BridgeTests(unittest.TestCase):
                 health = client.get("/api/health").json()
             self.assertTrue(health["native"])
             self.assertEqual(core.health()["schema_version"], 19)
-            self.assertEqual(health["schema_version"], 21)
+            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
             self.assertEqual({key: health[key] for key in bridge.AV13_FIELDS}, dict.fromkeys(bridge.AV13_FIELDS))
             self.assertEqual({key: health[key] for key in VALUES}, VALUES)
         for backend in (None, "python"):
@@ -199,7 +199,7 @@ class P19NativeTests(unittest.TestCase):
                         self.assertEqual(header[key], value)
                 core.stop()
                 health = core.health()
-                self.assertEqual(health["schema_version"], 21)
+                self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                 for key, value in actual.items():
                     if key.startswith("eqi_"):
                         self.assertAlmostEqual(health[key], value, places=6)

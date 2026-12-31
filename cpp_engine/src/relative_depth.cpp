@@ -35,6 +35,7 @@ struct RelativeDepthEstimator::Model {
     explicit Model(const std::string& path) {
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(1).SetInterOpNumThreads(1).SetExecutionMode(ORT_SEQUENTIAL);
+        options.AddConfigEntry("session.intra_op.allow_spinning", "0");
         session = Ort::Session(env, std::filesystem::path(path).c_str(), options);
         if (session.GetInputCount() != 1 || session.GetOutputCount() != 1) {
             throw std::invalid_argument("depth model must have one input and one output");

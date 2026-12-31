@@ -130,6 +130,12 @@ static_assert(sizeof(RtTelemetryP21) == 2296 && offsetof(RtTelemetryP21, p20) ==
               offsetof(RtTelemetryP21, yuv_direct_preprocess_active) == 2288 &&
               offsetof(RtTelemetryP21, detect_interval) == 2292);
 
+static_assert(sizeof(RtTelemetryP22) == 2328 && offsetof(RtTelemetryP22, p21) == 0 &&
+              offsetof(RtTelemetryP22, queue_wait_p50_ms) == sizeof(RtTelemetryP21) &&
+              offsetof(RtTelemetryP22, queue_wait_p95_ms) == 2304 &&
+              offsetof(RtTelemetryP22, extrapolation_aborted_frames) == 2312 &&
+              offsetof(RtTelemetryP22, ort_spinning_enabled) == 2320);
+
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
     static_cast<std::size_t>(3) * kModelSize * kModelSize;
@@ -284,9 +290,8 @@ struct Model {
         if (!std::filesystem::is_regular_file(path)) {
             throw std::invalid_argument("model file not found: " + path);
         }
-        const int threads = config.threads > 0 ? config.threads :
-            static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
-        runtime = rt::create_session_bundle(env, path, threads, config.execution_provider, config.gpu_id);
+        runtime = rt::create_session_bundle(env, path, config.threads, config.execution_provider,
+                                            config.gpu_id, config.ort_spin);
         auto& session = *runtime.session;
         Ort::AllocatorWithDefaultOptions allocator;
         input_name = session.GetInputNameAllocated(0, allocator).get();
@@ -534,6 +539,7 @@ public:
             std::lock_guard<std::mutex> publish_lock(publish_mutex_);
             publish_version_ = 0;
             acceleration_ = {};
+            acceleration_.scheduling.spinning = config_.ort_spin;
             schedule_ = {};
             last_poll_version_ = 0;
             last_packet_version_ = 0;
@@ -867,6 +873,12 @@ public:
                 acceleration_.yuv_direct ? 1 : 0, detect_interval_.load()};
     }
 
+    RtTelemetryP22 p22_snapshot(const RtTelemetryP13& p13) const {
+        RtTelemetryP22 snapshot{p21_snapshot(p13), 0, 0, acceleration_.scheduling.aborted, config_.ort_spin ? 1 : 0};
+        latency_.queue_wait(snapshot.queue_wait_p50_ms, snapshot.queue_wait_p95_ms);
+        return snapshot;
+    }
+
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
                                int enhancement = -1) const {
         RtTelemetryP18 p18;
@@ -1027,7 +1039,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p21_snapshot(p13), state, publish_version_);
+        result = rt::health_json(p22_snapshot(p13), state, publish_version_);
         return result.c_str();
     }
 
@@ -1269,7 +1281,7 @@ public:
                         RtTelemetryP15* p15 = nullptr, RtTelemetryP16* p16 = nullptr,
                         RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr,
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
-                        RtTelemetryP21* p21 = nullptr) {
+                        RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1283,7 +1295,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p21) *p21 = p21_snapshot(latest_p13_);
+            if (p22) *p22 = p22_snapshot(latest_p13_);
+            else if (p21) *p21 = p21_snapshot(latest_p13_);
             else if (p20) *p20 = p20_snapshot(latest_p13_);
             else if (p19) *p19 = p19_snapshot(latest_p13_);
             else if (p18) *p18 = p18_snapshot(latest_p13_);
@@ -1297,7 +1310,7 @@ public:
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21 || p22) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -1306,7 +1319,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p21) *p21 = p21_snapshot(latest_p13_);
+        if (p22) *p22 = p22_snapshot(latest_p13_);
+        else if (p21) *p21 = p21_snapshot(latest_p13_);
         else if (p20) *p20 = p20_snapshot(latest_p13_);
         else if (p19) *p19 = p19_snapshot(latest_p13_);
         else if (p18) *p18 = p18_snapshot(latest_p13_);
@@ -1654,6 +1668,10 @@ private:
     };
 
     void encode_output(MediaJob job) {
+        // The DLL runs detection and tracking inline; only media crosses a post-capture queue.
+        latency_.add_queue_wait(ms_between(job.submitted_ns, steady_now_ns()));
+        auto& scheduling = job.acceleration.scheduling;
+        latency_.queue_wait(scheduling.queue_p50, scheduling.queue_p95);
         auto& p13 = job.telemetry;
         auto& p12 = p13.p12;
         auto& p11 = p12.p11;
@@ -2086,7 +2104,6 @@ private:
             media.pts_us = schedule.pts_us;
             break;
         }
-        const std::uint64_t decode_done_ns = steady_now_ns();
         decode_trace.end();
         if (frame.cols != width_ || frame.rows != height_) {
             throw std::runtime_error("decoded frame size does not match engine");
@@ -2275,7 +2292,7 @@ private:
             prepared.submit_ms + ms_between(preprocess_start_ns, preprocess_done_ns);
         telemetry.last_quality_ms = ms_between(quality_start_ns, quality_done_ns);
         telemetry.last_infer_ms = skipped ? 0.0 : ms_between(infer_start_ns, infer_done_ns);
-        telemetry.last_decode_ms = ms_between(decode_start_ns, decode_done_ns);
+        telemetry.last_decode_ms = media.decode_ms;
         telemetry.last_postprocess_ms =
             ms_between(postprocess_start_ns, postprocess_done_ns);
         telemetry.last_tracker_ms = ms_between(quality_done_ns, flow_done_ns) + ms_between(tracker_start_ns, tracker_done_ns);
@@ -2411,6 +2428,7 @@ private:
             latest_quality_ = quality_score;
             ++acceleration_.processed;
             acceleration_.skipped += skipped;
+            acceleration_.scheduling.aborted += schedule_.aborted();
             acceleration_.reused += tracked.features_reused;
             acceleration_.interval = interval;
             if (skipped) media_job.transfer_mode = latest_mode_;
@@ -2635,8 +2653,17 @@ RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
     const char* model_path, int32_t width, int32_t height, int32_t capacity,
     int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
     int32_t threads, const char* depth_model) {
+    return rt_engine_create_p22(model_path, width, height, capacity, render_annotations,
+                                ep, gpu_id, io_binding, threads, depth_model, 0);
+}
+
+RT_CORE_API void* RT_CORE_CALL rt_engine_create_p22(
+    const char* model_path, int32_t width, int32_t height, int32_t capacity,
+    int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
+    int32_t threads, const char* depth_model, int32_t ort_spin) {
     try {
         if (!model_path) throw std::invalid_argument("model path is null");
+        if (ort_spin != 0 && ort_spin != 1) throw std::invalid_argument("ort_spin must be 0 or 1");
         if ((render_annotations != 0 && render_annotations != 1) || (io_binding != 0 && io_binding != 1))
             throw std::invalid_argument("render_annotations and io_binding must be 0 or 1");
         if (!ep || gpu_id < 0 || threads < 0) throw std::invalid_argument("invalid EP configuration");
@@ -2645,6 +2672,7 @@ RT_CORE_API void* RT_CORE_CALL rt_engine_create_p6(
         config.execution_provider = rt::parse_execution_provider_preference(ep);
         config.gpu_id = gpu_id;
         config.threads = threads;
+        config.ort_spin = ort_spin != 0;
         config.io_binding = io_binding != 0;
         config.depth_model = depth_model ? depth_model : "";
         return new Engine(std::move(config), width, height, capacity, render_annotations != 0);
@@ -3074,9 +3102,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p21(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p22(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":21,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":22,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3281,6 +3309,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p21(
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p22(
+    void* engine, RtTelemetryP22* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

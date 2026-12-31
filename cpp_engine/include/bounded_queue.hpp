@@ -22,6 +22,13 @@ public:
     BoundedBlockingQueue(const BoundedBlockingQueue&) = delete;
     BoundedBlockingQueue& operator=(const BoundedBlockingQueue&) = delete;
 
+    // A single producer can defer capture until a downstream slot is available.
+    bool wait_for_space() {
+        std::unique_lock lock(mutex_);
+        not_full_.wait(lock, [this] { return closed_ || size_ < capacity_; });
+        return !closed_;
+    }
+
     bool push(T value) {
         std::unique_lock<std::mutex> lock(mutex_);
         not_full_.wait(lock, [this] {

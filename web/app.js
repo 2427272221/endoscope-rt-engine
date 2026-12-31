@@ -560,6 +560,8 @@
     trackFeatureReusedFrames: document.getElementById("trackFeatureReusedFrames"),
     trackFeatureReuseRate: document.getElementById("trackFeatureReuseRate"),
     yuvDirectPreprocess: document.getElementById("yuvDirectPreprocess"),
+    extrapolationAbortedFrames: document.getElementById("extrapolationAbortedFrames"),
+    ortSpinningEnabled: document.getElementById("ortSpinningEnabled"),
     runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
     rtspTransportSessions: document.getElementById("rtspTransportSessions"),
     rtspAudioPackets: document.getElementById("rtspAudioPackets"),
@@ -691,6 +693,8 @@
     totalCasesCount: document.getElementById("totalCasesCount"),
     gpuTransferMode: document.getElementById("gpuTransferMode"),
     latencyRows: document.querySelectorAll("#latencyMatrixBody tr"),
+    queueWaitP50: document.getElementById("queueWaitP50"),
+    queueWaitP95: document.getElementById("queueWaitP95"),
     waterfall: document.getElementById("waterfall"),
     e2eDetailVal: document.getElementById("e2eDetailVal"),
     eventStream: document.getElementById("eventStream"),
@@ -1657,20 +1661,54 @@
   let vascularMode = "auto";
   let vascularPending = false;
 
+  function nativeCount(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  function nativeFlag(value) {
+    return typeof value === "boolean" ? value : value === 0 ? false : value === 1 ? true : null;
+  }
+
+  function latencyValue(value) {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function hasAv15Telemetry(data) {
+    return data.queue_wait_p50_ms != null || data.queue_wait_p95_ms != null ||
+      data.extrapolation_aborted_frames != null || data.ort_spinning_enabled != null;
+  }
+
+  function av15Snapshot(right) {
+    return {
+      queue_wait_p50_ms: latencyValue(right?.queue_wait_p50_ms),
+      queue_wait_p95_ms: latencyValue(right?.queue_wait_p95_ms),
+      extrapolation_aborted_frames: nativeCount(right?.extrapolation_aborted_frames),
+      ort_spinning_enabled: nativeFlag(right?.ort_spinning_enabled),
+    };
+  }
+
+  function av15Readout(right) {
+    const data = av15Snapshot(right);
+    return {
+      queueWaitP50: formatFixed(data.queue_wait_p50_ms, 3),
+      queueWaitP95: formatFixed(data.queue_wait_p95_ms, 3),
+      extrapolationAbortedFrames: formatInteger(data.extrapolation_aborted_frames),
+      ortSpinningEnabled: data.ort_spinning_enabled === null ? "--" : data.ort_spinning_enabled ? "ON" : "OFF",
+    };
+  }
+
   function av14Snapshot(right) {
-    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-    const processed = count(right?.frames_processed);
-    const reused = count(right?.track_feature_reused_frames);
-    const direct = right?.yuv_direct_preprocess_active;
+    const processed = nativeCount(right?.frames_processed);
+    const reused = nativeCount(right?.track_feature_reused_frames);
     const interval = right?.detect_interval;
     return {
       frames_processed: processed,
-      infer_skipped_frames: count(right?.infer_skipped_frames),
+      infer_skipped_frames: nativeCount(right?.infer_skipped_frames),
       track_feature_reused_frames: reused,
       // Source indices include dropped frames; browser samples can omit processed ones.
       track_feature_reuse_rate_pct: processed > 0 && reused !== null && reused <= processed
         ? 100 * reused / processed : null,
-      yuv_direct_preprocess_active: typeof direct === "boolean" ? direct : direct === 0 ? false : direct === 1 ? true : null,
+      yuv_direct_preprocess_active: nativeFlag(right?.yuv_direct_preprocess_active),
       detect_interval: interval === "auto" || (Number.isInteger(interval) && interval >= 1 && interval <= 3) ? interval : null,
     };
   }
@@ -1745,8 +1783,7 @@
     for (const stage of LATENCY_STAGES) {
       const row = latency_ms[stage] = {};
       for (const key of LATENCY_PERCENTILES) {
-        const value = right?.latency_ms?.[stage]?.[key];
-        row[key] = Number.isFinite(value) && value >= 0 ? value : null;
+        row[key] = latencyValue(right?.latency_ms?.[stage]?.[key]);
       }
     }
     const id = right?.active_case_id, count = right?.total_cases_count, mode = right?.gpu_transfer_mode;
@@ -2111,6 +2148,11 @@
             Object.assign(latest.right, acceleration);
           }
         }
+        // Prefer same-frame scheduling data, even when a pending poll finishes later.
+        if (latest.nativeScheduling || (!hasAv15Telemetry(latest.right) && hasAv15Telemetry(health))) {
+          latest.nativeScheduling = av15Snapshot(health);
+          Object.assign(latest.right, latest.nativeScheduling);
+        }
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2311,6 +2353,7 @@
     updateLatencyMatrix(right);
     const acceleration = av14Snapshot(right);
     for (const [key, value] of Object.entries(av14Readout(acceleration))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av15Readout(right))) dom[key].textContent = value;
     dom.yuvDirectPreprocess.dataset.level = acceleration.yuv_direct_preprocess_active ? "good" : "info";
     updateIntervalControl(acceleration.detect_interval);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
@@ -3209,6 +3252,10 @@
       if (right.detect_interval == null && right.infer_skipped_frames == null && latest.nativeAcceleration) {
         Object.assign(right, latest.nativeAcceleration);
       }
+      if (latest.nativeScheduling) {
+        if (hasAv15Telemetry(right)) latest.nativeScheduling = null;
+        else Object.assign(right, latest.nativeScheduling);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3578,6 +3625,7 @@
     const quality = av12Snapshot(r);
     const timing = av13Snapshot(r);
     const acceleration = av14Snapshot(r);
+    const scheduling = av15Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3618,6 +3666,7 @@
       NativeSecureTransport: av11Snapshot(r),
       ...timing,
       ...acceleration,
+      ...scheduling,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3688,6 +3737,13 @@
             num("Feature reuse rate per processed frame", acceleration.track_feature_reuse_rate_pct, "%"),
             num("YUV direct preprocessing active", acceleration.yuv_direct_preprocess_active === null
               ? null : Number(acceleration.yuv_direct_preprocess_active), "1"),
+          ]),
+          group("Native scheduling", [
+            num("Queue Wait P50", scheduling.queue_wait_p50_ms, "ms"),
+            num("Queue Wait P95", scheduling.queue_wait_p95_ms, "ms"),
+            num("Extrapolation aborted frames", scheduling.extrapolation_aborted_frames, "1"),
+            num("ORT spinning enabled", scheduling.ort_spinning_enabled === null
+              ? null : Number(scheduling.ort_spinning_enabled), "1"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -3876,15 +3932,16 @@
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
   }
 
-  function buildAv14Report(right) {
+  function buildAv14Report(right, scheduling = av15Readout(right)) {
     const view = av14Readout(av14Snapshot(right));
     return `<section class="report-card"><h2>Detection and tracking acceleration</h2>
       <p>Detection interval: ${view.activeDetectInterval} · YUV direct to NCHW: ${view.yuvDirectPreprocess}</p>
       <p>Frames processed: ${view.framesProcessed} · Inference skipped: ${view.inferSkippedFrames} · Feature reuse frames: ${view.trackFeatureReusedFrames} · Feature reuse rate: ${view.trackFeatureReuseRate}</p>
-      <p>Latest native snapshot. Skipped frames use flow prediction. Feature reuse is measured across all processed frames, not source frames or browser samples.</p></section>`;
+      <p>Extrapolation aborted frames: ${scheduling.extrapolationAbortedFrames} · ORT spinning: ${scheduling.ortSpinningEnabled}</p>
+      <p>Latest native snapshot. Skipped frames use flow prediction. An aborted extrapolation triggers full inference on that frame. Feature reuse is measured across all processed frames, not source frames or browser samples.</p></section>`;
   }
 
-  function buildAv13Report(right) {
+  function buildAv13Report(right, scheduling = av15Readout(right)) {
     const data = av13Snapshot(right);
     const rows = LATENCY_STAGES.map(stage => `<tr><th scope="row">${stage}</th>${LATENCY_PERCENTILES.map(key =>
       `<td>${formatFixed(data.latency_ms[stage][key], 3)}</td>`).join("")}</tr>`).join("");
@@ -3892,7 +3949,9 @@
       <p>active_case_id: <code>${data.active_case_id === "" ? "None" : data.active_case_id ?? "--"}</code> · total_cases_count: ${formatInteger(data.total_cases_count)} · gpu_transfer_mode: <code>${data.gpu_transfer_mode ?? "--"}</code></p>
       <p>Latest native snapshot · Rolling latency by stage (latency_ms), not browser timing. Session trends can span case changes. Case notes and catalog file lists are omitted.</p>
       <div class="table-wrap"><table class="latency-matrix"><thead><tr><th scope="col">Stage (ms)</th><th scope="col">P50</th><th scope="col">P95</th><th scope="col">P99</th></tr></thead>
-      <tbody>${rows}</tbody></table></div></section>`;
+      <tbody>${rows}</tbody>
+      <tfoot><tr><th scope="row">Queue Wait</th><td>${scheduling.queueWaitP50}</td><td>${scheduling.queueWaitP95}</td><td aria-label="Not collected">--</td></tr></tfoot></table></div>
+      <p>Queue Wait includes input and output queue time and blocked enqueue time, separate from operator execution. Only P50 and P95 are measured.</p></section>`;
   }
 
   function buildOfflineCharts(source, samples, coverage, mask) {
@@ -3991,6 +4050,7 @@
     const physical = sessionTelemetry.at(-1).physical;
     const lastMask = valid.filter((item) => isFiniteNumber(item.maskArea)).at(-1);
     const qc = latest.right;
+    const scheduling = av15Readout(qc);
     const normal = qc ? qc.frame_index + 1 - qc.caution_frames - qc.rapid_frames : null;
     const sweep = sweepReadout(qc);
     const transport = av2Stream.snapshot();
@@ -4034,8 +4094,8 @@
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
-      ${buildAv13Report(qc)}
-      ${buildAv14Report(qc)}
+      ${buildAv13Report(qc, scheduling)}
+      ${buildAv14Report(qc, scheduling)}
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>

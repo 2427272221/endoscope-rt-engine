@@ -289,7 +289,10 @@ struct FramePacket {
         if (p19) {
             append_p19_json(out, *p19);
             if (p20) append_p20_json(out, *p20);
-            if (acceleration) append_p21_json(out, *acceleration);
+            if (acceleration) {
+                append_p21_json(out, *acceleration);
+                append_p22_json(out, acceleration->scheduling);
+            }
             data.push_back(',');
         }
         if (p18) {

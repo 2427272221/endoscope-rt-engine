@@ -437,7 +437,9 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .latency-card .qc-readout strong::before { display: none; }
 .latency-matrix { overflow: auto; background: var(--bg-inset); border-radius: 6px; }
 .latency-matrix th:first-child { text-align: left; }
-.latency-matrix tbody th { position: static; background: transparent; font-weight: 400; }
+.latency-matrix tbody th, .latency-matrix tfoot th { position: static; background: transparent; font-weight: 400; }
+.latency-matrix tfoot > tr > * { color: var(--sky); border-bottom: 0; }
+.latency-matrix tfoot td:last-child { color: var(--muted); }
 .latency-matrix tbody tr:last-child > * { color: var(--teal-bright); border: 0; background: var(--teal-soft); }
 .native-health-card { order: -1; border-top: 2px solid var(--teal); background: linear-gradient(120deg, var(--bg-surface), var(--bg-inset)); }
 .native-health-card .qc-readout strong::before { display: none; }

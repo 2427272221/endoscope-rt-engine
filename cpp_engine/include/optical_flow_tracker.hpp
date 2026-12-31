@@ -134,6 +134,11 @@ struct TrackerFrame {
 using TrackerTraceCallback =
     std::function<void(const char*, std::uint64_t, std::uint64_t)>;
 
+// None also covers frames without an eligible prediction target.
+enum class ExtrapolationRejection {
+    None, Motion, Confidence, Support, ForwardBackward, Scale, Drift
+};
+
 class OpticalFlowTracker {
 public:
     explicit OpticalFlowTracker(int width,
@@ -150,6 +155,7 @@ public:
     void set_profiler(ExecutionProfiler* profiler) noexcept;
     // Optional pre-inference gate. The matching update consumes the same flow.
     bool prepare_flow(const cv::Mat& gray, int frame_index);
+    ExtrapolationRejection extrapolation_rejection() const noexcept;
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index,
                         const cv::Mat& gray,

@@ -235,10 +235,17 @@ inline std::string health_json(const RtTelemetryP20& p, std::string_view state) 
     return json;
 }
 
+struct SchedulingStats {
+    double queue_p50 = 0, queue_p95 = 0;
+    std::uint64_t aborted = 0;
+    bool spinning = false;
+};
+
 struct AccelerationStats {
     std::uint64_t processed = 0, skipped = 0, reused = 0;
     bool yuv_direct = false;
     int interval = 1;
+    SchedulingStats scheduling{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -260,6 +267,27 @@ inline std::string health_json(const RtTelemetryP21& p, std::string_view state, 
     json.pop_back();
     append_p21_json(std::back_inserter(json), {processed, p.infer_skipped_frames, p.track_feature_reused_frames,
                                               p.yuv_direct_preprocess_active != 0, p.detect_interval});
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP22 idle_p22(std::string_view id, std::uint64_t count, int interval = 1, bool spin = false) {
+    return {idle_p21(id, count, interval), 0, 0, 0, spin ? 1 : 0};
+}
+
+template<class Output>
+inline void append_p22_json(Output out, const SchedulingStats& stats) {
+    std::format_to(out, R"(,"queue_wait_p50_ms":{},"queue_wait_p95_ms":{},)"
+                   R"("extrapolation_aborted_frames":{},"ort_spinning_enabled":{})",
+                   stats.queue_p50, stats.queue_p95, stats.aborted, stats.spinning);
+}
+
+inline std::string health_json(const RtTelemetryP22& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p21, state, processed);
+    json.replace(json.find("\"schema_version\":21"), 19, "\"schema_version\":22");
+    json.pop_back();
+    append_p22_json(std::back_inserter(json), {p.queue_wait_p50_ms, p.queue_wait_p95_ms,
+                                              p.extrapolation_aborted_frames, p.ort_spinning_enabled != 0});
     json += '}';
     return json;
 }

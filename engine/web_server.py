@@ -47,7 +47,7 @@ from engine.cpp_bridge import (
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
-    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, cases_json,
+    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, cases_json,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -60,8 +60,8 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 21
-OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + ("frames_processed",)
+HEALTH_SCHEMA_VERSION = 22
+OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + ("frames_processed",)
 
 
 def _split_runtime_config(values):

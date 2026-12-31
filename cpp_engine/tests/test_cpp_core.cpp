@@ -12,6 +12,7 @@
 #include "../src/frame_packet.hpp"
 #include "jpeg_encoder.hpp"
 #include "load_governor.hpp"
+#include "latency_matrix.hpp"
 #include <chrono>
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
@@ -1149,6 +1150,32 @@ void test_appearance_reid() {
           "gallery must expire after 75 source frames even on skipped inputs");
 }
 
+void test_av15_scheduling() {
+    Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "av15_spin");
+    for (const bool spin : {false, true}) {
+        auto options = rt::detector_options(2, spin);
+        check(options.GetConfigEntry("session.intra_op.allow_spinning") == (spin ? "1" : "0"),
+              "wrong ORT intra-op spin policy");
+        auto cpu = rt::create_session_bundle(env, "models/polyp_best.onnx", 2,
+                                             rt::ExecutionProviderPreference::Cpu, 0, spin);
+        check(cpu.session->GetInputCount() == 1 && cpu.host_binding, "CPU session did not initialize");
+    }
+    rt::LatencyMatrix latency;
+    for (int i = 300; i > 0; --i) {
+        latency.add_queue_wait(i * 0.25);
+        latency.add(2, 4.5);
+    }
+    double p50, p95;
+    latency.queue_wait(p50, p95);
+    double matrix[7][3];
+    latency.snapshot(matrix);
+    check(p50 == 32 && p95 == 61 && matrix[2][1] == 4.5 && matrix[6][1] == 0,
+          "queue ranks must wrap independently of operators and E2E");
+    latency.reset();
+    latency.queue_wait(p50, p95);
+    check(p50 == 0 && p95 == 0, "queue samples leaked across sessions");
+}
+
 void test_ep_device_selection() {
     using EP = rt::ExecutionProviderPreference;
     const auto explicit_dml = rt::execution_provider_candidates(EP::Dml,
@@ -1859,6 +1886,7 @@ int main(int argc, char** argv) {
         {"av14_yuv_tensor", test_av14_yuv},
         {"av14_flow", test_av14_flow},
         {"av14_schedule_and_p21", test_av14_schedule},
+        {"av15_spin_and_queue_wait", test_av15_scheduling},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

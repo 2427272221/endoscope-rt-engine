@@ -903,7 +903,7 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p21(store->active_id(), store->count(), config.detect_interval), state);
+            json = health_json(idle_p22(store->active_id(), store->count(), config.detect_interval, config.ort_spin), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1150,9 +1150,9 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         const auto model = precision == "int8_qdq" ? int8_model() : std::filesystem::path(config.model);
-        engine = rt_engine_create_p6(model.string().c_str(), width, height, 4, 0,
-                                     config.ep.c_str(), config.gpu_id, config.io_binding,
-                                     config.threads, config.depth_model.c_str());
+        engine = rt_engine_create_p22(model.string().c_str(), width, height, 4, 0,
+                                      config.ep.c_str(), config.gpu_id, config.io_binding,
+                                      config.threads, config.depth_model.c_str(), config.ort_spin);
         if (!engine) {
             error = rt_engine_last_error(nullptr);
             return false;

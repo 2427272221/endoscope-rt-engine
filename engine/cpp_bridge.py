@@ -498,6 +498,24 @@ class RtTelemetryP21(RtTelemetryP20):
 AV14_FIELDS = tuple(name for name, _ in RtTelemetryP21._fields_)
 
 
+class RtTelemetryP22(RtTelemetryP21):
+    _fields_ = [
+        ("queue_wait_p50_ms", c_double), ("queue_wait_p95_ms", c_double),
+        ("extrapolation_aborted_frames", c_uint64), ("ort_spinning_enabled", c_int32),
+    ]
+
+    def av15_dict(self):
+        return {
+            "queue_wait_p50_ms": self.queue_wait_p50_ms,
+            "queue_wait_p95_ms": self.queue_wait_p95_ms,
+            "extrapolation_aborted_frames": self.extrapolation_aborted_frames,
+            "ort_spinning_enabled": bool(self.ort_spinning_enabled),
+        }
+
+
+AV15_FIELDS = tuple(name for name, _ in RtTelemetryP22._fields_)
+
+
 def _normalize_detect_interval(value):
     if isinstance(value, str) and value in ("auto", "1", "2", "3"):
         return value if value == "auto" else int(value)
@@ -729,6 +747,11 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p22"):
+            lib.rt_engine_poll_latest_view_p22.argtypes = [
+                c_void_p, POINTER(RtTelemetryP22), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p22.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p21"):
             lib.rt_engine_poll_latest_view_p21.argtypes = [
                 c_void_p, POINTER(RtTelemetryP21), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -1035,7 +1058,7 @@ class CppCoreEngine:
         _validate_gpu_preprocess(gpu_preprocess)
         _validate_av13_config(case_store, gpu_async)
         detect_interval = _normalize_detect_interval(detect_interval)
-        for suffix, telemetry in (("_p21", RtTelemetryP21),
+        for suffix, telemetry in (("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
                                   ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
                                   ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15),
@@ -1223,6 +1246,12 @@ class CppCoreEngine:
                 raise CppCoreUnsupportedError("Detection interval requires the P21 DLL")
             return self._check(function(self._require_handle(), 0 if interval == "auto" else interval),
                                "rt_engine_set_detect_interval")
+
+    def av15_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP22):
+                raise CppCoreUnsupportedError("AV15 telemetry requires the P22 DLL")
+            return self._telemetry.av15_dict()
 
     def av14_telemetry(self):
         with self._lock:

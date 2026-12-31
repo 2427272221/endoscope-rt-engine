@@ -12,7 +12,7 @@ import httpx
 from websockets.sync.client import connect
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av1 import CLI, VIDEO, child, free_port, wait_http
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
@@ -51,13 +51,15 @@ class P21BridgeTests(unittest.TestCase):
             with self.assertRaises(bridge.CppCoreUnsupportedError):
                 core.av14_telemetry()
             with self.assertRaises(bridge.CppCoreUnsupportedError):
+                core.av15_telemetry()
+            with self.assertRaises(bridge.CppCoreUnsupportedError):
                 core.set_detect_interval(1)
             for backend in ("python", "cpp"):
                 gateway._ctx.active_engine = backend
                 gateway._ctx.native_engine = core if backend == "cpp" else None
                 health = client.get("/api/health").json()
-                self.assertEqual(health["schema_version"], 21)
-                for field in (*bridge.AV14_FIELDS, "frames_processed"):
+                self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
+                for field in (*bridge.AV14_FIELDS, *bridge.AV15_FIELDS, "frames_processed"):
                     self.assertIsNone(health[field])
             gateway._ctx.state = "running"
             prior = dict(fixture.runtime)
@@ -130,7 +132,7 @@ class P21NativeTests(unittest.TestCase):
                 self.assertEqual(view["detect_interval"], normalized)
                 packet = unpack_packet(core.poll_latest_packet())[0]
                 health = client.get("/api/health").json()
-                self.assertEqual(health["schema_version"], 21)
+                self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                 self.assertEqual(health["active_conf_threshold"], 0.375)
                 for snapshot in (packet, health):
                     self.assertEqual(snapshot["frames_processed"], index + 1)
@@ -141,10 +143,11 @@ class P21NativeTests(unittest.TestCase):
         port = free_port()
         origin = f"http://127.0.0.1:{port}"
         command = [CLI, "--serve", "--port", port, "--model", self.model, "--case-store", self.store,
-                   "--detect-interval", 2, "--audio-source", "off", "--stream-codec", "mjpeg", "--ep", "cpu"]
+                   "--detect-interval", 2, "--ort-spin", 1, "--audio-source", "off", "--stream-codec", "mjpeg", "--ep", "cpu"]
         with child(command) as process, httpx.Client(base_url=origin, trust_env=False) as client:
             idle = json.loads(wait_http(origin + "/api/health", process))
-            self.assertEqual((idle["schema_version"], idle["detect_interval"]), (21, 2))
+            self.assertEqual((idle["schema_version"], idle["detect_interval"]), (HEALTH_SCHEMA_VERSION, 2))
+            self.assertIs(idle["ort_spinning_enabled"], True)
             with connect(f"ws://127.0.0.1:{port}/ws/compare", compression=None, close_timeout=2) as ws:
                 def command_ack(action, **options):
                     ws.send(json.dumps({"action": action, **options}))
@@ -167,6 +170,7 @@ class P21NativeTests(unittest.TestCase):
                     command_ack("step")
                     health = client.get("/api/health").json()
                     self.assertEqual(health["detect_interval"], expected)
+                    self.assertIs(health["ort_spinning_enabled"], True)
                     self.assertGreater(health["frames_processed"], 0)
 
 

@@ -23,6 +23,8 @@ constexpr float kMinSize = 1.0f;
 constexpr std::size_t kMinBackgroundPoints = 24;
 constexpr float kMaxStableMotion = 8.0f;  // Source pixels, not LK pixels.
 constexpr float kMaxResidualRms = 1.5f;
+constexpr float kMaxRoundTrip = 3.5f;  // Source pixels.
+constexpr std::size_t kMinTargetPoints = 6;
 constexpr double kPi = 3.14159265358979323846;
 
 using Vec8 = std::array<double, 8>;
@@ -156,6 +158,8 @@ struct FlowResult {
     float motion = 0.0f;
     bool stable = false;
     bool reused = false;
+    bool can_skip = false;
+    ExtrapolationRejection rejection = ExtrapolationRejection::None;
     std::vector<FlowVector> vectors;
 
     cv::Point2f warp(cv::Point2f p) const {
@@ -1082,7 +1086,100 @@ struct OpticalFlowTracker::Impl {
         return has_frame_ && static_cast<std::int64_t>(frame_index) - last_frame_index_ == 1;
     }
 
-    void ensure_flow(const cv::Mat& gray, int frame_index) {
+    static bool safe_area(float area, float reference) {
+        return reference > 0 && area >= 0.8f * reference && area <= 1.25f * reference;
+    }
+
+    ExtrapolationRejection check_target_flow(const BBox& box, cv::Point2f expected_delta) {
+        using Reject = ExtrapolationRejection;
+        const float s = options_.flow_scale;
+        const cv::Rect bounds({}, previous_gray_.size());
+        const cv::Rect roi = cv::Rect(cv::Point(cvCeil(box.x1 * s), cvCeil(box.y1 * s)),
+                                      cv::Point(cvCeil(box.x2 * s), cvCeil(box.y2 * s))) & bounds;
+        if (roi.width < 8 || roi.height < 8) return Reject::Support;
+        // Camera vectors already own their source coordinates. Reuse LK scratch, not
+        // the background features (which deliberately exclude the target).
+        cv::goodFeaturesToTrack(previous_gray_(roi), points_, 16, 0.01, std::max(2.0f, 5.0f * s));
+        const auto count = points_.size();
+        if (count < kMinTargetPoints) return Reject::Support;
+        constexpr int pad = 16;
+        const cv::Rect patch = cv::Rect(roi.x - pad, roi.y - pad, roi.width + 2 * pad,
+                                        roi.height + 2 * pad) & bounds;
+        const cv::Point2f offset(roi.tl() - patch.tl());
+        for (auto& p : points_) p += offset;
+        const cv::Mat before = previous_gray_(patch), after = current_gray_(patch);
+        cv::calcOpticalFlowPyrLK(before, after, points_, next_points_, status_, cv::noArray(), {15, 15}, 2);
+        std::size_t valid = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!status_[i]) continue;
+            points_[valid] = points_[i];
+            next_points_[valid++] = next_points_[i];
+        }
+        if (valid < kMinTargetPoints) return Reject::Support;
+        next_points_.resize(valid);
+        cv::calcOpticalFlowPyrLK(after, before, next_points_, back_points_, status_, errors_, {15, 15}, 2);
+        const float limit = kMaxRoundTrip * s;
+        cv::Point2f from{}, to{};
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < valid; ++i) {
+            if (!status_[i]) continue;
+            const auto error = back_points_[i] - points_[i];
+            if (!(error.dot(error) <= limit * limit)) return Reject::ForwardBackward;
+            if (errors_[i] > 18.0f) continue;
+            points_[n] = points_[i];
+            next_points_[n] = next_points_[i];
+            from += points_[n];
+            to += next_points_[n];
+            ++n;
+        }
+        if (n < kMinTargetPoints || n * 4 < count * 3) return Reject::Support;
+        const float weight = 1.0f / static_cast<float>(n);
+        from *= weight;
+        to *= weight;
+        // Squared local similarity scale is the area ratio. Centering removes
+        // translation; dot and cross retain rotation without another RANSAC fit.
+        float spread = 0, dot = 0, cross = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto a = points_[i] - from, b = next_points_[i] - to;
+            spread += a.dot(a);
+            dot += a.dot(b);
+            cross += a.x * b.y - a.y * b.x;
+        }
+        if (!safe_area(dot * dot + cross * cross, spread * spread)) return Reject::Scale;
+        const auto residual = to - from - expected_delta * s;
+        if (!(residual.dot(residual) <= limit * limit)) return Reject::Drift;
+        return Reject::None;
+    }
+
+    ExtrapolationRejection check_extrapolation() {
+        using Reject = ExtrapolationRejection;
+        if (!flow_.stable || rapid_streak_ || raw_rapid_streak_) return Reject::Motion;
+        // Decay only the gate's confidence, never the last CNN measurement.
+        const float decay = consecutive_skips_ == 0 ? 0.9f : 0.81f;
+        for (const Track& track : tracks_) {
+            if (track.confidence * decay < options_.high_conf) return Reject::Confidence;
+            // Preview one adjacent Kalman step before size clamping, without
+            // advancing the filter. Anchor both skips to the last real box.
+            const auto& state = track.filter.state;
+            const auto c = flow_.warp({static_cast<float>(state[0] + state[4]),
+                                       static_cast<float>(state[1] + state[5])});
+            const float w = static_cast<float>(state[2] + state[6]) * flow_.scale;
+            const float h = static_cast<float>(state[3] + state[7]) * flow_.scale;
+            const auto& measured = track.last_detection;
+            const float mw = measured.x2 - measured.x1, mh = measured.y2 - measured.y1;
+            if (!safe_area(w, mw) || !safe_area(h, mh) || !safe_area(w * h, mw * mh) ||
+                !safe_area(clipped_area({c.x - w / 2, c.y - h / 2, c.x + w / 2, c.y + h / 2}),
+                           track.raw_area_px)) return Reject::Scale;
+            const auto drift = c - center(measured);
+            const float limit = std::min(12.0f, 0.3f * std::min(mw, mh));
+            if (drift.dot(drift) > limit * limit) return Reject::Drift;
+            const auto rejection = check_target_flow(track.box, c - center(track.box));
+            if (rejection != Reject::None) return rejection;
+        }
+        return Reject::None;
+    }
+
+    void ensure_flow(const cv::Mat& gray, int frame_index, bool auto_gate = false) {
         if (gray.empty() || gray.type() != CV_8UC1) {
             throw std::invalid_argument("tracker requires a CV_8UC1 gray frame");
         }
@@ -1102,20 +1199,17 @@ struct OpticalFlowTracker::Impl {
         } else {
             current_gray_.release();
         }
+        if (auto_gate && adjacent(frame_index) && consecutive_skips_ < 2 && !tracks_.empty() &&
+            std::all_of(tracks_.begin(), tracks_.end(), [&](const Track& t) {
+                return t.confirmed && !t.low_conf && t.confidence >= options_.high_conf && t.missed == 0;
+            })) {
+            flow_.rejection = check_extrapolation();
+            flow_.can_skip = flow_.rejection == ExtrapolationRejection::None;
+        }
         flow_done_ns_ = steady_now_ns();
         prepared_index_ = frame_index;
         prepared_size_ = gray.size();
         prepared_ = true;
-    }
-
-    bool prepare_flow(const cv::Mat& gray, int frame_index) {
-        ensure_flow(gray, frame_index);
-        // A predicted track retains its last real score, never a synthetic hit.
-        return adjacent(frame_index) && flow_.stable && consecutive_skips_ < 2 && !tracks_.empty() &&
-            rapid_streak_ == 0 && raw_rapid_streak_ == 0 &&
-            std::all_of(tracks_.begin(), tracks_.end(), [&](const Track& t) {
-                return t.confirmed && !t.low_conf && t.confidence >= options_.high_conf && t.missed == 0;
-            });
     }
 
     void associate_frame(const std::vector<TrackDetection>& detections, TrackerFrame& frame,
@@ -1373,7 +1467,7 @@ struct OpticalFlowTracker::Impl {
     bool fov_ready_ = false;
     cv::Mat previous_gray_, current_gray_, mask_;
     std::vector<cv::Rect> exclusions_;
-    std::vector<cv::Point2f> cached_points_, points_, next_points_;
+    std::vector<cv::Point2f> cached_points_, points_, next_points_, back_points_;
     std::vector<uchar> status_;
     std::vector<float> errors_;
     FlowResult flow_;
@@ -1422,7 +1516,12 @@ void OpticalFlowTracker::set_profiler(ExecutionProfiler* profiler) noexcept {
 }
 
 bool OpticalFlowTracker::prepare_flow(const cv::Mat& gray, int frame_index) {
-    return impl_->prepare_flow(gray, frame_index);
+    impl_->ensure_flow(gray, frame_index, true);
+    return impl_->flow_.can_skip;
+}
+
+ExtrapolationRejection OpticalFlowTracker::extrapolation_rejection() const noexcept {
+    return impl_->flow_.rejection;
 }
 
 TrackerFrame OpticalFlowTracker::update(

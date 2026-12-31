@@ -26,8 +26,10 @@ struct SessionBundle {
     }
 };
 
+Ort::SessionOptions detector_options(int intra_threads, bool spin);
+
 SessionBundle create_session_bundle(
     Ort::Env& environment, const std::filesystem::path& model_path,
-    int intra_threads, ExecutionProviderPreference requested, int gpu_id = 0);
+    int intra_threads, ExecutionProviderPreference requested, int gpu_id = 0, bool spin = false);
 
 }  // namespace rt

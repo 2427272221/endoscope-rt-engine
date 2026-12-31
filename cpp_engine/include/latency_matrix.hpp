@@ -19,7 +19,8 @@ class LatencyMatrix {
         std::atomic<std::uint64_t> epoch{0};
         std::array<std::atomic<double>, window> samples{};
     };
-    Stage stages_[7];
+    static constexpr std::size_t queue_index = 7;
+    Stage stages_[queue_index + 1];
 
 public:
     void reset() noexcept {
@@ -34,24 +35,36 @@ public:
         stage.epoch.store(epoch + 2, std::memory_order_release);
     }
 
+    void add_queue_wait(double ms) noexcept { add(queue_index, ms); }
+
+    void queue_wait(double& p50, double& p95) const noexcept {
+        const auto row = percentiles(stages_[queue_index]);
+        p50 = row[0];
+        p95 = row[1];
+    }
+
     void snapshot(double (&out)[7][3]) const noexcept {
-        std::array<double, window> values;
-        for (std::size_t i = 0; i < 7; ++i) {
-            const auto& stage = stages_[i];
-            std::size_t n;
-            for (;;) {
-                const auto before = stage.epoch.load(std::memory_order_acquire);
-                if (before & 1) continue;
-                n = std::min<std::size_t>(before / 2, window);
-                for (std::size_t j = 0; j < n; ++j)
-                    values[j] = stage.samples[j].load(std::memory_order_acquire);
-                if (stage.epoch.load(std::memory_order_acquire) == before) break;
-            }
-            std::sort(values.begin(), values.begin() + n);
-            constexpr std::size_t pct[] = {50, 95, 99};
-            for (std::size_t j = 0; j < 3; ++j)
-                out[i][j] = n ? values[(n * pct[j] - 1) / 100] : 0;
+        for (std::size_t i = 0; i < queue_index; ++i) {
+            const auto row = percentiles(stages_[i]);
+            std::copy(row.begin(), row.end(), out[i]);
         }
+    }
+
+private:
+    static std::array<double, 3> percentiles(const Stage& stage) noexcept {
+        std::array<double, window> values;
+        std::size_t n;
+        for (;;) {
+            const auto before = stage.epoch.load(std::memory_order_acquire);
+            if (before & 1) continue;
+            n = std::min<std::size_t>(before / 2, window);
+            for (std::size_t j = 0; j < n; ++j)
+                values[j] = stage.samples[j].load(std::memory_order_acquire);
+            if (stage.epoch.load(std::memory_order_acquire) == before) break;
+        }
+        if (!n) return {};
+        std::sort(values.begin(), values.begin() + n);
+        return {values[(n * 50 - 1) / 100], values[(n * 95 - 1) / 100], values[(n * 99 - 1) / 100]};
     }
 };
 

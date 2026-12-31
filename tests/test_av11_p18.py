@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from engine import cpp_bridge as bridge
+from engine.web_server import HEALTH_SCHEMA_VERSION
 from experiments.eval_segmentation import fixture_detector
 from test_av10_p17 import P17Library
 
@@ -73,7 +74,7 @@ class P18BridgeTests(unittest.TestCase):
                         core.configure_srtp("")
                 core.stop()
                 health = core.health()
-                self.assertEqual(health["schema_version"], 21)
+                self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                 self.assertEqual(health["hls_variant_count"], 2)
                 self.assertGreater(health["srtp_protected_packets"], 0)
                 self.assertEqual(health["srtp_auth_failures"], 0)

@@ -52,6 +52,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -178,6 +179,9 @@ struct FrameRow {
     bool binding = false;
     bool gpu_preprocess_active = false;
     bool infer_skipped = false, features_reused = false, yuv_direct = false;
+    bool extrapolation_aborted = false, ort_spinning_enabled = false;
+    std::uint64_t input_ready_ns = 0, input_taken_ns = 0, output_ready_ns = 0, output_taken_ns = 0;
+    std::uint64_t media_wait_ns = 0;
     BBox primary_box;
     std::int64_t pts_us = 0;
     RtTelemetryP10 audio{};
@@ -291,7 +295,7 @@ void pin_current_thread(int core) {
 #endif
 }
 
-void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
+void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                    const PipelineSummary& summary, bool depth_model) {
     const std::filesystem::path output_path(path);
     if (output_path.has_parent_path()) {
@@ -330,7 +334,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "encode_queue_depth,encode_dropped_frames,async_encode_ms,gpu_preprocess_active,"
               "eqi_score,eqi_stability_score,eqi_coverage_score,eqi_duration_score,"
               "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds,"
-              "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2\n";
+              "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2,"
+              "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -410,7 +415,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.quality_index.measurement_score << ',' << row.quality_index.effective_seconds
                << ',' << row.infer_skipped << ',' << row.features_reused << ',' << row.yuv_direct
                << ',' << row.primary_box.x1 << ',' << row.primary_box.y1
-               << ',' << row.primary_box.x2 << ',' << row.primary_box.y2 << '\n';
+               << ',' << row.primary_box.x2 << ',' << row.primary_box.y2
+               << ',' << row.extrapolation_aborted << ',' << row.ort_spinning_enabled
+               << ',' << row.input_ready_ns << ',' << row.input_taken_ns
+               << ',' << row.output_ready_ns << ',' << row.output_taken_ns << ',' << row.media_wait_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -465,16 +473,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                    : "experiments/cpp_fifo_trace.json")
         : config.trace_path;
 
-    const auto hardware_threads =
-        std::max(1u, std::thread::hardware_concurrency());
-    const int intra_threads = config.threads > 0
-        ? config.threads
-        : static_cast<int>(hardware_threads > 2 ? hardware_threads - 2 : 1);
-
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "rt_engine_cli");
     const std::filesystem::path model_path(config.model);
     SessionBundle session_bundle = create_session_bundle(
-        environment, model_path, intra_threads, config.execution_provider, config.gpu_id);
+        environment, model_path, config.threads, config.execution_provider, config.gpu_id, config.ort_spin);
     Ort::Session& session = *session_bundle.session;
     Ort::AllocatorWithDefaultOptions allocator;
     const Ort::AllocatedStringPtr input_name_owned =
@@ -549,16 +551,18 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     LockFreeSpscRing<FrameSlot*, kRingCapacity> input_ring;
     LockFreeSpscRing<FrameSlot*, kRingCapacity> output_ring;
-    BoundedBlockingQueue<FrameSlot*> input_queue(
-        static_cast<std::size_t>(config.capacity));
+    // Auto depends on the previous association. Keep one successor ready, not a
+    // burst of stale frames behind the next CNN call. Ring still takes latest.
+    const bool pace_fifo = !is_ring && config.detect_interval == 0;
+    BoundedBlockingQueue<FrameSlot*> input_queue(pace_fifo ? 1u : static_cast<std::size_t>(config.capacity));
     BoundedBlockingQueue<FrameSlot*> output_queue(
         static_cast<std::size_t>(config.capacity));
 
     TraceRecorder trace(32768);
     ExecutionProfiler profiler;
     SharedState state;
-    std::vector<FrameRow> rows;
-    rows.reserve(1024);
+    // Stable references let the media worker finish its own queue sample before export.
+    std::deque<FrameRow> rows;
     std::uint64_t first_capture_ns = 0;
     const auto phi_mode = parse_phi_mode(config.phi_mask);
     std::vector<double> phi_times;
@@ -681,6 +685,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     LatencyMatrix latency;
     AccelerationStats acceleration;
     acceleration.interval = config.detect_interval;
+    acceleration.scheduling.spinning = config.ort_spin;
     const auto fill_p20 = [&](RtTelemetryP20& p20, std::string_view mode) {
         latency.snapshot(p20.latency_ms);
         set_p20_labels(p20, case_id, cases->count(), mode);
@@ -842,8 +847,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         bool submitted = false;
         bool binding = false;
         bool yuv_direct = false;
-        bool skipped = false;
-        std::uint64_t flow_ns = 0;
+        bool skipped = false, aborted = false;
+        std::uint64_t flow_ns = 0, infer_ns = 0;
+        std::uint64_t input_ready_ns = 0, input_taken_ns = 0, output_ready_ns = 0;
         std::string_view mode = "CPU-AVX2";
     };
     std::array<Transfer, kDefaultArenaSlots> transfers{};
@@ -946,8 +952,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                      1, preprocess_start_ns, slot->preprocess_done_ns);
         latency.add(1, static_cast<double>(transfer.work_ns) / 1e6);
 
-        const std::uint64_t run_start_ns = steady_now_ns();
         ScopedTraceEvent infer_trace(&profiler, "ort_infer", "pipeline", slot->frame_index);
+        const auto run_start_ns = steady_now_ns();
         if (bound) {
             try {
                 dml.run(bound_outputs[static_cast<std::size_t>(slot->id)]);
@@ -962,6 +968,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             }
         }
         if (!bound) run_slot(slot);
+        const auto run_end_ns = steady_now_ns();
+        transfer.infer_ns = run_end_ns - run_start_ns;
         infer_trace.end();
         transfer.binding = bound || io_binding_enabled;
         if (slot->gpu_preprocess_active) {
@@ -972,10 +980,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         if (config.inject_infer_ms > 0 && infer_count >= 4 && infer_count <= 8) {
             std::this_thread::sleep_for(std::chrono::milliseconds(config.inject_infer_ms));
         }
-        const std::uint64_t run_end_ns = steady_now_ns();
+        slot->infer_done_ns = steady_now_ns();
         trace.record("ORT_Infer", 1, run_start_ns, run_end_ns);
-        latency.add(2, static_cast<double>(run_end_ns - run_start_ns) / 1e6);
-        slot->infer_done_ns = run_end_ns;
+        latency.add(2, static_cast<double>(transfer.infer_ns) / 1e6);
     };
 
     // Keep the recorded clock independent of the much smaller inference arena.
@@ -1053,6 +1060,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             std::int64_t last_opencv_pts = -1;
             int reconnects = 0;
             while (!pipeline_stop && !state.failed.load(std::memory_order_acquire)) {
+                if (pace_fifo && !input_queue.wait_for_space()) break;
                 MediaFrame media;
                 std::uint64_t source_ts_us, capture_ns, read_start_ns, read_end_ns;
                 if (replay) {
@@ -1135,7 +1143,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     source_ts_us = static_cast<std::uint64_t>(media.pts_us);
                 }
                 trace.record("Decode", 0, read_start_ns, read_end_ns);
-                latency.add(0, replay ? static_cast<double>(read_end_ns - read_start_ns) / 1e6 : media.decode_ms);
+                const double decode_ms = replay ? static_cast<double>(read_end_ns - read_start_ns) / 1e6 : media.decode_ms;
+                latency.add(0, decode_ms);
                 profiler.record("decode", "pipeline", read_start_ns / 1000, read_end_ns / 1000, frame_index);
                 if (frame.empty() || frame.cols != kFrameWidth ||
                     frame.rows != kFrameHeight || frame.type() != CV_8UC3 ||
@@ -1156,7 +1165,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     if (slot != nullptr) {
                         break;
                     }
-                    _mm_pause();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 if (slot == nullptr) {
                     break;
@@ -1177,8 +1186,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->phi_masked_regions = masked;
                 slot->phi_mask_ms = phi_times.back();
                 slot->capture_ns = capture_ns;
-                slot->video_decode_ms =
-                    static_cast<double>(read_end_ns - read_start_ns) / 1e6;
+                slot->video_decode_ms = decode_ms;
                 slot->pts_us = static_cast<std::int64_t>(source_ts_us);
                 slot->demux_ms = media.demux_ms;
                 slot->media_decode_ms = media.decode_ms;
@@ -1190,6 +1198,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->blur_score = quality.blur_score;
                 slot->glare_ratio = quality.glare_ratio;
 
+                transfer_for(slot).input_ready_ns = steady_now_ns();
                 bool published = true;
                 if (is_ring) {
                     const auto overwritten = input_ring.publish(slot);
@@ -1265,6 +1274,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 if (incoming == nullptr) {
                     continue;
                 }
+                transfer_for(incoming).input_taken_ns = steady_now_ns();
                 profiler.record("ring_pop", "pipeline", ring_pop_start_us,
                                 profiler_now_us(), incoming->frame_index);
                 if (state.failed.load(std::memory_order_acquire)) {
@@ -1279,6 +1289,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     tracker.set_flow_limit(budget);
                     const cv::Mat gray(kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
                     input.skipped = schedule.skip(config.detect_interval, tracker, gray, static_cast<int>(slot->frame_index));
+                    input.aborted = schedule.aborted();
                     input.flow_ns = steady_now_ns() - start;
                 }
                 if (input.skipped) {
@@ -1292,6 +1303,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
                 const std::uint64_t ring_push_start_us = profiler_now_us();
                 const std::uint64_t published_frame = slot->frame_index;
+                input.output_ready_ns = steady_now_ns();
                 if (is_ring) {
                     const auto overwritten = output_ring.publish(slot);
                     slot = nullptr;
@@ -1360,6 +1372,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 if (incoming == nullptr) {
                     continue;
                 }
+                const auto output_taken_ns = steady_now_ns();
                 slot = incoming;
                 if (state.failed.load(std::memory_order_acquire)) {
                     flow_budget.close();
@@ -1418,7 +1431,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     slot->detections = detections;
 
                     miner.observe(bgr, tracked, slot->phi_masked_regions);
-                    FrameRow row;
+                    const auto* previous = rows.empty() ? nullptr : &rows.back();
+                    auto& row = rows.emplace_back();
                     row.mining = miner.stats();
                     row.phi_mask_ms = slot->phi_mask_ms;
                     row.phi_masked_regions = slot->phi_masked_regions;
@@ -1435,14 +1449,22 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.infer_done_ns = slot->infer_done_ns;
                     row.postprocess_start_ns = slot->postprocess_start_ns;
                     row.postprocess_done_ns = slot->postprocess_done_ns;
-                    row.queue_wait_ms =
-                        static_cast<double>(slot->infer_start_ns - slot->capture_ns) / 1e6;
+                    row.input_ready_ns = transfer.input_ready_ns;
+                    row.input_taken_ns = transfer.input_taken_ns;
+                    row.output_ready_ns = transfer.output_ready_ns;
+                    row.output_taken_ns = output_taken_ns;
+                    row.queue_wait_ms = static_cast<double>((row.input_taken_ns - row.input_ready_ns) +
+                                                           (row.output_taken_ns - row.output_ready_ns)) / 1e6;
+                    if (!media_worker) latency.add_queue_wait(row.queue_wait_ms);
                     row.preprocess_ms = static_cast<double>(transfer.work_ns) / 1e6;
-                    row.transfer_mode = skipped ? rows.back().transfer_mode : transfer.mode;
-                    row.binding = skipped ? rows.back().binding : transfer.binding;
+                    row.transfer_mode = skipped ? previous->transfer_mode : transfer.mode;
+                    row.binding = skipped ? previous->binding : transfer.binding;
                     row.infer_skipped = skipped;
+                    row.extrapolation_aborted = transfer.aborted;
+                    row.ort_spinning_enabled = config.ort_spin;
+                    acceleration.scheduling.aborted += transfer.aborted;
                     row.features_reused = tracked.features_reused;
-                    row.yuv_direct = skipped ? rows.back().yuv_direct : transfer.yuv_direct;
+                    row.yuv_direct = skipped ? previous->yuv_direct : transfer.yuv_direct;
                     ++acceleration.processed;
                     acceleration.skipped += skipped;
                     acceleration.reused += tracked.features_reused;
@@ -1452,8 +1474,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         row.primary_box = track.box;
                         break;
                     }
-                    row.infer_ms =
-                        static_cast<double>(slot->infer_done_ns - slot->preprocess_done_ns) / 1e6;
+                    row.infer_ms = static_cast<double>(transfer.infer_ns) / 1e6;
                     row.e2e_freshness_ms =
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
                     const auto dispatch_start = steady_now_ns();
@@ -1462,7 +1483,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                                      optical_modality);
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
-                    row.gpu_preprocess_active = skipped ? rows.back().gpu_preprocess_active : slot->gpu_preprocess_active;
+                    row.gpu_preprocess_active = skipped ? previous->gpu_preprocess_active : slot->gpu_preprocess_active;
                     row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps);
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
@@ -1470,7 +1491,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const auto result_ns = steady_now_ns();
                     row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
-                    governor.observe(row.e2e_result_ms, rows.empty() ? tracked.frame_index : tracked.frame_gap - 1);
+                    governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
                     row.drop_rate = governor.drop_rate();
                     row.decode_ms = slot->video_decode_ms;
@@ -1683,8 +1704,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto pcm = audio.pcm();
                             const auto markers = audio.markers();
                             const auto cues = audio.cue_pcm();
-                            const auto submitted_ns = steady_now_ns();
-                            auto output_media = [&, output = std::move(output), packet = frame_health, submitted_ns,
+                            auto output_media = [&, output = std::move(output), packet = frame_health,
                                 mode = row.transfer_mode, stats_snapshot = acceleration,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
@@ -1692,8 +1712,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 pcm = media_worker && mp4_recorder ? std::vector<float>(pcm.begin(), pcm.end()) : std::vector<float>{},
                                 markers = media_worker ? std::vector<std::int64_t>(markers.begin(), markers.end()) : std::vector<std::int64_t>{},
                                 pts_us = slot->pts_us, capture_ns = slot->capture_ns,
-                                dropped = static_cast<int>(slot->frame_index - rows.size()),
-                                binding = row.binding]() mutable {
+                                dropped = static_cast<int>(slot->frame_index + 1 - rows.size()),
+                                binding = row.binding, submitted_ns = steady_now_ns()]() mutable {
+                                if (media_worker) {
+                                    row.media_wait_ns = steady_now_ns() - submitted_ns;
+                                    row.queue_wait_ms += static_cast<double>(row.media_wait_ns) / 1e6;
+                                    latency.add_queue_wait(row.queue_wait_ms);
+                                }
+                                auto& scheduling = stats_snapshot.scheduling;
+                                latency.queue_wait(scheduling.queue_p50, scheduling.queue_p95);
                                 auto& telemetry = packet.p19;
                                 double encode_ms = 0;
                                 poll_rtcp();
@@ -1804,13 +1831,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             } else {
                                 output_media();
                             }
-                            // Rows are producer-owned. Worker jobs only mutate their
-                            // private telemetry and publish thread-safe media counters.
+                            // Only the media wait fields are written by the worker.
                             fill_media_stats(row.health);
                         }
                     }
                     if (!stream_output && !mp4_recorder && !shm) finish_frame(slot->capture_ns);
-                    rows.push_back(row);
                 } catch (...) {
                     state.fail(std::current_exception());
                     flow_budget.close();
@@ -1928,6 +1953,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     append_p20_json(std::back_inserter(summary.av14_json), final_health);
     append_p21_json(std::back_inserter(summary.av14_json), acceleration);
     summary.av14_json += '}';
+    latency.queue_wait(acceleration.scheduling.queue_p50, acceleration.scheduling.queue_p95);
+    summary.av15_json = R"({"schema_version":22)";
+    append_p20_json(std::back_inserter(summary.av15_json), final_health);
+    append_p21_json(std::back_inserter(summary.av15_json), acceleration);
+    append_p22_json(std::back_inserter(summary.av15_json), acceleration.scheduling);
+    summary.av15_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av1 import CLI, child, free_port, wait_http
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
@@ -73,7 +73,7 @@ class P20BridgeTests(unittest.TestCase):
             self.assertEqual(client.get("/api/cases").status_code, 503)
             self.assertEqual(client.post("/api/cases", json={"note": "test"}).status_code, 503)
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 21)
+            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
             self.assertEqual({key: health[key] for key in bridge.AV13_FIELDS}, dict.fromkeys(bridge.AV13_FIELDS))
 
 
@@ -112,7 +112,7 @@ class P20NativeTests(unittest.TestCase):
             self.assertEqual(result.status_code, status, result.text)
         self.assertEqual(client.get("/api/cases").json(), selected)
         health = client.get("/api/health").json()
-        self.assertEqual(health["schema_version"], 21)
+        self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
         self.assertEqual((health["active_case_id"], health["total_cases_count"]), (first, 2))
         return selected
 
@@ -183,7 +183,7 @@ class P20NativeTests(unittest.TestCase):
                     self.assertEqual(packet["gpu_transfer_mode"], view["gpu_transfer_mode"])
                     self.assert_matrix(packet["latency_ms"])
                 health = client.get("/api/health").json()
-                self.assertEqual(health["schema_version"], 21)
+                self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                 self.assert_matrix(health["latency_ms"])
                 for stage in STAGES:
                     for percentile in QUANTILES:

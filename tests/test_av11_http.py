@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from engine import cpp_bridge as bridge
 from engine.web_server import (
-    CompareEngine, PROJECT_ROOT, _avcc_sei_records, _ffprobe_bytes, _read_clip_sei, create_app,
+    CompareEngine, HEALTH_SCHEMA_VERSION, PROJECT_ROOT, _avcc_sei_records, _ffprobe_bytes, _read_clip_sei, create_app,
 )
 
 
@@ -155,7 +155,7 @@ class ClipTimelineHttpTests(unittest.TestCase):
 
     def test_health_unavailable_fields_are_null_and_invalid_srtp_is_rejected_without_echo(self):
         health = self.client.get("/api/health").json()
-        self.assertEqual(health["schema_version"], 21)
+        self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
         for field in ("srtp_active", "srtp_protected_packets", "srtp_auth_failures", "hls_variant_count"):
             self.assertIsNone(health[field])
         for factory in (CompareEngine, create_app):

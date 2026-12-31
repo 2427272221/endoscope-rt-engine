@@ -207,11 +207,9 @@ void open_video_decoder(Input& input, const AVCodec* decoder, bool hardware, boo
         input.codec->hw_device_ctx = av_buffer_ref(input.device);
         if (!input.codec->hw_device_ctx) throw std::bad_alloc();
         input.codec->get_format = choose_d3d11;
-        input.codec->thread_count = 1;
-    } else {
-        input.codec->thread_count = low_delay ? 1 : 0;
-        input.codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     }
+    // Demux/decode already has a dedicated producer. Avoid a second machine-wide pool.
+    input.codec->thread_count = 1;
     check_av(avcodec_open2(input.codec, decoder, nullptr), "open video decoder");
 }
 
@@ -350,7 +348,7 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
                 candidate->rc_max_rate = candidate->bit_rate;
                 candidate->rc_buffer_size = bitrate_kbps * 1000;
             }
-            candidate->thread_count = streaming ? 1 : 0;
+            candidate->thread_count = 1;
             if (global_header) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             if (streaming) candidate->flags |= AV_CODEC_FLAG_LOW_DELAY;
             AvOptions options;

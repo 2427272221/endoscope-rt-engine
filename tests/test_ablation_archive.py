@@ -157,7 +157,7 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assertFalse(last.get("frames"))
 
     def test_missing_archive_path_does_not_launch_full_rerun(self):
-        for option in ("--av12-archive", "--av13-archive", "--av14-archive"):
+        for option in ("--av12-archive", "--av13-archive", "--av14-archive", "--av15-archive"):
             with self.subTest(option=option), patch.object(sys, "argv", ["run_ablation.py", option]), \
                     patch.object(ab, "video_frame_count", side_effect=AssertionError("opened video")):
                 with self.assertRaisesRegex(SystemExit, "Usage"):

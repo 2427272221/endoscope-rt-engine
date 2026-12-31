@@ -1,4 +1,5 @@
 #include "ort_session.hpp"
+#include <thread>
 
 #include <cpu_provider_factory.h>
 #include <opencv2/core.hpp>
@@ -143,9 +144,23 @@ std::shared_ptr<DmlContext> append_dml(Ort::SessionOptions& options, int gpu_id)
 
 }  // namespace
 
+Ort::SessionOptions detector_options(int intra_threads, bool spin) {
+    // Reserve room for decode, tracking and media. An explicit --threads wins.
+    if (intra_threads == 0) {
+        const auto logical = std::thread::hardware_concurrency();
+        intra_threads = static_cast<int>(std::min(4u, logical > 3 ? logical - 3 : 1u));
+    }
+    Ort::SessionOptions options;
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    options.SetIntraOpNumThreads(intra_threads);
+    options.SetInterOpNumThreads(1);
+    options.AddConfigEntry("session.intra_op.allow_spinning", spin ? "1" : "0");
+    return options;
+}
+
 SessionBundle create_session_bundle(
     Ort::Env& environment, const std::filesystem::path& model_path,
-    int intra_threads, ExecutionProviderPreference requested, int gpu_id) {
+    int intra_threads, ExecutionProviderPreference requested, int gpu_id, bool spin) {
     using EP = ExecutionProviderPreference;
     if (gpu_id < 0) throw std::invalid_argument("negative DirectML adapter index");
     const auto candidates = execution_provider_candidates(requested, Ort::GetAvailableProviders());
@@ -154,10 +169,7 @@ SessionBundle create_session_bundle(
         const bool ov = candidate == EP::OpenVINO;
         for (int attempt = 0; attempt < (ov ? 2 : 1); ++attempt) {
             try {
-                Ort::SessionOptions options;
-                options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-                options.SetIntraOpNumThreads(intra_threads);
-                options.SetInterOpNumThreads(1);
+                auto options = detector_options(intra_threads, spin);
                 if (candidate != EP::Cpu) {
                     options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
                 }

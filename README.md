@@ -12,7 +12,8 @@
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 支持调度实验、原生 Web 服务和 `.rtrec` 录放，`rt_core.dll` 用于 Python 网关的 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 与 Python 网关的原生右路支持 `--ep auto|cpu|openvino|dml`。`auto` 依次尝试 DirectML、OpenVINO（GPU、CPU）和 ORT CPU。使用 `--list-eps` 查看原生运行库注册的 EP，通过 `active_ep`、`ep_device_label` 和 `ep_fallback` 核对检测器实际选择。
 - CPU 路径优先使用 `Ort::IoBinding` 复用张量。AV-14 默认把符合条件的 YUV420P 直接转成 RGB NCHW，显式 `--gpu-preprocess d3d11` 可对照 AV-13 路径。`--detect-interval` 默认 `1`；`auto` 是实验选项。242 帧对照中，追踪中位耗时下降，但有效吞吐与标注覆盖率均下降，详见 2.19 节。
-- 工作站的 Active Case 可新建和切换脱敏病例。`--case-store` 指定 CRC32 追加账本；录像、关键帧路径和 EQI 按病例保存。七阶段延迟分位数可在工作站、离线 HTML 和研究型 DICOM-SR JSON 查看。
+- AV-15 默认关闭 ORT 推理线程自旋，`--ort-spin 1` 用于对照。`auto` 按目标区域光流回环误差、尺度和置信度决定是否在当前帧回退全检。三组同轮实测及适用边界见 2.20 节。
+- 工作站的 Active Case 可新建和切换脱敏病例。`--case-store` 指定 CRC32 追加账本；录像、关键帧路径和 EQI 按病例保存。七阶段延迟与独立的 Queue Wait 分位数可在工作站、离线 HTML 和研究型 DICOM-SR JSON 查看。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
 - Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
 - C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
@@ -554,6 +555,56 @@ The AV13 column is a fresh control run, not the historical 11.42 FPS archive. Bo
 ```
 
 All 206 historical rows are retained. Each distinct AV14 archive adds three rows once.
+
+### 2.20 AV-15 / P22 ORT 自旋、队列等待与外推回退
+
+[Paired 102.mp4 measurements](experiments/av15_20261231T074329074398Z.json) · A → B → C, 242 consecutive outputs each, no FIFO or encoder drops. With full detection, disabling ORT spinning changed Infer P95 by **-6.857 ms** and P99 by **-25.605 ms** (B − A). Single sequential A/B/C round. Only A vs B isolates spinning; C changes scheduling, flow, HSV and tensor path too. Primary-only localization on sparse labels, not clinical sensitivity or a real-time guarantee.
+
+| ms: P50 / P95 / P99 | A: 1, spin 1 | B: 1, spin 0 | C: auto, spin 0 |
+| --- | --- | --- | --- |
+| decode | 2.9203 / 6.9229 / 15.8774 | 3.2073 / 5.9569 / 7.2482 | 2.7022 / 5.1203 / 6.5279 |
+| preprocess | 1.8360 / 7.6542 / 14.4500 | 1.9754 / 5.9861 / 11.5874 | 1.9756 / 3.3461 / 4.6280 |
+| infer | 73.1291 / 119.0541 / 157.9743 | 78.0763 / 112.1971 / 132.3694 | 60.1374 / 86.4607 / 95.8295 |
+| track | 30.9494 / 45.0883 / 51.6239 | 32.2400 / 42.6736 / 50.3514 | 5.4387 / 13.8009 / 17.7149 |
+| osd | 0.8212 / 2.7098 / 8.1278 | 0.9136 / 2.1113 / 5.9945 | 0.8092 / 1.5105 / 3.1210 |
+| encode | 7.3281 / 12.9056 / 19.5628 | 7.9055 / 13.1795 / 16.0004 | 7.2695 / 12.4498 / 16.5703 |
+| e2e | 497.3852 / 711.1151 / 805.3327 | 516.2279 / 659.7002 / 731.6529 | 148.5519 / 198.5510 / 240.3213 |
+| Queue Wait (P50 / P95) | 375.9262 / 558.8324 | 390.7340 / 506.7980 | 67.5657 / 98.2723 |
+| Infer (CNN calls only) | 73.1290 / 119.0540 / 157.9740 | 78.0760 / 112.1970 / 132.3690 | 61.8090 / 86.9410 / 95.8290 |
+
+| 102.mp4 | A | B | C |
+| --- | --- | --- | --- |
+| Decoder | FFmpeg-CPU | FFmpeg-CPU | FFmpeg-CPU |
+| Effective FPS | 12.454 | 12.198 | 15.158 |
+| Pipeline wall FPS | 12.329 | 12.087 | 15.125 |
+| CNN / skipped / aborted | 242 / 0 / 0 | 242 / 0 / 0 | 211 / 31 / 67 |
+| Reused feature frames | 0 | 0 | 196 |
+| Matched incl. predictions | 22/29 (75.86%) | 22/29 (75.86%) | 22/29 (75.86%) |
+| Matched and measured | 22/29 (75.86%) | 22/29 (75.86%) | 18/29 (62.07%) |
+| Primary frames / ID switches | 231 / 1 | 231 / 1 | 231 / 1 |
+
+| Comparison | Common frames | Mean px | P95 px | Max px | Effective FPS change | Wall FPS change |
+| --- | --- | --- | --- | --- | --- | --- |
+| B vs A | 231 | 0.000 | 0.000 | 0.000 | -2.06% | -1.96% |
+| C vs A | 231 | 4.775 | 29.800 | 33.652 | +21.71% | +22.68% |
+| C vs B | 231 | 4.775 | 29.800 | 33.652 | +24.27% | +25.13% |
+
+C vs A center distance by C decision (skip: 31 frames, P95 17.717 px; cnn: 200 frames, P95 30.090 px). A CNN call can still yield a coasting track. Guarding skipped frames does not bound differences on all frames. Matched coverage including predictions and coverage from fresh CNN observations are distinct.
+
+All runs: requested FIFO capacity 4, three warmups, QDQ INT8 CPU, ORT 2 threads, OpenCV and codec 1 each, FFmpeg file clock, synthetic audio, SIMD OSD and synchronous H.264 event encoding. Governor, stage 2 and PHI masking off for this public clip. A and B use `--detect-interval 1`, D3D11 async preprocessing, full-scale LK, no reuse and HSV stride 1. Only `--ort-spin` changes (1 → 0, default 0). A reproduces the AV-14 control settings on the new build, not its historical timings. Order and host load are uncontrolled.
+
+C uses `--detect-interval auto --ort-spin 0`, half-scale LK, background point reuse, HSV stride 2 and direct CPU YUV. Auto admits at most one prepared successor, applying backpressure before capture. A rejected extrapolation runs the CNN on that frame: aborts are a subset of calls, not skips. Target LK rejects round trips over 3.5 source pixels, insufficient support, area ratios outside 0.8–1.25, excessive displacement or decayed confidence. These are research thresholds, not validated safety bounds. This comparison cannot isolate individual checks. The detector cannot discover a new target on a skipped frame.
+
+`rt_engine_poll_latest_view_p22` returns 2328 bytes including the unchanged 2296-byte P21 prefix. Schema 22 `/api/health`, the cockpit, offline Summary HTML and research DICOM-SR JSON expose `queue_wait_p50_ms`, `queue_wait_p95_ms`, `extrapolation_aborted_frames` and `ort_spinning_enabled`. The DLL runs inference and tracking inline, so only the media handoff contributes to queue wait there. Older DLLs do not supply these fields.
+
+Nearest ranks over the final 256-sample window (242 frames here). Skips contribute zero to preprocess and Infer. CNN-only ranks use non-skipped CSV samples rounded to 0.001 ms. Queue Wait sums post-capture handoffs including blocked enqueue and media dispatch, excluding decoder read-ahead, pre-capture pacing and operator work. Stages overlap; percentiles cannot be added. E2E includes encoding. Effective FPS counts all outputs through the last inference decision from first capture; wall FPS is 242 / CLI `pipeline_wall_s` including media setup and drain, not display cadence or process startup.
+
+Coverage uses the primary box at IoU ≥ 0.5 on the 29 LDPolypVideo labeled positives; unknown labels are excluded. Predictions can sustain coverage without new observations. Center distance compares 560×480 primary outputs on common frames, including predictions; it is not error against annotations. The 212 historical CSV rows are retained. Each distinct AV-15 archive adds three rows once.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av15.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av15-archive experiments/av15_20261231T074329074398Z.json
+```
 
 ## 3. 消融实验与传输实测
 
