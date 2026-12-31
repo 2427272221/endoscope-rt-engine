@@ -531,6 +531,28 @@ class RtTelemetryP23(RtTelemetryP22):
 AV16_FIELDS = tuple(name for name, _ in RtTelemetryP23._fields_)
 
 
+class RtTelemetryP24(RtTelemetryP23):
+    _fields_ = [
+        ("fused_frontend_active", c_int32), ("gray_plane_reused_frames", c_uint64),
+        ("blur_suppressed_frames", c_uint64),
+    ]
+
+    def av17_dict(self):
+        return {
+            "fused_frontend_active": bool(self.fused_frontend_active),
+            "gray_plane_reused_frames": self.gray_plane_reused_frames,
+            "blur_suppressed_frames": self.blur_suppressed_frames,
+        }
+
+
+AV17_FIELDS = tuple(name for name, _ in RtTelemetryP24._fields_)
+
+
+def _validate_fused_frontend(fused_frontend):
+    if not isinstance(fused_frontend, int) or fused_frontend not in (0, 1):
+        raise ValueError("fused_frontend must be 0 or 1")
+
+
 def _validate_av16_config(kalman_track, fec_group):
     if not isinstance(kalman_track, int) or kalman_track not in (0, 1):
         raise ValueError("kalman_track must be 0 or 1")
@@ -770,6 +792,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p24"):
+            lib.rt_engine_poll_latest_view_p24.argtypes = [
+                c_void_p, POINTER(RtTelemetryP24), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p24.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p24"):
+            lib.rt_engine_configure_p24.argtypes = [c_void_p, c_int32]
+            lib.rt_engine_configure_p24.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p23"):
             lib.rt_engine_poll_latest_view_p23.argtypes = [
                 c_void_p, POINTER(RtTelemetryP23), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -1075,6 +1105,7 @@ class CppCoreEngine:
         detect_interval=1,
         kalman_track=1,
         fec_group=0,
+        fused_frontend=True,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1092,7 +1123,8 @@ class CppCoreEngine:
         _validate_av13_config(case_store, gpu_async)
         detect_interval = _normalize_detect_interval(detect_interval)
         _validate_av16_config(kalman_track, fec_group)
-        for suffix, telemetry in (("_p23", RtTelemetryP23),
+        _validate_fused_frontend(fused_frontend)
+        for suffix, telemetry in (("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
                                   ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
                                   ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
@@ -1177,6 +1209,7 @@ class CppCoreEngine:
             elif pip_zoom is not None or rtp_dst or sdp_out:
                 raise CppCoreError("AV5 configuration requires the P12 DLL")
             self.configure_p23(kalman_track, fec_group)
+            self.configure_p24(fused_frontend)
             if isinstance(self._telemetry, RtTelemetryP11):
                 self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
             elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
@@ -1261,6 +1294,7 @@ class CppCoreEngine:
         detect_interval=1,
         kalman_track=1,
         fec_group=0,
+        fused_frontend=True,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1269,7 +1303,25 @@ class CppCoreEngine:
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
-                   gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group)
+                   gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend)
+
+    def configure_p24(self, fused_frontend=True):
+        """Select fused grayscale generation and tracker reuse before start."""
+        _validate_fused_frontend(fused_frontend)
+        with self._lock:
+            handle = self._require_handle()
+            function = getattr(self._lib, "rt_engine_configure_p24", None)
+            if function is None:
+                if not fused_frontend:
+                    raise CppCoreUnsupportedError("Front-end configuration requires the P24 DLL")
+                return RT_RC_OK
+            return self._check(function(handle, int(fused_frontend)), "rt_engine_configure_p24")
+
+    def av17_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP24):
+                raise CppCoreUnsupportedError("AV17 telemetry requires the P24 DLL")
+            return self._telemetry.av17_dict()
 
     def configure_p23(self, kalman_track=1, fec_group=0):
         """Configure native tracking and optional RTP parity before start."""

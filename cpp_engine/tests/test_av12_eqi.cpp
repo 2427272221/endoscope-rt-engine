@@ -313,6 +313,10 @@ void test_poll_canaries_and_restart() {
         rt_engine_create_p6("models/polyp_best.onnx", 560, 480, 4, 0, "cpu", 0, 0, 1, ""),
         rt_engine_destroy);
     require(engine != nullptr, "P19 fixture model must be available");
+    require(rt_engine_configure_p24(nullptr, 1) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p24(engine.get(), -1) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p24(engine.get(), 2) == RT_RC_ERR_ARGUMENT,
+            "P24 must reject null engines and non-boolean modes");
     require(rt_engine_configure_gpu_preprocess(engine.get(), "invalid") == RT_RC_ERR_ARGUMENT &&
             rt_engine_configure_gpu_preprocess(engine.get(), nullptr) == RT_RC_ERR_ARGUMENT &&
             rt_engine_configure_gpu_preprocess(engine.get(), "cpu") == RT_RC_OK,
@@ -323,9 +327,19 @@ void test_poll_canaries_and_restart() {
             "P19 engine fixture must start");
     require(rt_engine_configure_gpu_preprocess(engine.get(), "auto") == RT_RC_ERR_STATE,
             "GPU preprocessing cannot be reconfigured while started");
+    require(rt_engine_configure_p24(engine.get(), 0) == RT_RC_ERR_STATE,
+            "a paused engine must not switch front ends");
     Guard<RtTelemetryP18> old;
     Guard<RtTelemetryP19> latest;
+    Guard<RtTelemetryP23> p23;
+    Guard<RtTelemetryP24> p24;
     RtFrameView view{};
+    const auto poll_frontend = [&] {
+        const auto code = rt_engine_poll_latest_view_p24(engine.get(), &p24.value, nullptr, 0, nullptr,
+                                                         nullptr, 0, nullptr, &view);
+        p24.check();
+        return code;
+    };
     require(rt_engine_step(engine.get()) == RT_RC_OK, "first P19 fixture step failed");
     require(rt_engine_poll_latest_view_p18(engine.get(), &old.value, nullptr, 0, nullptr,
                 nullptr, 0, nullptr, &view) == RT_RC_NEW_FRAME, "P18 poll must retain its ABI");
@@ -346,7 +360,26 @@ void test_poll_canaries_and_restart() {
     require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
                 nullptr, 0, nullptr, &view) == RT_RC_OK, "repeat poll must not publish a duplicate");
     require_close(latest.value.eqi_effective_seconds, prior_time, "polling cannot advance observation duration");
+    require(rt_engine_poll_latest_view_p23(engine.get(), &p23.value, nullptr, 0, nullptr,
+                nullptr, 0, nullptr, &view) == RT_RC_OK, "P23 must share the BGR cursor");
+    p23.check();
+    require(poll_frontend() == RT_RC_OK && p24.value.fused_frontend_active == 1 &&
+            p24.value.gray_plane_reused_frames == 2 && p24.value.p23.glare_ratio == p23.value.glare_ratio &&
+            p24.value.blur_suppressed_frames <= p23.value.artifact_suppressed_frames,
+            "P24 must count two reused planes, not polls, and preserve P23 artifact metrics");
+    RtPacketView packet{};
+    require(rt_engine_poll_latest_packet(engine.get(), &packet) == RT_RC_NEW_FRAME && packet.data &&
+            packet.header_bytes > 0 && packet.size_bytes >= 8 + packet.header_bytes,
+            "polling P24 must not consume the encoded packet");
+    const std::string_view metadata(reinterpret_cast<const char*>(packet.data + 8),
+                                    static_cast<std::size_t>(packet.header_bytes));
+    const std::string_view health = rt_engine_get_health_json(engine.get());
+    for (const auto field : {R"("schema_version":24)", R"("fused_frontend_active":true)",
+                             R"("gray_plane_reused_frames":2)", R"("blur_suppressed_frames":)"})
+        require(metadata.find(field) != std::string_view::npos && health.find(field) != std::string_view::npos,
+                "P24 health and packet metadata must reflect the same published frames");
     require(rt_engine_stop(engine.get()) == RT_RC_OK &&
+            rt_engine_configure_p24(engine.get(), 0) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
             "P19 engine fixture must restart");
     require(rt_engine_poll_latest_view_p19(engine.get(), &latest.value, nullptr, 0, nullptr,
@@ -354,6 +387,12 @@ void test_poll_canaries_and_restart() {
     latest.check();
     require_close(latest.value.eqi_score, 0, "engine restart must clear EQI");
     require_close(latest.value.eqi_effective_seconds, 0, "engine restart must clear observation time");
+    require(poll_frontend() == RT_RC_OK && p24.value.fused_frontend_active == 0 &&
+            p24.value.gray_plane_reused_frames == 0 && p24.value.blur_suppressed_frames == 0,
+            "restart must clear P24 session counters before a new frame");
+    require(rt_engine_step(engine.get()) == RT_RC_OK && poll_frontend() == RT_RC_NEW_FRAME &&
+            p24.value.fused_frontend_active == 0 && p24.value.gray_plane_reused_frames == 0,
+            "legacy processing must never claim fused gray-plane reuse");
     require(rt_engine_stop(engine.get()) == RT_RC_OK, "P19 engine fixture must stop");
 }
 } // namespace

@@ -248,12 +248,19 @@ struct RobustnessStats {
     int current_target_bitrate_kbps = 0;
 };
 
+struct FrontEndStats {
+    bool fused_frontend_active = true;
+    std::uint64_t gray_plane_reused_frames = 0;
+    std::uint64_t blur_suppressed_frames = 0;
+};
+
 struct AccelerationStats {
     std::uint64_t processed = 0, skipped = 0, reused = 0;
     bool yuv_direct = false;
     int interval = 1;
     SchedulingStats scheduling{};
     RobustnessStats robustness{};
+    FrontEndStats frontend{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -317,6 +324,26 @@ inline std::string health_json(const RtTelemetryP23& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":22"), 19, "\"schema_version\":23");
     json.pop_back();
     append_p23_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP24 idle_p24(std::string_view id, std::uint64_t count, int interval = 1,
+                              bool spin = false, bool fused_frontend = true) {
+    return {idle_p23(id, count, interval, spin), fused_frontend ? 1 : 0, 0, 0};
+}
+
+template<class Output, class Stats>
+inline void append_p24_json(Output out, const Stats& stats) {
+    std::format_to(out, R"(,"fused_frontend_active":{},"gray_plane_reused_frames":{},"blur_suppressed_frames":{})",
+                   stats.fused_frontend_active != 0, stats.gray_plane_reused_frames, stats.blur_suppressed_frames);
+}
+
+inline std::string health_json(const RtTelemetryP24& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p23, state, processed);
+    json.replace(json.find("\"schema_version\":23"), 19, "\"schema_version\":24");
+    json.pop_back();
+    append_p24_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }

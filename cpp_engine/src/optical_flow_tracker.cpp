@@ -1245,18 +1245,25 @@ struct OpticalFlowTracker::Impl {
         return Reject::None;
     }
 
-    void ensure_flow(const cv::Mat& gray, int frame_index, bool auto_gate = false) {
+    void ensure_flow(const cv::Mat& gray, int frame_index, bool auto_gate, cv::Mat* gray_half) {
         if (gray.empty() || gray.type() != CV_8UC1) {
             throw std::invalid_argument("tracker requires a CV_8UC1 gray frame");
         }
-        if (prepared_ && prepared_index_ == frame_index && prepared_size_ == gray.size()) return;
+        if (prepared_ && prepared_index_ == frame_index && prepared_size_ == gray.size() &&
+            prepared_half_ == gray_half) return;
+        if (borrowed_half_) current_gray_.release();
+        borrowed_half_ = false;
         flow_start_ns_ = steady_now_ns();
         ScopedTraceEvent flow_trace(profiler_, "flow_4dof", "tracker",
                                     static_cast<std::uint64_t>(std::max(0, frame_index)));
         flow_ = {};
         const double s = options_.flow_scale;
-        if (options_.max_flow_points && cvRound(gray.cols * s) > 0 && cvRound(gray.rows * s) > 0) {
-            if (s == 1.0) gray.copyTo(current_gray_);
+        const cv::Size scaled(cvRound(gray.cols * s), cvRound(gray.rows * s));
+        if (options_.max_flow_points && scaled.width > 0 && scaled.height > 0) {
+            borrowed_half_ = s == 0.5 && gray_half && gray_half->u &&
+                gray_half->type() == CV_8UC1 && gray_half->size() == scaled;
+            if (borrowed_half_) current_gray_ = *gray_half;
+            else if (s == 1.0) gray.copyTo(current_gray_);
             else cv::resize(gray, current_gray_, {}, s, s, cv::INTER_AREA);
             if (previous_gray_.size() == current_gray_.size() &&
                 gray.cols == width_ && gray.rows == height_) {
@@ -1275,6 +1282,7 @@ struct OpticalFlowTracker::Impl {
         flow_done_ns_ = steady_now_ns();
         prepared_index_ = frame_index;
         prepared_size_ = gray.size();
+        prepared_half_ = gray_half;
         prepared_ = true;
     }
 
@@ -1387,11 +1395,12 @@ struct OpticalFlowTracker::Impl {
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index, const cv::Mat& gray,
                         double blur_score, double glare_ratio, double timestamp_s,
-                        const TrackerTraceCallback& trace, const cv::Mat& bgr, bool skipped) {
+                        const TrackerTraceCallback& trace, const cv::Mat& bgr, bool skipped,
+                        cv::Mat* gray_half) {
         if (!bgr.empty() && (bgr.size() != gray.size() || bgr.type() != CV_8UC3)) {
             throw std::invalid_argument("Re-ID requires a matching BGR frame");
         }
-        ensure_flow(gray, frame_index, skipped && options_.kalman_track);
+        ensure_flow(gray, frame_index, skipped && options_.kalman_track, gray_half);
         prepared_ = false;
         auto& flow = flow_;
         if (trace) trace("LK_OpticalFlow", flow_start_ns_, flow_done_ns_);
@@ -1546,7 +1555,15 @@ struct OpticalFlowTracker::Impl {
             frame.velocity_px_s = primary->velocity_px_s;
         }
 
-        std::swap(previous_gray_, current_gray_);
+        frame.gray_plane_reused = borrowed_half_;
+        if (borrowed_half_) {
+            // Retain this plane for LK and return the old allocation to its producer.
+            std::swap(previous_gray_, *gray_half);
+            current_gray_.release();
+            borrowed_half_ = false;
+        } else {
+            std::swap(previous_gray_, current_gray_);
+        }
         last_frame_index_ = frame_index;
         has_frame_ = true;
         return frame;
@@ -1567,7 +1584,8 @@ struct OpticalFlowTracker::Impl {
     std::vector<uchar> status_;
     std::vector<float> errors_;
     FlowResult flow_;
-    bool prepared_ = false;
+    bool prepared_ = false, borrowed_half_ = false;
+    const cv::Mat* prepared_half_ = nullptr;
     int prepared_index_ = 0;
     cv::Size prepared_size_;
     std::uint64_t flow_start_ns_ = 0, flow_done_ns_ = 0;
@@ -1611,8 +1629,8 @@ void OpticalFlowTracker::set_profiler(ExecutionProfiler* profiler) noexcept {
     impl_->profiler_ = profiler;
 }
 
-bool OpticalFlowTracker::prepare_flow(const cv::Mat& gray, int frame_index) {
-    impl_->ensure_flow(gray, frame_index, true);
+bool OpticalFlowTracker::prepare_flow(const cv::Mat& gray, int frame_index, cv::Mat* gray_half) {
+    impl_->ensure_flow(gray, frame_index, true, gray_half);
     return impl_->flow_.can_skip;
 }
 
@@ -1623,9 +1641,10 @@ ExtrapolationRejection OpticalFlowTracker::extrapolation_rejection() const noexc
 TrackerFrame OpticalFlowTracker::update(
     const std::vector<TrackDetection>& detections, int frame_index,
     const cv::Mat& gray, double blur_score, double glare_ratio,
-    double timestamp_s, const TrackerTraceCallback& trace, const cv::Mat& bgr, bool skipped) {
+    double timestamp_s, const TrackerTraceCallback& trace, const cv::Mat& bgr, bool skipped,
+    cv::Mat* gray_half) {
     return impl_->update(detections, frame_index, gray, blur_score,
-                         glare_ratio, timestamp_s, trace, bgr, skipped);
+                         glare_ratio, timestamp_s, trace, bgr, skipped, gray_half);
 }
 
 }  // namespace rt

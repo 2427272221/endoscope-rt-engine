@@ -74,6 +74,7 @@ struct EmbeddedWsServerConfig {
     std::string case_store = "data/cases_catalog.jsonl";
     bool gpu_async = true;
     int detect_interval = 1;
+    bool fused_frontend = true;
 };
 
 class EmbeddedWsServer {

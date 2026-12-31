@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "av16", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "av16", "av17", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -512,7 +512,7 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ")):
+            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ", "AV17 ")):
                 run[line[:4].lower()] = json.loads(line[5:])
         if "av15" in run:
             run["pipeline_wall_s"] = float(re.search(r"\bpipeline_wall_s=([\d.]+)", completed.stdout)[1])
@@ -801,8 +801,11 @@ def _append_measurements(rows, *, archive=False):
 
     def identity(row):
         if archive:
-            fields = ("experiment", "source", "scope") if row["experiment"] == "av12" else (
-                "experiment", "source", "scope", "variant", "video")
+            fields = ("experiment", "source", "scope")
+            if row["experiment"] != "av12":
+                fields += ("variant", "video")
+            if row["experiment"] == "av17":
+                fields += ("scene", "trial")
             return tuple(row.get(field, "") for field in fields)
         return frozenset((key, str(value)) for key, value in row.items() if value not in (None, ""))
 
@@ -2097,6 +2100,110 @@ First {net['congestion_reports']} reports congested, then clean. `{net['encoder_
     print(f'Published AV16 from {source}; {count} rows')
 
 
+def refresh_av17(archive_path):
+    """Regenerate P24 tables without decoding media or replacing historical measurements."""
+    from experiments.benchmark_av17 import OPTICAL_MODELS, PAIR_CLIP, summarize
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    runs, paired, raw = summarize(result)
+    limits = ('One workstation, two counterbalanced paired rounds on the same clip, four sparse-label sources, '
+              'and two modeled stress cases. This is not a clinical validation or prevalence estimate.')
+    base = dict(experiment='av17', phase='P24', source=source, limitations=limits)
+    rows = [dict(base, scope='paired-round' if s['trial'].startswith('pair') else 'clip', **s) for s in runs]
+    rows.extend(dict(base, scope='paired-pooled', video=PAIR_CLIP, variant=arm, scene='raw', **s)
+                for arm, s in paired.items())
+    rows.append(dict(base, scope='scene-pooled', video='all-originals', variant='F1', scene='raw', **raw))
+
+    def timing(arm, group, sample):
+        times = ' / '.join(f"{sample[f'artifact_{rank}_ms']:.4f}" for rank in ('mean', 'p95', 'max'))
+        return [group, arm, sample['frames_processed'], sample['frames_inferred'], times,
+                sample['gray_plane_reused_frames'], f"{sample['effective_fps']:.3f}", f"{sample['pipeline_wall_fps']:.3f}"]
+
+    pair_table = markdown_table(
+        ['Round', 'Arm', 'Outputs', 'CNN frames', 'Front end mean / P95 / max ms', 'Gray reuse', 'Effective FPS', 'Wall FPS'],
+        [timing(s['variant'], s['trial'], s) for s in runs if s['trial'].startswith('pair')]
+        + [timing(arm, 'Pooled', s) for arm, s in paired.items()])
+    scene_names = {'raw': 'Original', 'modeled_glare': 'Modeled wet-surface glare', 'modeled_blur': 'Modeled withdrawal blur'}
+
+    def scene(label, sample):
+        def px(key):
+            value = sample[key]
+            return 'N/A' if value is None else f'{value:.3f}'
+
+        return [label, sample['frames_processed'], sample['gt_positive_frames'], sample['gt_pairs'], sample['matched_frames'],
+                px('gt_center_mean_px'), px('gt_center_p95_px'), f"{sample['gt_miou']:.4f}",
+                f"{sample['artifact_suppressed_frames']} / {sample['glare_suppressed_frames']} / {sample['blur_suppressed_frames']}",
+                f"{sample['effective_fps']:.3f} / {sample['pipeline_wall_fps']:.3f}"]
+
+    scene_cases = [s for s in runs[1:] if s['trial'] != 'pair-2']
+
+    def case_label(s):
+        bounds = ''
+        if s['scene'] in OPTICAL_MODELS:
+            model = OPTICAL_MODELS[s['scene']]
+            bounds = f" ({model['start']}–{model['stop'] - 1})"
+        return f"{scene_names[s['scene']]} {s['video']}{bounds}"
+
+    scene_table = markdown_table(
+        ['Scene / clip (F1 unless stated)', 'Outputs', 'GT+', 'GT box pairs', 'IoU ≥ 0.5', 'Mean px', 'P95 px', 'mIoU',
+         'Attenuated total / glare / blur', 'Effective / wall FPS'],
+        [scene(f'{PAIR_CLIP} pair pooled ({arm})', s) for arm, s in paired.items()]
+        + [scene(case_label(s), s) for s in scene_cases]
+        + [scene('Originals pooled (one pass per clip)', raw)])
+    quality_table = markdown_table(
+        ['Scene / clip', 'Peak glare %', 'Min. Laplacian variance', 'Glare >15% / variance <40', 'YUV direct frames', 'Decoder'],
+        [[case_label(s), f"{100 * s['max_glare_ratio']:.2f}", f"{s['min_sharpness_score']:.2f}",
+          f"{s['glare_threshold_frames']} / {s['blur_threshold_frames']}", s['yuv_direct_frames'], s['demuxer_backend']]
+         for s in scene_cases])
+    blur_model = OPTICAL_MODELS['modeled_blur']
+    blur_dx, blur_dy = blur_model['translation_px']
+    a, b = (paired[arm] for arm in ('F0', 'F1'))
+    speed = (b['effective_fps'] / a['effective_fps'] - 1) * 100
+    reduction = (1 - b['artifact_mean_ms'] / a['artifact_mean_ms']) * 100
+    budget = 'met' if b['artifact_mean_ms'] < .25 else 'not met'
+    historical = (b['effective_fps'] / 11.032 - 1) * 100
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 29. AV-17 / P24 fused front end and multi-clip validation', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.22 AV-17 / P24 融合前端与多片段实测', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 17, marker)
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[Archived frame observations]({link}) · {limits}
+
+**Paired throughput.** F0 (`--fused-frontend 0`) and F1 (`1`, default) process the same 242 original 102.mp4 frames and INT8 QDQ model in lossless FIFO order. Only the front-end switch changes: both use AV-16 C1 (ORT CPU, two threads, spin off, automatic detection interval, Kalman on, flow scale 0.5, feature reuse, FFmpeg, direct YUV, synchronous media). Order: F0 → F1 → F1 → F0. Timings include the cold frames and the front-end analysis, not CNN time. Effective FPS is outputs from first capture to the last inference decision; wall FPS uses the native pipeline wall interval. Pooled rates use total frames divided by total measured time.
+
+{pair_table}
+
+Pooled F1 front-end mean **{b['artifact_mean_ms']:.4f} ms** vs F0 **{a['artifact_mean_ms']:.4f} ms** ({reduction:+.2f}% reduction); the <0.25 ms target was **{budget}**. Effective throughput changed **{speed:+.2f}%** in the pair. AV-16 C1's historical mean was 0.6273 ms and its effective rate was 11.032 FPS (F1 is {historical:+.2f}% relative to that separately collected rate, not the controlled comparison).
+
+**Scene localization.** Raw inputs are unmodified LDPolypVideo validation clips, not selected natural impairment examples. Unknown frames are not negatives. GT pairs count each labeled positive with a primary box, even when overlap is zero; center error uses these pairs with nearest-rank P95. mIoU uses every labeled positive, assigning zero to a missing box. Hits use IoU ≥ 0.5. Paired pooled GT counts include two observations per source label. The original-scene pool uses the first F1 102 pass and one pass on each other clip. Predictions are not detector hits, and metrics are not held-out clinical performance.
+
+{scene_table}
+
+{quality_table}
+
+**Modeled stress (not naturally captured artifacts).** The glare control adds gently drifting, neutral specular lobes to decoded 102.mp4 in approximate linear light with sensor clipping. The blur control averages {blur_model['exposure_samples']} ordered camera poses on each decoded 117.mp4 frame over one symmetric exposure ({blur_dx:g} × {blur_dy:g} px directional travel, {blur_model['zoom_span']:.1%} zoom span); labels remain at the mid-exposure pose. These offline models are calibrated against the native glare and Laplacian gates, not a calibrated physical endoscope. Frames are saved as temporary lossless FFV1; decoder/preprocessing work differs from the raw MP4 paths, so scene FPS is descriptive, not a controlled cross-codec comparison. Pure glare and blur counts partition actual pre-tracker confidence attenuations by the stronger active signal (ties count as blur). Threshold crossings can occur without a candidate and do not establish false-positive reduction.
+
+The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pair-round, two pair-pooled, five scene-clip and one raw scene-pool row once. Schema 24 reports fused-front-end status, gray-plane reuse and blur suppression while preserving the P23 prefix.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av17.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av17-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV17 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2476,6 +2583,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av17-archive":
+        refresh_av17(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av16-archive":
         refresh_av16(Path(sys.argv[2]))
         return
@@ -2521,7 +2632,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..16)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..17)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

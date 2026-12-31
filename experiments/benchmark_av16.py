@@ -86,7 +86,7 @@ def inject(directory):
         writer.release()
     run = run_cpp_case('cpp_fifo', video, detector, directory,
                        ('--ep', 'cpu', '--gpu-preprocess', 'cpu', '--audio-source', 'off',
-                        '--no-governor', '--no-stage2', '--phi-mask', 'off'))
+                        '--no-governor', '--no-stage2', '--phi-mask', 'off', '--fused-frontend', '0'))
     fields = ('glare_ratio', 'sharpness_score', 'confidence_scale', 'top_polyp_score',
               'artifact_flagged', 'artifact_suppressed', 'clear_frame_ratio')
     return {name: {k: float(row[k]) for k in fields} for name, row in

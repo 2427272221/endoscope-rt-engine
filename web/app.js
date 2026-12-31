@@ -564,6 +564,9 @@
     ortSpinningEnabled: document.getElementById("ortSpinningEnabled"),
     glareRatio: document.getElementById("glareRatio"),
     artifactSuppressedFrames: document.getElementById("artifactSuppressedFrames"),
+    fusedFrontendActive: document.getElementById("fusedFrontendActive"),
+    grayPlaneReusedFrames: document.getElementById("grayPlaneReusedFrames"),
+    blurSuppressedFrames: document.getElementById("blurSuppressedFrames"),
     fecRecoveredPackets: document.getElementById("fecRecoveredPackets"),
     currentTargetBitrateKbps: document.getElementById("currentTargetBitrateKbps"),
     runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
@@ -1677,6 +1680,27 @@
     return Number.isFinite(value) && value >= 0 ? value : null;
   }
 
+  function hasAv17Telemetry(data) {
+    return data.fused_frontend_active != null || data.gray_plane_reused_frames != null ||
+      data.blur_suppressed_frames != null;
+  }
+
+  function av17Snapshot(right) {
+    return {
+      fused_frontend_active: nativeFlag(right?.fused_frontend_active),
+      gray_plane_reused_frames: nativeCount(right?.gray_plane_reused_frames),
+      blur_suppressed_frames: nativeCount(right?.blur_suppressed_frames),
+    };
+  }
+
+  function av17Readout(data) {
+    return {
+      fusedFrontendActive: data.fused_frontend_active === null ? "--" : data.fused_frontend_active ? "ON" : "OFF",
+      grayPlaneReusedFrames: formatInteger(data.gray_plane_reused_frames),
+      blurSuppressedFrames: formatInteger(data.blur_suppressed_frames),
+    };
+  }
+
   function hasAv16Telemetry(data) {
     // Earlier packets include a different glare estimate in the base telemetry.
     return data?.artifact_suppressed_frames != null || data?.fec_recovered_packets != null ||
@@ -2188,6 +2212,10 @@
           latest.nativeResilience = av16Snapshot(health);
           Object.assign(latest.right, latest.nativeResilience);
         }
+        if (latest.nativeFrontend || (!hasAv17Telemetry(latest.right) && hasAv17Telemetry(health))) {
+          latest.nativeFrontend = av17Snapshot(health);
+          Object.assign(latest.right, latest.nativeFrontend);
+        }
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2390,6 +2418,9 @@
     for (const [key, value] of Object.entries(av14Readout(acceleration))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av15Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av16Readout(right))) dom[key].textContent = value;
+    const frontend = av17Snapshot(right);
+    for (const [key, value] of Object.entries(av17Readout(frontend))) dom[key].textContent = value;
+    dom.fusedFrontendActive.dataset.level = frontend.fused_frontend_active ? "good" : "info";
     dom.yuvDirectPreprocess.dataset.level = acceleration.yuv_direct_preprocess_active ? "good" : "info";
     updateIntervalControl(acceleration.detect_interval);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
@@ -3296,6 +3327,10 @@
         if (hasAv16Telemetry(right)) latest.nativeResilience = null;
         else Object.assign(right, latest.nativeResilience);
       }
+      if (latest.nativeFrontend) {
+        if (hasAv17Telemetry(right)) latest.nativeFrontend = null;
+        else Object.assign(right, latest.nativeFrontend);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3667,6 +3702,7 @@
     const acceleration = av14Snapshot(r);
     const scheduling = av15Snapshot(r);
     const resilience = av16Snapshot(r);
+    const frontend = av17Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3709,6 +3745,7 @@
       ...acceleration,
       ...scheduling,
       ...resilience,
+      ...frontend,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3792,6 +3829,12 @@
             num("Artifact-suppressed frames", resilience.artifact_suppressed_frames, "1"),
             num("FEC recovered packets", resilience.fec_recovered_packets, "1"),
             num("Current ABR target", resilience.current_target_bitrate_kbps, "kbit/s"),
+          ]),
+          group("Native frame front end", [
+            num("Fused front end active", frontend.fused_frontend_active === null
+              ? null : Number(frontend.fused_frontend_active), "1"),
+            num("Gray plane reused frames", frontend.gray_plane_reused_frames, "1"),
+            num("Blur-suppressed frames", frontend.blur_suppressed_frames, "1"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -3982,8 +4025,11 @@
 
   function buildAv16Report(right) {
     const view = av16Readout(right);
+    const frontend = av17Readout(av17Snapshot(right));
     return `<section class="report-card"><h2>Image artifacts and RTP recovery</h2>
-      <p>Specular glare: ${view.glareRatio} · Artifact-suppressed frames: ${view.artifactSuppressedFrames}</p>
+      <p>Fused front end: ${frontend.fusedFrontendActive} · Gray plane reused frames: ${frontend.grayPlaneReusedFrames}</p>
+      <p>Specular glare: ${view.glareRatio} · Artifact-suppressed frames: ${view.artifactSuppressedFrames} · Blur-suppressed frames: ${frontend.blurSuppressedFrames}</p>
+      <p>Gray reuse counts frames tracked with the fused planes. The suppression total includes blur; the remaining frames are glare-only.</p>
       <p>FEC recovered packets: ${view.fecRecoveredPackets} · Current ABR target: ${view.currentTargetBitrateKbps}</p>
       <p>Glare is the latest frame's bright, low-saturation pixel share. FEC counts packets recovered without a round trip, not parity transmissions or retransmissions. The ABR target is not measured throughput.</p></section>`;
   }

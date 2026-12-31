@@ -57,6 +57,7 @@ struct PipelineConfig {
     int threads = 0;
     bool ort_spin = false;
     bool kalman_track = true;
+    bool fused_frontend = true;
     int fec_group = 0;
     int warmup = 3;
     int capacity = 4;
@@ -161,6 +162,7 @@ struct PipelineSummary {
     std::string av14_json;
     std::string av15_json;
     std::string av16_json;
+    std::string av17_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

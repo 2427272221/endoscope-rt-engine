@@ -659,6 +659,55 @@ First 20 reports congested, then clean. `libx264`, bounds 450–1200 kbps, 0 enc
 .venv/Scripts/python.exe experiments/run_ablation.py --av16-archive experiments/av16_20261231T090731862873Z.json
 ```
 
+### 2.22 AV-17 / P24 融合前端与多片段实测
+
+[Archived frame observations](experiments/av17_20261231T095747402252Z.json) · One workstation, two counterbalanced paired rounds on the same clip, four sparse-label sources, and two modeled stress cases. This is not a clinical validation or prevalence estimate.
+
+**Paired throughput.** F0 (`--fused-frontend 0`) and F1 (`1`, default) process the same 242 original 102.mp4 frames and INT8 QDQ model in lossless FIFO order. Only the front-end switch changes: both use AV-16 C1 (ORT CPU, two threads, spin off, automatic detection interval, Kalman on, flow scale 0.5, feature reuse, FFmpeg, direct YUV, synchronous media). Order: F0 → F1 → F1 → F0. Timings include the cold frames and the front-end analysis, not CNN time. Effective FPS is outputs from first capture to the last inference decision; wall FPS uses the native pipeline wall interval. Pooled rates use total frames divided by total measured time.
+
+| Round | Arm | Outputs | CNN frames | Front end mean / P95 / max ms | Gray reuse | Effective FPS | Wall FPS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| pair-1 | F0 | 242 | 209 | 0.1967 / 0.3738 / 0.5088 | 0 | 25.016 | 24.936 |
+| pair-1 | F1 | 242 | 209 | 0.2500 / 0.4086 / 0.8490 | 242 | 25.022 | 24.930 |
+| pair-2 | F1 | 242 | 209 | 0.3833 / 0.8105 / 3.7898 | 242 | 23.298 | 23.238 |
+| pair-2 | F0 | 242 | 209 | 0.2746 / 0.4990 / 6.5725 | 0 | 22.698 | 22.634 |
+| Pooled | F0 | 484 | 418 | 0.2357 / 0.4263 / 6.5725 | 0 | 23.801 | 23.729 |
+| Pooled | F1 | 484 | 418 | 0.3166 / 0.6406 / 3.7898 | 484 | 24.129 | 24.054 |
+
+Pooled F1 front-end mean **0.3166 ms** vs F0 **0.2357 ms** (-34.35% reduction); the <0.25 ms target was **not met**. Effective throughput changed **+1.38%** in the pair. AV-16 C1's historical mean was 0.6273 ms and its effective rate was 11.032 FPS (F1 is +118.72% relative to that separately collected rate, not the controlled comparison).
+
+**Scene localization.** Raw inputs are unmodified LDPolypVideo validation clips, not selected natural impairment examples. Unknown frames are not negatives. GT pairs count each labeled positive with a primary box, even when overlap is zero; center error uses these pairs with nearest-rank P95. mIoU uses every labeled positive, assigning zero to a missing box. Hits use IoU ≥ 0.5. Paired pooled GT counts include two observations per source label. The original-scene pool uses the first F1 102 pass and one pass on each other clip. Predictions are not detector hits, and metrics are not held-out clinical performance.
+
+| Scene / clip (F1 unless stated) | Outputs | GT+ | GT box pairs | IoU ≥ 0.5 | Mean px | P95 px | mIoU | Attenuated total / glare / blur | Effective / wall FPS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 102.mp4 pair pooled (F0) | 484 | 58 | 58 | 56 | 11.963 | 27.091 | 0.6961 | 0 / 0 / 0 | 23.801 / 23.729 |
+| 102.mp4 pair pooled (F1) | 484 | 58 | 58 | 56 | 11.963 | 27.091 | 0.6961 | 0 / 0 / 0 | 24.129 / 24.054 |
+| Original 102.mp4 | 242 | 29 | 29 | 28 | 11.963 | 27.091 | 0.6961 | 0 / 0 / 0 | 25.022 / 24.930 |
+| Original 101.mp4 | 181 | 20 | 19 | 16 | 15.619 | 72.434 | 0.5978 | 0 / 0 / 0 | 22.655 / 22.510 |
+| Original 103.mp4 | 132 | 13 | 0 | 0 | N/A | N/A | 0.0000 | 0 / 0 / 0 | 23.244 / 23.170 |
+| Original 117.mp4 | 59 | 6 | 1 | 1 | 7.076 | 7.076 | 0.1289 | 2 / 0 / 2 | 25.389 / 24.728 |
+| Modeled wet-surface glare 102.mp4 (0–95) | 96 | 10 | 10 | 10 | 8.492 | 19.250 | 0.7564 | 82 / 82 / 0 | 25.020 / 24.800 |
+| Modeled withdrawal blur 117.mp4 (0–58) | 59 | 6 | 0 | 0 | N/A | N/A | 0.0000 | 18 / 0 / 18 | 25.153 / 24.780 |
+| Originals pooled (one pass per clip) | 614 | 68 | 49 | 45 | 13.281 | 40.888 | 0.4841 | 2 / 0 / 2 | 23.925 / 23.770 |
+
+| Scene / clip | Peak glare % | Min. Laplacian variance | Glare >15% / variance <40 | YUV direct frames | Decoder |
+| --- | --- | --- | --- | --- | --- |
+| Original 102.mp4 | 7.77 | 100.97 | 0 / 0 | 242 | FFmpeg-CPU |
+| Original 101.mp4 | 13.51 | 109.36 | 0 / 0 | 181 | FFmpeg-CPU |
+| Original 103.mp4 | 8.52 | 391.74 | 0 / 0 | 132 | FFmpeg-CPU |
+| Original 117.mp4 | 4.32 | 20.04 | 0 / 9 | 59 | FFmpeg-CPU |
+| Modeled wet-surface glare 102.mp4 (0–95) | 40.26 | 165.34 | 96 / 0 | 0 | FFmpeg-CPU |
+| Modeled withdrawal blur 117.mp4 (0–58) | 4.11 | 3.08 | 0 / 57 | 0 | FFmpeg-CPU |
+
+**Modeled stress (not naturally captured artifacts).** The glare control adds gently drifting, neutral specular lobes to decoded 102.mp4 in approximate linear light with sensor clipping. The blur control averages 21 ordered camera poses on each decoded 117.mp4 frame over one symmetric exposure (22 × 7.7 px directional travel, 3.5% zoom span); labels remain at the mid-exposure pose. These offline models are calibrated against the native glare and Laplacian gates, not a calibrated physical endoscope. Frames are saved as temporary lossless FFV1; decoder/preprocessing work differs from the raw MP4 paths, so scene FPS is descriptive, not a controlled cross-codec comparison. Pure glare and blur counts partition actual pre-tracker confidence attenuations by the stronger active signal (ties count as blur). Threshold crossings can occur without a candidate and do not establish false-positive reduction.
+
+The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pair-round, two pair-pooled, five scene-clip and one raw scene-pool row once. Schema 24 reports fused-front-end status, gray-plane reuse and blur suppression while preserving the P23 prefix.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av17.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av17-archive experiments/av17_20261231T095747402252Z.json
+```
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

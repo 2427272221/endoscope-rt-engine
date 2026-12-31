@@ -28,7 +28,8 @@ def capture(directory, arm, kalman=False):
             '--clip-dir', str(directory / 'fifo'), '--audio-source', 'synthetic', '--async-media', 'off',
             '--burn-osd', 'on', '--osd-simd', 'on', '--no-governor', '--no-stage2', '--flow-scale', scale,
             '--flow-reuse', reuse, '--hsv-stride', stride, '--detect-interval', str(interval), '--ort-spin', str(spin))
-    run = run_cpp_case('cpp_fifo', VIDEO, MODEL, directory, (*args, '--kalman-track', str(int(kalman))))
+    run = run_cpp_case('cpp_fifo', VIDEO, MODEL, directory,
+                       (*args, '--kalman-track', str(int(kalman)), '--fused-frontend', '0'))
     rows, telemetry = run['frames'], run['av15']
     if (len(rows) != FRAMES or run['frames_captured'] != FRAMES or any(run[key] for key in CPP_COUNTERS) or
             telemetry['ort_spinning_enabled'] is not bool(spin) or telemetry['detect_interval'] != interval):

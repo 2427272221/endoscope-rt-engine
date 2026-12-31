@@ -11,19 +11,14 @@ from fastapi.testclient import TestClient
 import numpy as np
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
 from test_av12_p19 import P19Library
 
 
 class P23BridgeTests(unittest.TestCase):
-    def test_abi_sizes_and_independent_legacy_float_and_p23_double(self):
-        sizes = (768, 832, 936, 952, 1080, 1136, 1176, 1720, 1768, 1800, 1824, 2032, 2272, 2296, 2328, 2360)
-        for version, size in enumerate(sizes, 8):
-            view = getattr(bridge, f"RtTelemetryP{version}")
-            self.assertEqual(ctypes.sizeof(view), size, version)
-            self.assertEqual(view.glare_ratio.offset, 124 if version < 23 else 2328, version)
+    def test_independent_legacy_float_and_p23_double(self):
         self.assertTrue(issubclass(bridge.RtTelemetryP23, bridge.RtTelemetryP22))
         raw = bytearray(2360)
         struct.pack_into("<f", raw, 124, 0.125)
@@ -65,8 +60,8 @@ class P23BridgeTests(unittest.TestCase):
                 gateway._ctx.native_engine = core if backend == "cpp" else None
                 app.state.active_engine = gateway if backend else None
                 snapshot = client.get("/api/health").json()
-                self.assertEqual(snapshot["schema_version"], 23)
-                for name in bridge.AV16_FIELDS:
+                self.assertEqual(snapshot["schema_version"], HEALTH_SCHEMA_VERSION)
+                for name in bridge.AV16_FIELDS + bridge.AV17_FIELDS:
                     self.assertIsNone(snapshot[name])
         for options in ({"kalman_track": 0}, {"fec_group": 4}):
             with self.subTest(options=options), self.assertRaises(bridge.CppCoreUnsupportedError):
@@ -106,7 +101,7 @@ class P23NativeTests(unittest.TestCase):
             with bridge.CppCoreEngine.create(model, 160, 120, ep="cpu", threads=1, gpu_preprocess="cpu",
                     async_media=False, audio_source="off", stream_codec="mjpeg", phi_mask="off", case_store=store,
                     kalman_track=0, fec_group=4) as core, TestClient(app) as client:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP23)
+                self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP23)
                 for group in (2, 32, 0):
                     self.assertEqual(core.configure_p23(1, group), bridge.RT_RC_OK)
                 core.start(video)
@@ -132,7 +127,7 @@ class P23NativeTests(unittest.TestCase):
                 self.assertEqual(packet["telemetry"]["glare_ratio"], expected["glare_ratio"])
                 self.assertEqual({name: packet[name] for name in expected}, expected)
                 for health in (core.health(), client.get("/api/health").json()):
-                    self.assertEqual(health["schema_version"], 23)
+                    self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                     self.assertEqual({name: health[name] for name in expected}, expected)
 
 

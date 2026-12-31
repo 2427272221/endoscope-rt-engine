@@ -416,7 +416,8 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .resilience-card { border-top: 2px solid var(--sky); }
 .resilience-card .qc-readout strong { font-size: 14px; color: var(--teal-bright); }
 .resilience-card .qc-readout strong::before { display: none; }
-#glareRatio, #artifactSuppressedFrames { color: var(--sky); }
+#glareRatio, #artifactSuppressedFrames, #blurSuppressedFrames { color: var(--sky); }
+#fusedFrontendActive { color: var(--signal, var(--soft)); }
 .acceleration-card .qc-readout strong::before { display: none; }
 .acceleration-card select:enabled, #trackFeatureReuseRate, #yuvDirectPreprocess[data-level="good"] { color: var(--teal-bright); }
 #detectIntervalStatus:empty { display: none; }

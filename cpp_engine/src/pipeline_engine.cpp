@@ -179,6 +179,7 @@ struct FrameRow {
     double artifact_ms = 0;
     float confidence_scale = 1, top_polyp_score = 0;
     bool artifact_flagged = false, artifact_suppressed = false;
+    bool gray_plane_reused = false, blur_suppressed = false, glare_suppressed = false;
     std::string_view transfer_mode;
     bool binding = false;
     bool gpu_preprocess_active = false;
@@ -340,7 +341,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds,"
               "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2,"
               "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns,"
-              "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio\n";
+              "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio,"
+              "gray_plane_reused,blur_suppressed,glare_suppressed\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -426,7 +428,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                << ',' << row.output_ready_ns << ',' << row.output_taken_ns << ',' << row.media_wait_ns
                << std::setprecision(6) << ',' << row.artifact_ms << ',' << row.blur_score << ',' << row.artifact_flagged
                << ',' << row.confidence_scale << ',' << row.artifact_suppressed << ',' << row.top_polyp_score
-               << ',' << row.quality_index.clear_frame_ratio << '\n';
+               << ',' << row.quality_index.clear_frame_ratio << ',' << row.gray_plane_reused
+               << ',' << row.blur_suppressed << ',' << row.glare_suppressed << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -693,6 +696,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const auto case_id = cases->active_id();
     LatencyMatrix latency;
     AccelerationStats acceleration;
+    acceleration.frontend.fused_frontend_active = config.fused_frontend;
     acceleration.interval = config.detect_interval;
     acceleration.scheduling.spinning = config.ort_spin;
     const auto fill_p20 = [&](RtTelemetryP20& p20, std::string_view mode) {
@@ -860,8 +864,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         std::string_view mode = "CPU-AVX2";
     };
     std::array<Transfer, kDefaultArenaSlots> transfers{};
+    std::array<cv::Mat, kDefaultArenaSlots> half_planes;
     const auto transfer_for = [&](const FrameSlot* slot) -> Transfer& {
         return transfers[static_cast<std::size_t>(slot->id)];
+    };
+    const auto half_for = [&](const FrameSlot* slot) {
+        return config.fused_frontend ? &half_planes[static_cast<std::size_t>(slot->id)] : nullptr;
     };
     std::mutex gpu_mutex;
     std::array<FrameSlot*, 2> pending{};
@@ -1184,7 +1192,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 std::memcpy(slot->bgr, frame.data, kRgbBytes);
                 auto& input = transfer_for(slot);
                 const auto artifact_start = steady_now_ns();
-                input.artifact = ArtifactDetector::analyze(frame, slot->gray);
+                if (auto* half = half_for(slot)) input.artifact = FrameFrontEndFuser::analyze(frame, slot->gray, *half);
+                else input.artifact = ArtifactDetector::analyze(frame, slot->gray);
                 const std::uint64_t quality_done_ns = steady_now_ns();
                 input.artifact_ms = static_cast<double>(quality_done_ns - artifact_start) / 1e6;
                 trace.record("Quality_Eval", 0, quality_start_ns, quality_done_ns);
@@ -1294,7 +1303,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const auto start = steady_now_ns();
                     tracker.set_flow_limit(budget);
                     const cv::Mat gray(kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
-                    input.skipped = schedule.skip(config.detect_interval, tracker, gray, static_cast<int>(slot->frame_index));
+                    input.skipped = schedule.skip(config.detect_interval, tracker, gray,
+                                                  static_cast<int>(slot->frame_index), half_for(slot));
                     input.aborted = schedule.aborted();
                     input.flow_ns = steady_now_ns() - start;
                 }
@@ -1429,7 +1439,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         [&](const char* name, std::uint64_t start_ns,
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
-                        }, bgr, skipped);
+                        }, bgr, skipped, half_for(slot));
                     const std::uint64_t tracker_done_ns = steady_now_ns();
                     if (scheduled) flow_budget.push(config.governor ? governor.flow_limit(tracker_options.max_flow_points)
                                                                    : tracker_options.max_flow_points);
@@ -1474,10 +1484,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.artifact_ms = transfer.artifact_ms;
                     row.artifact_flagged = artifact.artifact_flagged;
                     row.artifact_suppressed = suppressed;
+                    row.blur_suppressed = suppressed && artifact.blur_dominant;
+                    row.glare_suppressed = suppressed && !artifact.blur_dominant;
+                    row.gray_plane_reused = tracked.gray_plane_reused;
                     row.confidence_scale = artifact.confidence_scale;
                     row.top_polyp_score = scratch.kept.empty() ? 0.0f : scratch.kept.front().score;
                     acceleration.robustness.glare_ratio = artifact.glare_ratio;
                     acceleration.robustness.artifact_suppressed_frames += suppressed;
+                    acceleration.frontend.blur_suppressed_frames += row.blur_suppressed;
+                    acceleration.frontend.gray_plane_reused_frames += row.gray_plane_reused;
                     acceleration.scheduling.aborted += transfer.aborted;
                     row.features_reused = tracked.features_reused;
                     row.yuv_direct = skipped ? previous->yuv_direct : transfer.yuv_direct;
@@ -1989,6 +2004,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                             : R"({"schema_version":23,"kalman_track":false)";
     append_p23_json(std::back_inserter(summary.av16_json), acceleration.robustness);
     summary.av16_json += '}';
+    summary.av17_json = R"({"schema_version":24)";
+    append_p24_json(std::back_inserter(summary.av17_json), acceleration.frontend);
+    summary.av17_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

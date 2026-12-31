@@ -141,6 +141,10 @@ static_assert(sizeof(RtTelemetryP23) == 2360 && offsetof(RtTelemetryP23, p22) ==
               offsetof(RtTelemetryP23, artifact_suppressed_frames) == 2336 &&
               offsetof(RtTelemetryP23, fec_recovered_packets) == 2344 &&
               offsetof(RtTelemetryP23, current_target_bitrate_kbps) == 2352);
+static_assert(sizeof(RtTelemetryP24) == 2384 && offsetof(RtTelemetryP24, p23) == 0 &&
+              offsetof(RtTelemetryP24, fused_frontend_active) == sizeof(RtTelemetryP23) &&
+              offsetof(RtTelemetryP24, gray_plane_reused_frames) == 2368 &&
+              offsetof(RtTelemetryP24, blur_suppressed_frames) == 2376);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -548,6 +552,7 @@ public:
             publish_version_ = 0;
             acceleration_ = {};
             acceleration_.scheduling.spinning = config_.ort_spin;
+            acceleration_.frontend.fused_frontend_active = fused_frontend_;
             schedule_ = {};
             last_poll_version_ = 0;
             last_packet_version_ = 0;
@@ -749,6 +754,16 @@ public:
         return RT_RC_OK;
     }
 
+    int32_t configure_p24(int fused_frontend) {
+        std::lock_guard lifecycle(lifecycle_mutex_);
+        std::lock_guard control(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P24");
+        if (fused_frontend != 0 && fused_frontend != 1)
+            return fail(RT_RC_ERR_ARGUMENT, "fused_frontend must be 0 or 1");
+        fused_frontend_ = fused_frontend != 0;
+        return RT_RC_OK;
+    }
+
     int32_t configure_p14(int port, int simd, const char* aux, const char* log) {
         std::lock_guard lifecycle(lifecycle_mutex_);
         std::lock_guard control(control_mutex_);
@@ -914,6 +929,12 @@ public:
         return snapshot;
     }
 
+    RtTelemetryP24 p24_snapshot(const RtTelemetryP13& p13) const {
+        const auto& stats = acceleration_.frontend;
+        return {p23_snapshot(p13), fused_frontend_ ? 1 : 0,
+                stats.gray_plane_reused_frames, stats.blur_suppressed_frames};
+    }
+
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
                                int enhancement = -1) const {
         RtTelemetryP18 p18;
@@ -1074,7 +1095,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p23_snapshot(p13), state, publish_version_);
+        result = rt::health_json(p24_snapshot(p13), state, publish_version_);
         return result.c_str();
     }
 
@@ -1317,7 +1338,7 @@ public:
                         RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr,
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
-                        RtTelemetryP23* p23 = nullptr) {
+                        RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1331,7 +1352,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p23) *p23 = p23_snapshot(latest_p13_);
+            if (p24) *p24 = p24_snapshot(latest_p13_);
+            else if (p23) *p23 = p23_snapshot(latest_p13_);
             else if (p22) *p22 = p22_snapshot(latest_p13_);
             else if (p21) *p21 = p21_snapshot(latest_p13_);
             else if (p20) *p20 = p20_snapshot(latest_p13_);
@@ -1347,7 +1369,10 @@ public:
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21 || p22 || p23) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
+                p19 || p20 || p21 || p22 || p23 || p24)
+                return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
+            return RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -1356,7 +1381,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p23) *p23 = p23_snapshot(latest_p13_);
+        if (p24) *p24 = p24_snapshot(latest_p13_);
+        else if (p23) *p23 = p23_snapshot(latest_p13_);
         else if (p22) *p22 = p22_snapshot(latest_p13_);
         else if (p21) *p21 = p21_snapshot(latest_p13_);
         else if (p20) *p20 = p20_snapshot(latest_p13_);
@@ -2172,12 +2198,14 @@ private:
         const int masked = prefetched ? prepared.masked : rt::mask_phi(frame, phi_mode_);
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
         const auto quality_start_ns = steady_now_ns();
-        const auto quality = rt::ArtifactDetector::analyze(frame, gray_.data());
+        cv::Mat* const gray_half = fused_frontend_ ? &gray_half_ : nullptr;
+        const auto quality = gray_half ? rt::FrameFrontEndFuser::analyze(frame, gray_.data(), *gray_half)
+                                       : rt::ArtifactDetector::analyze(frame, gray_.data());
         const auto quality_done_ns = steady_now_ns();
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const int interval = detect_interval_.load();
         tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
-        const bool skipped = schedule_.skip(interval, *tracker_, gray_view, static_cast<int>(frame_index_));
+        const bool skipped = schedule_.skip(interval, *tracker_, gray_view, static_cast<int>(frame_index_), gray_half);
         const auto flow_done_ns = steady_now_ns();
         const auto preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "tensor_preprocess", "pipeline", frame_index_);
@@ -2255,7 +2283,7 @@ private:
         const rt::TrackerFrame tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.sharpness_score, quality.glare_ratio,
-            static_cast<double>(frame_index_) / fps_, {}, frame, skipped);
+            static_cast<double>(frame_index_) / fps_, {}, frame, skipped, gray_half);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
         const int requested_modality = modality_mode_.load(std::memory_order_acquire);
@@ -2473,6 +2501,8 @@ private:
             latest_quality_ = quality_score;
             acceleration_.robustness.glare_ratio = quality.glare_ratio;
             acceleration_.robustness.artifact_suppressed_frames += suppressed;
+            acceleration_.frontend.gray_plane_reused_frames += tracked.gray_plane_reused;
+            acceleration_.frontend.blur_suppressed_frames += suppressed && quality.blur_dominant;
             ++acceleration_.processed;
             acceleration_.skipped += skipped;
             acceleration_.scheduling.aborted += schedule_.aborted();
@@ -2518,6 +2548,8 @@ private:
     Ort::Env env_;
     std::unique_ptr<Model> model_;
     std::vector<std::uint8_t> gray_;
+    cv::Mat gray_half_;
+    bool fused_frontend_ = true;
     std::unique_ptr<rt::D3d11Preprocessor> gpu_preprocessor_;
     rt::D3d11Preprocessor cpu_preprocessor_{"cpu"};
     std::string gpu_preprocess_mode_ = "auto";
@@ -3151,9 +3183,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p23(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p24(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":23,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":24,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3393,6 +3425,26 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p24(void* engine, int32_t fused_frontend) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p24(fused_frontend) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p24(
+    void* engine, RtTelemetryP24* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 }  // extern "C"

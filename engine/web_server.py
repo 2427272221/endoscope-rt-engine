@@ -47,7 +47,8 @@ from engine.cpp_bridge import (
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
-    _validate_av16_config, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, cases_json,
+    _validate_av16_config, _validate_fused_frontend, cases_json,
+    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -60,8 +61,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 23
-OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS + ("frames_processed",)
+HEALTH_SCHEMA_VERSION = 24
+OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
+                             AV17_FIELDS + ("frames_processed",))
 
 
 def _split_runtime_config(values):
@@ -665,8 +667,11 @@ class CompareEngine:
         detect_interval=1,
         kalman_track=1,
         fec_group=0,
+        fused_frontend=True,
     ):
         _validate_av16_config(kalman_track, fec_group)
+        _validate_fused_frontend(fused_frontend)
+        self.fused_frontend = fused_frontend
         self.kalman_track = kalman_track
         self.fec_group = fec_group
         self.detect_interval = _normalize_detect_interval(detect_interval)
@@ -1213,6 +1218,7 @@ class CompareEngine:
                         case_store=self.case_store, gpu_async=self.gpu_async,
                         detect_interval=self.detect_interval,
                         kalman_track=self.kalman_track, fec_group=self.fec_group,
+                        fused_frontend=self.fused_frontend,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1229,6 +1235,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if not self.fused_frontend:
+                    raise CppCoreUnsupportedError("Front-end configuration requires the native P24 engine")
                 if self.kalman_track != 1 or self.fec_group:
                     raise CppCoreUnsupportedError("Kalman and FEC configuration require the native P23 engine")
                 if self.detect_interval != 1:
@@ -1732,8 +1740,10 @@ def create_app(
     detect_interval=1,
     kalman_track=1,
     fec_group=0,
+    fused_frontend=True,
 ):
     _validate_av16_config(kalman_track, fec_group)
+    _validate_fused_frontend(fused_frontend)
     detect_interval = _normalize_detect_interval(detect_interval)
     _validate_enhance_vascular(enhance_vascular)
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
@@ -1775,6 +1785,7 @@ def create_app(
                 case_store=case_store, gpu_async=gpu_async,
                 detect_interval=detect_interval,
                 kalman_track=kalman_track, fec_group=fec_group,
+                fused_frontend=fused_frontend,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -2222,6 +2233,8 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-async", choices=("on", "off"), default="on")
     parser.add_argument("--detect-interval", choices=("auto", "1", "2", "3"), default="1")
     parser.add_argument("--kalman-track", type=int, choices=(0, 1), default=1, help="Enable native Kalman tracking")
+    parser.add_argument("--fused-frontend", type=int, choices=(0, 1), default=1,
+                        help="Fuse native frame analysis and reuse grayscale planes for tracking")
     parser.add_argument("--fec-group", type=int, choices=(0, *range(2, 33)), default=0, metavar="N",
                         help="Video RTP packets per XOR parity group, 2..32; 0 disables FEC")
     parser.add_argument("--case-store", type=Path, help="Native case catalog (default: data/cases_catalog.jsonl)")
@@ -2254,7 +2267,8 @@ if __name__ == "__main__":
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
                      srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
                      case_store=args.case_store, gpu_async=args.gpu_async == "on",
-                     detect_interval=args.detect_interval, kalman_track=args.kalman_track, fec_group=args.fec_group)
+                     detect_interval=args.detect_interval, kalman_track=args.kalman_track, fec_group=args.fec_group,
+                     fused_frontend=args.fused_frontend)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

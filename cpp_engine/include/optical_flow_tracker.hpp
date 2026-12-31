@@ -130,6 +130,7 @@ struct TrackerFrame {
     std::vector<TrackInfo> tracks;
     std::vector<FlowVector> flow_vectors;
     bool features_reused = false;
+    bool gray_plane_reused = false;
 };
 
 using TrackerTraceCallback =
@@ -154,8 +155,8 @@ public:
 
     void set_flow_limit(int points);
     void set_profiler(ExecutionProfiler* profiler) noexcept;
-    // Optional pre-inference gate. The matching update consumes the same flow.
-    bool prepare_flow(const cv::Mat& gray, int frame_index);
+    // Optional pre-inference gate. Pass the same buffers to the matching update.
+    bool prepare_flow(const cv::Mat& gray, int frame_index, cv::Mat* gray_half = nullptr);
     ExtrapolationRejection extrapolation_rejection() const noexcept;
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index,
@@ -165,7 +166,8 @@ public:
                         double timestamp_s,
                         const TrackerTraceCallback& trace = {},
                         const cv::Mat& bgr = {},  // Borrowed for Re-ID and depth.
-                        bool skipped = false);  // Prediction only, not a missed detection.
+                        bool skipped = false,    // Prediction only, not a missed detection.
+                        cv::Mat* gray_half = nullptr);  // Owned half-plane; exchanged on use.
 
 private:
     struct Impl;

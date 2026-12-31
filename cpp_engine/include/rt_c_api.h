@@ -667,6 +667,23 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p23(
     void* engine, int32_t kalman_track, int32_t fec_group);
 
+/* P24, 2384 bytes. Session counts reset on start. Blur is a subset of
+ * P23 artifact suppressions; the remainder are glare-dominant frames. */
+typedef struct RtTelemetryP24 {
+    RtTelemetryP23 p23;
+    int32_t fused_frontend_active;
+    uint64_t gray_plane_reused_frames;
+    uint64_t blur_suppressed_frames;
+} RtTelemetryP24;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p24(
+    void* engine, RtTelemetryP24* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Select the fused (1, default) or legacy (0) front end. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p24(
+    void* engine, int32_t fused_frontend);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

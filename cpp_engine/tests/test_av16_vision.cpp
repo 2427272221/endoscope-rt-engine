@@ -1,5 +1,5 @@
 #include "artifact_detector.hpp"
-#include "optical_flow_tracker.hpp"
+#include "detection_schedule.hpp"
 #include "quality_scorer.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -44,6 +44,32 @@ rt::ArtifactMetrics compare_scalar(const cv::Mat& frame) {
     require(std::abs(measured.sharpness_score - (squares / n - mean * mean)) < 1e-8 &&
             std::abs(measured.glare_ratio - glare / static_cast<double>(frame.total())) < 1e-12,
             "artifact metrics differ from scalar glare count or Laplacian variance");
+    std::vector<std::uint8_t> fused_output(frame.total() + 2, 0x5C);
+    cv::Mat half;
+    const auto fused = rt::FrameFrontEndFuser::analyze(frame, fused_output.data() + 1, half);
+    require(fused_output.front() == 0x5C && fused_output.back() == 0x5C &&
+            std::equal(output.begin() + 1, output.end() - 1, fused_output.begin() + 1),
+            "fused gray differs from scalar or exceeded bounds");
+    require(fused.sharpness_score == measured.sharpness_score && fused.glare_ratio == measured.glare_ratio &&
+            fused.artifact_flagged == measured.artifact_flagged && fused.confidence_scale == measured.confidence_scale &&
+            fused.blur_dominant == measured.blur_dominant,
+            "fused artifact metrics differ from scalar glare or Laplacian variance");
+    const cv::Size half_size(cvRound(frame.cols / 2.0), cvRound(frame.rows / 2.0));
+    require(half.size() == half_size, "fused half-plane size differs from the 0.5x tracker domain");
+    for (int y = 0; y < half_size.height; ++y) {
+        for (int x = 0; x < half_size.width; ++x) {
+            const int rows = std::min(2, frame.rows - 2 * y), cols = std::min(2, frame.cols - 2 * x);
+            int total = 0;
+            for (int i = 0; i < rows; ++i)
+                for (int j = 0; j < cols; ++j) total += gray[(2 * y + i) * frame.cols + 2 * x + j];
+            const int count = rows * cols;
+            const int expected = count == 4 ? (total + 2) / 4 : cvRound(static_cast<double>(total) / count);
+            require(half.at<std::uint8_t>(y, x) == expected, "fused 2x2 gray differs from scalar average");
+        }
+    }
+    cv::Mat resized;
+    cv::resize(cv::Mat(frame.size(), CV_8UC1, gray), resized, {}, 0.5, 0.5, cv::INTER_AREA);
+    require(cv::norm(resized, half, cv::NORM_INF) == 0, "fused half-plane differs from independent tracker resize");
     const auto rolling = rt::ArtifactDetector::analyze(frame);
     require(rolling.sharpness_score == measured.sharpness_score && rolling.glare_ratio == measured.glare_ratio &&
             rolling.artifact_flagged == measured.artifact_flagged && rolling.confidence_scale == measured.confidence_scale,
@@ -70,7 +96,7 @@ void test_artifacts(int width, int height) {
     frame.colRange(0, width / 4).setTo(cv::Scalar::all(255));
     frame.colRange(width / 2, width).setTo(cv::Scalar(0, 0, 255));
     const auto moderate = compare_scalar(frame);
-    require(moderate.artifact_flagged && moderate.glare_ratio < 0.26 && moderate.confidence_scale < 1,
+    require(moderate.artifact_flagged && !moderate.blur_dominant && moderate.glare_ratio < 0.26 && moderate.confidence_scale < 1,
             "glare must attenuate confidence without counting saturated red");
     frame.colRange(0, (width + 1) / 2).setTo(cv::Scalar::all(255));
     const auto severe = compare_scalar(frame);
@@ -84,8 +110,51 @@ void test_artifacts(int width, int height) {
     cv::blur(frame, frame, cv::Size(16, 1), cv::Point(-1, -1), cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
     const auto blur = compare_scalar(frame);
     require(!stripes.artifact_flagged && blur.sharpness_score < stripes.sharpness_score &&
-            blur.glare_ratio == 0 && blur.artifact_flagged && blur.confidence_scale < 1,
+            blur.glare_ratio == 0 && blur.artifact_flagged && blur.blur_dominant && blur.confidence_scale < 1,
             "motion-smoothed texture must attenuate confidence independently of glare");
+}
+
+void test_reused_tracker() {
+    cv::Mat base(241, 321, CV_8UC1);
+    cv::RNG random(123);
+    random.fill(base, cv::RNG::UNIFORM, 40, 220);
+    cv::GaussianBlur(base, base, {7, 7}, 1.6);
+    rt::TrackerOptions options;
+    options.min_hits = 1;
+    rt::OpticalFlowTracker reference(base.cols, base.rows, options), fused(base.cols, base.rows, options);
+    rt::DetectionSchedule original_schedule, fused_schedule;
+    cv::Mat half, full(base.size(), CV_8UC1);
+    const std::uint8_t* previous_plane = nullptr;
+    bool saw_skip = false, saw_flow = false;
+    for (int i = 0; i < 8; ++i) {
+        cv::Mat shifted, bgr;
+        cv::warpAffine(base, shifted, cv::Matx23d(1, 0, 3 * i, 0, 1, i), base.size(),
+                       cv::INTER_LINEAR, cv::BORDER_REFLECT);
+        cv::cvtColor(shifted, bgr, cv::COLOR_GRAY2BGR);
+        const auto quality = rt::FrameFrontEndFuser::analyze(bgr, full.data, half);
+        const auto* submitted = half.data;
+        const bool skip = original_schedule.skip(0, reference, shifted, i);
+        require(fused_schedule.skip(0, fused, full, i, &half) == skip &&
+                original_schedule.aborted() == fused_schedule.aborted(), "reused plane changed the inference schedule");
+        const float dx = 3.0f * i, dy = static_cast<float>(i);
+        const auto detections = skip ? std::vector<rt::TrackDetection>{} :
+            std::vector<rt::TrackDetection>{{{102 + dx, 83 + dy, 157 + dx, 128 + dy}, 0.92f}};
+        const auto a = reference.update(detections, i, shifted, quality.sharpness_score, 0, i / 25.0, {}, bgr, skip);
+        const auto b = fused.update(detections, i, full, quality.sharpness_score, 0, i / 25.0, {}, bgr, skip, &half);
+        require(b.gray_plane_reused && !a.gray_plane_reused && half.data == previous_plane,
+                "tracker must exchange the current plane for the previous allocation");
+        require(a.primary_track_id == b.primary_track_id && a.tracks.size() == 1 && b.tracks.size() == 1 &&
+                a.cam_dx == b.cam_dx && a.cam_dy == b.cam_dy && a.flow_vectors.size() == b.flow_vectors.size(),
+                "reused plane changed camera motion or lost the confirmed target");
+        const auto& aa = a.tracks.front();
+        const auto& bb = b.tracks.front();
+        require(aa.box.x1 == bb.box.x1 && aa.box.y1 == bb.box.y1 && aa.box.x2 == bb.box.x2 &&
+                aa.box.y2 == bb.box.y2 && aa.observed == bb.observed, "reused plane changed the track box");
+        previous_plane = submitted;
+        saw_skip |= skip;
+        saw_flow |= !b.flow_vectors.empty();
+    }
+    require(saw_skip && saw_flow, "tracker control did not exercise optical flow and coasting");
 }
 
 void test_clear_frame_eqi() {
@@ -125,4 +194,14 @@ void test_av16_vision() {
     require(flat.artifact_flagged && flat.sharpness_score == 0 && .90f * flat.confidence_scale >= .45f &&
             .80f * flat.confidence_scale < .45f, "severe blur must not make strong association impossible");
     test_clear_frame_eqi();
+}
+
+void test_av17_frontend() {
+    for (const auto size : {cv::Size(3, 3), cv::Size(32, 4), cv::Size(563, 483), cv::Size(8256, 5)}) {
+        cv::Mat frame(size, CV_8UC3);
+        cv::RNG random(17);
+        random.fill(frame, cv::RNG::UNIFORM, 0, 256);
+        compare_scalar(frame);
+    }
+    test_reused_tracker();
 }
