@@ -650,6 +650,23 @@ RT_CORE_API void* RT_CORE_CALL rt_engine_create_p22(
     int32_t render_annotations, const char* ep, int32_t gpu_id, int32_t io_binding,
     int32_t threads, const char* depth_model, int32_t ort_spin);
 
+/* P23, 2360 bytes. The prefix retains the legacy float glare metric. */
+typedef struct RtTelemetryP23 {
+    RtTelemetryP22 p22;
+    double glare_ratio;
+    uint64_t artifact_suppressed_frames;
+    uint64_t fec_recovered_packets;
+    int32_t current_target_bitrate_kbps;
+} RtTelemetryP23;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
+    void* engine, RtTelemetryP23* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Kalman: 0 or 1 (default); FEC: 0 (default) or 2..32. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p23(
+    void* engine, int32_t kalman_track, int32_t fec_group);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

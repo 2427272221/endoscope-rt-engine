@@ -516,6 +516,29 @@ class RtTelemetryP22(RtTelemetryP21):
 AV15_FIELDS = tuple(name for name, _ in RtTelemetryP22._fields_)
 
 
+class RtTelemetryP23(RtTelemetryP22):
+    # Only this view shadows the original float. P22 and earlier views
+    # continue to read the original field in the unchanged prefix.
+    _fields_ = [
+        ("glare_ratio", c_double), ("artifact_suppressed_frames", c_uint64),
+        ("fec_recovered_packets", c_uint64), ("current_target_bitrate_kbps", c_int32),
+    ]
+
+    def av16_dict(self):
+        return {name: getattr(self, name) for name in AV16_FIELDS}
+
+
+AV16_FIELDS = tuple(name for name, _ in RtTelemetryP23._fields_)
+
+
+def _validate_av16_config(kalman_track, fec_group):
+    if not isinstance(kalman_track, int) or kalman_track not in (0, 1):
+        raise ValueError("kalman_track must be 0 or 1")
+    if (isinstance(fec_group, bool) or not isinstance(fec_group, int) or
+            (fec_group != 0 and not 2 <= fec_group <= 32)):
+        raise ValueError("fec_group must be 0 or an integer in 2..32")
+
+
 def _normalize_detect_interval(value):
     if isinstance(value, str) and value in ("auto", "1", "2", "3"):
         return value if value == "auto" else int(value)
@@ -747,6 +770,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p23"):
+            lib.rt_engine_poll_latest_view_p23.argtypes = [
+                c_void_p, POINTER(RtTelemetryP23), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p23.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p23"):
+            lib.rt_engine_configure_p23.argtypes = [c_void_p, c_int32, c_int32]
+            lib.rt_engine_configure_p23.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p22"):
             lib.rt_engine_poll_latest_view_p22.argtypes = [
                 c_void_p, POINTER(RtTelemetryP22), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -1042,6 +1073,8 @@ class CppCoreEngine:
         case_store=None,
         gpu_async=True,
         detect_interval=1,
+        kalman_track=1,
+        fec_group=0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1058,7 +1091,9 @@ class CppCoreEngine:
         _validate_gpu_preprocess(gpu_preprocess)
         _validate_av13_config(case_store, gpu_async)
         detect_interval = _normalize_detect_interval(detect_interval)
-        for suffix, telemetry in (("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
+        _validate_av16_config(kalman_track, fec_group)
+        for suffix, telemetry in (("_p23", RtTelemetryP23),
+                                  ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
                                   ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
                                   ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15),
@@ -1141,6 +1176,7 @@ class CppCoreEngine:
                 self.configure_p12(pip_zoom, rtp_dst, sdp_out)
             elif pip_zoom is not None or rtp_dst or sdp_out:
                 raise CppCoreError("AV5 configuration requires the P12 DLL")
+            self.configure_p23(kalman_track, fec_group)
             if isinstance(self._telemetry, RtTelemetryP11):
                 self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
             elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
@@ -1223,6 +1259,8 @@ class CppCoreEngine:
         case_store=None,
         gpu_async=True,
         detect_interval=1,
+        kalman_track=1,
+        fec_group=0,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1231,7 +1269,25 @@ class CppCoreEngine:
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
-                   gpu_preprocess, case_store, gpu_async, detect_interval)
+                   gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group)
+
+    def configure_p23(self, kalman_track=1, fec_group=0):
+        """Configure native tracking and optional RTP parity before start."""
+        _validate_av16_config(kalman_track, fec_group)
+        with self._lock:
+            handle = self._require_handle()
+            function = getattr(self._lib, "rt_engine_configure_p23", None)
+            if function is None:
+                if kalman_track != 1 or fec_group:
+                    raise CppCoreUnsupportedError("Kalman and FEC configuration require the P23 DLL")
+                return RT_RC_OK
+            return self._check(function(handle, kalman_track, fec_group), "rt_engine_configure_p23")
+
+    def av16_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP23):
+                raise CppCoreUnsupportedError("AV16 telemetry requires the P23 DLL")
+            return self._telemetry.av16_dict()
 
     @property
     def supports_detect_interval(self):

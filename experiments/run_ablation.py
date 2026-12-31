@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "av16", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -512,7 +512,7 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith(("AV13 ", "AV14 ", "AV15 ")):
+            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ")):
                 run[line[:4].lower()] = json.loads(line[5:])
         if "av15" in run:
             run["pipeline_wall_s"] = float(re.search(r"\bpipeline_wall_s=([\d.]+)", completed.stdout)[1])
@@ -1981,6 +1981,122 @@ Coverage uses the primary box at IoU ≥ 0.5 on the 29 LDPolypVideo labeled posi
     print(f'Published AV15 from {source}; {count} rows')
 
 
+def refresh_av16(archive_path):
+    from experiments.benchmark_av16 import summarize, TAIL
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    samples = summarize(result)
+    net, cases = result['network'], result['injection']
+    limits = ('Single sequential round; sparse single-lesion annotations; primary predictions are not detections. '
+              'Synthetic artifacts and local loss injection are not clinical or WAN validation.')
+    policy = result.get('tracking_policy', 'fixed-process-noise')
+    stripes = result.get('artifact_stripes', 1)
+    base = dict(experiment='av16', phase='P23', source=source, limitations=limits,
+                tracking_policy=policy, artifact_stripes=stripes)
+    rows = [dict(base, video='102.mp4', variant=arm, scope='localization', **sample)
+            for arm, sample in samples.items()]
+    rows.extend(dict(base, video='synthetic', variant=name, scope='artifact', **sample)
+                for name, sample in cases.items())
+    rows.append(dict(base, video='102.mp4', variant='UDP', scope='transport',
+                     **{k: json.dumps(v, separators=(',', ':')) if isinstance(v, list) else v for k, v in net.items()}))
+
+    def px(sample, field):
+        value = sample[field]
+        return 'N/A' if value is None else f'{value:.3f}'
+
+    gt = markdown_table(['Arm', 'CNN', 'GT pairs / 29', 'GT mean px', 'GT P95 px', 'mIoU / 29', 'IoU ≥ 0.5',
+                         'Artifact mean / P95 / max ms', 'Flagged / penalized', 'Clear %', 'EQI'], [
+        [arm, s['frames_inferred'], s['gt_pairs'], px(s, 'gt_center_mean_px'), px(s, 'gt_center_p95_px'),
+         f"{s['gt_miou']:.4f}", s['matched_frames'],
+         ' / '.join(f"{s['artifact_' + rank + '_ms']:.4f}" for rank in ('mean', 'p95', 'max')),
+         f"{s['artifact_flagged_frames']} / {s['artifact_suppressed_frames']}",
+         f"{100*s['clear_frame_ratio']:.2f}", f"{s['eqi_score']:.2f}"] for arm, s in samples.items()])
+    pairs = markdown_table(['C vs A', 'All n / P95 px', 'C ran CNN n / P95 px', '131–152 n / P95 px',
+                            'Tail C measured / skipped', 'C vs fixed A0 P95 px'], [
+        [f'C{k} vs A{k}', *(f"{s[t + '_pairs']} / {px(s, t + '_p95_px')}" for t in ('all', 'cnn', 'tail')),
+         f"{s['tail_measured']} / {s['tail_skipped']}", px(s, 'fixed_a0_p95_px')]
+        for k, s in [('0', samples['C0']), ('1', samples['C1'])]])
+    tail = markdown_table(['Arm', '131–152 GT pairs', 'GT mean px', 'GT P95 px', 'mIoU'], [
+        [arm, s['tail_gt_pairs'], px(s, 'tail_gt_center_mean_px'), px(s, 'tail_gt_center_p95_px'),
+         f"{s['tail_gt_miou']:.4f}"] for arm, s in samples.items() if 'tail_gt_pairs' in s])
+    injected = markdown_table(['Injection', 'Glare %', 'Laplacian variance', 'Confidence scale', 'Output score'], [
+        [k, f"{s['glare_ratio']*100:.2f}", f"{s['sharpness_score']:.3f}",
+         f"{s['confidence_scale']:.4f}", f"{s['top_polyp_score']:.4f}"] for k, s in cases.items()])
+    burst = ''
+    isolated = ''
+    if 'burst_nack_retransmissions' in net:
+        burst = (f" A separate two-loss burst took {net['burst_nack_retransmissions']} authenticated UDP retransmission "
+                 "plus one XOR repair. Call `pending_nack` after the reordering deadline, before the next repair, "
+                 "and send the returned SRTCP to the feedback endpoint. The sender caches 64 protected packets. "
+                 "A missing repair or an expired cache entry cannot be repaired by this pending-group mechanism.")
+        isolated = (' Without concurrent CNN work, the same detector in the 242-frame UDP probe took '
+                    + ' / '.join(f"{net['probe_artifact_' + rank + '_ms']:.4f}" for rank in ('mean', 'p50', 'p95', 'max'))
+                    + ' ms (mean / P50 / P95 / max).')
+    curve = net['abr_curve_kbps']
+    checkpoints = sorted({1, 2, 5, 10, net['congestion_reports'], net['congestion_reports'] + 1, 40, 80, len(curve)})
+    response = markdown_table(['Authenticated RR', '0', *map(str, checkpoints)],
+                              [['Target kbps', net['abr_initial_kbps'], *(curve[n-1] for n in checkpoints)]])
+    tail_gt = sum(str(i) in result['positive_boxes'] for i in TAIL)
+    history = read_csv_rows(SUMMARY_PATH) if SUMMARY_PATH.exists() else []
+    earlier = next((r for r in history if r['experiment'] == 'av16' and r['variant'] == 'C1' and
+                    r.get('tracking_policy') == 'fixed-process-noise' and r['source'] != source), None)
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 28. AV-16 / P23 tracking, artifact control and protected transport', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.21 AV-16 / P23 轨迹、伪影与抗丢包实测', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 16, marker)
+        prior_note = ''
+        if earlier:
+            prior_link = Path(earlier['source']).name if target == REPORT_PATH else earlier['source']
+            prior_note = (f"[Earlier C1 trial]({prior_link}): fixed process noise, one stripe, "
+                          f"tail P95 {float(earlier['tail_p95_px']):.3f} px, "
+                          f"artifact mean {float(earlier['artifact_mean_ms']):.4f} ms. "
+                          "The revised filter adds bounded position uncertainty for camera sweep, larger for rejected warps. "
+                          "The detector splits large tracker frames into four independent row ranges and joins their seams. "
+                          "This is same-clip tuning, not held-out validation.\n\n")
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[102.mp4 observations]({link}) · A0 → C0 → A1 → C1, 242 consecutive FIFO outputs each. A and C reuse the AV-15 settings above. `--kalman-track 0` keeps the prior tracker, `1` (default) enables the four-state constant-velocity center filter. Both use the same artifact policy. {limits}
+
+{gt}
+
+{pairs}
+
+{tail}
+
+This round: `{policy}`, {stripes} AVX2 stripe(s). Source indices are zero-based and inclusive. LDPolypVideo has 29 labeled positives ({tail_gt} in 131–152). GT center distance uses every available primary on these positives, even zero overlap; absent boxes have no center and count as zero IoU. Unknown frames are not negatives. Configuration distances use common primary boxes at 560×480, nearest-rank P95. A CNN invocation can still publish a prediction. Changing both trackers changes the reference; the fixed A0 column keeps it constant. The AV-15 29.800 px was an all-pair P95, not an annotation error.
+
+{prior_note}The new filter compensates coherent camera motion, predicts residual velocity with source-frame gaps and gates high/weak associations by IoU or bounded reacquisition plus squared Mahalanobis distance ≤13.816. Reciprocal LK on skipped frames is a noisy measurement, not a detector hit. Abrupt motion may fragment tracks; long coasts may drift.
+
+{injected}
+
+The AVX2 pass includes grayscale output, glare (max channel ≥240, spread ≤25% of max) and interior Laplacian variance. Over 15% glare or variance below 40 reduces lesion confidence down to 0.5× before reapplying the detection threshold. Penalized frames require a candidate. The FFV1 controls hold the input score at 0.97 to isolate this effect. They do not measure false-positive reduction. Unusable frames earn no effective observation time. EQI scales by `0.9 + 0.1 × clear fraction`. Timings include cold frames, not the BGR copy or CNN; 0.3 ms is a target, not a deadline guarantee.{isolated}
+
+`--fec-group 0` disables parity (default); `2..32` sends one XOR repair per complete group on the UDP video path. The receiver must use the same group size and media SSRC. Feed PT 96 and PT 127 to `RtpFecReceiver::receive`, enqueue both returned media spans by sequence and return `receiver_report` (RR + FEC1) to the sender. With SRTP, authenticate both streams and protect feedback. A final partial group has no repair. This is a project format, not an interoperable RFC 5109 implementation. With 4+1 and seeded 5% independent drops after loopback UDP receipt, **{net['fec_recovered_packets']}/{net['lost_packets']}** lost media packets recovered ({100*net['recovery_rate']:.2f}%), including **{net['fec_recovered_packets']}/{net['eligible_groups']}** single erasures with repair present. {net['multi_loss_groups']} groups lost multiple media packets; {net['lost_repairs']} repairs were lost. Mean / P95 / max recovery: **{net['recovery_mean_ms']:.6f} / {net['recovery_p95_ms']:.6f} / {net['recovery_max_ms']:.6f} ms** from repair arrival, excluding group fill and transport. No RTT is needed for recovery. Random-loss counts exclude retransmissions.{burst}
+
+{response}
+
+First {net['congestion_reports']} reports congested, then clean. `{net['encoder_backend']}`, bounds {net['abr_min_kbps']}–{net['abr_max_kbps']} kbps, {net['encoder_restarts']} encoder restarts. Only authenticated SRTCP drives the new UDP control loop. Context targets are not measured wire rates; hardware behavior depends on the encoder and driver. All report targets are archived.
+
+`rt_engine_poll_latest_view_p23` returns 2360 bytes with the unchanged 2328-byte P22 prefix. Schema 23 health, the cockpit, Summary HTML and research DICOM-SR JSON expose `glare_ratio`, `artifact_suppressed_frames`, `fec_recovered_packets` (receiver feedback, not parity sent) and `current_target_bitrate_kbps`. The 215 earlier CSV records are retained. Each archive adds four tracking, three injection and one transport row once.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av16.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av16-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV16 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2360,6 +2476,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av16-archive":
+        refresh_av16(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av15-archive":
         refresh_av15(Path(sys.argv[2]))
         return
@@ -2401,7 +2521,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..15)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..16)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

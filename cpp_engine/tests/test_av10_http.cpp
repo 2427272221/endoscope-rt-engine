@@ -193,12 +193,16 @@ void test_av10_http() {
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     reply = fetch_http(config.port, "/api/health");
     require_http(reply.status == 200, "slow clip download blocked the server event loop");
-    require_http(reply.body.find(R"("schema_version":22)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":23)") != std::string::npos &&
+                 reply.body.find(R"("glare_ratio":0)") != std::string::npos &&
+                 reply.body.find(R"("artifact_suppressed_frames":0)") != std::string::npos &&
+                 reply.body.find(R"("fec_recovered_packets":0)") != std::string::npos &&
+                 reply.body.find(R"("current_target_bitrate_kbps":0)") != std::string::npos &&
                  reply.body.find(R"("detect_interval":1)") != std::string::npos &&
                  reply.body.find(R"("ort_spinning_enabled":false)") != std::string::npos &&
                  reply.body.find(R"("queue_wait_p95_ms":0)") != std::string::npos &&
                  reply.body.find(R"("frames_processed":0)") != std::string::npos,
-                 "idle embedded health lacks P22 defaults");
+                 "idle embedded health lacks P23 defaults");
     for (const auto* body : {R"({"detect_interval":"auto"})", R"({"detect_interval":2})",
                              R"({"detect_interval":"3","enhance_vascular":"on","burn_osd":false})"})
         require_http(fetch_http(config.port, "/api/config", {}, false, body).status == 409,

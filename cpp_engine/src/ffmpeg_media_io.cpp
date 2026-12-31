@@ -316,8 +316,7 @@ AVPixelFormat encoder_pixel_format(const AVCodec* codec) {
 }
 
 void open_h264_encoder(Output& output, int width, int height, double fps,
-                       bool global_header, bool streaming, std::string& backend,
-                       int bitrate_kbps = 1200) {
+                       bool global_header, bool streaming, std::string& backend) {
     // Keep synchronous live startup off the hardware-driver probe path when
     // software encoding is available. QSV remains a fallback; recording still
     // prefers hardware. Backend telemetry always reports the actual encoder.
@@ -343,10 +342,10 @@ void open_h264_encoder(Output& output, int width, int height, double fps,
             candidate->framerate = av_d2q(fps, 1001000);
             candidate->gop_size = std::max(1, static_cast<int>(std::ceil(fps)));
             candidate->max_b_frames = 0;
-            candidate->bit_rate = streaming ? std::int64_t(bitrate_kbps) * 1000 : 4000000;
+            candidate->bit_rate = streaming ? 1200000 : 4000000;
             if (streaming) {
                 candidate->rc_max_rate = candidate->bit_rate;
-                candidate->rc_buffer_size = bitrate_kbps * 1000;
+                candidate->rc_buffer_size = static_cast<int>(candidate->bit_rate);
             }
             candidate->thread_count = 1;
             if (global_header) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -905,33 +904,11 @@ struct H264StreamEncoder::Impl {
     std::vector<std::uint8_t> pps;
     std::int64_t last_pts_us = -1;
     std::int64_t last_codec_pts = 0;
-    int bitrate_kbps = 1200;
-    int active_bitrate_kbps = 1200;
     bool force_idr = true;
     bool output_is_new = true;
     bool failed = false;
 
     EncodedAccessUnit encode(const cv::Mat& bgr, std::int64_t pts_us) {
-        if (active_bitrate_kbps != bitrate_kbps) {
-            // QSV runtime rate reset support varies by driver/FFmpeg version.
-            // Reopen at the frame boundary for both supported backends rather
-            // than silently changing an unused AVCodecContext field. The old
-            // synchronous zero-delay context has no pending frames to discard.
-            auto next = std::make_unique<Output>();
-            std::string next_backend;
-            const auto& codec = *output->codec;
-            open_h264_encoder(*next, codec.width, codec.height,
-                av_q2d(codec.framerate), false, true, next_backend, bitrate_kbps);
-            std::vector<std::uint8_t> next_sps, next_pps;
-            cache_extradata(*next->codec, next_sps, next_pps);
-            output = std::move(next);
-            backend = std::move(next_backend);
-            sps = std::move(next_sps);
-            pps = std::move(next_pps);
-            active_bitrate_kbps = bitrate_kbps;
-            force_idr = true;
-            output_is_new = true;
-        }
         auto& state = *output;
         auto* frame = convert_bgr(state, bgr);
         auto codec_pts = av_rescale_q(pts_us, kMicroseconds, state.codec->time_base);
@@ -1028,11 +1005,24 @@ EncodedAccessUnit H264StreamEncoder::encode(const cv::Mat& bgr, std::int64_t pts
 }
 
 void H264StreamEncoder::request_keyframe() noexcept { if (impl_) impl_->force_idr = true; }
-void H264StreamEncoder::set_bitrate_kbps(int bitrate_kbps) {
+void H264StreamEncoder::set_bitrate_kbps(int bitrate_kbps, bool request_idr) {
     if (bitrate_kbps <= 0 || bitrate_kbps > std::numeric_limits<int>::max() / 1000)
         throw std::invalid_argument("invalid H.264 stream bitrate");
     if (!impl_ || impl_->failed) throw std::logic_error("H.264 stream encoder is not usable");
-    impl_->bitrate_kbps = bitrate_kbps;
+    auto& codec = *impl_->output->codec;
+    const int rate = bitrate_kbps * 1000;
+    if (codec.bit_rate == rate && codec.rc_max_rate == rate) return;
+    // libx264 inspects the context at avcodec_send_frame. Keep its one-second
+    // VBV window in sync, without flushing references or the native PTS clock.
+    codec.bit_rate = rate;
+    codec.rc_max_rate = rate;
+    codec.rc_buffer_size = rate;
+    if (request_idr) impl_->force_idr = true;
+}
+H264StreamEncoder::RateControl H264StreamEncoder::rate_control() const {
+    if (!impl_ || impl_->failed) throw std::logic_error("H.264 stream encoder is not usable");
+    const auto& codec = *impl_->output->codec;
+    return {codec.bit_rate, codec.rc_max_rate, codec.frame_num};
 }
 std::string H264StreamEncoder::backend() const { return impl_ ? impl_->backend : ""; }
 

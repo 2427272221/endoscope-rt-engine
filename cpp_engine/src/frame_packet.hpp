@@ -292,6 +292,7 @@ struct FramePacket {
             if (acceleration) {
                 append_p21_json(out, *acceleration);
                 append_p22_json(out, acceleration->scheduling);
+                append_p23_json(out, acceleration->robustness);
             }
             data.push_back(',');
         }
@@ -322,7 +323,7 @@ struct FramePacket {
             t.frame_gap, dropped, t.last_total_ms,
             t.last_decode_ms, t.last_quality_ms, t.last_preprocess_ms, t.last_infer_ms,
             t.last_postprocess_ms, t.last_tracker_ms, jpeg_ms, qc.jpeg_encode_ms,
-            t.blur_score, t.glare_ratio,
+            t.blur_score, acceleration ? acceleration->robustness.glare_ratio : t.glare_ratio,
             t.is_degraded != 0, t.cam_dx, t.cam_dy, qc.optical_modality,
             qc.nice_type, qc.nice_confidence, t.tentative_tracks, t.active_tracks,
             t.confirmed_tracks, t.coasting_tracks, t.id_switches, t.filtered_noise,

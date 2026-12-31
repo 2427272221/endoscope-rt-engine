@@ -236,6 +236,16 @@
           </div>
           <p class="research-note">Actual preprocessing path, independent of inference EP. SRTCP counters describe authenticated native control traffic, not browser delivery or current receiver connectivity.</p>
         </section>
+        <section class="resilience-card panel" aria-label="Image artifacts and RTP recovery">
+          <header class="chart-head"><h2>Artifacts &amp; Recovery</h2><span class="research-tag">NATIVE</span></header>
+          <div class="qc-readout stream-readout resource-readout">
+            <div>Specular glare <strong id="glareRatio">-- %</strong></div>
+            <div>Artifact-suppressed frames <strong id="artifactSuppressedFrames">--</strong></div>
+            <div>FEC recovered packets <strong id="fecRecoveredPackets">--</strong></div>
+            <div>Current ABR target <strong id="currentTargetBitrateKbps">-- kbps</strong></div>
+          </div>
+          <p class="research-note">Glare is the share of bright, low-saturation pixels. FEC counts packets recovered without a round trip, not parity packets sent or NACK retransmissions.</p>
+        </section>
         <section class="latency-card panel" aria-labelledby="latencyMatrixTitle">
           <header class="chart-head"><h2 id="latencyMatrixTitle">Latency Percentiles</h2><span class="research-tag">ROLLING · MS</span></header>
           <div class="qc-readout stream-readout resource-readout">

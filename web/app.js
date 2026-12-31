@@ -562,6 +562,10 @@
     yuvDirectPreprocess: document.getElementById("yuvDirectPreprocess"),
     extrapolationAbortedFrames: document.getElementById("extrapolationAbortedFrames"),
     ortSpinningEnabled: document.getElementById("ortSpinningEnabled"),
+    glareRatio: document.getElementById("glareRatio"),
+    artifactSuppressedFrames: document.getElementById("artifactSuppressedFrames"),
+    fecRecoveredPackets: document.getElementById("fecRecoveredPackets"),
+    currentTargetBitrateKbps: document.getElementById("currentTargetBitrateKbps"),
     runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
     rtspTransportSessions: document.getElementById("rtspTransportSessions"),
     rtspAudioPackets: document.getElementById("rtspAudioPackets"),
@@ -1673,6 +1677,33 @@
     return Number.isFinite(value) && value >= 0 ? value : null;
   }
 
+  function hasAv16Telemetry(data) {
+    // Earlier packets include a different glare estimate in the base telemetry.
+    return data?.artifact_suppressed_frames != null || data?.fec_recovered_packets != null ||
+      data?.current_target_bitrate_kbps != null;
+  }
+
+  function av16Snapshot(right) {
+    const glare = right?.glare_ratio;
+    const target = nativeCount(right?.current_target_bitrate_kbps);
+    return {
+      glare_ratio: hasAv16Telemetry(right) && Number.isFinite(glare) && glare >= 0 && glare <= 1 ? glare : null,
+      artifact_suppressed_frames: nativeCount(right?.artifact_suppressed_frames),
+      fec_recovered_packets: nativeCount(right?.fec_recovered_packets),
+      current_target_bitrate_kbps: target <= 0x7fffffff ? target : null,
+    };
+  }
+
+  function av16Readout(right) {
+    const data = av16Snapshot(right);
+    return {
+      glareRatio: formatPct(data.glare_ratio === null ? null : 100 * data.glare_ratio),
+      artifactSuppressedFrames: formatInteger(data.artifact_suppressed_frames),
+      fecRecoveredPackets: formatInteger(data.fec_recovered_packets),
+      currentTargetBitrateKbps: `${formatInteger(data.current_target_bitrate_kbps)} kbps`,
+    };
+  }
+
   function hasAv15Telemetry(data) {
     return data.queue_wait_p50_ms != null || data.queue_wait_p95_ms != null ||
       data.extrapolation_aborted_frames != null || data.ort_spinning_enabled != null;
@@ -2153,6 +2184,10 @@
           latest.nativeScheduling = av15Snapshot(health);
           Object.assign(latest.right, latest.nativeScheduling);
         }
+        if (latest.nativeResilience || (!hasAv16Telemetry(latest.right) && hasAv16Telemetry(health))) {
+          latest.nativeResilience = av16Snapshot(health);
+          Object.assign(latest.right, latest.nativeResilience);
+        }
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2354,6 +2389,7 @@
     const acceleration = av14Snapshot(right);
     for (const [key, value] of Object.entries(av14Readout(acceleration))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av15Readout(right))) dom[key].textContent = value;
+    for (const [key, value] of Object.entries(av16Readout(right))) dom[key].textContent = value;
     dom.yuvDirectPreprocess.dataset.level = acceleration.yuv_direct_preprocess_active ? "good" : "info";
     updateIntervalControl(acceleration.detect_interval);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
@@ -3256,6 +3292,10 @@
         if (hasAv15Telemetry(right)) latest.nativeScheduling = null;
         else Object.assign(right, latest.nativeScheduling);
       }
+      if (latest.nativeResilience) {
+        if (hasAv16Telemetry(right)) latest.nativeResilience = null;
+        else Object.assign(right, latest.nativeResilience);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3626,6 +3666,7 @@
     const timing = av13Snapshot(r);
     const acceleration = av14Snapshot(r);
     const scheduling = av15Snapshot(r);
+    const resilience = av16Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3667,6 +3708,7 @@
       ...timing,
       ...acceleration,
       ...scheduling,
+      ...resilience,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3744,6 +3786,12 @@
             num("Extrapolation aborted frames", scheduling.extrapolation_aborted_frames, "1"),
             num("ORT spinning enabled", scheduling.ort_spinning_enabled === null
               ? null : Number(scheduling.ort_spinning_enabled), "1"),
+          ]),
+          group("Image artifacts and RTP recovery", [
+            num("Specular glare ratio", resilience.glare_ratio, "1"),
+            num("Artifact-suppressed frames", resilience.artifact_suppressed_frames, "1"),
+            num("FEC recovered packets", resilience.fec_recovered_packets, "1"),
+            num("Current ABR target", resilience.current_target_bitrate_kbps, "kbit/s"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -3932,6 +3980,14 @@
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
   }
 
+  function buildAv16Report(right) {
+    const view = av16Readout(right);
+    return `<section class="report-card"><h2>Image artifacts and RTP recovery</h2>
+      <p>Specular glare: ${view.glareRatio} · Artifact-suppressed frames: ${view.artifactSuppressedFrames}</p>
+      <p>FEC recovered packets: ${view.fecRecoveredPackets} · Current ABR target: ${view.currentTargetBitrateKbps}</p>
+      <p>Glare is the latest frame's bright, low-saturation pixel share. FEC counts packets recovered without a round trip, not parity transmissions or retransmissions. The ABR target is not measured throughput.</p></section>`;
+  }
+
   function buildAv14Report(right, scheduling = av15Readout(right)) {
     const view = av14Readout(av14Snapshot(right));
     return `<section class="report-card"><h2>Detection and tracking acceleration</h2>
@@ -4096,6 +4152,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${buildAv13Report(qc, scheduling)}
       ${buildAv14Report(qc, scheduling)}
+      ${buildAv16Report(qc)}
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>

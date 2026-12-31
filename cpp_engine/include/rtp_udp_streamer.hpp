@@ -22,6 +22,8 @@ struct RtpUdpConfig {
     std::uint16_t rtcp_port = 0;
     // Empty preserves RTP/AVP. Otherwise AES_CM_128_HMAC_SHA1_80 master key+salt.
     std::string srtp_key;
+    // 0 disables FEC. Otherwise one repair packet per 2..32 media packets.
+    int fec_group = 0;
 };
 
 struct RtcpSenderReport {
@@ -41,6 +43,7 @@ struct RtcpReceiverReport {
     std::uint32_t jitter = 0;  // RTP clock ticks (90 kHz for this stream).
     std::uint32_t last_sr = 0;
     std::uint32_t delay_since_last_sr = 0;
+    std::optional<std::uint64_t> fec_recovered_packets = std::nullopt;
     double jitter_ms() const noexcept { return static_cast<double>(jitter) / 90.0; }
 };
 
@@ -67,6 +70,13 @@ struct RtpUdpStats {
     std::uint64_t srtp_auth_failures = 0;
     std::uint64_t srtcp_protected_packets = 0;
     std::uint64_t srtcp_auth_failures = 0;
+    // abr_target_bitrate_kbps retains the P13 tier recommendation. Apply the
+    // smooth target below to the encoder. Repairs use their own SSRC; only
+    // receiver-confirmed recoveries count, never transmitted parity packets.
+    int current_target_bitrate_kbps = 1200;
+    std::uint64_t fec_packets_sent = 0;
+    std::uint64_t fec_recovered_packets = 0;
+    std::uint64_t rtcp_nack_received = 0, rtp_retransmitted_packets = 0;
 };
 
 // Single-producer UDP sender. Construction resolves host:port (or [IPv6]:port),

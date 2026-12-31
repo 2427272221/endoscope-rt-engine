@@ -31,6 +31,7 @@
 #include "ffmpeg_media_io.hpp"
 #include "h264_sei_codec.hpp"
 #include "optical_flow_tracker.hpp"
+#include "artifact_detector.hpp"
 #include "ort_session.hpp"
 #include "preprocessor.hpp"
 #include "d3d11_preprocessor.hpp"
@@ -135,6 +136,11 @@ static_assert(sizeof(RtTelemetryP22) == 2328 && offsetof(RtTelemetryP22, p21) ==
               offsetof(RtTelemetryP22, queue_wait_p95_ms) == 2304 &&
               offsetof(RtTelemetryP22, extrapolation_aborted_frames) == 2312 &&
               offsetof(RtTelemetryP22, ort_spinning_enabled) == 2320);
+static_assert(sizeof(RtTelemetryP23) == 2360 && offsetof(RtTelemetryP23, p22) == 0 &&
+              offsetof(RtTelemetryP23, glare_ratio) == sizeof(RtTelemetryP22) &&
+              offsetof(RtTelemetryP23, artifact_suppressed_frames) == 2336 &&
+              offsetof(RtTelemetryP23, fec_recovered_packets) == 2344 &&
+              offsetof(RtTelemetryP23, current_target_bitrate_kbps) == 2352);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -425,6 +431,7 @@ public:
                 rt::RtpUdpConfig network{rtp_dst_, sdp_out_};
                 network.rtcp_port = static_cast<std::uint16_t>(rtcp_port_);
                 network.srtp_key = srtp_key_;
+                network.fec_group = fec_group_;
                 rtp_streamer_ = std::make_unique<rt::RtpUdpStreamer>(network);
             }
             osd_.reset();
@@ -510,6 +517,7 @@ public:
         rt::TrackerOptions tracker_options;
         tracker_options.fps = static_cast<float>(fps_);
         tracker_options.depth_model = config_.depth_model;
+        tracker_options.kalman_track = kalman_track_;
         try {
             tracker_ = std::make_unique<rt::OpticalFlowTracker>(width_, height_, tracker_options);
         } catch (const std::exception& e) {
@@ -730,6 +738,17 @@ public:
         return RT_RC_OK;
     }
 
+    int32_t configure_p23(int kalman, int fec) {
+        std::lock_guard lifecycle(lifecycle_mutex_);
+        std::lock_guard control(control_mutex_);
+        if (started_) return fail(RT_RC_ERR_STATE, "stop before configuring P23");
+        if ((kalman != 0 && kalman != 1) || (fec != 0 && (fec < 2 || fec > 32)))
+            return fail(RT_RC_ERR_ARGUMENT, "invalid Kalman flag or FEC group size");
+        kalman_track_ = kalman != 0;
+        fec_group_ = fec;
+        return RT_RC_OK;
+    }
+
     int32_t configure_p14(int port, int simd, const char* aux, const char* log) {
         std::lock_guard lifecycle(lifecycle_mutex_);
         std::lock_guard control(control_mutex_);
@@ -784,6 +803,11 @@ public:
             p16.rtsp_sessions_reaped = stats.rtsp_sessions_reaped;
             p16.rtcp_nack_received = stats.rtcp_nack_received;
             p16.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
+        }
+        if (rtp_streamer_) {
+            const auto stats = rtp_streamer_->stats();
+            p16.rtcp_nack_received += stats.rtcp_nack_received;
+            p16.rtp_retransmitted_packets += stats.rtp_retransmitted_packets;
         }
         if (shm_sink_) p16.shm_frames_published = shm_sink_->frames_published();
         return p16;
@@ -876,6 +900,17 @@ public:
     RtTelemetryP22 p22_snapshot(const RtTelemetryP13& p13) const {
         RtTelemetryP22 snapshot{p21_snapshot(p13), 0, 0, acceleration_.scheduling.aborted, config_.ort_spin ? 1 : 0};
         latency_.queue_wait(snapshot.queue_wait_p50_ms, snapshot.queue_wait_p95_ms);
+        return snapshot;
+    }
+
+    RtTelemetryP23 p23_snapshot(const RtTelemetryP13& p13) const {
+        const auto& stats = acceleration_.robustness;
+        RtTelemetryP23 snapshot{p22_snapshot(p13), stats.glare_ratio, stats.artifact_suppressed_frames, 0, 0};
+        if (rtp_streamer_) {
+            const auto network = rtp_streamer_->stats();
+            snapshot.fec_recovered_packets = network.fec_recovered_packets;
+            snapshot.current_target_bitrate_kbps = network.current_target_bitrate_kbps;
+        }
         return snapshot;
     }
 
@@ -1039,7 +1074,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p22_snapshot(p13), state, publish_version_);
+        result = rt::health_json(p23_snapshot(p13), state, publish_version_);
         return result.c_str();
     }
 
@@ -1281,7 +1316,8 @@ public:
                         RtTelemetryP15* p15 = nullptr, RtTelemetryP16* p16 = nullptr,
                         RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr,
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
-                        RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr) {
+                        RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
+                        RtTelemetryP23* p23 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1295,7 +1331,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p22) *p22 = p22_snapshot(latest_p13_);
+            if (p23) *p23 = p23_snapshot(latest_p13_);
+            else if (p22) *p22 = p22_snapshot(latest_p13_);
             else if (p21) *p21 = p21_snapshot(latest_p13_);
             else if (p20) *p20 = p20_snapshot(latest_p13_);
             else if (p19) *p19 = p19_snapshot(latest_p13_);
@@ -1310,7 +1347,7 @@ public:
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21 || p22) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21 || p22 || p23) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -1319,7 +1356,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p22) *p22 = p22_snapshot(latest_p13_);
+        if (p23) *p23 = p23_snapshot(latest_p13_);
+        else if (p22) *p22 = p22_snapshot(latest_p13_);
         else if (p21) *p21 = p21_snapshot(latest_p13_);
         else if (p20) *p20 = p20_snapshot(latest_p13_);
         else if (p19) *p19 = p19_snapshot(latest_p13_);
@@ -1718,15 +1756,20 @@ private:
         double codec_ms = 0;
         if (rtp_streamer_) {
             rtp_streamer_->poll_rtcp();
-            p13.abr_target_bitrate_kbps = rtp_streamer_->stats().abr_target_bitrate_kbps;
+            const auto network = rtp_streamer_->stats();
+            p13.abr_target_bitrate_kbps = network.abr_target_bitrate_kbps;
+            job.acceleration.robustness.current_target_bitrate_kbps = network.current_target_bitrate_kbps;
+            job.acceleration.robustness.fec_recovered_packets = network.fec_recovered_packets;
         }
+        const int encoder_target = rtp_streamer_ ? job.acceleration.robustness.current_target_bitrate_kbps
+                                                 : p13.abr_target_bitrate_kbps;
         if (h264) {
             try {
                 if (!stream_encoder_) {
                     stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
                     stream_encoder_->open(width_, height_, fps_);
                 }
-                stream_encoder_->set_bitrate_kbps(p13.abr_target_bitrate_kbps);
+                stream_encoder_->set_bitrate_kbps(encoder_target, false);
                 if (force_idr) stream_encoder_->request_keyframe();
                 const auto video_start = steady_now_ns();
                 unit = stream_encoder_->encode(output_frame, p9.p8.pts_us);
@@ -1735,6 +1778,7 @@ private:
                     // the first picture independent rather than sending corrupt P frames.
                     stream_encoder_ = std::make_unique<rt::H264StreamEncoder>();
                     stream_encoder_->open(width_, height_, fps_);
+                    stream_encoder_->set_bitrate_kbps(encoder_target, false);
                     unit = stream_encoder_->encode(output_frame, p9.p8.pts_us);
                     if (!unit.keyframe) throw std::runtime_error("encoder did not emit an IDR");
                 }
@@ -1879,7 +1923,7 @@ private:
                     rtp_encoder_ = std::make_unique<rt::H264StreamEncoder>();
                     rtp_encoder_->open(width_, height_, fps_);
                 }
-                rtp_encoder_->set_bitrate_kbps(p13.abr_target_bitrate_kbps);
+                rtp_encoder_->set_bitrate_kbps(encoder_target, false);
                 if (force_idr) rtp_encoder_->request_keyframe();
                 const auto video_start = steady_now_ns();
                 auto network_unit = rtp_encoder_->encode(output_frame, p9.p8.pts_us);
@@ -2128,7 +2172,7 @@ private:
         const int masked = prefetched ? prepared.masked : rt::mask_phi(frame, phi_mode_);
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
         const auto quality_start_ns = steady_now_ns();
-        const auto quality = rt::eval_frame_quality(frame.data, width_, height_, gray_.data());
+        const auto quality = rt::ArtifactDetector::analyze(frame, gray_.data());
         const auto quality_done_ns = steady_now_ns();
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const int interval = detect_interval_.load();
@@ -2195,6 +2239,7 @@ private:
             rt::decode_detections(model_->output.data(), model_->shape.channels, model_->shape.boxes,
                                   width_, height_, kModelSize, detection_scratch, frame_config.conf_threshold);
         }
+        const bool suppressed = detection_scratch.attenuate_polyps(quality.confidence_scale, frame_config.conf_threshold);
         std::vector<rt::TrackDetection> track_detections;
         track_detections.reserve(detection_scratch.kept.size());
         for (const rt::Detection& kept : detection_scratch.kept) {
@@ -2209,7 +2254,7 @@ private:
         const std::uint64_t tracker_start_ns = steady_now_ns();
         const rt::TrackerFrame tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
-            quality.blur_score, quality.glare_ratio,
+            quality.sharpness_score, quality.glare_ratio,
             static_cast<double>(frame_index_) / fps_, {}, frame, skipped);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
@@ -2225,7 +2270,7 @@ private:
             refiner_->backend(), refinement.pixels, injected_span_px_);
         injected_span_px_ = 0;
         const auto quality_score = quality_scorer_.observe_frame(
-            tracked, refinement, optical_modality, source_pts_us, fps_);
+            tracked, refinement, optical_modality, source_pts_us, fps_, quality.artifact_flagged);
         miner_->observe(frame, tracked, masked);
         // Inference, quality, tracker, Stage2 and mining have all finished with
         // the source. Annotation is confined to a separate output image below.
@@ -2279,7 +2324,7 @@ private:
         telemetry.eq_diameter_pct = tracked.eq_diameter_pct;
         telemetry.aspect_ratio = tracked.aspect_ratio;
         telemetry.velocity_px_s = tracked.velocity_px_s;
-        telemetry.blur_score = static_cast<float>(quality.blur_score);
+        telemetry.blur_score = static_cast<float>(quality.sharpness_score);
         telemetry.glare_ratio = static_cast<float>(quality.glare_ratio);
         telemetry.fov_x = tracked.fov_rect.x;
         telemetry.fov_y = tracked.fov_rect.y;
@@ -2426,6 +2471,8 @@ private:
             auto& p9 = p10.p9;
             latest_p13_ = p13;
             latest_quality_ = quality_score;
+            acceleration_.robustness.glare_ratio = quality.glare_ratio;
+            acceleration_.robustness.artifact_suppressed_frames += suppressed;
             ++acceleration_.processed;
             acceleration_.skipped += skipped;
             acceleration_.scheduling.aborted += schedule_.aborted();
@@ -2541,6 +2588,8 @@ private:
     std::set<int> confirmed_track_ids_;
     bool simd_enabled_ = true, async_media_ = true;
     int rtcp_port_ = 0;
+    int fec_group_ = 0;
+    bool kalman_track_ = true;
     std::unique_ptr<rt::MediaOutputWorker> media_output_;
     std::uint64_t packet_publish_version_ = 0;
     std::string rtp_dst_, sdp_out_;
@@ -3102,9 +3151,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p22(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p23(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":22,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":23,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3327,4 +3376,23 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p22(
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p23(void* engine, int32_t kalman, int32_t fec) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p23(kalman, fec) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
+    void* engine, RtTelemetryP23* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
 }  // extern "C"

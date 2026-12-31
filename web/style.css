@@ -410,9 +410,13 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #clipsSavedCount { color: var(--teal-bright); border-left: 1px solid var(--line); padding-left: 6px; }
 
 /* Clinical inspector */
-.case-card, .latency-card, .acceleration-card { order: -1; }
+.case-card, .latency-card, .acceleration-card, .resilience-card { order: -1; }
 .case-card { border-top: 2px solid var(--teal); }
-.case-card .chart-head, .latency-card .chart-head, .acceleration-card .chart-head { gap: 8px; flex-wrap: wrap; }
+.case-card .chart-head, .latency-card .chart-head, .acceleration-card .chart-head, .resilience-card .chart-head { gap: 8px; flex-wrap: wrap; }
+.resilience-card { border-top: 2px solid var(--sky); }
+.resilience-card .qc-readout strong { font-size: 14px; color: var(--teal-bright); }
+.resilience-card .qc-readout strong::before { display: none; }
+#glareRatio, #artifactSuppressedFrames { color: var(--sky); }
 .acceleration-card .qc-readout strong::before { display: none; }
 .acceleration-card select:enabled, #trackFeatureReuseRate, #yuvDirectPreprocess[data-level="good"] { color: var(--teal-bright); }
 #detectIntervalStatus:empty { display: none; }

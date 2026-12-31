@@ -26,6 +26,9 @@ struct QualityObservation {
     int optical_modality = 0; // 0 WLI, 1 NBI.
     std::array<float, 4> quadrant_coverage{};
     std::span<const QualityLesionObservation> lesions;
+    bool artifact_flagged = false;
+
+    bool usable() const noexcept { return !degraded && !artifact_flagged; }
 };
 
 struct QualityScore {
@@ -38,20 +41,23 @@ struct QualityScore {
     double effective_seconds = 0;
     std::uint64_t confirmed_lesions = 0;
     std::uint64_t measured_lesions = 0;
+    double clear_frame_ratio = 0;
 };
 
 // Heuristic research EQI, NOT a validated clinical index or a diagnosis.
 // Stability is the non-RAPID fraction of all accepted unique source frames,
-// including degraded RAPID frames. Effective time/coverage/modality exclude
-// degraded intervals. Weighted components: stability 30, coverage 25, duration 25, modality 10,
+// including degraded RAPID frames. Only usable frames earn observation credit.
+// Weighted components: stability 30, coverage 25, duration 25, modality 10,
 // measurement 10. Measurement weight is excluded when no lesion is confirmed.
+// The total loses up to 10% in proportion to the unusable frame fraction.
 // Duration saturates at 360 effective seconds; modality at 5 s WLI + 2 s NBI.
 class QualityScorer {
 public:
     void reset();
     const QualityScore& observe(const QualityObservation& observation);
     const QualityScore& observe_frame(const TrackerFrame& tracked, const RtRefinement& mask,
-                                     int optical_modality, std::int64_t pts_us, double fps);
+                                     int optical_modality, std::int64_t pts_us, double fps,
+                                     bool artifact_flagged = false);
     const QualityScore& score() const noexcept { return score_; }
 
 private:
@@ -64,6 +70,7 @@ private:
     bool previous_usable_ = false;
     int previous_modality_ = -1;
     std::uint64_t observed_frames_ = 0;
+    std::uint64_t clear_frames_ = 0;
     std::uint64_t nonrapid_frames_ = 0;
     double wli_seconds_ = 0;
     double nbi_seconds_ = 0;

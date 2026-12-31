@@ -13,6 +13,7 @@
 - C++ CLI 与 Python 网关的原生右路支持 `--ep auto|cpu|openvino|dml`。`auto` 依次尝试 DirectML、OpenVINO（GPU、CPU）和 ORT CPU。使用 `--list-eps` 查看原生运行库注册的 EP，通过 `active_ep`、`ep_device_label` 和 `ep_fallback` 核对检测器实际选择。
 - CPU 路径优先使用 `Ort::IoBinding` 复用张量。AV-14 默认把符合条件的 YUV420P 直接转成 RGB NCHW，显式 `--gpu-preprocess d3d11` 可对照 AV-13 路径。`--detect-interval` 默认 `1`；`auto` 是实验选项。242 帧对照中，追踪中位耗时下降，但有效吞吐与标注覆盖率均下降，详见 2.19 节。
 - AV-15 默认关闭 ORT 推理线程自旋，`--ort-spin 1` 用于对照。`auto` 按目标区域光流回环误差、尺度和置信度决定是否在当前帧回退全检。三组同轮实测及适用边界见 2.20 节。
+- AV-16 默认启用四状态中心追踪器，`--kalman-track 0` 可对照旧路径。AVX2 反光与清晰度检测参与候选框置信度和 EQI。UDP 视频可用 `--fec-group 4` 启用分组异或校验；动态码率由已认证的 SRTCP 接收报告驱动。标注误差、漂移长尾和丢包恢复实测见 2.21 节。
 - 工作站的 Active Case 可新建和切换脱敏病例。`--case-store` 指定 CRC32 追加账本；录像、关键帧路径和 EQI 按病例保存。七阶段延迟与独立的 Queue Wait 分位数可在工作站、离线 HTML 和研究型 DICOM-SR JSON 查看。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
 - Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
@@ -604,6 +605,58 @@ Coverage uses the primary box at IoU ≥ 0.5 on the 29 LDPolypVideo labeled posi
 ```bash
 .venv/Scripts/python.exe experiments/benchmark_av15.py
 .venv/Scripts/python.exe experiments/run_ablation.py --av15-archive experiments/av15_20261231T074329074398Z.json
+```
+
+### 2.21 AV-16 / P23 轨迹、伪影与抗丢包实测
+
+[102.mp4 observations](experiments/av16_20261231T090731862873Z.json) · A0 → C0 → A1 → C1, 242 consecutive FIFO outputs each. A and C reuse the AV-15 settings above. `--kalman-track 0` keeps the prior tracker, `1` (default) enables the four-state constant-velocity center filter. Both use the same artifact policy. Single sequential round; sparse single-lesion annotations; primary predictions are not detections. Synthetic artifacts and local loss injection are not clinical or WAN validation.
+
+| Arm | CNN | GT pairs / 29 | GT mean px | GT P95 px | mIoU / 29 | IoU ≥ 0.5 | Artifact mean / P95 / max ms | Flagged / penalized | Clear % | EQI |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A0 | 242 | 29 | 42.697 | 179.174 | 0.5626 | 22 | 0.5703 / 1.0182 / 3.1490 | 0 / 0 | 100.00 | 52.27 |
+| C0 | 211 | 29 | 45.835 | 184.321 | 0.5568 | 22 | 0.4601 / 0.9171 / 3.1052 | 0 / 0 | 100.00 | 51.87 |
+| A1 | 242 | 29 | 13.494 | 40.842 | 0.6723 | 27 | 0.7302 / 1.3715 / 16.1607 | 0 / 0 | 100.00 | 52.97 |
+| C1 | 209 | 29 | 11.963 | 27.091 | 0.6961 | 28 | 0.6273 / 1.3468 / 6.8539 | 0 / 0 | 100.00 | 52.75 |
+
+| C vs A | All n / P95 px | C ran CNN n / P95 px | 131–152 n / P95 px | Tail C measured / skipped | C vs fixed A0 P95 px |
+| --- | --- | --- | --- | --- | --- |
+| C0 vs A0 | 231 / 29.800 | 200 / 30.090 | 22 / 32.232 | 0 / 0 | 29.800 |
+| C1 vs A1 | 231 / 8.773 | 198 / 8.183 | 22 / 2.875 | 14 / 0 | 177.483 |
+
+| Arm | 131–152 GT pairs | GT mean px | GT P95 px | mIoU |
+| --- | --- | --- | --- | --- |
+| A0 | 3 | 139.396 | 149.581 | 0.0305 |
+| C0 | 3 | 163.314 | 179.064 | 0.0003 |
+| A1 | 3 | 11.989 | 19.231 | 0.6580 |
+| C1 | 3 | 11.567 | 17.370 | 0.6789 |
+
+This round: `sweep-uncertainty`, 4 AVX2 stripe(s). Source indices are zero-based and inclusive. LDPolypVideo has 29 labeled positives (3 in 131–152). GT center distance uses every available primary on these positives, even zero overlap; absent boxes have no center and count as zero IoU. Unknown frames are not negatives. Configuration distances use common primary boxes at 560×480, nearest-rank P95. A CNN invocation can still publish a prediction. Changing both trackers changes the reference; the fixed A0 column keeps it constant. The AV-15 29.800 px was an all-pair P95, not an annotation error.
+
+[Earlier C1 trial](experiments/av16_20261231T083555078158Z.json): fixed process noise, one stripe, tail P95 35.972 px, artifact mean 0.7031 ms. The revised filter adds bounded position uncertainty for camera sweep, larger for rejected warps. The detector splits large tracker frames into four independent row ranges and joins their seams. This is same-clip tuning, not held-out validation.
+
+The new filter compensates coherent camera motion, predicts residual velocity with source-frame gaps and gates high/weak associations by IoU or bounded reacquisition plus squared Mahalanobis distance ≤13.816. Reciprocal LK on skipped frames is a noisy measurement, not a detector hit. Abrupt motion may fragment tracks; long coasts may drift.
+
+| Injection | Glare % | Laplacian variance | Confidence scale | Output score |
+| --- | --- | --- | --- | --- |
+| clear | 0.00 | 25232.611 | 1.0000 | 0.9700 |
+| glare | 50.00 | 12669.111 | 0.5000 | 0.4850 |
+| blur | 0.00 | 3.505 | 0.5438 | 0.5275 |
+
+The AVX2 pass includes grayscale output, glare (max channel ≥240, spread ≤25% of max) and interior Laplacian variance. Over 15% glare or variance below 40 reduces lesion confidence down to 0.5× before reapplying the detection threshold. Penalized frames require a candidate. The FFV1 controls hold the input score at 0.97 to isolate this effect. They do not measure false-positive reduction. Unusable frames earn no effective observation time. EQI scales by `0.9 + 0.1 × clear fraction`. Timings include cold frames, not the BGR copy or CNN; 0.3 ms is a target, not a deadline guarantee. Without concurrent CNN work, the same detector in the 242-frame UDP probe took 0.7533 / 0.4217 / 2.4648 / 8.7811 ms (mean / P50 / P95 / max).
+
+`--fec-group 0` disables parity (default); `2..32` sends one XOR repair per complete group on the UDP video path. The receiver must use the same group size and media SSRC. Feed PT 96 and PT 127 to `RtpFecReceiver::receive`, enqueue both returned media spans by sequence and return `receiver_report` (RR + FEC1) to the sender. With SRTP, authenticate both streams and protect feedback. A final partial group has no repair. This is a project format, not an interoperable RFC 5109 implementation. With 4+1 and seeded 5% independent drops after loopback UDP receipt, **47/55** lost media packets recovered (85.45%), including **47/47** single erasures with repair present. 3 groups lost multiple media packets; 12 repairs were lost. Mean / P95 / max recovery: **0.019996 / 0.027600 / 0.043200 ms** from repair arrival, excluding group fill and transport. No RTT is needed for recovery. Random-loss counts exclude retransmissions. A separate two-loss burst took 1 authenticated UDP retransmission plus one XOR repair. Call `pending_nack` after the reordering deadline, before the next repair, and send the returned SRTCP to the feedback endpoint. The sender caches 64 protected packets. A missing repair or an expired cache entry cannot be repaired by this pending-group mechanism.
+
+| Authenticated RR | 0 | 1 | 2 | 5 | 10 | 20 | 21 | 40 | 80 | 242 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Target kbps | 1200 | 1200 | 1080 | 972 | 710 | 450 | 450 | 838 | 1200 | 1200 |
+
+First 20 reports congested, then clean. `libx264`, bounds 450–1200 kbps, 0 encoder restarts. Only authenticated SRTCP drives the new UDP control loop. Context targets are not measured wire rates; hardware behavior depends on the encoder and driver. All report targets are archived.
+
+`rt_engine_poll_latest_view_p23` returns 2360 bytes with the unchanged 2328-byte P22 prefix. Schema 23 health, the cockpit, Summary HTML and research DICOM-SR JSON expose `glare_ratio`, `artifact_suppressed_frames`, `fec_recovered_packets` (receiver feedback, not parity sent) and `current_target_bitrate_kbps`. The 215 earlier CSV records are retained. Each archive adds four tracking, three injection and one transport row once.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av16.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av16-archive experiments/av16_20261231T090731862873Z.json
 ```
 
 ## 3. 消融实验与传输实测

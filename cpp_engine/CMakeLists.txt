@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/utf-8 /WX)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -119,6 +119,9 @@ target_link_libraries(av11_probe PRIVATE rt_media)
 add_executable(av12_probe src/av12_probe.cpp src/preprocessor.cpp src/d3d11_preprocessor.cpp)
 target_link_libraries(av12_probe PRIVATE rt_media)
 
+add_executable(av16_probe src/av16_probe.cpp)
+target_link_libraries(av16_probe PRIVATE rt_media)
+
 add_executable(av14_probe src/av14_probe.cpp)
 target_link_libraries(av14_probe PRIVATE rt_media)
 
@@ -204,6 +207,9 @@ add_executable(test_cpp_core
     tests/test_av14_yuv.cpp
     tests/test_av14_flow.cpp
     tests/test_av14_schedule.cpp
+    tests/test_av16_motion.cpp
+    tests/test_av16_vision.cpp
+    tests/test_av16_network.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
@@ -250,7 +256,8 @@ endforeach()
 foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
     target_sources(${target} PRIVATE src/phi_masker.cpp src/hard_example_miner.cpp src/d3d11_preprocessor.cpp)
 endforeach()
-target_sources(rt_media PRIVATE src/quality_scorer.cpp src/case_session_store.cpp)
+target_sources(rt_media PRIVATE src/quality_scorer.cpp src/case_session_store.cpp
+    src/artifact_detector.cpp src/rtp_fec.cpp)
 foreach(target IN ITEMS rt_engine_cli rt_core)
     target_sources(${target} PRIVATE src/cases_api.cpp src/dml_binding.cpp)
 endforeach()
@@ -260,6 +267,7 @@ if(WIN32)
         target_link_libraries(${target} PRIVATE d3d11 dxgi d3dcompiler)
     endforeach()
     target_link_libraries(rt_media PRIVATE ole32 winmm uuid ws2_32 dbghelp bcrypt)
+    target_link_libraries(av16_probe PRIVATE ws2_32)
     foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
         target_link_libraries(${target} PRIVATE windowscodecs ole32 psapi d3d12)
     endforeach()
@@ -279,14 +287,15 @@ target_link_libraries(segmentation_replay PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_
 
 add_executable(tracker_replay src/tracker_replay.cpp src/execution_profiler.cpp src/optical_modality.cpp src/preprocessor.cpp src/optical_flow_tracker.cpp)
 target_include_directories(tracker_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" ${OpenCV_INCLUDE_DIRS} "${ONNXRUNTIME_INCLUDE_DIR}")
-target_link_libraries(tracker_replay PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
+target_link_libraries(tracker_replay PRIVATE rt_media ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}")
 foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core tracker_replay)
-    target_sources(${target} PRIVATE src/relative_depth.cpp)
+    target_sources(${target} PRIVATE src/relative_depth.cpp src/tracker.cpp)
 endforeach()
 
 if(MSVC)
     target_compile_options(rt_media PRIVATE /W4 /permissive-)
-    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    target_compile_options(av16_probe PRIVATE /W4 /permissive-)
     target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av2_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av3_probe PRIVATE /W4 /permissive- /arch:AVX2)
@@ -307,10 +316,10 @@ if(MSVC)
 endif()
 
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe av16_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

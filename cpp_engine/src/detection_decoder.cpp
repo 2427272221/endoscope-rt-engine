@@ -27,6 +27,13 @@ DetectionScratch::DetectionScratch() {
     kept.reserve(kOutputBoxes);
 }
 
+bool DetectionScratch::attenuate_polyps(float scale, float threshold) {
+    if (scale == 1.0f || kept.empty()) return false;
+    for (auto& box : kept) box.score *= scale;
+    std::erase_if(kept, [threshold](const Detection& box) { return box.score < threshold; });
+    return true;
+}
+
 std::size_t decode_detections(const float* output,
                               int channels,
                               int boxes,

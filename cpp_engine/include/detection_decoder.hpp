@@ -30,6 +30,8 @@ struct DetectionScratch {
     std::vector<Detection> forceps;
 
     DetectionScratch();
+    // Frame-wide scaling commutes with class-wise NMS. Forceps are not lesions.
+    bool attenuate_polyps(float scale, float threshold = 0.15f);
 };
 
 std::size_t decode_detections(const float* output,

@@ -24,7 +24,7 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
     // A poll, repeated PTS, backwards seek or duplicate frame is not new evidence.
     if (o.frame_index <= last_frame_ || o.pts_us < 0 || o.pts_us <= last_pts_us_)
         return false;
-    const bool usable = !o.degraded;
+    const bool usable = o.usable();
     double seconds = 0;
     if (last_pts_us_ >= 0 && usable && previous_usable_ &&
         std::isfinite(o.frame_seconds) && o.frame_seconds > 0) {
@@ -35,6 +35,7 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
     last_pts_us_ = o.pts_us;
     score_.effective_seconds += seconds;
     ++observed_frames_;
+    clear_frames_ += usable;
     nonrapid_frames_ += !o.rapid;
     if (o.optical_modality == previous_modality_) {
         if (o.optical_modality == 0) wli_seconds_ += seconds;
@@ -62,7 +63,9 @@ void QualityScorer::observe_lesion(const QualityLesionObservation& lesion) {
 
 void QualityScorer::update_score() {
     const double effective = score_.effective_seconds;
-    score_.stability_score = observed_frames_ ? percent(100.0 * nonrapid_frames_ / observed_frames_) : 0;
+    const double frames = static_cast<double>(observed_frames_); // Called only after accumulate succeeds.
+    score_.stability_score = percent(100.0 * nonrapid_frames_ / frames);
+    score_.clear_frame_ratio = static_cast<double>(clear_frames_) / frames;
     score_.coverage_score = (coverage_[0] + coverage_[1] + coverage_[2] + coverage_[3]) / 4;
     score_.duration_score = percent(100 * effective / 360);
     score_.modality_score = 50 * (std::min(wli_seconds_ / 5, 1.0) + std::min(nbi_seconds_ / 2, 1.0));
@@ -70,23 +73,26 @@ void QualityScorer::update_score() {
         percent(100.0 * score_.measured_lesions / score_.confirmed_lesions) : 100;
     const double weighted = 30 * score_.stability_score + 25 * score_.coverage_score +
         25 * score_.duration_score + 10 * score_.modality_score;
+    const double base = score_.confirmed_lesions ?
+        (weighted + 10 * score_.measurement_score) / 100 : weighted / 90;
     // No observations means no score, even if a first-frame mask exists.
-    score_.score = effective > 0 ? percent(score_.confirmed_lesions ?
-        (weighted + 10 * score_.measurement_score) / 100 : weighted / 90) : 0;
+    score_.score = effective > 0 ? percent(base * (0.9 + 0.1 * score_.clear_frame_ratio)) : 0;
 }
 
 const QualityScore& QualityScorer::observe_frame(const TrackerFrame& tracked,
-    const RtRefinement& mask, int optical_modality, std::int64_t pts_us, double fps) {
+    const RtRefinement& mask, int optical_modality, std::int64_t pts_us, double fps,
+    bool artifact_flagged) {
     QualityObservation observation;
     observation.frame_index = tracked.frame_index;
     observation.pts_us = pts_us;
     observation.frame_seconds = std::isnormal(fps) && fps > 0 ? 1 / fps : 0;
     observation.degraded = tracked.is_degraded;
+    observation.artifact_flagged = artifact_flagged;
     observation.rapid = tracked.withdrawal_status == 2;
     observation.optical_modality = optical_modality;
     observation.quadrant_coverage = tracked.quadrant_coverage;
     if (!accumulate(observation)) return score_;
-    if (!tracked.is_degraded) {
+    if (observation.usable()) {
         // The refiner returns source-paired masks only for its measured primary;
         // stale/future IDs, empty contours and invalid sizes are not measurements.
         bool valid_mask = tracked.primary_track_measured && mask.contour_count >= 3 &&

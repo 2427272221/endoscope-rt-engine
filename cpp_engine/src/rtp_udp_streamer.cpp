@@ -17,6 +17,7 @@
 #endif
 
 #include "rtp_udp_streamer.hpp"
+#include "rtp_fec.hpp"
 #include "h264_sei_codec.hpp"
 #include "srtp_cipher.hpp"
 
@@ -133,6 +134,11 @@ bool same_endpoint(const sockaddr_storage& first, const sockaddr_storage& second
 
 RtpH264Config wire_packetizer_config(const RtpUdpConfig& config) {
     auto result = config.packetizer;
+    if (config.fec_group) {
+        const auto extra = RtpFec::overhead(config.fec_group);
+        if (result.mtu < 15 + extra) throw std::invalid_argument("RTP MTU too small for FEC");
+        result.mtu -= extra;  // Reserve room for the largest repair datagram.
+    }
     if (!config.srtp_key.empty()) {
         if (result.mtu < 25) throw std::invalid_argument("SRTP MTU must be at least 25 bytes");
         result.mtu -= 10;  // Keep the configured wire MTU, including the auth tag.
@@ -333,6 +339,12 @@ std::optional<RtcpReceiverReport> parse_rtcp_receiver_report(
             }
         } else if ((type == 204 || type == 205 || type == 206) && content_size < 12) {
             return std::nullopt;
+        } else if (type == 204 && read_be32(bytes + 8) == 0x46454331) {  // FEC1 APP
+            if (count || content_size != 24 || !found || found->fec_recovered_packets ||
+                read_be32(bytes + 4) != found->receiver_ssrc || read_be32(bytes + 12) != report_ssrc)
+                return std::nullopt;
+            found->fec_recovered_packets = (std::uint64_t(read_be32(bytes + 16)) << 32) |
+                read_be32(bytes + 20);
         } else if (content_size < 4) {
             return std::nullopt;
         }
@@ -347,6 +359,10 @@ struct RtpUdpStreamer::Impl {
     SocketOwner rtcp_socket;
     RtpUdpConfig config;
     RtpH264Packetizer packetizer;
+    std::optional<RtpFec> fec;
+    std::atomic<std::uint64_t> fec_packets_sent{0}, fec_recovered_packets{0};
+    std::atomic<std::uint64_t> rtcp_nack_received{0}, rtp_retransmitted_packets{0};
+    std::array<std::vector<std::uint8_t>, 64> wire_history;
     std::unique_ptr<SrtpCipher> srtp;
     std::atomic<std::uint64_t> srtp_protected_packets{0};
     std::atomic<std::uint64_t> srtcp_protected_packets{0}, srtcp_auth_failures{0};
@@ -366,6 +382,7 @@ struct RtpUdpStreamer::Impl {
     std::atomic<double> rtcp_fraction_lost{0}, rtcp_jitter_ms{0};
     std::atomic<std::uint64_t> rtcp_rr_received{0};
     std::atomic<int> abr_target_bitrate_kbps{1200};
+    std::atomic<int> current_target_bitrate_kbps{1200};
     int abr_min_kbps = 450, abr_max_kbps = 1200;
     unsigned congested_reports = 0, stable_reports = 0;
     bool have_rtp_clock = false;
@@ -376,6 +393,7 @@ struct RtpUdpStreamer::Impl {
         : config(std::move(settings)), packetizer(wire_packetizer_config(config)) {
         if (config.packetizer.payload_type != 96 || config.packetizer.mtu > 65507)
             throw std::invalid_argument("RTP UDP requires payload type 96 and MTU <= 65507");
+        if (config.fec_group) fec.emplace(config.fec_group);
         if (!config.srtp_key.empty()) {
             srtp = std::make_unique<SrtpCipher>(config.srtp_key);
             std::fill(config.srtp_key.begin(), config.srtp_key.end(), '\0');
@@ -463,6 +481,28 @@ struct RtpUdpStreamer::Impl {
         if (!config.sdp_path.empty()) prepare_sdp(std::filesystem::path(config.sdp_path), pending);
     }
 
+    bool handle_nack(std::span<const std::uint8_t> request) {
+        // At most two PID/BLP entries cover the largest (32-packet) group.
+        if ((request.size() != 16 && request.size() != 20) || request[0] != 0x81 ||
+            request[2] != 0 || request[3] != request.size() / 4 - 1 ||
+            read_be32(request.data() + 8) != config.packetizer.ssrc) return false;
+        rtcp_nack_received.fetch_add(1, std::memory_order_relaxed);
+        for (std::size_t at = 12; at < request.size(); at += 4) {
+            const auto entry = read_be32(request.data() + at);
+            const auto mask = 1u | ((entry & 0xffff) << 1);
+            for (int i = 0; i <= 16; ++i) {
+                if (!(mask & (1u << i))) continue;
+                const auto seq = static_cast<std::uint16_t>((entry >> 16) + i);
+                const auto& packet = wire_history[seq % wire_history.size()];
+                if (packet.empty() || (read_be32(packet.data()) & 0xffff) != seq) continue;
+                // Resend the exact SRTP bytes, never consume a new cipher index.
+                if (transmit(packet, false, packet.size() - 12 - 10))
+                    rtp_retransmitted_packets.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
+
     bool ingest_rtcp(std::span<const std::uint8_t> datagram) {
         if (srtp) {
             rtcp_plain.assign(datagram.begin(), datagram.end());
@@ -471,24 +511,40 @@ struct RtpUdpStreamer::Impl {
                 return false;
             }
             datagram = rtcp_plain;
+            if (fec && datagram.size() >= 2 && datagram[1] == 205) return handle_nack(datagram);
         }
         const auto report = parse_rtcp_receiver_report(datagram, config.packetizer.ssrc);
         if (!report) return false;
+        // One receiver endpoint per sender. Repeated or reordered cumulative
+        // reports never double count, and parity transmission alone counts zero.
+        if (fec && report->fec_recovered_packets) {
+            const auto count = *report->fec_recovered_packets;
+            if (count <= fec_packets_sent.load(std::memory_order_relaxed) &&
+                count > fec_recovered_packets.load(std::memory_order_relaxed))
+                fec_recovered_packets.store(count, std::memory_order_relaxed);
+        }
         const auto loss = report->fraction_lost;
         const auto jitter = report->jitter_ms();
         rtcp_fraction_lost.store(loss, std::memory_order_relaxed);
         rtcp_jitter_ms.store(jitter, std::memory_order_relaxed);
         rtcp_rr_received.fetch_add(1, std::memory_order_relaxed);
         auto target = abr_target_bitrate_kbps.load(std::memory_order_relaxed);
+        // Preserve P13's tier telemetry, but only authenticated reports can
+        // move the live target. Back off 10% per pair of congested reports;
+        // recover additively after three clean intervals, never in one jump.
+        auto current = current_target_bitrate_kbps.load(std::memory_order_relaxed);
         if (loss > 0.05 || jitter >= 50.0) {
             stable_reports = 0;
             if (++congested_reports >= 2) {
                 target = target > 750 ? 750 : 450;
+                current -= std::max(1, current / 10);
                 congested_reports = 0;
             }
         } else if (loss <= 0.01 && jitter < 20.0) {
             congested_reports = 0;
-            if (++stable_reports >= 8) {
+            if (++stable_reports >= 3)
+                current += std::max(1, std::min(abr_max_kbps / 40, current / 20));
+            if (stable_reports >= 8) {
                 target = std::min(abr_max_kbps, target + 50);
                 stable_reports = 0;
             }
@@ -496,6 +552,8 @@ struct RtpUdpStreamer::Impl {
             congested_reports = stable_reports = 0;
         }
         abr_target_bitrate_kbps.store(std::clamp(target, abr_min_kbps, abr_max_kbps), std::memory_order_relaxed);
+        if (srtp) current_target_bitrate_kbps.store(
+            std::clamp(current, abr_min_kbps, abr_max_kbps), std::memory_order_relaxed);
         return true;
     }
 
@@ -523,7 +581,8 @@ struct RtpUdpStreamer::Impl {
         const auto elapsed_ticks = (elapsed_us / 1000000) * 90000 + (elapsed_us % 1000000) * 9 / 100;
         const RtcpSenderReport report{config.packetizer.ssrc, rtcp_ntp_timestamp(wall_us),
             last_rtp_timestamp + static_cast<std::uint32_t>(elapsed_ticks),
-            static_cast<std::uint32_t>(packets_sent.load(std::memory_order_relaxed)),
+            static_cast<std::uint32_t>(packets_sent.load(std::memory_order_relaxed) -
+                fec_packets_sent.load(std::memory_order_relaxed)),
             static_cast<std::uint32_t>(payload_octets_sent)};
         auto compound = build_rtcp_sender_report(report, cname);
         if (srtp) {
@@ -537,6 +596,32 @@ struct RtpUdpStreamer::Impl {
             static_cast<int>(compound.size()), 0,
             reinterpret_cast<const sockaddr*>(&rtcp_address), address_size);
         next_rtcp_time = now + std::chrono::seconds(5);
+    }
+
+    bool send_packet(std::vector<std::uint8_t>& packet, bool repair) {
+        const auto payload_octets = packet.size() - 12;
+        if (srtp) {
+            if (!srtp->protect_rtp(packet)) throw std::runtime_error("SRTP rejected outgoing RTP packet");
+            srtp_protected_packets.fetch_add(1, std::memory_order_relaxed);
+            if (fec && !repair) wire_history[read_be32(packet.data()) % wire_history.size()] = packet;
+        }
+        return transmit(packet, repair, payload_octets);
+    }
+
+    bool transmit(const std::vector<std::uint8_t>& packet, bool repair, std::size_t payload_octets) {
+        const auto sent = sendto(socket.value, reinterpret_cast<const char*>(packet.data()),
+            static_cast<int>(packet.size()), 0, reinterpret_cast<const sockaddr*>(&address), address_size);
+        if (sent >= 0 && static_cast<std::size_t>(sent) == packet.size()) {
+            packets_sent.fetch_add(1, std::memory_order_relaxed);
+            bytes_sent.fetch_add(packet.size(), std::memory_order_relaxed);
+            if (repair) fec_packets_sent.fetch_add(1, std::memory_order_relaxed);
+            else payload_octets_sent += payload_octets;
+            return true;
+        }
+        packets_dropped.fetch_add(1, std::memory_order_relaxed);
+        if (sent >= 0 || !transient_error(socket_error()))
+            send_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
 
     void observe_parameter_sets(std::span<const std::uint8_t> annexb) {
@@ -557,12 +642,16 @@ struct RtpUdpStreamer::Impl {
              << (ipv6 ? " ::1" : " 127.0.0.1")
              << "\r\ns=Endoscope RTP\r\nc=IN " << family << ' ' << numeric_host
              << (ipv4_multicast ? "/1" : "")
-             << "\r\nt=0 0\r\nm=video " << port << (srtp ? " RTP/SAVP 96\r\n" : " RTP/AVP 96\r\n")
+             << "\r\nt=0 0\r\nm=video " << port << (srtp ? " RTP/SAVP 96" : " RTP/AVP 96")
+             << (fec ? " 127\r\n" : "\r\n")
              << "a=rtpmap:96 H264/90000\r\n"
              << "a=fmtp:96 packetization-mode=1;profile-level-id="
              << std::hex << std::setfill('0') << std::setw(2) << unsigned(sps[1])
              << std::setw(2) << unsigned(sps[2]) << std::setw(2) << unsigned(sps[3])
              << ";sprop-parameter-sets=" << base64(sps) << ',' << base64(pps) << "\r\na=sendonly\r\n";
+        if (fec) text << std::dec << "a=rtpmap:127 ulpfec/90000\r\na=ssrc-group:FEC-FR "
+                      << config.packetizer.ssrc << ' ' << RtpFec::repair_ssrc(config.packetizer.ssrc)
+                      << "\r\na=x-fec-group:" << config.fec_group << "\r\n";
         if (srtp) text << "a=crypto:1 AES_CM_128_HMAC_SHA1_80 " << srtp->inline_key() << "\r\n";
         {
             std::ofstream output(pending.path, std::ios::binary | std::ios::trunc);
@@ -599,26 +688,9 @@ void RtpUdpStreamer::send(std::span<const std::uint8_t> annexb, std::int64_t pts
     const auto sent_time = std::chrono::steady_clock::now();
     bool sent_any = false;
     for (auto& packet : packets) {
-        const auto payload_octets = packet.size() - 12;
-        if (impl_->srtp) {
-            if (!impl_->srtp->protect_rtp(packet))
-                throw std::runtime_error("SRTP rejected outgoing RTP packet");
-            impl_->srtp_protected_packets.fetch_add(1, std::memory_order_relaxed);
-        }
-        const auto sent = sendto(impl_->socket.value,
-            reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
-            reinterpret_cast<const sockaddr*>(&impl_->address), impl_->address_size);
-        if (sent >= 0 && static_cast<std::size_t>(sent) == packet.size()) {
-            impl_->packets_sent.fetch_add(1, std::memory_order_relaxed);
-            impl_->bytes_sent.fetch_add(packet.size(), std::memory_order_relaxed);
-            impl_->payload_octets_sent += payload_octets;
-            sent_any = true;
-        } else {
-            const int error = sent < 0 ? socket_error() : 0;
-            impl_->packets_dropped.fetch_add(1, std::memory_order_relaxed);
-            if (sent >= 0 || !transient_error(error))
-                impl_->send_errors.fetch_add(1, std::memory_order_relaxed);
-        }
+        auto* repair = impl_->fec ? impl_->fec->add(packet) : nullptr;
+        if (impl_->send_packet(packet, false)) sent_any = true;
+        if (repair) impl_->send_packet(*repair, true);
     }
     if (sent_any) {
         impl_->last_rtp_timestamp = timestamp;
@@ -638,6 +710,8 @@ void RtpUdpStreamer::set_bitrate_bounds(int min_kbps, int max_kbps) {
     impl_->congested_reports = impl_->stable_reports = 0;
     const auto target = impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed);
     impl_->abr_target_bitrate_kbps.store(std::clamp(target, min_kbps, max_kbps), std::memory_order_relaxed);
+    const auto current = impl_->current_target_bitrate_kbps.load(std::memory_order_relaxed);
+    impl_->current_target_bitrate_kbps.store(std::clamp(current, min_kbps, max_kbps), std::memory_order_relaxed);
 }
 bool RtpUdpStreamer::ingest_rtcp(std::span<const std::uint8_t> datagram) {
     return impl_->ingest_rtcp(datagram);
@@ -654,7 +728,12 @@ RtpUdpStats RtpUdpStreamer::stats() const noexcept {
         impl_->abr_target_bitrate_kbps.load(std::memory_order_relaxed),
         impl_->srtp_protected_packets.load(std::memory_order_relaxed), 0,
         impl_->srtcp_protected_packets.load(std::memory_order_relaxed),
-        impl_->srtcp_auth_failures.load(std::memory_order_relaxed)};
+        impl_->srtcp_auth_failures.load(std::memory_order_relaxed),
+        impl_->current_target_bitrate_kbps.load(std::memory_order_relaxed),
+        impl_->fec_packets_sent.load(std::memory_order_relaxed),
+        impl_->fec_recovered_packets.load(std::memory_order_relaxed),
+        impl_->rtcp_nack_received.load(std::memory_order_relaxed),
+        impl_->rtp_retransmitted_packets.load(std::memory_order_relaxed)};
 }
 
 }  // namespace rt

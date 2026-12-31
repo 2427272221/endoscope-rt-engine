@@ -67,6 +67,8 @@ struct EmbeddedWsServerConfig {
     bool io_binding = true;
     int threads = 0;
     bool ort_spin = false;
+    bool kalman_track = true;
+    int fec_group = 0;
     float forceps_span_mm = 7.0f;
     double latency_target_ms = 120.0;
     std::string case_store = "data/cases_catalog.jsonl";

@@ -1,5 +1,6 @@
 #include "optical_flow_tracker.hpp"
 #include "relative_depth.hpp"
+#include "tracker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -156,6 +158,7 @@ struct FlowResult {
     float a = 1.0f;
     float b = 0.0f;
     float motion = 0.0f;
+    bool coherent = false;
     bool stable = false;
     bool reused = false;
     bool can_skip = false;
@@ -287,19 +290,40 @@ void update_kalman(Kalman8& filter, const BBox& box, bool low_conf, float low_co
     filter.covariance = updated;
 }
 
-BBox box_from_state(const Vec8& state, int width, int height) {
+BBox clipped_box(float center_x, float center_y, float box_width, float box_height,
+                 int width, int height) {
     const float maximum_x = static_cast<float>(width);
     const float maximum_y = static_cast<float>(height);
-    const float center_x = static_cast<float>(state[0]);
-    const float center_y = static_cast<float>(state[1]);
-    const float box_width = std::max(static_cast<float>(state[2]), kMinSize);
-    const float box_height = std::max(static_cast<float>(state[3]), kMinSize);
     const float x1 = std::clamp(center_x - box_width * 0.5f, 0.0f, maximum_x);
     const float y1 = std::clamp(center_y - box_height * 0.5f, 0.0f, maximum_y);
     const float x2 = std::clamp(center_x + box_width * 0.5f, 0.0f, maximum_x);
     const float y2 = std::clamp(center_y + box_height * 0.5f, 0.0f, maximum_y);
     return {x1, y1, std::max(x2, x1), std::max(y2, y1)};
 }
+
+BBox box_from_state(const Vec8& state, int width, int height) {
+    return clipped_box(static_cast<float>(state[0]), static_cast<float>(state[1]),
+                       std::max(static_cast<float>(state[2]), kMinSize),
+                       std::max(static_cast<float>(state[3]), kMinSize), width, height);
+}
+
+struct CenterTrack {
+    explicit CenterTrack(const BBox& box)
+        : filter((box.x1 + box.x2) * 0.5, (box.y1 + box.y2) * 0.5),
+          w(std::max(kMinSize, box.x2 - box.x1)), h(std::max(kMinSize, box.y2 - box.y1)) {}
+
+    BBox box(int width, int height) const {
+        const auto& state = filter.state();
+        return clipped_box(static_cast<float>(state[0]), static_cast<float>(state[1]),
+                           w, h, width, height);
+    }
+
+    // Size is not a velocity: a single abrupt CNN resize must not keep growing
+    // or collapsing the box during subsequent prediction-only frames.
+    KalmanFilter2D filter;
+    float w, h;
+    cv::Point2f flow_position;
+};
 
 double intersection_area(const BBox& left, const BBox& right) {
     const double inter_x1 = std::max(left.x1, right.x1);
@@ -429,8 +453,13 @@ float median_of(std::vector<float>& values) {
 
 struct OpticalFlowTracker::Impl {
     struct Track {
-        int id = 0;
-        Kalman8 filter;
+        using Filter = std::variant<CenterTrack, Kalman8>;
+        Track(int track_id, const BBox& initial, bool kalman_track)
+            : id(track_id), filter(kalman_track ? Filter(std::in_place_type<CenterTrack>, initial)
+                                                : Filter(initialize_kalman(initial))) {}
+
+        int id;
+        Filter filter;
         bool confirmed = false;
         int hits = 0;
         int missed = 0;
@@ -611,6 +640,9 @@ struct OpticalFlowTracker::Impl {
         const auto n = result.vectors.size();
         if (n) result.motion /= static_cast<float>(n);
         // Residual alone can look excellent on a tiny consensus after a scene cut.
+        // A camera warp can still be useful during a fast sweep that vetoes skipping.
+        result.coherent = n >= 6 && n * 3 >= count && error_sum <= 30.0f * static_cast<float>(valid) &&
+                          residual_sq <= 9.0f * static_cast<float>(n);
         result.stable = n >= kMinBackgroundPoints && n * 5 >= count * 3 &&
             error_sum <= 18.0f * static_cast<float>(valid) &&
             residual_sq <= kMaxResidualRms * kMaxResidualRms * static_cast<float>(n) &&
@@ -938,6 +970,11 @@ struct OpticalFlowTracker::Impl {
                distance <= std::min(0.10 * fov_diagonal_, (weak ? 0.40 : 0.55) * span);
     }
 
+    double cnn_variance(const CenterTrack& motion, bool low_conf) const {
+        const double sigma = std::max(3.0, 0.035 * std::min(motion.w, motion.h));
+        return sigma * sigma * (low_conf ? std::max(1.0f, options_.low_conf_r) : 1.0f);
+    }
+
     std::vector<Assignment> associate(const std::vector<Track*>& tracks,
                                       const std::vector<TrackDetection>& detections,
                                       float min_iou) const {
@@ -966,7 +1003,14 @@ struct OpticalFlowTracker::Impl {
                 if (iou < min_iou && !plausible_recovery(track, detection, distance)) {
                     continue;
                 }
-                const double normalized_distance = distance / diagonal;
+                double normalized_distance = distance / diagonal;
+                if (const auto* motion = std::get_if<CenterTrack>(&track.filter)) {
+                    const auto c = center(detection.box);
+                    const double variance = cnn_variance(*motion, detection.score < options_.high_conf);
+                    const double d2 = motion->filter.mahalanobis_squared(c.x, c.y, variance);
+                    if (!(d2 <= KalmanFilter2D::gate_squared)) continue;
+                    normalized_distance = d2 / KalmanFilter2D::gate_squared;
+                }
                 cost[static_cast<std::size_t>(row)][static_cast<std::size_t>(col)] =
                     0.7 * (1.0 - iou) + 0.3 * normalized_distance;
             }
@@ -989,9 +1033,7 @@ struct OpticalFlowTracker::Impl {
 
     Track& create_track(const TrackDetection& detection, int frame_index,
                         double timestamp_s) {
-        Track track;
-        track.id = next_id_++;
-        track.filter = initialize_kalman(detection.box);
+        Track track(next_id_++, detection.box, options_.kalman_track);
         track.hits = 1;
         track.missed = 0;
         track.start_frame = frame_index;
@@ -999,7 +1041,9 @@ struct OpticalFlowTracker::Impl {
         track.observed = true;
         track.low_conf = false;
         track.confidence = detection.score;
-        track.box = box_from_state(track.filter.state, width_, height_);
+        const auto* motion = std::get_if<CenterTrack>(&track.filter);
+        track.box = motion ? motion->box(width_, height_)
+                           : box_from_state(std::get<Kalman8>(track.filter).state, width_, height_);
         track.predicted_box = track.box;
         track.raw_area_px = clipped_area(detection.box);
         track.smooth_area_px = track.raw_area_px;
@@ -1017,8 +1061,19 @@ struct OpticalFlowTracker::Impl {
 
     void apply_observation(Track& track, const TrackDetection& detection,
                            int frame_index, bool low_conf, double timestamp_s) {
-        update_kalman(track.filter, detection.box, low_conf, options_.low_conf_r);
-        track.box = box_from_state(track.filter.state, width_, height_);
+        const auto observed = center(detection.box);
+        if (auto* motion = std::get_if<CenterTrack>(&track.filter)) {
+            // Association has already tested this exact innovation and noise.
+            motion->filter.update(observed.x, observed.y, cnn_variance(*motion, low_conf));
+            const float weight = low_conf ? 0.25f : 0.65f;
+            motion->w += weight * (std::max(kMinSize, detection.box.x2 - detection.box.x1) - motion->w);
+            motion->h += weight * (std::max(kMinSize, detection.box.y2 - detection.box.y1) - motion->h);
+            track.box = motion->box(width_, height_);
+        } else {
+            auto& legacy = std::get<Kalman8>(track.filter);
+            update_kalman(legacy, detection.box, low_conf, options_.low_conf_r);
+            track.box = box_from_state(legacy.state, width_, height_);
+        }
         track.raw_area_px = clipped_area(detection.box);
         track.smooth_area_px =
             options_.ema_alpha * track.raw_area_px +
@@ -1035,7 +1090,6 @@ struct OpticalFlowTracker::Impl {
             const int delta = std::max(1, frame_index - track.last_observed_frame);
             delta_time = static_cast<double>(delta) / options_.fps;
         }
-        const auto observed = center(detection.box);
         const float speed = static_cast<float>(cv::norm(observed - track.previous_center) / delta_time);
         track.velocity_px_s = options_.ema_alpha * speed +
                               (1.0f - options_.ema_alpha) * track.velocity_px_s;
@@ -1090,7 +1144,8 @@ struct OpticalFlowTracker::Impl {
         return reference > 0 && area >= 0.8f * reference && area <= 1.25f * reference;
     }
 
-    ExtrapolationRejection check_target_flow(const BBox& box, cv::Point2f expected_delta) {
+    ExtrapolationRejection check_target_flow(const BBox& box, cv::Point2f expected_delta,
+                                             CenterTrack* motion) {
         using Reject = ExtrapolationRejection;
         const float s = options_.flow_scale;
         const cv::Rect bounds({}, previous_gray_.size());
@@ -1148,6 +1203,7 @@ struct OpticalFlowTracker::Impl {
         if (!safe_area(dot * dot + cross * cross, spread * spread)) return Reject::Scale;
         const auto residual = to - from - expected_delta * s;
         if (!(residual.dot(residual) <= limit * limit)) return Reject::Drift;
+        if (motion) motion->flow_position = center(box) + (to - from) * (1.0f / s);
         return Reject::None;
     }
 
@@ -1156,15 +1212,25 @@ struct OpticalFlowTracker::Impl {
         if (!flow_.stable || rapid_streak_ || raw_rapid_streak_) return Reject::Motion;
         // Decay only the gate's confidence, never the last CNN measurement.
         const float decay = consecutive_skips_ == 0 ? 0.9f : 0.81f;
-        for (const Track& track : tracks_) {
+        for (Track& track : tracks_) {
             if (track.confidence * decay < options_.high_conf) return Reject::Confidence;
-            // Preview one adjacent Kalman step before size clamping, without
-            // advancing the filter. Anchor both skips to the last real box.
-            const auto& state = track.filter.state;
-            const auto c = flow_.warp({static_cast<float>(state[0] + state[4]),
-                                       static_cast<float>(state[1] + state[5])});
-            const float w = static_cast<float>(state[2] + state[6]) * flow_.scale;
-            const float h = static_cast<float>(state[3] + state[7]) * flow_.scale;
+            // Preview only: the matching update advances each filter exactly once.
+            auto* motion = std::get_if<CenterTrack>(&track.filter);
+            cv::Point2f c;
+            float w, h;
+            if (motion) {
+                const auto& state = motion->filter.state();
+                c = flow_.warp({static_cast<float>(state[0] + state[2]),
+                                static_cast<float>(state[1] + state[3])});
+                w = motion->w * flow_.scale;
+                h = motion->h * flow_.scale;
+            } else {
+                const auto& state = std::get<Kalman8>(track.filter).state;
+                c = flow_.warp({static_cast<float>(state[0] + state[4]),
+                                static_cast<float>(state[1] + state[5])});
+                w = static_cast<float>(state[2] + state[6]) * flow_.scale;
+                h = static_cast<float>(state[3] + state[7]) * flow_.scale;
+            }
             const auto& measured = track.last_detection;
             const float mw = measured.x2 - measured.x1, mh = measured.y2 - measured.y1;
             if (!safe_area(w, mw) || !safe_area(h, mh) || !safe_area(w * h, mw * mh) ||
@@ -1173,7 +1239,7 @@ struct OpticalFlowTracker::Impl {
             const auto drift = c - center(measured);
             const float limit = std::min(12.0f, 0.3f * std::min(mw, mh));
             if (drift.dot(drift) > limit * limit) return Reject::Drift;
-            const auto rejection = check_target_flow(track.box, c - center(track.box));
+            const auto rejection = check_target_flow(track.box, c - center(track.box), motion);
             if (rejection != Reject::None) return rejection;
         }
         return Reject::None;
@@ -1273,10 +1339,12 @@ struct OpticalFlowTracker::Impl {
                 return true;
             }
             // Keep camera motion, but do not integrate an unobserved zoom indefinitely.
-            track.filter.state[6] = track.filter.state[7] = 0.0;
-            const double damping = std::pow(0.7, frame_gap);
-            track.filter.state[4] *= damping;
-            track.filter.state[5] *= damping;
+            if (auto* legacy = std::get_if<Kalman8>(&track.filter)) {
+                legacy->state[6] = legacy->state[7] = 0.0;
+                const double damping = std::pow(0.7, frame_gap);
+                legacy->state[4] *= damping;
+                legacy->state[5] *= damping;
+            }
             ++track.missed;
             if (track.missed <= options_.max_age) return false;
             retire(track, frame_index - track.missed);
@@ -1323,7 +1391,7 @@ struct OpticalFlowTracker::Impl {
         if (!bgr.empty() && (bgr.size() != gray.size() || bgr.type() != CV_8UC3)) {
             throw std::invalid_argument("Re-ID requires a matching BGR frame");
         }
-        ensure_flow(gray, frame_index);
+        ensure_flow(gray, frame_index, skipped && options_.kalman_track);
         prepared_ = false;
         auto& flow = flow_;
         if (trace) trace("LK_OpticalFlow", flow_start_ns_, flow_done_ns_);
@@ -1348,10 +1416,38 @@ struct OpticalFlowTracker::Impl {
             return true;
         });
         for (Track& track : tracks_) {
-            predict_kalman(track.filter, frame_gap, flow);
-            track.previous_center = flow.warp(track.previous_center);
-            track.predicted_box = box_from_state(track.filter.state, width_, height_);
-            track.box = track.predicted_box;
+            if (auto* motion = std::get_if<CenterTrack>(&track.filter)) {
+                // Camera motion spans the gap once. After prolonged loss, stop
+                // carrying an old residual velocity indefinitely across the image.
+                const double retention = track.missed >= 2 ? std::pow(0.7, frame_gap) : 1.0;
+                // Background LK is a noisy camera estimate, not exact target motion.
+                // Parallax grows with sweep; a rejected warp leaves more uncertainty.
+                const double warp_sigma = std::min(12.0, flow.motion * (flow.coherent ? 0.25 : 0.5));
+                const double warp_variance = warp_sigma * warp_sigma;
+                if (flow.coherent) {
+                    motion->filter.predict(frame_gap, flow.a, flow.b, flow.dx, flow.dy, retention, warp_variance);
+                    motion->w = std::max(kMinSize, motion->w * flow.scale);
+                    motion->h = std::max(kMinSize, motion->h * flow.scale);
+                    track.previous_center = flow.warp(track.previous_center);
+                } else {
+                    motion->filter.predict(frame_gap, 1, 0, 0, 0, retention, warp_variance);
+                }
+                track.predicted_box = motion->box(width_, height_);
+                track.box = track.predicted_box;
+                if (skipped && flow.can_skip) {
+                    // Only reciprocal target LK can correct a skip; background LK
+                    // is a control input, not independent measurement evidence.
+                    const auto& p = motion->flow_position;
+                    motion->filter.update(p.x, p.y, 16.0);
+                    track.box = motion->box(width_, height_);
+                }
+            } else {
+                auto& legacy = std::get<Kalman8>(track.filter);
+                predict_kalman(legacy, frame_gap, flow);
+                track.previous_center = flow.warp(track.previous_center);
+                track.predicted_box = box_from_state(legacy.state, width_, height_);
+                track.box = track.predicted_box;
+            }
             track.observed = false;
             track.low_conf = false;
         }

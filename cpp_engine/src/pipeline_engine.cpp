@@ -31,6 +31,7 @@
 #include "hard_example_miner.hpp"
 #include "lockfree_ring.hpp"
 #include "optical_flow_tracker.hpp"
+#include "artifact_detector.hpp"
 #include "preprocessor.hpp"
 #include "d3d11_preprocessor.hpp"
 #include "quality_scorer.hpp"
@@ -175,6 +176,9 @@ struct SharedState {
 
 struct FrameRow {
     QualityScore quality_index;
+    double artifact_ms = 0;
+    float confidence_scale = 1, top_polyp_score = 0;
+    bool artifact_flagged = false, artifact_suppressed = false;
     std::string_view transfer_mode;
     bool binding = false;
     bool gpu_preprocess_active = false;
@@ -335,7 +339,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "eqi_score,eqi_stability_score,eqi_coverage_score,eqi_duration_score,"
               "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds,"
               "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2,"
-              "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns\n";
+              "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns,"
+              "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -418,7 +423,10 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                << ',' << row.primary_box.x2 << ',' << row.primary_box.y2
                << ',' << row.extrapolation_aborted << ',' << row.ort_spinning_enabled
                << ',' << row.input_ready_ns << ',' << row.input_taken_ns
-               << ',' << row.output_ready_ns << ',' << row.output_taken_ns << ',' << row.media_wait_ns << '\n';
+               << ',' << row.output_ready_ns << ',' << row.output_taken_ns << ',' << row.media_wait_ns
+               << std::setprecision(6) << ',' << row.artifact_ms << ',' << row.blur_score << ',' << row.artifact_flagged
+               << ',' << row.confidence_scale << ',' << row.artifact_suppressed << ',' << row.top_polyp_score
+               << ',' << row.quality_index.clear_frame_ratio << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -663,6 +671,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     tracker_options.fps = static_cast<float>(video_fps);
     tracker_options.depth_model = config.depth_model;
     tracker_options.flow_scale = config.flow_scale;
+    tracker_options.kalman_track = config.kalman_track;
     tracker_options.reuse_features = config.reuse_features;
     tracker_options.hsv_stride = config.hsv_stride;
     if (!config.optical_flow) {
@@ -762,13 +771,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         rtp_config.sdp_path = config.sdp_out.empty() ? "stream.sdp" : config.sdp_out;
         rtp_config.rtcp_port = static_cast<std::uint16_t>(config.rtcp_port);
         rtp_config.srtp_key = config.srtp_key;
+        rtp_config.fec_group = config.fec_group;
         rtp = std::make_unique<RtpUdpStreamer>(std::move(rtp_config));
     }
     if (rtp || rtsp || clips) rtp_encoder.open(kFrameWidth, kFrameHeight, video_fps);
     FramePacket recording_metadata;
     std::atomic<double> stream_encode_ms{0};
     std::atomic<double> cold_start_first_frame_ms{0};
-    int applied_bitrate_kbps = 1200;
     std::atomic<std::int64_t> clip_trigger_pts{-1};
     std::int64_t encoded_pts = -1;
     std::set<int> confirmed_track_ids;
@@ -793,11 +802,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         }
         if (!rtp) return;
         rtp->poll_rtcp();
-        const int target = rtp->stats().abr_target_bitrate_kbps;
-        if (target > 0 && target != applied_bitrate_kbps) {
-            rtp_encoder.set_bitrate_kbps(target);
-            applied_bitrate_kbps = target;
-        }
+        rtp_encoder.set_bitrate_kbps(rtp->stats().current_target_bitrate_kbps, false);
     };
     // Declared after every resource used by a job so exceptional unwinding also
     // joins the worker before the encoder, recorder or metadata buffer dies.
@@ -842,6 +847,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     // both that CPU pass and the preceding ORT run. Only the immediate context
     // and its two FIFO tickets need serialization; ORT never holds this lock.
     struct Transfer {
+        ArtifactMetrics artifact;
+        double artifact_ms = 0;
         Yuv420View yuv;
         std::uint64_t work_ns = 0;
         bool submitted = false;
@@ -1175,12 +1182,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 prepare_input(slot, media, masked);
                 const std::uint64_t quality_start_ns = steady_now_ns();
                 std::memcpy(slot->bgr, frame.data, kRgbBytes);
-                const FrameQuality quality = eval_frame_quality(
-                    slot->bgr,
-                    kFrameWidth,
-                    kFrameHeight,
-                    slot->gray);
+                auto& input = transfer_for(slot);
+                const auto artifact_start = steady_now_ns();
+                input.artifact = ArtifactDetector::analyze(frame, slot->gray);
                 const std::uint64_t quality_done_ns = steady_now_ns();
+                input.artifact_ms = static_cast<double>(quality_done_ns - artifact_start) / 1e6;
                 trace.record("Quality_Eval", 0, quality_start_ns, quality_done_ns);
 
                 slot->phi_masked_regions = masked;
@@ -1195,8 +1201,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->yuv_simd_active = media.yuv_simd_active;
                 slot->quality_ms =
                     static_cast<double>(quality_done_ns - quality_start_ns) / 1e6;
-                slot->blur_score = quality.blur_score;
-                slot->glare_ratio = quality.glare_ratio;
+                slot->blur_score = input.artifact.sharpness_score;
+                slot->glare_ratio = input.artifact.glare_ratio;
 
                 transfer_for(slot).input_ready_ns = steady_now_ns();
                 bool published = true;
@@ -1392,7 +1398,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         scratch.forceps.clear();
                     }
                     const std::uint64_t postprocess_start_ns = steady_now_ns();
-                    const std::size_t detections = skipped ? 0 : decode_detections(
+                    if (!skipped) decode_detections(
                         slot->output,
                         detector.channels,
                         detector.boxes,
@@ -1400,6 +1406,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         kFrameHeight,
                         kImageSize,
                         scratch);
+                    const auto& artifact = transfer.artifact;
+                    const bool suppressed = scratch.attenuate_polyps(artifact.confidence_scale);
+                    const auto detections = scratch.kept.size();
                     std::vector<TrackDetection> track_detections;
                     track_detections.reserve(scratch.kept.size());
                     for (const Detection& kept : scratch.kept) {
@@ -1462,6 +1471,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.infer_skipped = skipped;
                     row.extrapolation_aborted = transfer.aborted;
                     row.ort_spinning_enabled = config.ort_spin;
+                    row.artifact_ms = transfer.artifact_ms;
+                    row.artifact_flagged = artifact.artifact_flagged;
+                    row.artifact_suppressed = suppressed;
+                    row.confidence_scale = artifact.confidence_scale;
+                    row.top_polyp_score = scratch.kept.empty() ? 0.0f : scratch.kept.front().score;
+                    acceleration.robustness.glare_ratio = artifact.glare_ratio;
+                    acceleration.robustness.artifact_suppressed_frames += suppressed;
                     acceleration.scheduling.aborted += transfer.aborted;
                     row.features_reused = tracked.features_reused;
                     row.yuv_direct = skipped ? previous->yuv_direct : transfer.yuv_direct;
@@ -1484,7 +1500,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
                     row.gpu_preprocess_active = skipped ? previous->gpu_preprocess_active : slot->gpu_preprocess_active;
-                    row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps);
+                    row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps,
+                                                            artifact.artifact_flagged);
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
@@ -1729,6 +1746,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 auto& p16 = telemetry.p18.p17.p16;
                                 if (rtp) {
                                     const auto stats = rtp->stats();
+                                    stats_snapshot.robustness.current_target_bitrate_kbps = stats.current_target_bitrate_kbps;
+                                    stats_snapshot.robustness.fec_recovered_packets = stats.fec_recovered_packets;
+                                    p16.rtcp_nack_received = stats.rtcp_nack_received;
+                                    p16.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
                                     telemetry.p18.srtp_protected_packets += stats.srtp_protected_packets;
                                     telemetry.p18.srtp_auth_failures += stats.srtp_auth_failures;
                                     telemetry.srtcp_protected_packets += stats.srtcp_protected_packets;
@@ -1758,8 +1779,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     p15.rtsp_udp_sessions = stats.udp_sessions;
                                     p15.rtsp_audio_packets_sent = stats.audio_packets_sent;
                                     p16.rtsp_sessions_reaped = stats.rtsp_sessions_reaped;
-                                    p16.rtcp_nack_received = stats.rtcp_nack_received;
-                                    p16.rtp_retransmitted_packets = stats.rtp_retransmitted_packets;
+                                    p16.rtcp_nack_received += stats.rtcp_nack_received;
+                                    p16.rtp_retransmitted_packets += stats.rtp_retransmitted_packets;
                                 }
                                 if (clips) {
                                     const auto stats = clips->stats();
@@ -1959,6 +1980,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     append_p21_json(std::back_inserter(summary.av15_json), acceleration);
     append_p22_json(std::back_inserter(summary.av15_json), acceleration.scheduling);
     summary.av15_json += '}';
+    if (rtp) {
+        const auto stats = rtp->stats();
+        acceleration.robustness.current_target_bitrate_kbps = stats.current_target_bitrate_kbps;
+        acceleration.robustness.fec_recovered_packets = stats.fec_recovered_packets;
+    }
+    summary.av16_json = config.kalman_track ? R"({"schema_version":23,"kalman_track":true)"
+                                            : R"({"schema_version":23,"kalman_track":false)";
+    append_p23_json(std::back_inserter(summary.av16_json), acceleration.robustness);
+    summary.av16_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

@@ -1463,12 +1463,16 @@ void test_detector_classes() {
     rt::decode_detections(out, 7, 3, 416, 416, 416, scratch);
     check(scratch.kept.size() == 1 && scratch.forceps.size() == 1 &&
           scratch.forceps.front().score == .9f, "independent NMS, ignore unknown winning classes");
+    check(scratch.attenuate_polyps(.5f, .5f) && scratch.kept.empty() && scratch.forceps.front().score == .9f,
+          "artifact penalty must reapply the lesion threshold without suppressing forceps");
     rt::decode_detections(out, 5, 3, 416, 416, 416, scratch);
     check(scratch.kept.size() == 2 && scratch.forceps.empty(), "single-class compatibility");
     rt::decode_detections(out, 5, 3, 416, 416, 416, scratch, .96f);
     check(scratch.kept.empty(), "runtime threshold can suppress previously admitted detections");
     rt::decode_detections(out, 5, 3, 416, 416, 416, scratch, .4f);
     check(scratch.kept.size() == 2, "runtime threshold decrease restores detections at inclusive boundary");
+    check(scratch.attenuate_polyps(.5f, .2f) && scratch.kept.size() == 2 && scratch.kept.back().score == .2f,
+          "scaled lesion at threshold remains with its reduced confidence");
     const float weak[] = {100,100,40,30,.1f};
     rt::decode_detections(weak, 5, 1, 416, 416, 416, scratch, .05f);
     check(scratch.kept.size() == 1, "runtime threshold may decrease below legacy .15 floor");
@@ -1835,6 +1839,9 @@ void test_av13_p20();
 void test_av14_yuv();
 void test_av14_flow();
 void test_av14_schedule();
+void test_av16_motion();
+void test_av16_vision();
+void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1887,6 +1894,9 @@ int main(int argc, char** argv) {
         {"av14_flow", test_av14_flow},
         {"av14_schedule_and_p21", test_av14_schedule},
         {"av15_spin_and_queue_wait", test_av15_scheduling},
+        {"av16_kalman", test_av16_motion},
+        {"av16_artifacts_eqi", test_av16_vision},
+        {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

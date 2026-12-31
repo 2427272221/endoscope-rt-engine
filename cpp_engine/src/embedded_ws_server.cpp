@@ -903,7 +903,7 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p22(store->active_id(), store->count(), config.detect_interval, config.ort_spin), state);
+            json = health_json(idle_p23(store->active_id(), store->count(), config.detect_interval, config.ort_spin), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1165,6 +1165,7 @@ struct EmbeddedWsServer::Impl {
                                     config.live_loop, config.io_timeout_ms) < 0 ||
             rt_engine_configure_p12(engine, config.pip_zoom, config.rtp_dst.c_str(), config.sdp_out.c_str()) < 0 ||
             rt_engine_configure_p13(engine, config.osd_simd, config.async_media, config.rtcp_port) < 0 ||
+            rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||

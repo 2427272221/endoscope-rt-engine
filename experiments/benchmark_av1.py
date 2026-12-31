@@ -256,6 +256,11 @@ def browser_benchmark(directory, executable=None):
                     result[field] = result[count] / elapsed
                 result["echarts_version"] = cdp.evaluate("window.echarts && window.echarts.version")
                 result["decoder_label"] = cdp.evaluate("document.querySelector('#mediaBackendBadge')?.textContent || ''")
+                result["av16_fields"] = cdp.until("""(() => {
+                    const fields = ['glareRatio','artifactSuppressedFrames','fecRecoveredPackets','currentTargetBitrateKbps']
+                        .map(id => document.getElementById(id)?.textContent);
+                    return fields.every(value => value && /[0-9]/.test(value)) && fields;
+                })()""")
                 result["live_interactive"] = zoom_chart(cdp, "latencyChartEcharts")
                 cdp.until("Number(document.querySelector('#clipsSavedCount').textContent) > 0 && "
                           "document.querySelector('#latestClipPath').textContent.endsWith('.mp4')", timeout=30)
@@ -303,6 +308,7 @@ def browser_benchmark(directory, executable=None):
                 cdp.call("Network.setBlockedURLs", {"urls": ["http://*", "https://*", "ws://*", "wss://*"]})
                 cdp.call("Page.navigate", {"url": report.as_uri()})
                 cdp.until("!!window.echarts && !!document.getElementById('offlineTelemetry')")
+                cdp.until("document.body.textContent.includes('Image artifacts and RTP recovery')")
                 result["report_interactive"] = zoom_chart(cdp, "offlineLatency")
                 offline_events = cdp.events[event_start:]
                 result["report_external_requests"] = sum(

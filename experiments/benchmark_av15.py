@@ -18,7 +18,7 @@ from experiments.run_ablation import (AV15_VARIANTS, CPP_CLI, CPP_COUNTERS, av15
 from experiments.tracking_metrics import read_labels
 
 
-def fifo(directory, labels, arm):
+def capture(directory, arm, kalman=False):
     directory.mkdir()
     interval, spin = AV15_VARIANTS[arm]
     fast = interval == 'auto'
@@ -28,7 +28,7 @@ def fifo(directory, labels, arm):
             '--clip-dir', str(directory / 'fifo'), '--audio-source', 'synthetic', '--async-media', 'off',
             '--burn-osd', 'on', '--osd-simd', 'on', '--no-governor', '--no-stage2', '--flow-scale', scale,
             '--flow-reuse', reuse, '--hsv-stride', stride, '--detect-interval', str(interval), '--ort-spin', str(spin))
-    run = run_cpp_case('cpp_fifo', VIDEO, MODEL, directory, args)
+    run = run_cpp_case('cpp_fifo', VIDEO, MODEL, directory, (*args, '--kalman-track', str(int(kalman))))
     rows, telemetry = run['frames'], run['av15']
     if (len(rows) != FRAMES or run['frames_captured'] != FRAMES or any(run[key] for key in CPP_COUNTERS) or
             telemetry['ort_spinning_enabled'] is not bool(spin) or telemetry['detect_interval'] != interval):
@@ -44,6 +44,15 @@ def fifo(directory, labels, arm):
         if int(row['infer_skipped']) and (float(row['preprocess_ms']) or int(row['detections']) or
                 int(row['primary_track_measured']) or not int(row['primary_track_id']) or int(row['withdrawal_status']) == 2):
             raise ValueError(f'{arm}: invalid prediction at frame {i}')
+
+    return run
+
+
+def fifo(directory, labels, arm):
+    run = capture(directory, arm)
+    rows, telemetry = run['frames'], run['av15']
+    fast = arm == 'C'
+    scale, stride = (0.5, 2) if fast else (1, 1)
 
     def indices(flag):
         return [i for i, row in enumerate(rows) if int(row[flag])]

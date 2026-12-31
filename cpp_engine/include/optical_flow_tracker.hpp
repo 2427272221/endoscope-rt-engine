@@ -44,6 +44,7 @@ struct TrackerOptions {
     float flow_scale = 0.5f;
     bool reuse_features = true;
     int hsv_stride = 2;
+    bool kalman_track = true;  // False selects the AV-15 eight-state tracker.
 };
 
 enum class TrackState : std::int32_t {

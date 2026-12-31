@@ -42,7 +42,9 @@ void MediaOutputWorker::run() {
                     continue;
                 }
                 lock.lock();
-                wake_.wait_for(lock, std::chrono::milliseconds(20), ready);
+                // Process receiver feedback between frames even at 60 fps.
+                // A submitted encode still wakes us immediately.
+                wake_.wait_for(lock, std::chrono::milliseconds(10), ready);
             } else wake_.wait(lock, ready);
             continue;
         }

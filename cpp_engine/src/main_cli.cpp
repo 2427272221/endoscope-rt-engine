@@ -69,6 +69,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--enhance-vascular auto|on|off]\n"
                 << "  [--gpu-preprocess auto|d3d11|cpu] [--gpu-async on|off] [--case-store path]\n"
                 << "  [--detect-interval auto|1|2|3] [--flow-scale 0.5|1] [--flow-reuse on|off] [--hsv-stride 1|2]\n"
+                << "  [--kalman-track 0|1] [--fec-group 0|2..32]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -145,6 +146,13 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--enhance-vascular") {
             rt::parse_vascular_enhancement_mode(value.c_str());
             config.enhance_vascular = value;
+        } else if (flag == "--kalman-track") {
+            if (value != "0" && value != "1") throw std::invalid_argument("--kalman-track must be 0 or 1");
+            config.kalman_track = value == "1";
+        } else if (flag == "--fec-group") {
+            config.fec_group = to_int(value, "--fec-group");
+            if (config.fec_group != 0 && (config.fec_group < 2 || config.fec_group > 32))
+                throw std::invalid_argument("--fec-group must be 0 or 2..32");
         } else if (flag == "--ort-spin") {
             if (value != "0" && value != "1") throw std::invalid_argument("--ort-spin must be 0 or 1");
             config.ort_spin = value == "1";
@@ -384,6 +392,8 @@ int main_impl(int argc, char** argv) {
             server_config.io_binding = config.io_binding;
             server_config.threads = config.threads;
             server_config.ort_spin = config.ort_spin;
+            server_config.kalman_track = config.kalman_track;
+            server_config.fec_group = config.fec_group;
             server_config.forceps_span_mm = config.forceps_span_mm;
             server_config.latency_target_ms = config.latency_target_ms;
             rt::EmbeddedWsServer server(server_config);
@@ -504,6 +514,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV13 " << summary.av13_json << '\n';
         std::cout << "AV14 " << summary.av14_json << '\n';
         std::cout << "AV15 " << summary.av15_json << '\n';
+        std::cout << "AV16 " << summary.av16_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

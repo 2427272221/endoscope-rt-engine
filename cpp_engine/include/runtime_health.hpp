@@ -241,11 +241,19 @@ struct SchedulingStats {
     bool spinning = false;
 };
 
+struct RobustnessStats {
+    double glare_ratio = 0;
+    std::uint64_t artifact_suppressed_frames = 0;
+    std::uint64_t fec_recovered_packets = 0;
+    int current_target_bitrate_kbps = 0;
+};
+
 struct AccelerationStats {
     std::uint64_t processed = 0, skipped = 0, reused = 0;
     bool yuv_direct = false;
     int interval = 1;
     SchedulingStats scheduling{};
+    RobustnessStats robustness{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -288,6 +296,27 @@ inline std::string health_json(const RtTelemetryP22& p, std::string_view state, 
     json.pop_back();
     append_p22_json(std::back_inserter(json), {p.queue_wait_p50_ms, p.queue_wait_p95_ms,
                                               p.extrapolation_aborted_frames, p.ort_spinning_enabled != 0});
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP23 idle_p23(std::string_view id, std::uint64_t count, int interval = 1, bool spin = false) {
+    return {idle_p22(id, count, interval, spin), 0, 0, 0, 0};
+}
+
+template<class Output, class Stats>
+inline void append_p23_json(Output out, const Stats& stats) {
+    std::format_to(out, R"(,"glare_ratio":{},"artifact_suppressed_frames":{},)"
+                   R"("fec_recovered_packets":{},"current_target_bitrate_kbps":{})",
+                   stats.glare_ratio, stats.artifact_suppressed_frames,
+                   stats.fec_recovered_packets, stats.current_target_bitrate_kbps);
+}
+
+inline std::string health_json(const RtTelemetryP23& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p22, state, processed);
+    json.replace(json.find("\"schema_version\":22"), 19, "\"schema_version\":23");
+    json.pop_back();
+    append_p23_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }
