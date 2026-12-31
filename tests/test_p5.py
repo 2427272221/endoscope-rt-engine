@@ -185,7 +185,7 @@ class CockpitTests(unittest.TestCase):
     def test_readout_hides_missing_or_expired_measurements(self):
         js = (ROOT / 'web/app.js').read_text(encoding='utf-8')
         source = '\n'.join(js[js.index('  function ' + name):js.index('\n  }', js.index('  function ' + name))+4]
-                           for name in ('isFiniteNumber(', 'physicalReadout('))
+                           for name in ('isFiniteNumber(', 'nativeFlag(', 'hasPhysicalScale(', 'physicalReadout('))
         script = source + '''
 const row = {seg_backend:'ONNX_SEG', scale_calibrated:true, scale_mm_per_px:.1,
              forceps_span_mm:7, physical_diameter_mm:5.02, physical_area_mm2:19.77};

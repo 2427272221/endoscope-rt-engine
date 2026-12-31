@@ -168,10 +168,12 @@ def format_value(value, digits=3):
 
 def format_summary_row(row):
     formatted = {}
+    experiment = row.get("experiment", "")
+    archived = experiment in {"p6", "p7", "architecture"} or re.fullmatch(r"av[0-9]+", experiment)
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "av15", "av16", "av17", "architecture"}:
+        if isinstance(value, str) or archived:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -512,7 +514,7 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ", "AV17 ")):
+            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ", "AV17 ", "AV18 ")):
                 run[line[:4].lower()] = json.loads(line[5:])
         if "av15" in run:
             run["pipeline_wall_s"] = float(re.search(r"\bpipeline_wall_s=([\d.]+)", completed.stdout)[1])
@@ -2204,6 +2206,58 @@ The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pa
     print(f'Published AV17 from {source}; {count} rows')
 
 
+def refresh_av18(archive_path):
+    """Publish the four P25 arms from one archive, never from historical baselines."""
+    from experiments.benchmark_av18 import summarize
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    samples = summarize(result)
+    limits = ('One sequential round on one workstation and clip; synthetic glyph attenuation is not OCR, '
+              'clinical validation or a guarantee of de-identification.')
+    rows = [dict(experiment='av18', phase='P25', source=source, scope='paired-round', limitations=limits, **s)
+            for s in samples]
+    table = markdown_table(
+        ['Privacy + precision HUD', 'CLI OSD mean / P95 ms', 'Probe privacy mean / P95 ms', 'Wall FPS', 'vs off',
+         'Effective FPS', 'vs off', 'Masked area', 'Gradient reduction (pooled / worst)', 'Center max error'],
+        [[s['variant'], f"{s['osd_compose_mean_ms']:.4f} / {s['osd_compose_p95_ms']:.4f}",
+          f"{s['privacy_mean_ms']:.4f} / {s['privacy_p95_ms']:.4f}", f"{s['pipeline_wall_fps']:.3f}",
+          f"{s['pipeline_wall_fps_delta_pct']:+.2f}%", f"{s['effective_fps']:.3f}",
+          f"{s['effective_fps_delta_pct']:+.2f}%", f"{s['privacy_masked_ratio']:.2%}",
+          f"{s['gradient_suppression_pct']:.5f}% / {s['worst_corner_suppression_pct']:.5f}%",
+          s['center_max_error']] for s in samples])
+    passed = all(s['worst_corner_suppression_pct'] >= 98 for s in samples if s['variant'] in ('vignette', 'frosted'))
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 30. AV-18 / P25 optical privacy and precision HUD', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.23 AV-18 / P25 光学脱敏与精密 HUD 实测', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 18, marker)
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[Archived frame observations]({link}) · {limits}
+
+**Same-round throughput.** Four lossless `rt_engine_cli` FIFO passes on all 242 original 560×480 frames of `102.mp4`, in table order. Each uses CPU INT8 QDQ, two threads, ORT spin off, detection every frame, fused front end, synchronous H.264 clip output, `--burn-osd on --hud-style precision --phi-mask off`. Only `--privacy-mode` changes. CLI OSD includes composition of the actual HUD. Wall FPS = outputs / native pipeline wall seconds; effective FPS stops at the last inference decision. Deltas use the same round's `off`, not an earlier experiment. P95 is nearest rank, including the first frame.
+
+{table}
+
+**Privacy-only control.** The native probe renders changing white glyphs on black in all four 112×48 corners of each decoded frame, rotating the first mode. Its separate timer covers the BGR copy and privacy pass with HUD and PiP disabled, not glyph creation or scoring. Energy is the sum of squared horizontal and vertical BGR differences inside each corner. Reduction = 100 × (1 − output / input), pooled over 968 corners and also reported for the worst individual corner. The ≥98% per-corner target for both vignette and frosted was **{'met' if passed else 'not met'}**. The central 280×240 crop is compared byte for byte on every frame. This control does not measure the independent upstream `--phi-mask`.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av18.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av18-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV18 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2583,6 +2637,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av18-archive":
+        refresh_av18(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av17-archive":
         refresh_av17(Path(sys.argv[2]))
         return
@@ -2632,7 +2690,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..17)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..18)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

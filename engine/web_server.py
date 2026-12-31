@@ -47,8 +47,8 @@ from engine.cpp_bridge import (
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
-    _validate_av16_config, _validate_fused_frontend, cases_json,
-    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
+    _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
+    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS, AV18_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -61,9 +61,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 24
+HEALTH_SCHEMA_VERSION = 25
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + ("frames_processed",))
+                             AV17_FIELDS + AV18_FIELDS + ("frames_processed",))
 
 
 def _split_runtime_config(values):
@@ -74,9 +74,12 @@ def _split_runtime_config(values):
         _validate_enhance_vascular(enhancement)
     interval = _normalize_detect_interval(values["detect_interval"]) if "detect_interval" in values else None
     runtime = {key: value for key, value in values.items() if key not in ("enhance_vascular", "detect_interval")}
+    visual = {key: runtime.pop(key) for key in ("privacy_mode", "hud_style") if key in runtime}
+    if visual:
+        _visual_mode_codes(**visual)
     if runtime:
         _validate_runtime_config(runtime)
-    return runtime, enhancement, interval
+    return runtime, enhancement, interval, visual
 
 
 def _safe_clip_path(directory, filename):
@@ -668,9 +671,14 @@ class CompareEngine:
         kalman_track=1,
         fec_group=0,
         fused_frontend=True,
+        privacy_mode="vignette",
+        hud_style="precision",
     ):
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
+        _visual_mode_codes(privacy_mode, hud_style)
+        self.privacy_mode = privacy_mode
+        self.hud_style = hud_style
         self.fused_frontend = fused_frontend
         self.kalman_track = kalman_track
         self.fec_group = fec_group
@@ -1118,7 +1126,7 @@ class CompareEngine:
 
     def update_runtime_config(self, **values):
         """Serialize the whole update with session transitions and native polling."""
-        runtime_values, enhancement, interval = _split_runtime_config(values)
+        runtime_values, enhancement, interval, visual = _split_runtime_config(values)
         with self._lock:
             ctx = self._ctx
             with ctx.condition:
@@ -1128,6 +1136,8 @@ class CompareEngine:
                     raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
                 if interval is not None and not getattr(ctx.native_engine, "supports_detect_interval", False):
                     raise CppCoreUnsupportedError("Detection interval requires the native P21 engine")
+                if visual and not getattr(ctx.native_engine, "supports_visual_modes", False):
+                    raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the native P25 engine")
                 if runtime_values:
                     ctx.native_engine.update_runtime_config(**runtime_values)
                 if enhancement is not None:
@@ -1136,6 +1146,10 @@ class CompareEngine:
                 if interval is not None:
                     ctx.native_engine.set_detect_interval(interval)
                     self.detect_interval = interval
+                if visual:
+                    ctx.native_engine.configure_p25(**visual)
+                    self.privacy_mode = visual.get("privacy_mode", self.privacy_mode)
+                    self.hud_style = visual.get("hud_style", self.hud_style)
                 return self._health_locked(ctx)
 
     def get_hls_resource(self, name):
@@ -1219,6 +1233,7 @@ class CompareEngine:
                         detect_interval=self.detect_interval,
                         kalman_track=self.kalman_track, fec_group=self.fec_group,
                         fused_frontend=self.fused_frontend,
+                        privacy_mode=self.privacy_mode, hud_style=self.hud_style,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1235,6 +1250,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.privacy_mode != "vignette" or self.hud_style != "precision":
+                    raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the native P25 engine")
                 if not self.fused_frontend:
                     raise CppCoreUnsupportedError("Front-end configuration requires the native P24 engine")
                 if self.kalman_track != 1 or self.fec_group:
@@ -1741,9 +1758,12 @@ def create_app(
     kalman_track=1,
     fec_group=0,
     fused_frontend=True,
+    privacy_mode="vignette",
+    hud_style="precision",
 ):
     _validate_av16_config(kalman_track, fec_group)
     _validate_fused_frontend(fused_frontend)
+    _visual_mode_codes(privacy_mode, hud_style)
     detect_interval = _normalize_detect_interval(detect_interval)
     _validate_enhance_vascular(enhance_vascular)
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
@@ -1786,6 +1806,7 @@ def create_app(
                 detect_interval=detect_interval,
                 kalman_track=kalman_track, fec_group=fec_group,
                 fused_frontend=fused_frontend,
+                privacy_mode=privacy_mode, hud_style=hud_style,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -2202,6 +2223,9 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--phi-mask", choices=("auto", "corners", "off"), default="auto")
+    parser.add_argument("--privacy-mode", choices=PRIVACY_MODES, default="vignette",
+                        help="Native output mask, independent of upstream --phi-mask")
+    parser.add_argument("--hud-style", choices=HUD_STYLES, default="precision")
     parser.add_argument("--mine-dir", type=Path, help="Enable local native hard-example capture")
     parser.add_argument("--demuxer", choices=("ffmpeg", "opencv"), default="ffmpeg")
     parser.add_argument("--stream-codec", choices=("h264", "mjpeg"), default="h264")
@@ -2268,7 +2292,7 @@ if __name__ == "__main__":
                      srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
                      case_store=args.case_store, gpu_async=args.gpu_async == "on",
                      detect_interval=args.detect_interval, kalman_track=args.kalman_track, fec_group=args.fec_group,
-                     fused_frontend=args.fused_frontend)
+                     fused_frontend=args.fused_frontend, privacy_mode=args.privacy_mode, hud_style=args.hud_style)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

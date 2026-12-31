@@ -38,15 +38,8 @@ int mask_phi(cv::Mat& bgr, PhiMode mode) {
     if (mode == PhiMode::Off) return 0;
     if (bgr.empty() || bgr.type() != CV_8UC3) throw std::invalid_argument("expected BGR8");
     const int w = bgr.cols, h = bgr.rows;
-    const double radius = std::min(w, h) * 0.5;
     int count = 0;
-    // Reflect a single span about both axes. Protect the inscribed disc,
-    // including its boundary for either integer or half-pixel centre.
-    const auto span = [&](int row) {
-        const double dy = std::max(0.0, (h - 1) / 2 - row - 0.5);
-        const double dx = std::sqrt(std::max(0.0, radius * radius - dy * dy));
-        return std::clamp(static_cast<int>(std::ceil((w - 1) / 2 - 0.5 - dx)), 0, w / 3);
-    };
+    const auto span = [w, h](int row) { return phi_corner_span(w, h, row); };
     for (int corner = 0; corner < 4; ++corner) {
         const auto start = [&](int row, int n) {
             return bgr.ptr((corner & 2) ? h - 1 - row : row) + ((corner & 1) ? (w - n) * 3 : 0);

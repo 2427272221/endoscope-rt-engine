@@ -1,6 +1,7 @@
 #include "pipeline_engine.hpp"
 #include "mucosal_enhancer.hpp"
 #include "phi_masker.hpp"
+#include "runtime_config.hpp"
 #include "embedded_ws_server.hpp"
 #include "av_sync_controller.hpp"
 #include "native_fault_guard.hpp"
@@ -71,6 +72,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--detect-interval auto|1|2|3] [--flow-scale 0.5|1] [--flow-reuse on|off] [--hsv-stride 1|2]\n"
                 << "  [--kalman-track 0|1] [--fec-group 0|2..32] [--fused-frontend 0|1]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
+                << "  [--privacy-mode vignette|frosted|solid|off] [--hud-style precision|classic]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
         }
@@ -230,6 +232,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 throw std::invalid_argument("--io-timeout-ms must be in [1, 60000]");
         } else if (flag == "--model") {
             config.model = value;
+        } else if (flag == "--privacy-mode") {
+            config.privacy_mode = rt::parse_privacy_mode(value);
+        } else if (flag == "--hud-style") {
+            config.hud_style = rt::parse_hud_style(value);
         } else if (flag == "--phi-mask") {
             rt::parse_phi_mode(value);
             config.phi_mask = value;
@@ -355,6 +361,8 @@ int main_impl(int argc, char** argv) {
         if (config.serve) {
             rt::EmbeddedWsServerConfig server_config;
             server_config.phi_mask = config.phi_mask;
+            server_config.privacy_mode = config.privacy_mode;
+            server_config.hud_style = config.hud_style;
             server_config.mine_dir = config.mine_dir;
             server_config.port = config.serve_port;
             server_config.web_dir = config.web_dir;
@@ -520,6 +528,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV15 " << summary.av15_json << '\n';
         std::cout << "AV16 " << summary.av16_json << '\n';
         std::cout << "AV17 " << summary.av17_json << '\n';
+        std::cout << "AV18 " << summary.av18_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

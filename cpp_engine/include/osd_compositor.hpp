@@ -29,6 +29,11 @@ class OsdCompositor {
 public:
     explicit OsdCompositor(bool simd_enabled = true) noexcept;
     void set_simd_enabled(bool enabled) noexcept;
+    // Privacy: vignette, frosted, solid, off. HUD: precision, classic.
+    // -1 retains the current value. Low-level defaults remain off/classic.
+    void set_visual_modes(int privacy_mode, int hud_style);
+    // Fraction covered by the primary image mask on the last render, before HUD.
+    double privacy_masked_ratio() const noexcept { return masked_ratio_; }
     bool simd_enabled() const noexcept { return simd_enabled_; }
     bool simd_active() const noexcept { return simd_active_; }
     // Includes the CPU AVX2 bit and the OS's enabled XMM/YMM register state.
@@ -65,6 +70,13 @@ private:
     struct PipHorizontalMap : PipAxis {
         std::array<int, 144> first_shift, second_shift;
     };
+    void apply_privacy(cv::Mat& image);
+    void cache_vignette(cv::Size core);
+    void frost(cv::Mat corner, bool right, bool bottom);
+    void render_hud(cv::Mat& image, const RtTelemetryP10& telemetry,
+                    std::span<const RtTrackInfo> tracks);
+    void precision_track(cv::Mat& image, const RtTrackInfo& track, cv::Point first,
+                         cv::Point last, const cv::Scalar& color, int nice, double diameter);
     void cache_layout(cv::Size size);
     void cache_pip_maps(int extent);
     void translucent_polygon(cv::Mat& image, const cv::Point* points, int count,
@@ -83,6 +95,23 @@ private:
     std::array<PolygonEdge*, RT_MAX_CONTOUR_POINTS> active_edges_;
     cv::Mat aux_frame_;
     OsdAuxDiagnostics aux_;
+
+    int privacy_mode_ = RT_PRIVACY_OFF;
+    int hud_style_ = RT_HUD_CLASSIC;
+    double masked_ratio_ = 0;
+    struct FeatherRow {
+        int opaque, channels;
+        std::size_t offset;
+        int right_channels = 0;
+    };
+    std::vector<FeatherRow> feather_rows_;
+    std::vector<std::uint16_t> feather_weights_;
+    double vignette_ratio_ = 0;
+    std::vector<std::array<std::uint32_t, 3>> integral_;
+    std::vector<int> frost_widths_;
+    double frost_ratio_ = 0;
+    cv::Mat frost_tile_;
+    cv::Mat pip_tile_;
 
     bool simd_enabled_ = true;
     bool simd_active_ = false;

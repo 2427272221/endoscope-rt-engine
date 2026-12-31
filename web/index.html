@@ -130,8 +130,24 @@
           <span class="field-label">Layers</span>
           <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV</span></label>
           <label class="check-control flow-layer"><input id="flowToggle" type="checkbox"><span>Optical Flow</span></label>
-          <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox" checked><span>Kalman</span></label>
+          <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox"><span>Kalman</span></label>
           <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
+          <label class="stream-codec-control visual-control">Privacy Mask
+            <select id="privacyModeSelect" aria-label="Privacy Mask" aria-describedby="visualModeNote" disabled>
+              <option value="" disabled hidden selected>--</option>
+              <option value="vignette" lang="zh-CN">光学暗角</option>
+              <option value="frosted" lang="zh-CN">毛玻璃</option>
+              <option value="solid" lang="zh-CN">经典遮罩</option>
+              <option value="off" lang="zh-CN">关闭</option>
+            </select>
+          </label>
+          <label class="stream-codec-control visual-control">HUD Style
+            <select id="hudStyleSelect" aria-label="HUD Style" aria-describedby="visualModeNote" disabled>
+              <option value="" disabled hidden selected>--</option>
+              <option value="precision" lang="zh-CN">精密准星</option>
+              <option value="classic" lang="zh-CN">经典框</option>
+            </select>
+          </label>
           <label class="stream-codec-control">Stream <select id="streamCodecSelect" aria-label="Requested stream codec"><option value="h264">H.264</option><option value="mjpeg">MJPEG fallback</option></select></label>
           <label class="stream-codec-control">Vascular <select id="vascularEnhanceSelect" aria-label="Vascular enhancement mode" disabled><option value="auto">Auto (NBI)</option><option value="on">On</option><option value="off">Off</option></select></label>
           <div class="wire" title="Binary WebSocket packet size; Base64 comparison uses payload bytes only">
@@ -227,6 +243,12 @@
         </section>
         <section class="native-health-card panel" aria-label="GPU preprocessing and secure control health">
           <header class="chart-head"><h2>Native Health</h2><span class="research-tag">LOCAL ENGINE</span></header>
+          <div class="qc-readout stream-readout resource-readout">
+            <div>Privacy Mask <strong id="privacyMaskMode">--</strong></div>
+            <div>HUD Style <strong id="hudStyleMode">--</strong></div>
+            <div class="stream-active-path">Masked frame area <strong id="privacyMaskedRatio">-- %</strong></div>
+          </div>
+          <p class="research-note" id="visualModeNote">P25 native output only. Changes apply on the next frame. Edge masking is separate from upstream PHI masking and does not guarantee de-identification.</p>
           <div class="qc-readout stream-readout resource-readout">
             <div>GPU preprocessing <strong id="gpuPreprocess">--</strong></div>
             <div>SRTCP status <strong id="srtcpStatus">--</strong></div>

@@ -684,6 +684,24 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p24(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p24(
     void* engine, int32_t fused_frontend);
 
+/* P25, 2400 bytes. Output masks never modify the diagnostic inference view. */
+enum { RT_PRIVACY_VIGNETTE, RT_PRIVACY_FROSTED, RT_PRIVACY_SOLID, RT_PRIVACY_OFF };
+enum { RT_HUD_PRECISION, RT_HUD_CLASSIC };
+typedef struct RtTelemetryP25 {
+    RtTelemetryP24 p24;
+    int32_t privacy_mask_mode;
+    int32_t hud_style_mode;
+    double privacy_masked_ratio; /* fraction of frame covered, including feather */
+} RtTelemetryP25;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p25(
+    void* engine, RtTelemetryP25* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Live update at the next frame boundary. -1 leaves that mode unchanged. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p25(
+    void* engine, int32_t privacy_mode, int32_t hud_style);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

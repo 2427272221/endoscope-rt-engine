@@ -26,12 +26,15 @@ class NativeStreamTests(unittest.TestCase):
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
 
-        def fetch(path):
+        def fetch(path, patch=None, expected=200):
             http = HTTPConnection("127.0.0.1", port, timeout=5)
             try:
-                http.request("GET", path)
+                if patch is None:
+                    http.request("GET", path)
+                else:
+                    http.request("POST", path, json.dumps(patch), {"Content-Type": "application/json"})
                 response = http.getresponse()
-                self.assertEqual(response.status, 200)
+                self.assertEqual(response.status, expected)
                 return response.read()
             finally:
                 http.close()
@@ -87,6 +90,24 @@ class NativeStreamTests(unittest.TestCase):
             stepped = receive("packet")
             self.assertGreater(stepped["frame_index"], frame["frame_index"])
             self.assertEqual(stepped["telemetry"]["optical_modality"], 1)
+            self.assertEqual((stepped["schema_version"], stepped["privacy_mask_mode"], stepped["hud_style_mode"]),
+                             (25, 0, 0))
+            fetch("/api/config", {"privacy_mode": "off", "hud_style": "invalid"}, 422)
+            self.assertEqual(json.loads(fetch("/api/health"))["privacy_mask_mode"], 0)
+            for patch, privacy, hud in (({"privacy_mode": "frosted", "hud_style": "classic"}, 1, 1),
+                                        ({"privacy_mode": "solid"}, 2, 1),
+                                        ({"hud_style": "precision", "privacy_mode": "off"}, 3, 0),
+                                        ({"privacy_mode": "vignette"}, 0, 0)):
+                health = json.loads(fetch("/api/config", patch))["health"]
+                self.assertEqual((health["privacy_mask_mode"], health["hud_style_mode"]), (privacy, hud))
+                ws.send('{"type":"step"}')
+                self.assertEqual(receive("ack")["action"], "step")
+                self.assertEqual(receive("status")["state"], "paused")
+                previous = stepped["frame_index"]
+                stepped = receive("packet")
+                self.assertEqual(stepped["frame_index"], previous + 1)
+                self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (privacy, hud))
+                self.assertEqual(stepped["privacy_masked_ratio"] > 0, privacy != 3)
             ws.send('{"type":"resume"}')
             self.assertEqual(receive("status")["state"], "running")
             self.assertGreater(receive("packet")["frame_index"], stepped["frame_index"])

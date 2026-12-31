@@ -193,7 +193,10 @@ void test_av10_http() {
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     reply = fetch_http(config.port, "/api/health");
     require_http(reply.status == 200, "slow clip download blocked the server event loop");
-    require_http(reply.body.find(R"("schema_version":24)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":25)") != std::string::npos &&
+                 reply.body.find(R"("privacy_mask_mode":0)") != std::string::npos &&
+                 reply.body.find(R"("hud_style_mode":0)") != std::string::npos &&
+                 reply.body.find(R"("privacy_masked_ratio":0)") != std::string::npos &&
                  reply.body.find(R"("fused_frontend_active":true)") != std::string::npos &&
                  reply.body.find(R"("gray_plane_reused_frames":0)") != std::string::npos &&
                  reply.body.find(R"("blur_suppressed_frames":0)") != std::string::npos &&
@@ -205,7 +208,14 @@ void test_av10_http() {
                  reply.body.find(R"("ort_spinning_enabled":false)") != std::string::npos &&
                  reply.body.find(R"("queue_wait_p95_ms":0)") != std::string::npos &&
                  reply.body.find(R"("frames_processed":0)") != std::string::npos,
-                 "idle embedded health lacks P24 defaults");
+                 "idle embedded health lacks P25 defaults");
+    require_http(fetch_http(config.port, "/api/config", {}, false,
+                 R"({"privacy_mode":"frosted","hud_style":"classic"})").status == 409,
+                 "valid visual patch must reach the inactive session check");
+    for (const auto* body : {R"({"privacy_mode":"auto"})", R"({"hud_style":""})", R"({"hud_style":0})",
+                             R"({"privacy_mode":"off","privacy_mode":"solid"})", R"({"privacy_mode":null})"})
+        require_http(fetch_http(config.port, "/api/config", {}, false, body).status == 422,
+                     "invalid visual configuration must be rejected before session state");
     for (const auto* body : {R"({"detect_interval":"auto"})", R"({"detect_interval":2})",
                              R"({"detect_interval":"3","enhance_vascular":"on","burn_osd":false})"})
         require_http(fetch_http(config.port, "/api/config", {}, false, body).status == 409,

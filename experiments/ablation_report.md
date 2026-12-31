@@ -1060,6 +1060,26 @@ The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pa
 .venv/Scripts/python.exe experiments/run_ablation.py --av17-archive experiments/av17_20261231T095747402252Z.json
 ```
 
+## 30. AV-18 / P25 optical privacy and precision HUD
+
+[Archived frame observations](av18_20261231T103737537997Z.json) · One sequential round on one workstation and clip; synthetic glyph attenuation is not OCR, clinical validation or a guarantee of de-identification.
+
+**Same-round throughput.** Four lossless `rt_engine_cli` FIFO passes on all 242 original 560×480 frames of `102.mp4`, in table order. Each uses CPU INT8 QDQ, two threads, ORT spin off, detection every frame, fused front end, synchronous H.264 clip output, `--burn-osd on --hud-style precision --phi-mask off`. Only `--privacy-mode` changes. CLI OSD includes composition of the actual HUD. Wall FPS = outputs / native pipeline wall seconds; effective FPS stops at the last inference decision. Deltas use the same round's `off`, not an earlier experiment. P95 is nearest rank, including the first frame.
+
+| Privacy + precision HUD | CLI OSD mean / P95 ms | Probe privacy mean / P95 ms | Wall FPS | vs off | Effective FPS | vs off | Masked area | Gradient reduction (pooled / worst) | Center max error |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| off | 0.5342 / 0.9513 | 0.1974 / 0.5025 | 17.475 | +0.00% | 17.549 | +0.00% | 0.00% | 0.00000% / 0.00000% | 0 |
+| solid | 0.6507 / 1.4163 | 0.1561 / 0.3042 | 14.164 | -18.95% | 14.231 | -18.91% | 8.00% | 100.00000% / 100.00000% | 0 |
+| vignette | 1.0428 / 2.0928 | 0.3443 / 0.9861 | 11.198 | -35.92% | 11.220 | -36.07% | 43.04% | 100.00000% / 100.00000% | 0 |
+| frosted | 16.9442 / 25.1123 | 9.9783 / 18.3310 | 7.184 | -58.89% | 7.212 | -58.90% | 27.12% | 99.94364% / 99.89591% | 0 |
+
+**Privacy-only control.** The native probe renders changing white glyphs on black in all four 112×48 corners of each decoded frame, rotating the first mode. Its separate timer covers the BGR copy and privacy pass with HUD and PiP disabled, not glyph creation or scoring. Energy is the sum of squared horizontal and vertical BGR differences inside each corner. Reduction = 100 × (1 − output / input), pooled over 968 corners and also reported for the worst individual corner. The ≥98% per-corner target for both vignette and frosted was **met**. The central 280×240 crop is compared byte for byte on every frame. This control does not measure the independent upstream `--phi-mask`.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av18.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av18-archive experiments/av18_20261231T103737537997Z.json
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

@@ -725,6 +725,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
     OsdCompositor compositor;
     compositor.set_simd_enabled(config.osd_simd);
+    compositor.set_visual_modes(config.privacy_mode, config.hud_style);
+    acceleration.visuals = {config.privacy_mode, config.hud_style, 0};
+    OsdCompositor shm_osd(config.osd_simd);
+    shm_osd.set_visual_modes(RT_PRIVACY_OFF, config.hud_style);
+    cv::Mat shm_frame;
     cv::Mat osd_output;
     MucosalEnhancer mucosal_enhancer;
     OpticalModalityDetector modality_detector;
@@ -818,7 +823,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         auto& p12 = p13.p12;
         auto& p9 = p12.p11.p10.p9;
         auto& p8 = p9.p8;
-        p13.osd_simd_active = (config.burn_osd || pip_enabled) && compositor.simd_active();
+        p13.osd_simd_active = (config.burn_osd || pip_enabled || config.privacy_mode == RT_PRIVACY_VIGNETTE)
+                              && compositor.simd_active();
         if (mp4_recorder) {
             const auto backend = mp4_recorder->backend();
             std::copy_n(backend.c_str(), std::min(backend.size(), sizeof(p8.video_encoder_backend) - 1),
@@ -1690,10 +1696,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         // and inference. Disabled/WLI-auto aliases it without a copy.
                         const cv::Mat display = mucosal_enhancer.apply(bgr, optical_modality, enhance_mode);
                         cv::Mat rendered;
-                        if (config.burn_osd || pip_enabled || !aux_frame.empty()) {
+                        if (config.burn_osd || pip_enabled || !aux_frame.empty() || config.privacy_mode != RT_PRIVACY_OFF) {
                             const auto compose_start = steady_now_ns();
                             compositor.render_into(display, osd_output, p10, tracks, config.burn_osd, pip_enabled);
                             rendered = osd_output;
+                            acceleration.visuals.privacy_masked_ratio = compositor.privacy_masked_ratio();
                             p11.osd_compose_ms = row.osd_compose_ms =
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                             if (!shm || config.burn_osd) latency.add(4, row.osd_compose_ms);
@@ -1781,11 +1788,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 auto& health = p15.p14.p13.p12;
                                 if (shm) {
                                     const auto start = steady_now_ns();
-                                    const auto composed = config.burn_osd ? output : OsdCompositor::compose(
-                                        output, health.p11.p10, tracks);
+                                    if (!config.burn_osd)
+                                        shm_osd.render_into(output, shm_frame, health.p11.p10, tracks, true, false);
                                     if (!config.burn_osd) latency.add(4, health.p11.osd_compose_ms +
                                         static_cast<double>(steady_now_ns() - start) / 1e6);
-                                    shm->publish(composed, pts_us, health.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
+                                    shm->publish(config.burn_osd ? output : shm_frame, pts_us,
+                                                 health.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
                                     p16.shm_frames_published = shm->frames_published();
                                 }
                                 if (rtsp) {
@@ -2007,6 +2015,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av17_json = R"({"schema_version":24)";
     append_p24_json(std::back_inserter(summary.av17_json), acceleration.frontend);
     summary.av17_json += '}';
+    summary.av18_json = R"({"schema_version":25)";
+    append_p25_json(std::back_inserter(summary.av18_json), acceleration.visuals);
+    summary.av18_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

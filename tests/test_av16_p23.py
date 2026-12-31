@@ -61,7 +61,7 @@ class P23BridgeTests(unittest.TestCase):
                 app.state.active_engine = gateway if backend else None
                 snapshot = client.get("/api/health").json()
                 self.assertEqual(snapshot["schema_version"], HEALTH_SCHEMA_VERSION)
-                for name in bridge.AV16_FIELDS + bridge.AV17_FIELDS:
+                for name in bridge.AV16_FIELDS + bridge.AV17_FIELDS + bridge.AV18_FIELDS:
                     self.assertIsNone(snapshot[name])
         for options in ({"kalman_track": 0}, {"fec_group": 4}):
             with self.subTest(options=options), self.assertRaises(bridge.CppCoreUnsupportedError):

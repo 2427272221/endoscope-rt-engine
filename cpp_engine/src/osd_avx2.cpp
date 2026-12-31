@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cstdint>
 
 #if defined(_MSC_VER)
 #define RT_OSD_NOINLINE __declspec(noinline)
@@ -14,6 +15,20 @@ namespace rt::detail {
 
 // Keep the AVX2 boundary intact under link-time optimization. The baseline
 // compositor enters these functions only after checking CPUID and XCR0.
+RT_OSD_NOINLINE void osd_vignette_avx2(unsigned char* pixels, const std::uint16_t* weights,
+                                       int channels) noexcept {
+    const auto rounding = _mm256_set1_epi16(128);
+    for (int c = 0; c < channels; c += 16) {
+        const auto src = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(pixels + c)));
+        const auto gain = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + c));
+        const auto value = _mm256_srli_epi16(_mm256_add_epi16(
+            _mm256_mullo_epi16(src, gain), rounding), 8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(pixels + c), _mm_packus_epi16(
+            _mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1)));
+    }
+}
+
 RT_OSD_NOINLINE void osd_blend_avx2(cv::Vec3b* pixels, int count,
                                      const cv::Vec3b& color, int alpha) noexcept {
     if (alpha == 256) {

@@ -145,6 +145,10 @@ static_assert(sizeof(RtTelemetryP24) == 2384 && offsetof(RtTelemetryP24, p23) ==
               offsetof(RtTelemetryP24, fused_frontend_active) == sizeof(RtTelemetryP23) &&
               offsetof(RtTelemetryP24, gray_plane_reused_frames) == 2368 &&
               offsetof(RtTelemetryP24, blur_suppressed_frames) == 2376);
+static_assert(sizeof(RtTelemetryP25) == 2400 && offsetof(RtTelemetryP25, p24) == 0 &&
+              offsetof(RtTelemetryP25, privacy_mask_mode) == sizeof(RtTelemetryP24) &&
+              offsetof(RtTelemetryP25, hud_style_mode) == 2388 &&
+              offsetof(RtTelemetryP25, privacy_masked_ratio) == 2392);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -764,6 +768,15 @@ public:
         return RT_RC_OK;
     }
 
+    int32_t configure_p25(int privacy, int hud) {
+        if (privacy < -1 || privacy > RT_PRIVACY_OFF || hud < -1 || hud > RT_HUD_CLASSIC)
+            return fail(RT_RC_ERR_ARGUMENT, "invalid privacy mode or HUD style");
+        std::lock_guard lock(runtime_mutex_);
+        if (privacy >= 0) visuals_.privacy_mask_mode = privacy;
+        if (hud >= 0) visuals_.hud_style_mode = hud;
+        return RT_RC_OK;
+    }
+
     int32_t configure_p14(int port, int simd, const char* aux, const char* log) {
         std::lock_guard lifecycle(lifecycle_mutex_);
         std::lock_guard control(control_mutex_);
@@ -935,6 +948,19 @@ public:
                 stats.gray_plane_reused_frames, stats.blur_suppressed_frames};
     }
 
+    RtTelemetryP25 p25_snapshot(const RtTelemetryP13& p13, bool current = false) const {
+        auto stats = acceleration_.visuals;
+        // Health acknowledges a pending update immediately; poll/packets describe
+        // the rendered frame, not a later control request.
+        if (current || !publish_version_) {
+            std::lock_guard lock(runtime_mutex_);
+            if (stats.privacy_mask_mode != visuals_.privacy_mask_mode) stats.privacy_masked_ratio = 0;
+            stats.privacy_mask_mode = visuals_.privacy_mask_mode;
+            stats.hud_style_mode = visuals_.hud_style_mode;
+        }
+        return {p24_snapshot(p13), stats.privacy_mask_mode, stats.hud_style_mode, stats.privacy_masked_ratio};
+    }
+
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
                                int enhancement = -1) const {
         RtTelemetryP18 p18;
@@ -1031,8 +1057,9 @@ public:
         return fail(RT_RC_ERR_STATE, "event clip output is closing");
     }
 
-    RtRuntimeConfig runtime_snapshot() const {
+    RtRuntimeConfig runtime_snapshot(rt::VisualStats* visuals = nullptr) const {
         std::lock_guard runtime(runtime_mutex_);
+        if (visuals) *visuals = visuals_;
         return runtime_config_;
     }
 
@@ -1095,7 +1122,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p24_snapshot(p13), state, publish_version_);
+        result = rt::health_json(p25_snapshot(p13, true), state, publish_version_);
         return result.c_str();
     }
 
@@ -1122,7 +1149,11 @@ public:
             tracks = export_tracks_;
         }
         try {
-            const auto annotated = rt::OsdCompositor::compose(source, p10, tracks);
+            rt::VisualStats visuals;
+            runtime_snapshot(&visuals);
+            rt::OsdCompositor compositor;
+            compositor.set_visual_modes(visuals.privacy_mask_mode, visuals.hud_style_mode);
+            const auto annotated = compositor.render(source, p10, tracks);
             const auto bytes = rt::DicomWriter::encode(annotated, telemetry);
             std::ofstream output(rt::utf8_path(path), std::ios::binary | std::ios::trunc);
             if (!output) throw std::runtime_error("cannot open DICOM output");
@@ -1338,7 +1369,8 @@ public:
                         RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr,
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
-                        RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr) {
+                        RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
+                        RtTelemetryP25* p25 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1352,7 +1384,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p24) *p24 = p24_snapshot(latest_p13_);
+            if (p25) *p25 = p25_snapshot(latest_p13_);
+            else if (p24) *p24 = p24_snapshot(latest_p13_);
             else if (p23) *p23 = p23_snapshot(latest_p13_);
             else if (p22) *p22 = p22_snapshot(latest_p13_);
             else if (p21) *p21 = p21_snapshot(latest_p13_);
@@ -1370,7 +1403,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1381,7 +1414,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p24) *p24 = p24_snapshot(latest_p13_);
+        if (p25) *p25 = p25_snapshot(latest_p13_);
+        else if (p24) *p24 = p24_snapshot(latest_p13_);
         else if (p23) *p23 = p23_snapshot(latest_p13_);
         else if (p22) *p22 = p22_snapshot(latest_p13_);
         else if (p21) *p21 = p21_snapshot(latest_p13_);
@@ -1826,9 +1860,12 @@ private:
             }
         }
         if (shm_sink_) {
-            const auto composed = job.runtime.burn_osd ? output_frame :
-                rt::OsdCompositor::compose(output_frame, p10, track_snapshot);
-            shm_sink_->publish(composed, p9.p8.pts_us, p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
+            if (!job.runtime.burn_osd) {
+                shm_osd_.set_visual_modes(RT_PRIVACY_OFF, job.acceleration.visuals.hud_style_mode);
+                shm_osd_.render_into(output_frame, shm_frame_, p10, track_snapshot, true, false);
+            }
+            shm_sink_->publish(job.runtime.burn_osd ? output_frame : shm_frame_, p9.p8.pts_us,
+                               p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
         }
         p9.stream_bitrate_kbps = stream_bitrate_kbps_;
         p9.stream_keyframe = h264 ? unit.keyframe : 1;
@@ -2081,7 +2118,8 @@ private:
     }
 
     ProcessResult process_one() {
-        const auto frame_config = runtime_snapshot();
+        rt::VisualStats visuals;
+        const auto frame_config = runtime_snapshot(&visuals);
         const auto enhance_mode = static_cast<rt::VascularEnhancementMode>(
             vascular_mode_.load(std::memory_order_acquire));
         active_conf_threshold_.store(frame_config.conf_threshold);
@@ -2449,23 +2487,26 @@ private:
         osd_.set_aux_frame(aux_frame);
         aux_stream_active_.store(!aux_frame.empty());
         cv::Mat output_frame = display_frame;
-        if (burn_osd || pip || !aux_frame.empty()) {
+        const bool compose = burn_osd || pip || !aux_frame.empty() || visuals.privacy_mask_mode != RT_PRIVACY_OFF;
+        if (compose) {
             const auto osd_start = steady_now_ns();
+            osd_.set_visual_modes(visuals.privacy_mask_mode, visuals.hud_style_mode);
             osd_.render_into(display_frame, osd_output_, p10, track_snapshot, burn_osd, pip);
+            visuals.privacy_masked_ratio = osd_.privacy_masked_ratio();
             output_frame = osd_output_;
             p11.osd_compose_ms = ms_between(osd_start, steady_now_ns());
         } else if (render_annotations_) {
             output_frame = display_frame.clone();
         }
         if (render_annotations_) draw_annotations(output_frame, tracked, width_, height_);
-        const cv::Mat& record_frame = (burn_osd || pip || !aux_frame.empty()) ? output_frame : display_frame;
+        const cv::Mat& record_frame = compose ? output_frame : display_frame;
         if (logger_) logger_->log("info", "frame_published");
 
         latency_.add(0, media.decode_ms);
         latency_.add(1, telemetry.last_preprocess_ms);
         latency_.add(2, telemetry.last_infer_ms);
         latency_.add(3, telemetry.last_tracker_ms);
-        if (burn_osd || pip || !aux_frame.empty()) latency_.add(4, p11.osd_compose_ms);
+        if (compose) latency_.add(4, p11.osd_compose_ms);
         MediaJob media_job;
         media_job.telemetry = p13;
         media_job.runtime = frame_config;
@@ -2510,6 +2551,7 @@ private:
             acceleration_.interval = interval;
             if (skipped) media_job.transfer_mode = latest_mode_;
             else acceleration_.yuv_direct = yuv_direct;
+            acceleration_.visuals = visuals;
             media_job.acceleration = acceleration_;
             latest_gpu_active_ = media_job.gpu_active;
             latest_mode_ = media_job.transfer_mode;
@@ -2583,6 +2625,8 @@ private:
     std::unique_ptr<rt::H264StreamEncoder> rtp_encoder_;
     std::unique_ptr<rt::RtpUdpStreamer> rtp_streamer_;
     rt::OsdCompositor osd_;
+    rt::OsdCompositor shm_osd_;
+    cv::Mat shm_frame_;
     cv::Mat osd_output_;
     rt::MucosalEnhancer mucosal_enhancer_;
     std::atomic<int> vascular_mode_{static_cast<int>(rt::VascularEnhancementMode::Auto)};
@@ -2609,6 +2653,7 @@ private:
     std::atomic<bool> yuv_simd_active_{false}, aux_stream_active_{false};
     mutable std::mutex runtime_mutex_;
     RtRuntimeConfig runtime_config_{31u, 0.15f, 450, 1200, 0, -1};
+    rt::VisualStats visuals_;
     std::string rtsp_auth_, clip_dir_;
     std::unique_ptr<rt::AACStreamEncoder> aac_encoder_;
     std::unique_ptr<rt::EventClipRecorder> clip_recorder_;
@@ -3183,9 +3228,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p24(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p25(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":24,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":25,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3425,6 +3470,26 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p25(void* engine, int32_t privacy, int32_t hud) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p25(privacy, hud) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p25(
+    void* engine, RtTelemetryP25* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

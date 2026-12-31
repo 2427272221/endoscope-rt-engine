@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rt_c_api.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -58,6 +60,8 @@ struct PipelineConfig {
     bool ort_spin = false;
     bool kalman_track = true;
     bool fused_frontend = true;
+    int privacy_mode = RT_PRIVACY_VIGNETTE;
+    int hud_style = RT_HUD_PRECISION;
     int fec_group = 0;
     int warmup = 3;
     int capacity = 4;
@@ -163,6 +167,7 @@ struct PipelineSummary {
     std::string av15_json;
     std::string av16_json;
     std::string av17_json;
+    std::string av18_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

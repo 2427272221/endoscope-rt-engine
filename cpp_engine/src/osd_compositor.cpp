@@ -1,10 +1,12 @@
 #include "osd_compositor.hpp"
+#include "phi_masker.hpp"
 
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <stdexcept>
 #include <string_view>
@@ -19,6 +21,7 @@
 namespace rt {
 namespace detail {
 // Implemented in the only translation unit compiled with AVX2 enabled.
+void osd_vignette_avx2(unsigned char*, const std::uint16_t*, int) noexcept;
 void osd_blend_avx2(cv::Vec3b*, int, const cv::Vec3b&, int) noexcept;
 void osd_pip_vertical_avx2(const short*, const short*, unsigned char*, int, int) noexcept;
 void osd_pip_horizontal_avx2(const unsigned char*, short*, const int*, const int*,
@@ -60,6 +63,14 @@ constexpr int header_height = line_height * 3 + 8;
 constexpr int speed_bar_extent = 22;
 constexpr int pip_extent = 144;
 constexpr double center_gain = 0.25;
+constexpr int vignette = RT_PRIVACY_VIGNETTE, frosted = RT_PRIVACY_FROSTED;
+constexpr int solid = RT_PRIVACY_SOLID, privacy_off = RT_PRIVACY_OFF;
+constexpr int precision = RT_HUD_PRECISION, classic = RT_HUD_CLASSIC;
+const cv::Vec3b slate(42, 23, 15);  // #0F172A in BGR order.
+
+cv::Size privacy_core(cv::Size size) {
+    return {1 + (size.width - 1) / 5, 1 + (size.height - 1) / 10};
+}
 
 // Printable ASCII, five columns and seven rows. Each row is pre-baked twice
 // into an 8x16 cell below; rendering never calls a font rasterizer.
@@ -208,6 +219,28 @@ void corner_box(cv::Mat& image, cv::Point first, cv::Point last, const cv::Scala
         cv::line(image, corner, corner + cv::Point(0, dy), color, 2, cv::LINE_AA);
     }
 }
+
+void edge_gauge(cv::Mat& image, cv::Point center, std::string_view label,
+                double fraction, const cv::Scalar& color) {
+    static const auto arc = [] {
+        std::array<cv::Point, 31> points;
+        for (int i = 0; i <= 30; ++i) {
+            const double angle = (135 + 9 * i) * CV_PI / 180;
+            points[i] = {cvRound(13 * std::cos(angle)), cvRound(13 * std::sin(angle))};
+        }
+        return points;
+    }();
+    const int filled = cvRound(std::min(1.0, fraction) * 30);
+    for (int i = 1; i <= 30; ++i) {
+        const auto a = center + arc[i - 1], b = center + arc[i];
+        cv::line(image, a, b, cv::Scalar(42, 23, 15), 3, cv::LINE_8);
+    }
+    for (int i = 1; i <= 30; ++i)
+        cv::line(image, center + arc[i - 1], center + arc[i],
+                 i <= filled ? color : cv::Scalar(108, 92, 82), 1, cv::LINE_AA);
+    glyph_text(image, label, center + cv::Point(-12, 30), color);
+}
+
 std::string_view device_label(const char (&label)[32], std::array<char, 32>& storage) {
     std::size_t length = 0;
     for (const unsigned char ch : label) {
@@ -245,8 +278,22 @@ void OsdCompositor::set_simd_enabled(bool enabled) noexcept {
     pip_vertical_ = simd_active_ ? detail::osd_pip_vertical_avx2 : pip_vertical;
 }
 
+void OsdCompositor::set_visual_modes(int privacy_mode, int hud_style) {
+    if (privacy_mode < -1 || privacy_mode > privacy_off || hud_style < -1 || hud_style > classic)
+        throw std::invalid_argument("invalid OSD privacy mode or HUD style");
+    if (privacy_mode != -1) privacy_mode_ = privacy_mode;
+    if (hud_style != -1) hud_style_ = hud_style;
+}
+
 void OsdCompositor::reset() {
     size_ = {};
+    masked_ratio_ = 0;
+    feather_rows_.clear();
+    feather_weights_.clear();
+    integral_.clear();
+    frost_widths_.clear();
+    frost_tile_.release();
+    pip_tile_.release();
     mask_.release();
     static_spans_.clear();
     pip_ = {};
@@ -254,6 +301,168 @@ void OsdCompositor::reset() {
     aux_frame_.release();
     aux_ = {};
     aux_map_source_ = aux_map_destination_ = {};
+}
+
+void OsdCompositor::cache_vignette(cv::Size core) {
+    if (!feather_rows_.empty()) return;
+    // Center the aperture on the optical axis, not on the four text boxes.
+    // Its opaque L4 level set passes through the innermost protected pixel.
+    const auto norm4 = [](double x, double y) {
+        return std::sqrt(std::sqrt(x * x * x * x + y * y * y * y));
+    };
+    const double cx = (size_.width - 1) * 0.5, cy = (size_.height - 1) * 0.5;
+    const double ax = std::max(1.0, cx), ay = std::max(1.0, cy);
+    const double radius = norm4((cx + 1 - core.width) / ax, (cy + 1 - core.height) / ay);
+    const double rx = ax * radius, ry = ay * radius;
+    const double fade = std::min(20.0, std::min(rx, ry) * 0.2);
+    const int width = (size_.width + 1) / 2, height = (size_.height + 1) / 2;
+    feather_rows_.reserve(height);
+    feather_weights_.clear();
+    double pixels = 0;
+    for (int y = 0; y < height; ++y) {
+        FeatherRow row{0, 0, feather_weights_.size()};
+        for (int x = 0; x < width; ++x) {
+            const double dx = cx - x, dy = cy - y;
+            if (!radius || norm4(dx / ax, dy / ay) >= radius) { ++row.opaque; continue; }
+            const double inner = norm4(dx / (rx - fade), dy / (ry - fade));
+            if (inner <= 1) break;
+            const double outer = norm4(dx / rx, dy / ry);
+            const double t = (1 - outer) / (inner - outer);
+            const auto gain = static_cast<std::uint16_t>(std::lround(256 * t * t * (3 - 2 * t)));
+            if (gain == 256) break;
+            if (gain == 0) { ++row.opaque; continue; }
+            feather_weights_.insert(feather_weights_.end(), 3, gain);
+            row.channels += 3;
+        }
+        // Mirror the transition only. On odd widths the center belongs to the left run.
+        row.right_channels = std::min(row.channels, std::max(0, size_.width / 2 - row.opaque) * 3);
+        for (int c = row.right_channels; c > 0; --c) {
+            const auto gain = feather_weights_[row.offset + c - 1];
+            feather_weights_.push_back(gain);
+        }
+        feather_rows_.push_back(row);
+        pixels += std::min(size_.width, 2 * (row.opaque + row.channels / 3)) * (y == cy ? 1.0 : 2.0);
+    }
+    vignette_ratio_ = pixels / (double(size_.width) * size_.height);
+}
+
+void OsdCompositor::frost(cv::Mat output, bool right, bool lower) {
+    output.copyTo(frost_tile_);
+    cv::Mat& corner = frost_tile_;
+    // Three wide boxes approximate a Gaussian. Rebuild the SAT before each
+    // in-place pass; clipping each window to this ROI keeps surrounding tissue
+    // out of the mask. Unsigned prefix sums cancel modulo 2^32; even the largest
+    // local window is only 129 x 129 x 255 per channel.
+    const int radius = std::clamp(std::min(corner.cols, corner.rows) * 2 / 3, 16, 64);
+    const std::size_t pitch = std::size_t(corner.cols) + 1;
+    integral_.resize(pitch * (corner.rows + 1));
+    std::fill_n(integral_.data(), pitch, std::array<std::uint32_t, 3>{});
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < corner.rows; ++y) {
+            const auto* pixels = corner.ptr<cv::Vec3b>(y);
+            auto* above = integral_.data() + y * pitch;
+            auto* row = above + pitch;
+            row[0] = {};
+            std::array<std::uint32_t, 3> sum{};
+            for (int x = 0; x < corner.cols; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    sum[c] += pixels[x][c];
+                    row[x + 1][c] = above[x + 1][c] + sum[c];
+                }
+            }
+        }
+        for (int y = 0; y < corner.rows; ++y) {
+            const int y0 = std::max(0, y - radius), y1 = std::min(corner.rows, y + radius + 1);
+            const auto* top = integral_.data() + y0 * pitch;
+            const auto* bottom = integral_.data() + y1 * pitch;
+            auto* pixels = corner.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < corner.cols; ++x) {
+                const int x0 = std::max(0, x - radius), x1 = std::min(corner.cols, x + radius + 1);
+                const unsigned area = static_cast<unsigned>((x1 - x0) * (y1 - y0));
+                for (int c = 0; c < 3; ++c) {
+                    const auto sum = bottom[x1][c] - top[x1][c] - bottom[x0][c] + top[x0][c];
+                    pixels[x][c] = static_cast<unsigned char>((sum + area / 2) / area);
+                }
+            }
+            if (pass == 2) blend_span_(pixels, corner.cols, slate, 176);
+        }
+    }
+    const cv::Vec3b rim(218, 206, 189);
+    for (int y = 0; y < corner.rows; ++y) {
+        const int width = frost_widths_[y];
+        const int x = right ? corner.cols - width : 0;
+        const int row = lower ? corner.rows - 1 - y : y;
+        auto* dst = output.ptr<cv::Vec3b>(row) + x;
+        std::copy_n(corner.ptr<cv::Vec3b>(row) + x, width, dst);
+        if (width < 4 || corner.rows < 4) continue;
+        if (!y || y == corner.rows - 1) blend_span_(dst, width, rim, 14);
+        else {
+            const int edge = std::max(1, width - frost_widths_[y + 1]);
+            blend_span(dst + (right ? width - 1 : 0), 1, rim, 14);
+            blend_span_(dst + (right ? 0 : width - edge), edge, rim, 14);
+        }
+    }
+}
+
+void OsdCompositor::apply_privacy(cv::Mat& image) {
+    if (privacy_mode_ == privacy_off) { masked_ratio_ = 0; return; }
+    const auto core = privacy_core(size_);
+    if (privacy_mode_ == vignette) {
+        cache_vignette(core);
+        masked_ratio_ = vignette_ratio_;
+        for (int y = 0; y < int(feather_rows_.size()); ++y) {
+            const auto& row = feather_rows_[y];
+            const auto attenuate = [&](unsigned char* p, const std::uint16_t* weights, int channels) {
+                const int aligned = simd_active_ ? channels / 16 * 16 : 0;
+                if (aligned) detail::osd_vignette_avx2(p, weights, aligned);
+                for (int c = aligned; c < channels; ++c)
+                    p[c] = static_cast<unsigned char>((p[c] * weights[c] + 128) >> 8);
+            };
+            const int sides = (image.rows - 1 - y == y) ? 1 : 2;
+            for (int side = 0; side < sides; ++side) {
+                auto* left = image.ptr<unsigned char>(side ? image.rows - 1 - y : y);
+                auto* right = left + (image.cols - row.opaque) * 3;
+                std::memset(left, 0, row.opaque * 3);
+                std::memset(right, 0, row.opaque * 3);
+                if (row.channels) {
+                    const auto* gains = feather_weights_.data() + row.offset;
+                    attenuate(left + row.opaque * 3, gains, row.channels);
+                    attenuate(right - row.right_channels, gains + row.channels, row.right_channels);
+                }
+            }
+        }
+        return;
+    }
+    const int nx = std::min(2, image.cols), ny = std::min(2, image.rows);
+    int w = core.width, h = core.height;
+    if (privacy_mode_ == frosted) {
+        // Include the entire ingress mosaic, not just the glyph rectangle:
+        // otherwise its quantized gray blocks remain visible around the glass.
+        if (frost_widths_.empty()) {
+            const int rows = std::min(std::max(1, image.rows / 2), std::max(h, image.rows / 3) + 2);
+            double pixels = 0;
+            for (int y = 0; y < rows; ++y) {
+                const int source_y = std::max(0, y - 2);
+                const int span = phi_corner_span(image.cols, image.rows, source_y);
+                const int width = std::max(span, source_y < h ? w : 0);
+                if (!width) break;
+                const int limit = y >= image.rows / 4 ? image.cols / 4 : image.cols / 2;
+                frost_widths_.push_back(std::min(width + 2, std::max(w, limit)));
+                pixels += frost_widths_.back();
+            }
+            frost_ratio_ = pixels * nx * ny / (double(image.cols) * image.rows);
+        }
+        w = frost_widths_.front();
+        h = static_cast<int>(frost_widths_.size());
+        masked_ratio_ = frost_ratio_;
+    } else masked_ratio_ = double(w) * h * nx * ny / (double(image.cols) * image.rows);
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            auto corner = image(cv::Rect(i ? image.cols - w : 0, j ? image.rows - h : 0, w, h));
+            if (privacy_mode_ == solid) corner.setTo(0);
+            else frost(corner, i != 0, j != 0);
+        }
+    }
 }
 
 void OsdCompositor::cache_pip_maps(int extent) {
@@ -371,10 +580,61 @@ void OsdCompositor::translucent_polygon(cv::Mat& image, const cv::Point* points,
         cv::line(image, points[(i + count - 1) % count], points[i], color, 1, cv::LINE_AA);
 }
 
+void OsdCompositor::precision_track(cv::Mat& image, const RtTrackInfo& track, cv::Point first,
+                                    cv::Point last, const cv::Scalar& color, int nice, double diameter) {
+    const auto ink = bgr_color(color);
+    for (int y = first.y + 1; y < last.y; ++y)
+        blend_span_(image.ptr<cv::Vec3b>(y) + first.x + 1, last.x - first.x - 1, ink, 20);
+    const int arm = std::min({20, (last.x - first.x) / 3, (last.y - first.y) / 3});
+    for (int y : {first.y, last.y}) {
+        for (int x : {first.x, last.x}) {
+            const int dx = x == first.x ? 1 : -1, dy = y == first.y ? 1 : -1;
+            // Outline the outside only. The exposed edge and the interior retain
+            // the original tissue detail between the short bracket arms.
+            cv::line(image, {x - dx, y - dy}, {x + arm * dx, y - dy}, cv::Scalar(18, 11, 8));
+            cv::line(image, {x - dx, y - dy}, {x - dx, y + arm * dy}, cv::Scalar(18, 11, 8));
+            cv::line(image, {x, y}, {x + arm * dx, y}, color);
+            cv::line(image, {x, y}, {x, y + arm * dy}, color);
+        }
+    }
+    constexpr int height = 22, padding = 24;
+    if (image.cols < padding + 16 || image.rows < height) return;
+    const char* category = nice == 1 ? "NICE-1" : nice == 2 ? "NICE-2" : "POLYP";
+    const auto confidence = std::isfinite(track.confidence) && track.confidence >= 0 && track.confidence <= 1
+        ? cvRound(track.confidence * 100) : -1;
+    // Even FLT_MAX in fixed notation fits. Drop whole fields on narrow
+    // images rather than showing a truncated measurement or identifier.
+    std::array<char, 96> text;
+    auto* end = std::format_to(text.data(), "#{}", track.id);
+    const int capacity = (image.cols - padding) / 8;
+    if (end - text.data() > capacity) return;
+    const auto append = [&](char* next) {
+        if (next - text.data() <= capacity) end = next;
+    };
+    append(std::format_to(end, " {}{}", category, track.state == 2 ? " PRED" : ""));
+    if (diameter > 0) append(std::format_to(end, " {:.1f}mm", diameter));
+    if (confidence >= 0) append(std::format_to(end, " {}%", confidence));
+    const int chars = int(end - text.data());
+    const int width = chars * 8 + padding;
+    const int left = std::min(first.x, image.cols - width);
+    const int top = first.y >= height + 4 ? first.y - height - 4 :
+        std::min(last.y + 4, image.rows - height);
+    constexpr std::array<int, 8> inset{7, 5, 3, 2, 2, 1, 1, 1};
+    for (int y = 0; y < height; ++y) {
+        const int edge = std::min(y, height - 1 - y);
+        const int pad = edge < int(inset.size()) ? inset[edge] : 0;
+        auto* row = image.ptr<cv::Vec3b>(top + y) + left;
+        blend_span_(row + pad, width - 2 * pad, slate, 214);
+        if (edge >= 4) std::fill_n(row + 6, 3, ink);
+    }
+    glyph_text(image, {text.data(), std::size_t(chars)}, {left + 14, top + 19});
+}
+
 void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
                              std::span<const RtTrackInfo> tracks, bool hud) {
-    const int top = hud ? header_height + 8 : 8;
-    const int reserved = !hud ? 8 : (radar_visible(size_) ? 180 : speed_bar_extent);
+    const bool full_hud = hud && hud_style_ == classic;
+    const int top = full_hud ? header_height + 8 : 8;
+    const int reserved = !hud ? 8 : !full_hud ? 58 : (radar_visible(size_) ? 180 : speed_bar_extent);
     const int bottom = size_.height - reserved;
     if (size_.width < pip_extent + 18 || bottom - top < pip_extent + 2) {
         pip_ = {};
@@ -409,6 +669,10 @@ void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
     pip_.source_roi = {x, y, extent, extent};
     pip_.destination_roi = {size_.width - pip_extent - 9, top + 1, pip_extent, pip_extent};
     cache_pip_maps(extent);
+    // When privacy is active, sample the filtered image before drawing the HUD.
+    // Stage the crop to avoid feedback if its source overlaps the destination.
+    const bool staged = source.data == output.data;
+    if (staged) pip_tile_.create(pip_extent, pip_extent, CV_8UC3);
     auto* upper = pip_rows_[0].data();
     auto* lower = pip_rows_[1].data();
     int upper_index = -1, lower_index = -1;
@@ -442,13 +706,11 @@ void OsdCompositor::render_pip(const cv::Mat& source, cv::Mat& output,
             horizontal(second, lower);
             lower_index = second;
         }
-        auto* destination = output.ptr<unsigned char>(pip_.destination_roi.y + row) +
-                            pip_.destination_roi.x * 3;
+        auto* destination = staged ? pip_tile_.ptr<unsigned char>(row) :
+            output.ptr<unsigned char>(pip_.destination_roi.y + row) + pip_.destination_roi.x * 3;
         pip_vertical_(upper, second == first ? upper : lower, destination,
                       pip_extent * 3, pip_y_.weight[row]);
     }
-    cv::rectangle(output, {pip_.destination_roi.x - 1, pip_.destination_roi.y - 1,
-                          pip_extent + 2, pip_extent + 2}, white, 1, cv::LINE_8);
     pip_.visible = true;
 }
 
@@ -484,8 +746,8 @@ void OsdCompositor::cache_aux_maps(cv::Size destination) {
 void OsdCompositor::render_aux(cv::Mat& output, bool hud) {
     aux_ = {};
     if (aux_frame_.empty()) return;
-    const int top = hud ? header_height + 8 : 8;
-    const int available_height = size_.height - (hud ? 28 : 8) - top - 18;
+    const int top = hud && hud_style_ == classic ? header_height + 8 : 8;
+    const int available_height = size_.height - (!hud ? 8 : hud_style_ == classic ? 28 : 58) - top - 18;
     const int available_width = std::min(144, size_.width - 18);
     if (available_width < 64 || available_height < 48) return;
     const double scale = std::min(double(available_width) / aux_frame_.cols,
@@ -516,6 +778,17 @@ void OsdCompositor::render_aux(cv::Mat& output, bool hud) {
         // vertical stage; the two panels are composed sequentially.
         auto* dst = output.ptr<unsigned char>(image.y + y) + image.x * 3;
         pip_vertical_(upper, lower, dst, width * 3, aux_y_.weight[y]);
+    }
+    if (privacy_mode_ != privacy_off) {
+        // Redact the auxiliary camera too. Include any pixel whose bilinear
+        // support reaches its own protected corner, even when upsampling.
+        const auto core = privacy_core(aux_frame_.size());
+        int w = 0, h = 0;
+        while (w < width && aux_x_.first[w] < core.width) ++w;
+        while (h < height && aux_y_.first[h] < core.height) ++h;
+        for (int y : {image.y, image.y + height - h})
+            for (int x : {image.x, image.x + width - w})
+                output(cv::Rect(x, y, w, h)).setTo(0);
     }
     const cv::Rect label(8, top, panel.width, 18);
     cv::rectangle(output, label, cv::Scalar(0, 0, 0), cv::FILLED);
@@ -548,23 +821,41 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
         throw std::invalid_argument("OSD render_into source and destination must not share storage");
     if (bgr.size() != size_) {
         size_ = bgr.size();
+        feather_rows_.clear();
+        frost_widths_.clear();
         mask_.release();
         static_spans_.clear();
         pip_ = {};
     }
-    if (hud) cache_layout(bgr.size());
     bgr.copyTo(image);
+    apply_privacy(image);
     if (!pip) pip_ = {};
-    if (!hud) {
-        if (pip) render_pip(bgr, image, tracks, false);
-        render_aux(image, false);
-        return;
+    else if (privacy_mode_ != privacy_off) render_pip(image, image, tracks, hud);
+    if (hud) render_hud(image, telemetry, tracks);
+    if (pip && privacy_mode_ == privacy_off) render_pip(bgr, image, tracks, hud);
+    if (pip_.visible) {
+        if (privacy_mode_ != privacy_off) pip_tile_.copyTo(image(pip_.destination_roi));
+        cv::rectangle(image, {pip_.destination_roi.x - 1, pip_.destination_roi.y - 1,
+                              pip_extent + 2, pip_extent + 2}, white, 1, cv::LINE_8);
     }
+    render_aux(image, hud);
+}
+
+void OsdCompositor::render_hud(cv::Mat& image, const RtTelemetryP10& telemetry,
+                               std::span<const RtTrackInfo> tracks) {
+    if (hud_style_ == classic) cache_layout(size_);
     const auto& p6 = telemetry.p9.p8.p7.p6;
     const auto& physical = p6.p5.physical;
     const auto& p4 = p6.p5.p4;
     const auto& qc = p4.p2.qc;
     const auto& refinement = p4.p2.refinement;
+    const bool calibrated = physical.scale_calibrated &&
+        std::isfinite(physical.scale_mm_per_px) && physical.scale_mm_per_px > 0;
+    const bool measured = calibrated && std::isfinite(physical.physical_diameter_mm) &&
+        physical.physical_diameter_mm > 0;
+    const int state = std::clamp(qc.withdrawal_status, 0, 2);
+    const auto status_color = state == 2 ? red : (state == 1 ? amber : green);
+    const double speed = finite_nonnegative(p6.calibrated_sweep_speed);
     const int count = std::clamp(refinement.contour_count, 0, RT_MAX_CONTOUR_POINTS);
     if (count >= 3) {
         std::array<cv::Point, RT_MAX_CONTOUR_POINTS> polygon;
@@ -580,7 +871,11 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
             polygon[i] = {coordinate(x * (image.cols - 1), image.cols),
                           coordinate(y * (image.rows - 1), image.rows)};
         }
-        if (valid && !common_outside) translucent_polygon(image, polygon.data(), count, green);
+        if (valid && !common_outside) {
+            if (hud_style_ == classic) translucent_polygon(image, polygon.data(), count, green);
+            else for (int i = 0; i < count; ++i)
+                cv::line(image, polygon[i], polygon[(i + 1) % count], green, 1, cv::LINE_AA);
+        }
     }
     for (const auto& track : tracks) {
         const bool predicted = track.state == 2;
@@ -595,25 +890,34 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
         const cv::Point last(coordinate(x2, image.cols), coordinate(y2, image.rows));
         if (last.x <= first.x || last.y <= first.y) continue;
         const auto color = predicted || track.low_conf ? amber : (track.state == 1 ? green : white);
+        if (hud_style_ == precision) {
+            const int measured_id = refinement.mask_track_id > 0 ? refinement.mask_track_id : qc.base.primary_track_id;
+            const bool paired = !predicted && track.id == measured_id;
+            precision_track(image, track, first, last, color, paired ? refinement.nice_type : 0,
+                            paired && measured ? physical.physical_diameter_mm : 0);
+            continue;
+        }
         corner_box(image, first, last, color);
         glyph_format(image, {first.x, std::max(line_height, first.y - 6)}, color,
                      "#{}{}", track.id, predicted ? " PRED" : "");
+    }
+    if (hud_style_ == precision) {
+        if (image.cols >= 96 && image.rows >= 64) {
+            edge_gauge(image, {24, image.rows - 36}, "SWP", speed / 450, status_color);
+            const double clarity = finite_nonnegative(qc.base.blur_score) / 160;
+            edge_gauge(image, {image.cols - 25, image.rows - 36}, "CLR", clarity,
+                       qc.base.is_degraded || clarity < 0.5 ? amber : green);
+        }
+        return;
     }
     for (int y = 0; y < std::min(image.rows, header_height); ++y)
         blend_span_(image.ptr<cv::Vec3b>(y), image.cols, {0, 0, 0}, 174);
     std::array<char, 32> label;
     glyph_format(image, {8, line_height}, white, "{} | Device {}",
                  qc.optical_modality == 1 ? "NBI" : "WLI", device_label(p6.ep_device_label, label));
-    const int state = std::clamp(qc.withdrawal_status, 0, 2);
     const std::array<const char*, 3> states{"NORMAL", "CAUTION", "RAPID"};
-    const auto status_color = state == 2 ? red : (state == 1 ? amber : green);
-    const double speed = finite_nonnegative(p6.calibrated_sweep_speed);
     glyph_format(image, {8, line_height * 2}, status_color, "Sweep {:.1f} px/s | {} | NICE {}",
                  speed, states[state], refinement.nice_type == 1 ? "1" : (refinement.nice_type == 2 ? "2" : "N/A"));
-    const bool calibrated = physical.scale_calibrated &&
-        std::isfinite(physical.scale_mm_per_px) && physical.scale_mm_per_px > 0;
-    const bool measured = calibrated && std::isfinite(physical.physical_diameter_mm) &&
-        physical.physical_diameter_mm > 0;
     if (measured)
         glyph_format(image, {8, line_height * 3}, green,
                      "CALIBRATED | Diameter {:.1f} mm", physical.physical_diameter_mm);
@@ -651,8 +955,6 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
                          "{}{:.0f}", names[q], std::min(finite_nonnegative(p4.radar.quadrant_coverage[q]), 100.0));
         glyph_text(image, "COVERAGE %", {center.x - 62, center.y - 73});
     }
-    if (pip) render_pip(bgr, image, tracks, true);
-    render_aux(image, true);
 }
 
 }  // namespace rt

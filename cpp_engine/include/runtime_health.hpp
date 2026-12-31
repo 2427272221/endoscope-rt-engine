@@ -254,6 +254,12 @@ struct FrontEndStats {
     std::uint64_t blur_suppressed_frames = 0;
 };
 
+struct VisualStats {
+    int privacy_mask_mode = RT_PRIVACY_VIGNETTE;
+    int hud_style_mode = RT_HUD_PRECISION;
+    double privacy_masked_ratio = 0;
+};
+
 struct AccelerationStats {
     std::uint64_t processed = 0, skipped = 0, reused = 0;
     bool yuv_direct = false;
@@ -261,6 +267,7 @@ struct AccelerationStats {
     SchedulingStats scheduling{};
     RobustnessStats robustness{};
     FrontEndStats frontend{};
+    VisualStats visuals{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -344,6 +351,27 @@ inline std::string health_json(const RtTelemetryP24& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":23"), 19, "\"schema_version\":24");
     json.pop_back();
     append_p24_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP25 idle_p25(std::string_view id, std::uint64_t count, int interval = 1,
+                              bool spin = false, bool fused = true, int privacy = RT_PRIVACY_VIGNETTE,
+                              int hud = RT_HUD_PRECISION) {
+    return {idle_p24(id, count, interval, spin, fused), privacy, hud, 0};
+}
+
+template<class Output, class Stats>
+inline void append_p25_json(Output out, const Stats& stats) {
+    std::format_to(out, R"(,"privacy_mask_mode":{},"hud_style_mode":{},"privacy_masked_ratio":{})",
+                   stats.privacy_mask_mode, stats.hud_style_mode, stats.privacy_masked_ratio);
+}
+
+inline std::string health_json(const RtTelemetryP25& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p24, state, processed);
+    json.replace(json.find("\"schema_version\":24"), 19, "\"schema_version\":25");
+    json.pop_back();
+    append_p25_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }

@@ -548,6 +548,30 @@ class RtTelemetryP24(RtTelemetryP23):
 AV17_FIELDS = tuple(name for name, _ in RtTelemetryP24._fields_)
 
 
+class RtTelemetryP25(RtTelemetryP24):
+    _fields_ = [
+        ("privacy_mask_mode", c_int32), ("hud_style_mode", c_int32), ("privacy_masked_ratio", c_double),
+    ]
+
+    def av18_dict(self):
+        return {name: getattr(self, name) for name in AV18_FIELDS}
+
+
+AV18_FIELDS = tuple(name for name, _ in RtTelemetryP25._fields_)
+PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
+HUD_STYLES = ("precision", "classic")
+_UNCHANGED = object()
+
+
+def _visual_mode_codes(privacy_mode=_UNCHANGED, hud_style=_UNCHANGED):
+    if privacy_mode is not _UNCHANGED and (not isinstance(privacy_mode, str) or privacy_mode not in PRIVACY_MODES):
+        raise ValueError("privacy_mode must be vignette, frosted, solid or off")
+    if hud_style is not _UNCHANGED and (not isinstance(hud_style, str) or hud_style not in HUD_STYLES):
+        raise ValueError("hud_style must be precision or classic")
+    return (-1 if privacy_mode is _UNCHANGED else PRIVACY_MODES.index(privacy_mode),
+            -1 if hud_style is _UNCHANGED else HUD_STYLES.index(hud_style))
+
+
 def _validate_fused_frontend(fused_frontend):
     if not isinstance(fused_frontend, int) or fused_frontend not in (0, 1):
         raise ValueError("fused_frontend must be 0 or 1")
@@ -792,6 +816,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p25"):
+            lib.rt_engine_poll_latest_view_p25.argtypes = [
+                c_void_p, POINTER(RtTelemetryP25), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p25.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p25"):
+            lib.rt_engine_configure_p25.argtypes = [c_void_p, c_int32, c_int32]
+            lib.rt_engine_configure_p25.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p24"):
             lib.rt_engine_poll_latest_view_p24.argtypes = [
                 c_void_p, POINTER(RtTelemetryP24), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -1106,6 +1138,8 @@ class CppCoreEngine:
         kalman_track=1,
         fec_group=0,
         fused_frontend=True,
+        privacy_mode="vignette",
+        hud_style="precision",
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1124,7 +1158,9 @@ class CppCoreEngine:
         detect_interval = _normalize_detect_interval(detect_interval)
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
-        for suffix, telemetry in (("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
+        _visual_mode_codes(privacy_mode, hud_style)
+        for suffix, telemetry in (("_p25", RtTelemetryP25),
+                                  ("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
                                   ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
                                   ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
@@ -1210,6 +1246,10 @@ class CppCoreEngine:
                 raise CppCoreError("AV5 configuration requires the P12 DLL")
             self.configure_p23(kalman_track, fec_group)
             self.configure_p24(fused_frontend)
+            if self.supports_visual_modes:
+                self.configure_p25(privacy_mode, hud_style)
+            elif privacy_mode != "vignette" or hud_style != "precision":
+                raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the P25 DLL")
             if isinstance(self._telemetry, RtTelemetryP11):
                 self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
             elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
@@ -1295,6 +1335,8 @@ class CppCoreEngine:
         kalman_track=1,
         fec_group=0,
         fused_frontend=True,
+        privacy_mode="vignette",
+        hud_style="precision",
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1303,7 +1345,27 @@ class CppCoreEngine:
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
-                   gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend)
+                   gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
+                   privacy_mode, hud_style)
+
+    @property
+    def supports_visual_modes(self):
+        return hasattr(self._lib, "rt_engine_configure_p25")
+
+    def configure_p25(self, privacy_mode=_UNCHANGED, hud_style=_UNCHANGED):
+        """Set either or both output modes before start or live; leave omitted modes unchanged."""
+        privacy, hud = _visual_mode_codes(privacy_mode, hud_style)
+        with self._lock:
+            if not self.supports_visual_modes:
+                raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the P25 DLL")
+            return self._check(self._lib.rt_engine_configure_p25(self._require_handle(), privacy, hud),
+                               "rt_engine_configure_p25")
+
+    def av18_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP25):
+                raise CppCoreUnsupportedError("AV18 telemetry requires the P25 DLL")
+            return self._telemetry.av18_dict()
 
     def configure_p24(self, fused_frontend=True):
         """Select fused grayscale generation and tracker reuse before start."""

@@ -6,6 +6,20 @@
 #include <string_view>
 
 namespace rt {
+inline int parse_privacy_mode(std::string_view value) {
+    if (value == "vignette") return RT_PRIVACY_VIGNETTE;
+    if (value == "frosted") return RT_PRIVACY_FROSTED;
+    if (value == "solid") return RT_PRIVACY_SOLID;
+    if (value == "off") return RT_PRIVACY_OFF;
+    throw std::invalid_argument("--privacy-mode must be vignette, frosted, solid or off");
+}
+
+inline int parse_hud_style(std::string_view value) {
+    if (value == "precision") return RT_HUD_PRECISION;
+    if (value == "classic") return RT_HUD_CLASSIC;
+    throw std::invalid_argument("--hud-style must be precision or classic");
+}
+
 inline bool merge_runtime_config(RtRuntimeConfig& current, const RtRuntimeConfig& patch) noexcept {
     if (patch.mask & ~31u) return false;
     auto next = current;

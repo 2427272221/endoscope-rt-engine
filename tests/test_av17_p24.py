@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
 from test_av12_p19 import P19Library
@@ -90,7 +90,7 @@ class P24NativeTests(unittest.TestCase):
                 with self.subTest(enabled=enabled), bridge.CppCoreEngine.create(model, 160, 120, ep="cpu", threads=1,
                         gpu_preprocess="cpu", async_media=False, audio_source="off", stream_codec="mjpeg",
                         phi_mask="off", case_store=store, **options) as core, TestClient(create_app(case_store=store)) as client:
-                    self.assertIs(type(core.telemetry()), bridge.RtTelemetryP24)
+                    self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP24)
                     core.start(video)
                     with self.assertRaises(bridge.CppCoreStateError):
                         core.configure_p24(not enabled)
@@ -120,7 +120,7 @@ class P24NativeTests(unittest.TestCase):
                         packet = unpack_packet(core.poll_latest_packet())[0]
                         native, gateway_health = core.health(), client.get("/api/health").json()
                         for health in (native, gateway_health):
-                            self.assertEqual(health["schema_version"], 24)
+                            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
                         for snapshot in (packet, native, gateway_health):
                             self.assertIs(snapshot["fused_frontend_active"], enabled)
                             self.assertEqual({key: snapshot[key] for key in expected}, expected)

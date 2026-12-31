@@ -122,6 +122,9 @@ target_link_libraries(av12_probe PRIVATE rt_media)
 add_executable(av16_probe src/av16_probe.cpp)
 target_link_libraries(av16_probe PRIVATE rt_media)
 
+add_executable(av18_probe src/av18_probe.cpp)
+target_link_libraries(av18_probe PRIVATE rt_media)
+
 add_executable(av14_probe src/av14_probe.cpp)
 target_link_libraries(av14_probe PRIVATE rt_media)
 
@@ -210,6 +213,7 @@ add_executable(test_cpp_core
     tests/test_av16_motion.cpp
     tests/test_av16_vision.cpp
     tests/test_av16_network.cpp
+    tests/test_av18_osd.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
@@ -296,6 +300,7 @@ if(MSVC)
     target_compile_options(rt_media PRIVATE /W4 /permissive-)
     set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     target_compile_options(av16_probe PRIVATE /W4 /permissive-)
+    target_compile_options(av18_probe PRIVATE /W4 /permissive-)
     target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av2_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av3_probe PRIVATE /W4 /permissive- /arch:AVX2)
@@ -319,7 +324,7 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
     set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe av16_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe av16_probe av18_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

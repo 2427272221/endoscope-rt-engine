@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rt_c_api.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -75,6 +77,8 @@ struct EmbeddedWsServerConfig {
     bool gpu_async = true;
     int detect_interval = 1;
     bool fused_frontend = true;
+    int privacy_mode = RT_PRIVACY_VIGNETTE;
+    int hud_style = RT_HUD_PRECISION;
 };
 
 class EmbeddedWsServer {

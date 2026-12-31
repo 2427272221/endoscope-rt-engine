@@ -333,6 +333,7 @@ void test_poll_canaries_and_restart() {
     Guard<RtTelemetryP19> latest;
     Guard<RtTelemetryP23> p23;
     Guard<RtTelemetryP24> p24;
+    Guard<RtTelemetryP25> p25;
     RtFrameView view{};
     const auto poll_frontend = [&] {
         const auto code = rt_engine_poll_latest_view_p24(engine.get(), &p24.value, nullptr, 0, nullptr,
@@ -374,10 +375,30 @@ void test_poll_canaries_and_restart() {
     const std::string_view metadata(reinterpret_cast<const char*>(packet.data + 8),
                                     static_cast<std::size_t>(packet.header_bytes));
     const std::string_view health = rt_engine_get_health_json(engine.get());
-    for (const auto field : {R"("schema_version":24)", R"("fused_frontend_active":true)",
+    for (const auto field : {R"("schema_version":25)", R"("fused_frontend_active":true)",
+                             R"("privacy_mask_mode":0)", R"("hud_style_mode":0)", R"("privacy_masked_ratio":0.)",
                              R"("gray_plane_reused_frames":2)", R"("blur_suppressed_frames":)"})
         require(metadata.find(field) != std::string_view::npos && health.find(field) != std::string_view::npos,
                 "P24 health and packet metadata must reflect the same published frames");
+    const auto poll_visuals = [&] {
+        const auto rc = rt_engine_poll_latest_view_p25(engine.get(), &p25.value, nullptr, 0, nullptr,
+                                                        nullptr, 0, nullptr, &view);
+        p25.check();
+        return rc;
+    };
+    require(poll_visuals() == RT_RC_OK && p25.value.p24.gray_plane_reused_frames == 2 &&
+            p25.value.privacy_masked_ratio > 0 && p25.value.privacy_masked_ratio < 1,
+            "P25 must preserve the P24 publication and report the optical footprint");
+    require(rt_engine_configure_p25(engine.get(), RT_PRIVACY_OFF, 2) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p25(engine.get(), -2, RT_HUD_CLASSIC) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p25(engine.get(), 4, -1) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p25(nullptr, 0, 0) == RT_RC_ERR_ARGUMENT,
+            "invalid visual modes accepted");
+    require(rt_engine_configure_p25(engine.get(), RT_PRIVACY_OFF, RT_HUD_CLASSIC) == RT_RC_OK &&
+            poll_visuals() == RT_RC_OK && p25.value.privacy_mask_mode == RT_PRIVACY_VIGNETTE &&
+            rt_engine_step(engine.get()) == RT_RC_OK && poll_visuals() == RT_RC_NEW_FRAME &&
+            p25.value.privacy_mask_mode == RT_PRIVACY_OFF && p25.value.hud_style_mode == RT_HUD_CLASSIC &&
+            p25.value.privacy_masked_ratio == 0, "P25 change must take effect at the next publication");
     require(rt_engine_stop(engine.get()) == RT_RC_OK &&
             rt_engine_configure_p24(engine.get(), 0) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,

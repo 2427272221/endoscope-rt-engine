@@ -329,6 +329,8 @@ struct HttpConfigPatch {
     RtRuntimeConfig runtime{};
     std::optional<std::string> enhancement;
     std::optional<int> detect_interval;
+    int privacy = -1;
+    int hud = -1;
 };
 
 HttpConfigPatch http_config_patch(std::string_view json) {
@@ -355,14 +357,18 @@ HttpConfigPatch http_config_patch(std::string_view json) {
         if (json.empty() || json.front() != ':') invalid();
         json.remove_prefix(1);
         space();
-        if (key == "enhance_vascular") {
+        if (key == "enhance_vascular" || key == "privacy_mode" || key == "hud_style") {
             if (json.empty() || json.front() != '"') invalid();
             json.remove_prefix(1);
             const auto quote = json.find('"');
             if (quote == std::string_view::npos) invalid();
             const auto mode = json.substr(0, quote);
-            if (mode != "auto" && mode != "on" && mode != "off") invalid();
-            patch.enhancement = std::string(mode);
+            if (key == "privacy_mode") patch.privacy = parse_privacy_mode(mode);
+            else if (key == "hud_style") patch.hud = parse_hud_style(mode);
+            else {
+                if (mode != "auto" && mode != "on" && mode != "off") invalid();
+                patch.enhancement = std::string(mode);
+            }
             json.remove_prefix(quote + 1);
         } else {
             const auto delimiter = json.find_first_of(",} \t\r\n");
@@ -391,7 +397,8 @@ HttpConfigPatch http_config_patch(std::string_view json) {
     if (!json.empty()) invalid();
     runtime += '}';
     patch.runtime = parse_runtime_config_json(runtime);
-    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval) invalid();
+    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 && patch.hud < 0)
+        invalid();
     return patch;
 }
 
@@ -903,8 +910,8 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p24(store->active_id(), store->count(), config.detect_interval,
-                                        config.ort_spin, config.fused_frontend), state);
+            json = health_json(idle_p25(store->active_id(), store->count(), config.detect_interval,
+                                        config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1001,6 +1008,11 @@ struct EmbeddedWsServer::Impl {
                     if (code >= 0 && patch.enhancement) {
                         code = rt_engine_set_vascular_enhancement(engine, patch.enhancement->c_str());
                         if (code >= 0) config.enhance_vascular = *patch.enhancement;
+                    }
+                    if (code >= 0 && (patch.privacy >= 0 || patch.hud >= 0)) {
+                        code = rt_engine_configure_p25(engine, patch.privacy, patch.hud);
+                        if (code >= 0 && patch.privacy >= 0) config.privacy_mode = patch.privacy;
+                        if (code >= 0 && patch.hud >= 0) config.hud_style = patch.hud;
                     }
                     if (code >= 0 && patch.detect_interval) {
                         code = rt_engine_set_detect_interval(engine, *patch.detect_interval);
@@ -1168,6 +1180,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p13(engine, config.osd_simd, config.async_media, config.rtcp_port) < 0 ||
             rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p24(engine, config.fused_frontend) < 0 ||
+            rt_engine_configure_p25(engine, config.privacy_mode, config.hud_style) < 0 ||
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||

@@ -588,6 +588,11 @@
     clipReviewRefresh: document.getElementById("clipReviewRefresh"),
     clipReviewClose: document.getElementById("clipReviewClose"),
     vascularEnhanceSelect: document.getElementById("vascularEnhanceSelect"),
+    privacyModeSelect: document.getElementById("privacyModeSelect"),
+    hudStyleSelect: document.getElementById("hudStyleSelect"),
+    privacyMaskMode: document.getElementById("privacyMaskMode"),
+    hudStyleMode: document.getElementById("hudStyleMode"),
+    privacyMaskedRatio: document.getElementById("privacyMaskedRatio"),
     hlsSegments: document.getElementById("hlsSegments"),
     hlsVariantCount: document.getElementById("hlsVariantCount"),
     qualityHealthBadge: document.getElementById("qualityHealthBadge"),
@@ -885,7 +890,7 @@
     contour: dom.contourToggle.checked,
     fov: true,
     flow: false,
-    kalman: true,
+    kalman: dom.kalmanToggle.checked,
   };
 
   function clamp(value, low, high) {
@@ -1031,7 +1036,13 @@
       image.src = `data:image/jpeg;base64,${base64Jpeg}`;
     }
 
-    drawTracks(ctx, tracks, point, scale) {
+    drawTracks(ctx, overlay, point, scale, left, top, width, height) {
+      const precision = overlay.hud_style_mode === 0;
+      const right = left + width, bottom = top + height;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(left, top, width, height);
+      ctx.clip();
       const drawCornerBrackets = (x, y, width, height, color, lineWidth = 1.4) => {
         const armX = Math.min(width / 3, Math.max(6, width * 0.22));
         const armY = Math.min(height / 3, Math.max(6, height * 0.22));
@@ -1048,38 +1059,46 @@
         ctx.restore();
       };
 
-      const drawLabel = (x, y, text, color) => {
+      const drawLabel = (x, y, boxHeight, text, color) => {
+        if (width < 42 || height < 22) return;
         ctx.save();
-        ctx.font = '10px "Cascadia Code", Consolas, monospace';
-        const paddingX = 6;
+        ctx.font = '11px "Cascadia Code", Consolas, monospace';
+        const paddingX = precision ? 10 : 6;
         const labelHeight = 18;
-        const labelWidth = ctx.measureText(text).width + paddingX * 2;
-        const left = clamp(x, 2, Math.max(2, this.cssWidth - labelWidth - 2));
-        const top = clamp(y - labelHeight - 5, 2, Math.max(2, this.cssHeight - labelHeight - 2));
+        const labelWidth = Math.min(width - 4, ctx.measureText(text).width + paddingX * 2);
+        const lx = clamp(x, left + 2, right - labelWidth - 2);
+        const above = y - labelHeight - 4;
+        const ly = clamp(above < top + 2 ? y + boxHeight + 4 : above, top + 2, bottom - labelHeight - 2);
         ctx.fillStyle = "rgba(11, 14, 20, 0.82)";
         ctx.strokeStyle = color;
         ctx.lineWidth = 0.8;
         ctx.beginPath();
         if (typeof ctx.roundRect === "function") {
-          ctx.roundRect(left, top, labelWidth, labelHeight, 4);
+          ctx.roundRect(lx, ly, labelWidth, labelHeight, precision ? 8 : 4);
         } else {
-          ctx.rect(left, top, labelWidth, labelHeight);
+          ctx.rect(lx, ly, labelWidth, labelHeight);
         }
         ctx.fill();
-        ctx.stroke();
+        if (precision) {
+          ctx.fillStyle = color;
+          ctx.fillRect(lx + 4, ly + 4, 3, labelHeight - 8);
+        } else ctx.stroke();
         ctx.fillStyle = COLOR.text;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(text, left + paddingX, top + labelHeight / 2 + 0.5);
+        ctx.fillText(text, lx + paddingX, ly + labelHeight / 2 + 0.5, labelWidth - paddingX * 2);
         ctx.restore();
       };
 
-      for (const track of tracks) {
-        if (!Array.isArray(track.box) || track.box.length < 4) continue;
-        const [x1, y1, x2, y2] = track.box;
-        const [x, y] = point(x1, y1);
-        const width = Math.max(1, (x2 - x1) * scale);
-        const height = Math.max(1, (y2 - y1) * scale);
+      for (const track of overlay.tracks) {
+        const box = track.state === 2 ? track.predicted_bbox : track.box;
+        if (!Array.isArray(box) || box.length !== 4 || !box.every(isFiniteNumber)) continue;
+        const [x1, y1, x2, y2] = box;
+        const [px, py] = point(x1, y1);
+        const x = Math.max(px, left), y = Math.max(py, top);
+        const boxWidth = Math.min(left + x2 * scale, right) - x;
+        const boxHeight = Math.min(top + y2 * scale, bottom) - y;
+        if (boxWidth <= 0 || boxHeight <= 0) continue;
         const confidence = isFiniteNumber(track.conf) ? track.conf : track.confidence;
         const confidenceLabel = isFiniteNumber(confidence) ? ` ${(confidence * 100).toFixed(0)}%` : "";
         const tag = !track.observed ? " PRED" : track.low_conf ? " LOW" : "";
@@ -1099,9 +1118,61 @@
           ctx.restore();
         }
 
-        drawCornerBrackets(x, y, width, height, color, track.observed ? 1.45 : 1.15);
-        drawLabel(x, y, `#${String(Math.round(track.id)).padStart(2, "0")}${confidenceLabel}${tag}`, color);
+        let label;
+        if (precision) {
+          ctx.fillStyle = color;
+          ctx.globalAlpha = 0.08;
+          ctx.fillRect(x, y, boxWidth, boxHeight);
+          ctx.globalAlpha = 1;
+          // LDPolypVideo has one detection class. NICE and size belong only to the primary track.
+          const primary = track.id === overlay.primary_track_id && track.observed;
+          const nice = primary && [1, 2].includes(overlay.nice_type) ? ` NICE ${overlay.nice_type}` : "";
+          const diameter = primary && hasPhysicalScale(overlay) && overlay.physical_diameter_mm > 0
+            ? overlay.physical_diameter_mm : null;
+          label = `${formatTrackId(track.id)} POLYP${nice} ${formatFixed(diameter, 1)} mm`;
+        } else label = `#${String(Math.round(track.id)).padStart(2, "0")}`;
+        if (overlay.hud_style_mode === 1) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x, y, boxWidth, boxHeight);
+        } else drawCornerBrackets(x, y, boxWidth, boxHeight, color, track.observed ? 1.6 : 1.2);
+        drawLabel(x, y, boxHeight, `${label}${confidenceLabel}${tag}`, color);
       }
+      ctx.restore();
+    }
+
+    drawStatusArcs(ctx, overlay, left, bottom) {
+      ctx.save();
+      ctx.font = 'bold 9px "Segoe UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineCap = "round";
+      const gauge = (x, label, value, maximum, color) => {
+        if (!isFiniteNumber(value) || value < 0) return;
+        const y = bottom - 23;
+        ctx.fillStyle = "rgba(11, 14, 20, 0.78)";
+        ctx.beginPath();
+        ctx.arc(x, y, 17, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.fillStyle = COLOR.text;
+        ctx.fillText(label, x, y);
+        const arc = (fraction, stroke) => {
+          const start = 0.75 * Math.PI;
+          ctx.beginPath();
+          ctx.arc(x, y, 14, start, start + fraction * 1.5 * Math.PI);
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        };
+        arc(1, "rgba(148, 163, 184, 0.35)");
+        if (value > 0) arc(Math.min(value / maximum, 1), color);
+      };
+      const speed = overlay.calibrated_sweep_speed ?? overlay.camera_sweep_px_s;
+      gauge(left + 24, "SWP", speed, 450, overlay.withdrawal_status === 2 ? COLOR.baseline :
+        overlay.withdrawal_status === 1 ? COLOR.warn : COLOR.optimizedBright);
+      // The native artifact detector uses Laplacian variance 40 as its clear-frame threshold.
+      gauge(left + 62, "CLR", overlay.blur_score, 40, overlay.blur_score < 40 ? COLOR.warn : COLOR.optimizedBright);
+      ctx.restore();
     }
 
     draw() {
@@ -1157,7 +1228,8 @@
       }
       const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
       const polygon = overlay.contour;
-      if (overlayState.contour && pairedMask(overlay) && validContour(polygon)) {
+      const burned = nativeFlag(overlay.osd_enabled) === true;
+      if (!burned && overlayState.contour && pairedMask(overlay) && validContour(polygon)) {
         ctx.save();
         ctx.beginPath();
         polygon.forEach(([x, y], index) => {
@@ -1165,14 +1237,23 @@
           if (index === 0) ctx.moveTo(position[0], position[1]); else ctx.lineTo(position[0], position[1]);
         });
         ctx.closePath();
-        ctx.fillStyle = "rgba(20, 184, 166, 0.16)";
-        ctx.fill();
+        if (overlay.hud_style_mode !== 0) {
+          ctx.fillStyle = "rgba(20, 184, 166, 0.16)";
+          ctx.fill();
+        }
         ctx.strokeStyle = COLOR.optimizedBright;
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.restore();
       }
-      if (overlay.packet_bytes) this.drawTracks(ctx, overlay.tracks, point, scale);
+      // Native media already carries privacy masking; only the unburned HUD belongs on canvas.
+      if (!burned && (overlay.packet_bytes || overlay.hud_style_mode != null)) {
+        const width = imageWidth * scale, height = imageHeight * scale;
+        if (overlay.tracks?.length) this.drawTracks(ctx, overlay, point, scale, offsetX, offsetY, width, height);
+        if (overlay.hud_style_mode === 0 && width >= 96 && height >= 60) {
+          this.drawStatusArcs(ctx, overlay, offsetX, offsetY + height);
+        }
+      }
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
         ctx.save();
@@ -1362,6 +1443,7 @@
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending ||
       av10Snapshot(latest.right).vascular_enhance_active === null;
     updateIntervalControl(av14Snapshot(latest.right).detect_interval);
+    updateVisualControls(av18Snapshot(latest.right));
   }
 
   function applyState(state, errorText) {
@@ -1402,11 +1484,15 @@
     dom.jpegEncodeVal.textContent = formatMs(right?.jpeg_encode_ms);
   }
 
+  function hasPhysicalScale(right) {
+    return nativeFlag(right?.scale_calibrated) === true && isFiniteNumber(right.scale_mm_per_px) && right.scale_mm_per_px > 0
+      && isFiniteNumber(right.forceps_span_mm) && right.forceps_span_mm > 0;
+  }
+
   function physicalReadout(right) {
     const mm = right?.forceps_span_mm;
     const scale = right?.scale_mm_per_px;
-    const calibrated = (right?.scale_calibrated === true || right?.scale_calibrated === 1) && isFiniteNumber(scale) && scale > 0
-      && isFiniteNumber(mm) && mm > 0;
+    const calibrated = hasPhysicalScale(right);
     const d = right?.physical_diameter_mm;
     const area = right?.physical_area_mm2;
     const measured = calibrated && isFiniteNumber(d) && d > 0 && isFiniteNumber(area) && area > 0;
@@ -1678,6 +1764,81 @@
 
   function latencyValue(value) {
     return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  const PRIVACY_MODES = ["vignette", "frosted", "solid", "off"];
+  const HUD_STYLES = ["precision", "classic"];
+  const visualControls = [
+    { select: dom.privacyModeSelect, key: "privacy_mode", field: "privacy_mask_mode", names: PRIVACY_MODES },
+    { select: dom.hudStyleSelect, key: "hud_style", field: "hud_style_mode", names: HUD_STYLES },
+  ];
+
+  function hasAv18Telemetry(data) {
+    return data.privacy_mask_mode != null || data.hud_style_mode != null || data.privacy_masked_ratio != null;
+  }
+
+  function av18Snapshot(right) {
+    const privacy = right?.privacy_mask_mode, hud = right?.hud_style_mode, ratio = right?.privacy_masked_ratio;
+    return {
+      privacy_mask_mode: Number.isInteger(privacy) && PRIVACY_MODES[privacy] ? privacy : null,
+      hud_style_mode: Number.isInteger(hud) && HUD_STYLES[hud] ? hud : null,
+      privacy_masked_ratio: isFiniteNumber(ratio) && ratio >= 0 && ratio <= 1 ? ratio : null,
+    };
+  }
+
+  function av18Readout(data) {
+    return {
+      privacyMaskMode: PRIVACY_MODES[data.privacy_mask_mode] ?? "--",
+      hudStyleMode: HUD_STYLES[data.hud_style_mode] ?? "--",
+      privacyMaskedRatio: formatPct(data.privacy_masked_ratio === null ? null : 100 * data.privacy_masked_ratio),
+    };
+  }
+
+  function updateVisualControls(data) {
+    const live = socketConnected && !rightDone && (appState === "running" || appState === "paused");
+    for (const control of visualControls) {
+      const { select, field, names } = control;
+      const active = names[data[field]];
+      select.disabled = !live || !active || !!control.request;
+      if (control.request) continue;
+      if (!live || !active || control.requested === active || control.frame !== latestRightFrame) control.requested = null;
+      const value = control.requested ?? active ?? "";
+      if (select.value !== value) select.value = value;
+    }
+  }
+
+  function cancelVisualUpdates() {
+    for (const control of visualControls) {
+      control.request?.abort();
+      control.request = control.requested = null;
+    }
+  }
+
+  async function updateVisualMode(control) {
+    const { select, names, key } = control;
+    const value = select.value;
+    if (select.disabled || !names.includes(value)) return;
+    const controller = new AbortController();
+    control.request = controller;
+    select.disabled = true;
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const result = await postNativeControl("/api/config", { [key]: value }, controller.signal);
+      if (control.request !== controller) return;
+      if (result.status !== "applied") throw new Error("Native update was not applied");
+      // A paused frame still describes the old output. Never relabel it with an accepted request.
+      control.requested = value;
+      control.frame = latestRightFrame;
+      runtimeNotice(`${key}: ${value} accepted. Active output follows native telemetry.`, "good");
+    } catch (error) {
+      if (control.request === controller) runtimeNotice(`${key} update failed: ${error.message}`, "error");
+    } finally {
+      window.clearTimeout(timer);
+      if (control.request === controller) {
+        control.request = null;
+        updateVisualControls(av18Snapshot(latest.right));
+      }
+    }
   }
 
   function hasAv17Telemetry(data) {
@@ -2216,6 +2377,12 @@
           latest.nativeFrontend = av17Snapshot(health);
           Object.assign(latest.right, latest.nativeFrontend);
         }
+        if (latest.nativeVisuals || (!hasAv18Telemetry(latest.right) && hasAv18Telemetry(health))) {
+          const previousStyle = latest.right.hud_style_mode;
+          latest.nativeVisuals = av18Snapshot(health);
+          Object.assign(latest.right, latest.nativeVisuals);
+          if (previousStyle !== latest.right.hud_style_mode && rightView?.overlay === latest.right) rightView.draw();
+        }
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2421,6 +2588,10 @@
     const frontend = av17Snapshot(right);
     for (const [key, value] of Object.entries(av17Readout(frontend))) dom[key].textContent = value;
     dom.fusedFrontendActive.dataset.level = frontend.fused_frontend_active ? "good" : "info";
+    const visuals = av18Snapshot(right);
+    for (const [key, value] of Object.entries(av18Readout(visuals))) dom[key].textContent = value;
+    dom.privacyMaskMode.dataset.level = visuals.privacy_mask_mode === 3 ? "warn" : "info";
+    updateVisualControls(visuals);
     dom.yuvDirectPreprocess.dataset.level = acceleration.yuv_direct_preprocess_active ? "good" : "info";
     updateIntervalControl(acceleration.detect_interval);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
@@ -2599,6 +2770,7 @@
 
   function clearTelemetry() {
     cancelIntervalUpdate();
+    cancelVisualUpdates();
     av8HealthRevision += 1;
     av8HealthRequest = null;
     clipTriggerPending = false;
@@ -3331,6 +3503,10 @@
         if (hasAv17Telemetry(right)) latest.nativeFrontend = null;
         else Object.assign(right, latest.nativeFrontend);
       }
+      if (latest.nativeVisuals) {
+        if (hasAv18Telemetry(right)) latest.nativeVisuals = null;
+        else Object.assign(right, latest.nativeVisuals);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3703,6 +3879,7 @@
     const scheduling = av15Snapshot(r);
     const resilience = av16Snapshot(r);
     const frontend = av17Snapshot(r);
+    const visuals = av18Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3746,6 +3923,7 @@
       ...scheduling,
       ...resilience,
       ...frontend,
+      ...visuals,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3835,6 +4013,11 @@
               ? null : Number(frontend.fused_frontend_active), "1"),
             num("Gray plane reused frames", frontend.gray_plane_reused_frames, "1"),
             num("Blur-suppressed frames", frontend.blur_suppressed_frames, "1"),
+          ]),
+          group("Optical privacy and HUD", [
+            { ValueType: "TEXT", ConceptName: "Privacy Mask", TextValue: PRIVACY_MODES[visuals.privacy_mask_mode] ?? null },
+            { ValueType: "TEXT", ConceptName: "HUD Style", TextValue: HUD_STYLES[visuals.hud_style_mode] ?? null },
+            num("Masked frame area ratio", visuals.privacy_masked_ratio, "1"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -4023,6 +4206,13 @@
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
   }
 
+  function buildAv18Report(right) {
+    const view = av18Readout(av18Snapshot(right));
+    return `<section class="report-card"><h2>Optical privacy and HUD</h2>
+      <p>Privacy Mask: ${view.privacyMaskMode} · HUD Style: ${view.hudStyleMode} · Masked frame area: ${view.privacyMaskedRatio}</p>
+      <p>Latest native output only. Edge masking is independent of upstream PHI masking and does not guarantee de-identification.</p></section>`;
+  }
+
   function buildAv16Report(right) {
     const view = av16Readout(right);
     const frontend = av17Readout(av17Snapshot(right));
@@ -4199,6 +4389,7 @@
       ${buildAv13Report(qc, scheduling)}
       ${buildAv14Report(qc, scheduling)}
       ${buildAv16Report(qc)}
+      ${buildAv18Report(qc)}
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>
@@ -4282,6 +4473,7 @@
       cuePlayer.reset("disconnect");
       av2Stream.close();
       cancelIntervalUpdate();
+      cancelVisualUpdates();
       av8HealthRevision += 1;
       av8HealthRequest = null;
       clipTriggerPending = false;
@@ -4394,6 +4586,7 @@
     }
     window.addEventListener("resize", drawReviewOverlay);
     dom.vascularEnhanceSelect.addEventListener("change", updateVascularEnhancement);
+    for (const control of visualControls) control.select.addEventListener("change", () => updateVisualMode(control));
     dom.audioMuteBtn.addEventListener("click", async () => {
       const muted = !cuePlayer.muted;
       const activation = muted ? (cuePlayer.mute(), Promise.resolve(false)) : cuePlayer.activate();
