@@ -53,8 +53,7 @@ class ArchivePreservationTests(unittest.TestCase):
             ab.write_summary_rows(rows)
         self.original_report = ab.REPORT_PATH.read_text(encoding="utf8")
         self.report.write_text(self.original_report, encoding="utf8")
-        self.archived = [row for row in ab.read_csv_rows(self.summary)
-                         if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}]
+        self.archived = self.archived_rows()
         self.assertTrue(self.archived, "The fixture must contain the P7 archive")
         sentinel = next(row for row in self.archived if row["variant"] == "native P12 sentinel")
         self.assertEqual(sentinel["osd_historical_mean_ratio"], "7.364917769012345")
@@ -68,10 +67,12 @@ class ArchivePreservationTests(unittest.TestCase):
         self.stack.enter_context(patch.object(ab, "REPORT_PATH", self.report))
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
+    def archived_rows(self):
+        return [row for row in ab.read_csv_rows(self.summary)
+                if row["experiment"].startswith("av") or row["experiment"] in {"p7", "architecture"}]
+
     def assert_archive_preserved(self):
-        rows = [row for row in ab.read_csv_rows(self.summary)
-                if row["experiment"] in {"p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "architecture"}]
-        self.assertEqual(rows, self.archived)
+        self.assertEqual(self.archived_rows(), self.archived)
         report = self.report.read_text(encoding="utf8")
         self.assertEqual(report.count("## 11. P7"), 1)
         self.assertEqual(report.split("## 11. P7", 1)[1].split("## Engineering Limits", 1)[0], self.tail)
@@ -156,10 +157,11 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assertFalse(last.get("frames"))
 
     def test_missing_archive_path_does_not_launch_full_rerun(self):
-        with patch.object(sys, "argv", ["run_ablation.py", "--av12-archive"]), \
-                patch.object(ab, "video_frame_count", side_effect=AssertionError("opened video")):
-            with self.assertRaisesRegex(SystemExit, "Usage"):
-                ab.main()
+        for option in ("--av12-archive", "--av13-archive"):
+            with self.subTest(option=option), patch.object(sys, "argv", ["run_ablation.py", option]), \
+                    patch.object(ab, "video_frame_count", side_effect=AssertionError("opened video")):
+                with self.assertRaisesRegex(SystemExit, "Usage"):
+                    ab.main()
 
     def test_full_refresh_keeps_p7_and_architecture(self):
         existing = self.summary.parent / "available-resource"

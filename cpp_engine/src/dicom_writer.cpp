@@ -1,4 +1,5 @@
 #include "dicom_writer.hpp"
+#include "runtime_health.hpp"
 
 #include <algorithm>
 #include <array>
@@ -115,7 +116,7 @@ std::string summary(const RtTelemetryP10& telemetry) {
 }  // namespace
 
 static std::vector<std::uint8_t> encode_sc(const cv::Mat& osd_bgr,
-    const RtTelemetryP10& telemetry, const RtTelemetryP19* p19) {
+    const RtTelemetryP10& telemetry, const RtTelemetryP19* p19, const RtTelemetryP20* p20 = nullptr) {
     if (osd_bgr.empty() || osd_bgr.dims != 2 || osd_bgr.type() != CV_8UC3 ||
         osd_bgr.rows > 65535 || osd_bgr.cols > 65535)
         throw std::invalid_argument("DICOM SC requires nonempty CV_8UC3 with dimensions at most 65535");
@@ -182,6 +183,12 @@ static std::vector<std::uint8_t> encode_sc(const cv::Mat& osd_bgr,
             bounded(p19->eqi_effective_seconds, 1e12)));
         text(out, 0x0011, 0x1002, "LO", "Heuristic research EQI; not a validated clinical index");
     }
+    if (p20) {
+        std::string details = R"({"schema_version":20)";
+        append_p20_json(std::back_inserter(details), *p20);
+        details += '}';
+        text(out, 0x0011, 0x1003, "UT", details);
+    }
     text(out, 0x0012, 0x0062, "CS", "YES");
     text(out, 0x0012, 0x0063, "LO", "No patient metadata collected; caller supplies redacted pixels");
     text(out, 0x0020, 0x000d, "UI", unique_uid());
@@ -224,6 +231,11 @@ std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
 std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
                                              const RtTelemetryP19& telemetry) {
     return encode_sc(osd_bgr, telemetry.p18.p17.p16.p15.p14.p13.p12.p11.p10, &telemetry);
+}
+
+std::vector<std::uint8_t> DicomWriter::encode(const cv::Mat& osd_bgr,
+                                             const RtTelemetryP20& telemetry) {
+    return encode_sc(osd_bgr, telemetry.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10, &telemetry.p19, &telemetry);
 }
 
 }  // namespace rt

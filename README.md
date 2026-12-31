@@ -11,7 +11,8 @@
 - C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 支持调度实验、原生 Web 服务和 `.rtrec` 录放，`rt_core.dll` 用于 Python 网关的 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 与 Python 网关的原生右路支持 `--ep auto|cpu|openvino|dml`。`auto` 依次尝试 DirectML、OpenVINO（GPU、CPU）和 ORT CPU。使用 `--list-eps` 查看原生运行库注册的 EP，通过 `active_ep`、`ep_device_label` 和 `ep_fallback` 核对检测器实际选择。
-- CPU 路径优先使用 `Ort::IoBinding` 复用预分配输入和输出张量，绑定失败时回退到标准 `Run`。GPU 路径逐帧以主机张量调用 `Run`，避免绑定时复制尚未填充的输入；这不是 GPU 端到端零拷贝。
+- CPU 路径优先使用 `Ort::IoBinding` 复用输入和输出张量。AV-13 直接上传符合条件的 YUV 平面，默认用双缓冲与 CPU 推理重叠。仅当 DirectML 会话能绑定共享的 D3D12 输入资源时才跳过张量回读；检测结果仍传回 CPU。以 `gpu_transfer_mode` 为准。
+- 工作站的 Active Case 可新建和切换脱敏病例。`--case-store` 指定 CRC32 追加账本；录像、关键帧路径和 EQI 按病例保存。七阶段延迟分位数可在工作站、离线 HTML 和研究型 DICOM-SR JSON 查看。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
 - Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
 - C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
@@ -464,6 +465,51 @@ Sequential native DLL steps on 102.mp4, CPU detector with two threads and D3D11 
 
 The 200 pre-AV12 rows are retained. Each distinct AV12 archive adds three rows once.
 
+### 2.18 AV-13 / P20 YUV 异步回读、病例恢复与全链路延迟
+
+[102.mp4: 242-frame archive](experiments/av13_20261231T023358873391Z.json)
+
+`--gpu-async on` (default) lets `auto` use D3D11 on eligible FFmpeg BT.601 limited-range YUV420P/NV12 frames even with CPU inference. `--gpu-preprocess d3d11 --gpu-async off` selects synchronous transfer. Tracking and OSD still need BGR. Masked frames use the redacted BGR image. DirectML needs a GPU input, a shareable D3D12 buffer opened on D3D11 and successful ORT IoBinding; only that path reports `D3D11-DirectML-IoBinding`.
+
+Use Active Case or `GET /api/cases`, `POST /api/cases` (`{"note":"demo"}`), `POST /api/cases/select` (`{"id":"..."}`). `--case-store` defaults to `data/cases_catalog.jsonl`. Use one writer process per ledger, no identifying notes. CRC32 detects accidental corruption, not tampering. Keep the associated files: paths, not media bytes, are journaled. Set `--clip-dir` to enable event recording. EQI is saved at a case boundary or clean shutdown.
+
+`rt_engine_poll_latest_view_p20` returns 2272 bytes with the unchanged 2032-byte P19 prefix. Schema 20 `latency_ms` uses nearest ranks over the last 256 samples per stage (zero when empty). Decode is decoder time; preprocess counts host submission and retrieval, not overlapped waiting. The offline HTML and research SR JSON carry the case ID and matrix. Binary DICOM remains Secondary Capture with private JSON at `(0011,1003)`.
+
+| Measurement | AV-13 / P20 |
+| --- | --- |
+| Adapter / transfer | Intel(R) Iris(R) Xe Graphics / D3D11-AsyncPingPong |
+| Historical AV-12 BGR sync / current BGR sync / YUV async, ms/frame | 4.202 / 30.662256 / 6.914369 |
+| Preprocessing throughput, sync / async, frames/s | 32.613 / 144.626 |
+| Async throughput ratio vs current sync / historical AV-12 | 4.4346x (+343.46%) / 0.6077x |
+| Maximum absolute error vs CPU YUV reference | 5.96046448e-08 |
+| Recovered cases / media owner / selected case | 2 / CASE-20261231-0001 / CASE-20261231-0002 |
+| Recovered MP4 clips / manual clip decoded frames / audio samples | 2 / 205 / 392192 |
+| DICOM SC keyframes / bytes / restored EQI | 1 / 809020 / 48.5614 |
+| FIFO captured / inferred / effective FPS | 242 / 242 / 11.420 |
+
+| P20 stage | P50 (ms) | P95 (ms) | P99 (ms) |
+| --- | --- | --- | --- |
+| decode | 0.062900 | 0.170900 | 0.638800 |
+| preprocess | 2.131800 | 5.847700 | 12.147200 |
+| infer | 82.985000 | 112.670300 | 139.270000 |
+| track | 28.996300 | 39.696500 | 57.939900 |
+| osd | 0.910400 | 2.076100 | 5.212800 |
+| encode | 8.231100 | 14.207900 | 17.520500 |
+| e2e | 547.041000 | 684.338600 | 785.194100 |
+
+Paired preprocessing wall time per frame on 102.mp4, including host transfer and drain. After warmup the order alternates by batch (up to 16 frames). Decode, inference and the elementwise CPU tensor check are excluded. The speedup compares synchronous BGR with asynchronous YUV, not buffering alone. The rounded AV-12 reference is historical, not paired. Throughput is for preprocessing alone, not application FPS or DirectML zero-readback.
+
+A separate 242-frame stepped DLL run records a manual event and exports binary Secondary Capture. After the writer process exits, a fresh reader compares both cases, decodes H.264/AAC with SEI, and verifies the DICOM bytes and session EQI. Temporary media and the ledger are removed. EQI is a research heuristic, not a clinical index.
+
+Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage quantiles. CPU detector (two threads), D3D11 YUV ping-pong, FFmpeg file clock, PHI masking off for this public test clip, SIMD OSD, H.264 event encoder and synthetic audio; asynchronous media, stage 2 and governor disabled. Stages can overlap.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av13.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av13-archive experiments/av13_20261231T023358873391Z.json
+```
+
+The 203 pre-AV13 rows are retained. Each distinct AV13 archive adds three rows once.
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。
@@ -868,7 +914,7 @@ CLI 用 `--no-stage2` 关闭旁路，`--no-governor` 固定 FULL。CLI 和 `engi
 .venv\Scripts\python.exe experiments\run_ablation.py
 ```
 
-`run_ablation.py` 只更新 `experiments/ablation_report.md` 中本次复测的章节。`experiments/ablation_summary.csv` 保留现有 203 条历史记录，按 CSV 输出精度追加不同的测量行；相同结果重复发布不增行。`--tracking-only` 和 `--p2-only` 遵循同一规则。单独记录的 QDQ ring、RTFR、P4–P7、AV-1 至 AV-12 与架构汇总不会重新测量。复测右路传输请单独运行以下命令，结果输出到终端：
+`run_ablation.py` 只更新 `experiments/ablation_report.md` 中本次复测的章节。`experiments/ablation_summary.csv` 保留 AV-13 之前的 203 条历史记录和新增的 3 条 AV-13 记录，按 CSV 输出精度追加不同的测量行；相同结果重复发布不增行。`--tracking-only` 和 `--p2-only` 遵循同一规则。单独记录的 QDQ ring、RTFR、P4–P7、AV-1 至 AV-13 与架构汇总不会重新测量。复测右路传输请单独运行以下命令，结果输出到终端：
 
 ```powershell
 .venv\Scripts\python.exe experiments\benchmark_rtfr.py

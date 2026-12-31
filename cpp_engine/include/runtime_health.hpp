@@ -1,6 +1,9 @@
 #pragma once
 
 #include "rt_c_api.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <format>
 #include <iterator>
 #include <string>
@@ -174,6 +177,60 @@ inline std::string health_json(const RtTelemetryP19& p, std::string_view state) 
     json.replace(json.find("\"schema_version\":18"), 19, "\"schema_version\":19");
     json.back() = ',';
     append_p19_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+inline void set_p20_labels(RtTelemetryP20& p, std::string_view id, std::uint64_t count,
+                           std::string_view mode) {
+    const auto copy = [](auto& dst, std::string_view text) {
+        const auto n = std::min(text.size(), sizeof(dst) - 1);
+        std::copy_n(text.begin(), n, dst);
+        dst[n] = '\0';
+    };
+    copy(p.active_case_id, id);
+    p.total_cases_count = count;
+    copy(p.gpu_transfer_mode, mode);
+}
+
+// MSVC C1054: the full aggregate exceeds its initializer nesting limit.
+inline RtTelemetryP20 empty_p20() noexcept {
+    RtTelemetryP20 value;
+    std::memset(&value, 0, sizeof(value));
+    return value;
+}
+
+inline RtTelemetryP20 idle_p20(std::string_view id, std::uint64_t count) {
+    auto idle = empty_p20();
+    auto& p15 = idle.p19.p18.p17.p16.p15;
+    p15.p14.p13.p12.working_set_mb = process_working_set_mb();
+    p15.p14.p13.p12.bandpass_rms_dbfs = -120;
+    p15.p14.p13.abr_target_bitrate_kbps = 1200;
+    p15.active_conf_threshold = 0.15f;
+    idle.p19.eqi_measurement_score = 100;
+    std::copy_n("cpu", 3, idle.p19.gpu_adapter_name);
+    set_p20_labels(idle, id, count, "CPU-AVX2");
+    return idle;
+}
+
+template<class Output>
+inline void append_p20_json(Output out, const RtTelemetryP20& p) {
+    constexpr std::string_view names[] = {"decode", "preprocess", "infer", "track", "osd", "encode", "e2e"};
+    std::format_to(out, R"(,"active_case_id":"{}","total_cases_count":{},"gpu_transfer_mode":"{}","latency_ms":{{)",
+                   p.active_case_id, p.total_cases_count, p.gpu_transfer_mode);
+    for (std::size_t i = 0; i < 7; ++i) {
+        const auto& row = p.latency_ms[i];
+        std::format_to(out, R"({}"{}":{{"p50":{},"p95":{},"p99":{}}})",
+                       i ? "," : "", names[i], row[0], row[1], row[2]);
+    }
+    *out++ = '}';
+}
+
+inline std::string health_json(const RtTelemetryP20& p, std::string_view state) {
+    auto json = health_json(p.p19, state);
+    json.replace(json.find("\"schema_version\":19"), 19, "\"schema_version\":20");
+    json.pop_back();
+    append_p20_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }

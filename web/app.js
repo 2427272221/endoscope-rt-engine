@@ -666,6 +666,23 @@
     fovToggle: document.getElementById("fovToggle"),
     flowToggle: document.getElementById("flowToggle"),
     kalmanToggle: document.getElementById("kalmanToggle"),
+    activeCaseSelect: document.getElementById("activeCaseSelect"),
+    caseCatalogCount: document.getElementById("caseCatalogCount"),
+    refreshCasesBtn: document.getElementById("refreshCasesBtn"),
+    activeCaseNote: document.getElementById("activeCaseNote"),
+    createCaseForm: document.getElementById("createCaseForm"),
+    createCaseBtn: document.getElementById("createCaseBtn"),
+    caseNote: document.getElementById("caseNote"),
+    caseStatus: document.getElementById("caseStatus"),
+    caseHistory: document.getElementById("caseHistory"),
+    caseHistoryCounts: document.getElementById("caseHistoryCounts"),
+    caseClips: document.getElementById("caseClips"),
+    caseDicoms: document.getElementById("caseDicoms"),
+    caseEqiScore: document.getElementById("caseEqiScore"),
+    activeCaseId: document.getElementById("activeCaseId"),
+    totalCasesCount: document.getElementById("totalCasesCount"),
+    gpuTransferMode: document.getElementById("gpuTransferMode"),
+    latencyRows: document.querySelectorAll("#latencyMatrixBody tr"),
     waterfall: document.getElementById("waterfall"),
     e2eDetailVal: document.getElementById("e2eDetailVal"),
     eventStream: document.getElementById("eventStream"),
@@ -1631,6 +1648,43 @@
   let vascularMode = "auto";
   let vascularPending = false;
 
+  const LATENCY_STAGES = ["decode", "preprocess", "infer", "track", "osd", "encode", "e2e"];
+  const LATENCY_PERCENTILES = ["p50", "p95", "p99"];
+
+  function av13Snapshot(right) {
+    const latency_ms = {};
+    for (const stage of LATENCY_STAGES) {
+      const row = latency_ms[stage] = {};
+      for (const key of LATENCY_PERCENTILES) {
+        const value = right?.latency_ms?.[stage]?.[key];
+        row[key] = Number.isFinite(value) && value >= 0 ? value : null;
+      }
+    }
+    const id = right?.active_case_id, count = right?.total_cases_count, mode = right?.gpu_transfer_mode;
+    return {
+      active_case_id: typeof id === "string" && /^(?:CASE-\d{8}-[0-9A-F]{4})?$/.test(id) ? id : null,
+      total_cases_count: Number.isSafeInteger(count) && count >= 0 ? count : null,
+      gpu_transfer_mode: typeof mode === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,30}$/.test(mode) ? mode : null,
+      latency_ms,
+    };
+  }
+
+  function updateLatencyMatrix(right) {
+    const data = av13Snapshot(right);
+    const id = right ? data.active_case_id : catalogId;
+    dom.activeCaseId.textContent = id === "" ? "None" : id ?? "--";
+    dom.totalCasesCount.textContent = formatInteger(right ? data.total_cases_count : catalogCount);
+    dom.gpuTransferMode.textContent = data.gpu_transfer_mode ?? "--";
+    dom.latencyRows.forEach((row, i) => {
+      const values = data.latency_ms[LATENCY_STAGES[i]];
+      LATENCY_PERCENTILES.forEach((key, j) => {
+        const text = formatFixed(values[key], 3);
+        const cell = row.cells[j + 1];
+        if (cell.textContent !== text) cell.textContent = text;
+      });
+    });
+  }
+
   const EQI_COMPONENTS = ["stability", "coverage", "duration", "modality", "measurement"];
 
   function av12Snapshot(right) {
@@ -1853,14 +1907,95 @@
     };
   }
 
-  async function postNativeControl(path, values) {
+  async function postNativeControl(path, values, signal) {
     const response = await fetch(`${API_ORIGIN}${path}`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store", signal,
       ...(values === undefined ? {} : { body: JSON.stringify(values) }),
     });
     const payload = await response.json();
     if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : `HTTP ${response.status}`);
     return payload;
+  }
+
+  let caseRequest = null;
+  let caseWritePending = false;
+  let catalogId = null;
+  let catalogCount = null;
+  let lastClipCount = null;
+
+  function renderCases({ active_case_id: id, cases }) {
+    if (!Array.isArray(cases) || !cases.every(entry => typeof entry?.id === "string" && entry.id)) {
+      throw new Error("Invalid case list");
+    }
+    const active = cases.find(entry => entry.id === id);
+    if ((!active && (cases.length || id !== "")) || (active && (typeof active.note !== "string" ||
+        !Array.isArray(active.clips) || !Array.isArray(active.dicoms)))) throw new Error("Invalid active case");
+    const select = dom.activeCaseSelect;
+    // Leave the native picker undisturbed during background catalog refreshes.
+    if (!cases.length) {
+      if (catalogId !== "") select.replaceChildren(new Option("No active case", ""));
+    } else if (cases.length !== select.options.length || cases.some((entry, i) => select.options[i].value !== entry.id)) {
+      select.replaceChildren(...cases.map(entry => new Option(entry.id, entry.id)));
+    }
+    if (select.value !== id) select.value = id;
+    const changed = catalogId !== id || catalogCount !== cases.length;
+    catalogId = id;
+    catalogCount = cases.length;
+    if (changed && !latest.right) updateLatencyMatrix(null);
+    const count = (n, label) => `${formatInteger(n)} ${label}${n === 1 ? "" : "s"}`;
+    dom.caseCatalogCount.textContent = count(cases.length, "case");
+    dom.activeCaseNote.textContent = active?.note ?? "";
+    dom.activeCaseNote.hidden = !active?.note;
+    dom.caseHistoryCounts.textContent = active
+      ? `${count(active.clips.length, "clip")} · ${count(active.keyframe_count, "keyframe")}` : "No active case";
+    dom.caseEqiScore.textContent = formatFixed(active?.eqi_score, 1);
+    dom.caseClips.textContent = active?.clips.join("\n") || "No saved clips";
+    dom.caseDicoms.textContent = active?.dicoms.join("\n") || "No saved keyframes";
+  }
+
+  async function syncCases(change) {
+    if (caseWritePending) return;
+    caseRequest?.abort();
+    const controller = new AbortController();
+    caseRequest = controller;
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    dom.refreshCasesBtn.disabled = true;
+    if (change) {
+      caseWritePending = true;
+      dom.activeCaseSelect.disabled = dom.caseNote.disabled = dom.createCaseBtn.disabled = true;
+      dom.caseStatus.dataset.level = "info";
+      dom.caseStatus.textContent = "Updating active case…";
+    }
+    try {
+      let payload;
+      if (change) {
+        payload = await postNativeControl(change.id ? "/api/cases/select" : "/api/cases", change, controller.signal);
+      } else {
+        const response = await fetch(`${API_ORIGIN}/api/cases`, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        payload = await response.json();
+      }
+      if (caseRequest !== controller) return;
+      renderCases(payload);
+      if (change?.note !== undefined) dom.caseNote.value = "";
+      dom.caseStatus.textContent = "";
+      dom.caseStatus.dataset.level = "good";
+    } catch (error) {
+      if (caseRequest !== controller) return;
+      if (catalogId === null) dom.activeCaseSelect.replaceChildren(new Option("Cases unavailable", ""));
+      else dom.activeCaseSelect.value = catalogId;
+      dom.caseStatus.dataset.level = "error";
+      dom.caseStatus.textContent = `Case ${change ? "update" : "refresh"} failed: ${error.message}. Refresh to check the active case.`;
+    } finally {
+      window.clearTimeout(timer);
+      if (caseRequest === controller) {
+        caseRequest = null;
+        caseWritePending = false;
+        dom.refreshCasesBtn.disabled = false;
+        dom.activeCaseSelect.disabled = !catalogId;
+        dom.caseNote.disabled = dom.createCaseBtn.disabled = catalogId === null;
+      }
+    }
   }
 
   function refreshAv8Health() {
@@ -1877,6 +2012,17 @@
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
         Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health), av12Snapshot(health));
+        // A selection made while paused must not relabel the previous case's frame.
+        if (health.latency_ms) {
+          latest.nativeTiming = av13Snapshot(health);
+          if (latest.right.active_case_id == null || health.active_case_id === latest.right.active_case_id) {
+            Object.assign(latest.right, latest.nativeTiming);
+          }
+        }
+        if (data.clips_saved_count !== lastClipCount) {
+          lastClipCount = data.clips_saved_count;
+          if (lastClipCount > 0) syncCases();
+        }
         const rtsp = av7Snapshot(health);
         for (const key of ["rtsp_active_sessions", "rtsp_port"]) {
           if (rtsp[key] !== null) latest.right[key] = rtsp[key];
@@ -2063,6 +2209,7 @@
     for (const [key, value] of Object.entries(av11Readout(right))) dom[key].textContent = value;
     const health = av12Readout(right);
     for (const [key, value] of Object.entries(health)) dom[key].textContent = value;
+    updateLatencyMatrix(right);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
@@ -2252,6 +2399,7 @@
     areaSamples = [];
     sessionTelemetry = [];
     lesionGroups.clear();
+    lastClipCount = null;
     dom.dicomSrBtn.disabled = true;
     latencyUpdate = 0;
     lastObservedId = null;
@@ -2952,6 +3100,9 @@
       latest.left = left;
     }
     if (right) {
+      // Some transports carry P20 only in /api/health. Keep that snapshot until the next poll.
+      if (!right.latency_ms && right.active_case_id == null && latest.nativeTiming) Object.assign(right, latest.nativeTiming);
+      if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
         updateScanEventsForRadar(right, latest.right);
@@ -3318,6 +3469,7 @@
     const diagnostics = av7Snapshot(r);
     const reliability = av9Snapshot(r);
     const quality = av12Snapshot(r);
+    const timing = av13Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3356,6 +3508,7 @@
       NativeTransportReliability: reliability,
       NativeLiveReviewEnhancement: av10Snapshot(r),
       NativeSecureTransport: av11Snapshot(r),
+      ...timing,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3366,6 +3519,9 @@
       ...group("Imaging Measurement Report", [
         group("Observer Context", [
           { ValueType: "TEXT", ConceptName: "Device", TextValue: device },
+          { ValueType: "TEXT", ConceptName: "Active case ID", TextValue: timing.active_case_id },
+          num("Total cases", timing.total_cases_count, "1"),
+          { ValueType: "TEXT", ConceptName: "GPU transfer mode", TextValue: timing.gpu_transfer_mode },
           num("Frame width", count(r.frame_width) > 0 ? r.frame_width : null, "px"),
           num("Frame height", count(r.frame_height) > 0 ? r.frame_height : null, "px"),
         ]),
@@ -3415,6 +3571,8 @@
             num("Vascular enhancement active", av10Snapshot(r).vascular_enhance_active === null ? null : Number(av10Snapshot(r).vascular_enhance_active), "1"),
             num("Native first codec-produced packet", av10Snapshot(r).cold_start_first_frame_ms, "ms"),
           ]),
+          group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
+            group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
           group("Endoscopic Quality Index (unvalidated research heuristic)", [
             num("EQI", quality.eqi_score, "1"),
             ...EQI_COMPONENTS.map(name => num(`EQI ${name}`, quality[`eqi_${name}_score`], "1")),
@@ -3445,6 +3603,7 @@
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      syncCases();
       addEvent("Research secondary-capture .DCM exported; masking does not guarantee de-identification.", "good");
       setNotice("Research .DCM downloaded. Review for identifying information before sharing; not for clinical assessment.", "info");
     } catch (error) {
@@ -3599,6 +3758,17 @@
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
   }
 
+  function buildAv13Report(right) {
+    const data = av13Snapshot(right);
+    const rows = LATENCY_STAGES.map(stage => `<tr><th scope="row">${stage}</th>${LATENCY_PERCENTILES.map(key =>
+      `<td>${formatFixed(data.latency_ms[stage][key], 3)}</td>`).join("")}</tr>`).join("");
+    return `<section class="report-card"><h2>Active Case / Latency Percentiles</h2>
+      <p>active_case_id: <code>${data.active_case_id === "" ? "None" : data.active_case_id ?? "--"}</code> · total_cases_count: ${formatInteger(data.total_cases_count)} · gpu_transfer_mode: <code>${data.gpu_transfer_mode ?? "--"}</code></p>
+      <p>Latest native snapshot · Rolling latency by stage (latency_ms), not browser timing. Session trends can span case changes. Case notes and catalog file lists are omitted.</p>
+      <div class="table-wrap"><table class="latency-matrix"><thead><tr><th scope="col">Stage (ms)</th><th scope="col">P50</th><th scope="col">P95</th><th scope="col">P99</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></section>`;
+  }
+
   function buildOfflineCharts(source, samples, coverage, mask) {
     if (!source.trim()) return `<section class="report-card"><h2>Trend charts</h2><p id="offlineChartStatus">Static report: the local chart library was unavailable. Numeric measurements and the summary remain available below; no network request is needed.</p></section>`;
     const scriptTag = code => `<script>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
@@ -3734,9 +3904,11 @@
       .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--inset)}table{width:100%;min-width:1050px;border-collapse:collapse}th,td{padding:9px 10px;border-bottom:1px solid rgba(148,163,184,.1);text-align:left;white-space:nowrap}th{color:var(--muted);font:600 10px var(--mono);letter-spacing:.04em;text-transform:uppercase}td{font:12px var(--mono);color:var(--text)}tr:last-child td{border-bottom:0}ul{margin:0;padding-left:20px}li{padding:4px 0;color:var(--muted)}
       .report-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.report-trends>div{min-width:0}.report-chart{height:300px;width:100%;background:var(--inset);border-radius:6px}.report-radar{width:280px;height:260px;max-width:100%}h3{color:var(--text);font-size:12px;font-weight:600}label{color:var(--muted);font-size:12px}select{background:var(--inset);border:1px solid var(--line);color:var(--text);border-radius:4px;padding:5px;margin-bottom:6px}#offlineLatency{margin-top:37px}
       @media(max-width:700px){body{padding:16px}.report-stats,.report-trends{grid-template-columns:repeat(2,minmax(0,1fr))}.report-trends{grid-template-columns:minmax(0,1fr)}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}#offlineLatency{margin-top:0}}
+      table.latency-matrix{min-width:0}.latency-matrix tr>:not(:first-child){text-align:right}.latency-matrix tbody tr:last-child>*{color:var(--teal)}
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
+      ${buildAv13Report(qc)}
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>
@@ -3890,6 +4062,21 @@
   }
 
   function bindEvents() {
+    dom.refreshCasesBtn.addEventListener("click", () => syncCases());
+    dom.caseHistory.addEventListener("toggle", () => {
+      if (dom.caseHistory.open && !caseRequest) syncCases();
+    });
+    dom.activeCaseSelect.addEventListener("change", () => syncCases({ id: dom.activeCaseSelect.value }));
+    dom.createCaseForm.addEventListener("submit", event => {
+      event.preventDefault();
+      const note = dom.caseNote.value;
+      if (new TextEncoder().encode(note).length > 1024) {
+        dom.caseStatus.dataset.level = "error";
+        dom.caseStatus.textContent = "Use at most 1,024 UTF-8 bytes for the case note.";
+        return;
+      }
+      return syncCases({ note });
+    });
     dom.confidenceRange.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceRange));
     dom.confidenceInput.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceInput));
     dom.saveClipBtn.addEventListener("click", requestEventClip);
@@ -4052,11 +4239,15 @@
     rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY", "right");
     window.setInterval(updateFps, 250);
     window.setInterval(refreshAv8Health, 1000);
+    window.setInterval(() => {
+      if (!document.hidden && !caseRequest && dom.caseStatus.dataset.level === "good") syncCases();
+    }, 5000);
     bindEvents();
     initChartsResize();
     clearTelemetry();
     applyState("idle");
     loadVideos();
+    syncCases();
     connectSocket();
     updateBrowserAudioReadout(cuePlayer.snapshot());
     browserInitialized = true;

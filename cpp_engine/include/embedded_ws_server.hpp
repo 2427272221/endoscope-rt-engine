@@ -68,6 +68,8 @@ struct EmbeddedWsServerConfig {
     int threads = 0;
     float forceps_span_mm = 7.0f;
     double latency_target_ms = 120.0;
+    std::string case_store = "data/cases_catalog.jsonl";
+    bool gpu_async = true;
 };
 
 class EmbeddedWsServer {

@@ -14,8 +14,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <objbase.h>
 
 #include "rt_c_api.h"
+#include "case_session_store.hpp"
 #include "ffmpeg_media_io.hpp"
 #include "av_sync_controller.hpp"
 #include "runtime_health.hpp"
@@ -35,6 +37,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <format>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -77,7 +80,11 @@ std::string json_escape(std::string_view value) {
             case '\n': result += "\\n"; break;
             case '\r': result += "\\r"; break;
             case '\t': result += "\\t"; break;
-            default: result += c; break;
+            default:
+                if (static_cast<unsigned char>(c) < 32)
+                    std::format_to(std::back_inserter(result), "\\u{:04x}", static_cast<unsigned char>(c));
+                else result += c;
+                break;
         }
     }
     return result;
@@ -287,8 +294,10 @@ std::string request_path(std::string_view request) {
     line >> method >> target >> version;
     const auto query = target.find('?');
     if (query != std::string::npos) target.resize(query);
-    const bool control = target == "/api/config" || target == "/api/clip/trigger";
-    if (control ? method != "POST" : (method != "GET" && method != "HEAD" && !(method == "POST" && target == "/api/webrtc/offer"))) return {};
+    const bool post_only = target == "/api/config" || target == "/api/clip/trigger" || target == "/api/cases/select";
+    if (method == "POST") {
+        if (!post_only && target != "/api/webrtc/offer" && target != "/api/cases") return {};
+    } else if (post_only || (method != "GET" && method != "HEAD")) return {};
     return target;
 }
 
@@ -456,6 +465,34 @@ using clip_detail::json_space;
 using clip_detail::json_value;
 using clip_detail::json_member;
 using clip_detail::json_positive_number;
+
+bool case_request_value(std::string_view body, std::string_view field, std::string& value) {
+    if (!valid_utf8(body.data(), body.size())) return false;
+    const auto consume = [&](char delimiter) {
+        json_space(body);
+        if (!body.starts_with(delimiter)) return false;
+        body.remove_prefix(1);
+        return true;
+    };
+    try {
+        std::string key;
+        if (!consume('{') || !decode_case_string(json_value(body), key) || key != field ||
+            !consume(':') || !decode_case_string(json_value(body), value) || !consume('}')) return false;
+        json_space(body);
+        return body.empty() && value.find('\0') == std::string::npos;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+std::filesystem::path dicom_export_path(const std::string& case_store) {
+    const auto directory = std::filesystem::absolute(utf8_path(case_store)).parent_path() / "dicoms";
+    std::filesystem::create_directories(directory);
+    GUID guid{};
+    wchar_t name[39]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, name, 39)) return {};
+    return directory / (std::wstring(name + 1, 36) + L".dcm");
+}
 
 struct ClipInspection {
     std::uintmax_t size = 0;
@@ -853,17 +890,12 @@ struct EmbeddedWsServer::Impl {
 
     std::string native_health_json() const {
         std::string json;
-        if (state == "error" && !engine) {
-            RtTelemetryP19 snapshot;
-            std::memset(&snapshot, 0, sizeof(snapshot));
-            snapshot.p18.p17.p16.p15.p14.p13.p12.working_set_mb = process_working_set_mb();
-            snapshot.p18.p17.p16.p15.p14.p13.p12.bandpass_rms_dbfs = -120;
-            snapshot.p18.p17.p16.p15.p14.p13.abr_target_bitrate_kbps = 1200;
-            snapshot.p18.p17.p16.p15.active_conf_threshold = 0.15f;
-            snapshot.eqi_measurement_score = 100;
-            std::copy_n("cpu", 3, snapshot.gpu_adapter_name);
-            json = health_json(snapshot, "error");
-        } else json = rt_engine_get_health_json(engine);
+        if (engine) {
+            json = rt_engine_get_health_json(engine);
+        } else {
+            const auto store = CaseSessionStore::open(config.case_store);
+            json = health_json(idle_p20(store->active_id(), store->count()), state);
+        }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
     }
@@ -886,9 +918,27 @@ struct EmbeddedWsServer::Impl {
     }
 
     bool send_http(SOCKET socket, int status, std::string_view type,
-                   const std::string& body, std::string_view extra = {}) {
+                   std::string_view body, std::string_view extra = {}) {
         return send_http_headers(socket, status, type, body.size(), extra) &&
                (head_request || send_all(socket, reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+    }
+
+    bool serve_cases(SOCKET socket, bool select_case, std::string_view request) {
+        constexpr std::string_view type = "application/json; charset=utf-8";
+        const char* action = "list";
+        std::string value;
+        if (request.starts_with("POST ")) {
+            const auto body = request.substr(request.find("\r\n\r\n") + 4);
+            if (!case_request_value(body, select_case ? "id" : "note", value))
+                return send_http(socket, 400, type, R"({"detail":"Invalid case request"})");
+            action = select_case ? "select" : "create";
+        }
+        int32_t status = 0;
+        const char* json = rt_cases_json(config.case_store.c_str(), action, value.c_str(), &status);
+        if (status == 200 && json) return send_http(socket, 200, type, json);
+        if (status == 400) return send_http(socket, 400, type, R"({"detail":"Invalid case request"})");
+        if (status == 404) return send_http(socket, 404, type, R"({"detail":"Case not found"})");
+        return send_http(socket, 500, type, R"({"detail":"Case store unavailable"})");
     }
 
     bool handle_http(SOCKET socket, std::string_view request) {
@@ -919,6 +969,8 @@ struct EmbeddedWsServer::Impl {
             send_status();
             return true;
         }
+        if (path == "/api/cases" || path == "/api/cases/select")
+            return serve_cases(socket, path == "/api/cases/select", request);
         if (path == "/api/config" || path == "/api/clip/trigger") {
             int32_t code = RT_RC_ERR_ARGUMENT;
             std::string_view body;
@@ -975,26 +1027,26 @@ struct EmbeddedWsServer::Impl {
             return serve_clip_sei(socket, std::string_view(path).substr(11, path.size() - 15));
         if (path.starts_with("/api/clips/")) return serve_clip(socket, std::string_view(path).substr(11), request);
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
-        if (path == "/api/health")
-            return send_http(socket, 200, "application/json; charset=utf-8", native_health_json());
+        if (path == "/api/health") {
+            try {
+                return send_http(socket, 200, "application/json; charset=utf-8", native_health_json());
+            } catch (const std::runtime_error&) {
+                return send_http(socket, 503, "application/json", R"({"detail":"Case store unavailable"})");
+            }
+        }
         if (path == "/api/export/dicom") {
             if (!engine) return send_http(socket, 409, "text/plain", "DICOM export requires a frame\n");
-            std::array<wchar_t, MAX_PATH + 1> directory{}, filename{};
-            const auto length = GetTempPathW(static_cast<DWORD>(directory.size()), directory.data());
-            if (!length || length >= directory.size() ||
-                !GetTempFileNameW(directory.data(), L"rts", 0, filename.data()))
-                return send_http(socket, 500, "text/plain", "Cannot create DICOM export file\n");
-            struct TempFile {
-                const wchar_t* path;
-                ~TempFile() { DeleteFileW(path); }
-            } cleanup{filename.data()};
-            const std::filesystem::path temporary(filename.data());
-            const auto utf8 = temporary.u8string();
-            const std::string export_path(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-            const auto result = rt_engine_export_dicom_sc(engine, export_path.c_str());
-            if (result < 0) return send_http(socket, result == RT_RC_ERR_STATE ? 409 : 500,
-                "text/plain; charset=utf-8", rt_engine_last_error(engine));
-            std::ifstream input(temporary, std::ios::binary);
+            std::filesystem::path file;
+            try {
+                file = dicom_export_path(config.case_store);
+            } catch (const std::filesystem::filesystem_error&) {
+                return send_http(socket, 500, "text/plain", "Cannot create DICOM export directory\n");
+            }
+            if (file.empty()) return send_http(socket, 500, "text/plain", "Cannot create DICOM export file\n");
+            const auto result = rt_engine_export_dicom_sc(engine, path_utf8(file).c_str());
+            if (result == RT_RC_ERR_STATE) return send_http(socket, 409, "text/plain", "DICOM export requires a frame\n");
+            if (result < 0) return send_http(socket, 500, "text/plain", "Cannot export DICOM frame\n");
+            std::ifstream input(file, std::ios::binary);
             const std::string body((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
             if (!input || body.empty()) return send_http(socket, 500, "text/plain", "Cannot read DICOM export\n");
             return send_http(socket, 200, "application/dicom", body,
@@ -1106,6 +1158,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p16(engine, config.rtsp_timeout_sec, config.shm_sink.c_str()) < 0 ||
             rt_engine_configure_srtp(engine, config.srtp_key.c_str()) < 0 ||
             rt_engine_configure_gpu_preprocess(engine, config.gpu_preprocess.c_str()) < 0 ||
+            rt_engine_configure_p20(engine, config.case_store.c_str(), config.gpu_async) < 0 ||
             rt_engine_set_vascular_enhancement(engine, config.enhance_vascular.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||

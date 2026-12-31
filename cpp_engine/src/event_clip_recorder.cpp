@@ -42,6 +42,7 @@ struct EventClipRecorder::Impl {
         std::size_t bytes = 0;
         std::int64_t end = 0;
         std::uint64_t id = 0;
+        std::string case_id;
     };
     EventClipRecorderConfig config;
     std::deque<Gop> gops;
@@ -230,13 +231,13 @@ struct EventClipRecorder::Impl {
         ++status.rejected_triggers;
         return false;
     }
-    bool trigger(std::int64_t pts_us, bool extend_active) {
+    bool trigger(std::int64_t pts_us, bool extend_active, const std::string& case_id) {
         if (closed) return reject();
         if (gops.empty() || pts_us < gops.front().start() || pts_us > last_video ||
             pts_us > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(config.post_seconds) * second)
             return reject();
         if (collecting) {
-            if (!extend_active) return reject();
+            if (!extend_active || collecting->case_id != case_id) return reject();
             const auto end = pts_us + static_cast<std::int64_t>(config.post_seconds) * second;
             if (end <= collecting->end) return true;
             collecting->end = end;
@@ -270,6 +271,7 @@ struct EventClipRecorder::Impl {
         while (std::next(first) != gops.end() && std::next(first)->start() <= cutoff) ++first;
         Clip clip;
         clip.end = pts_us + static_cast<std::int64_t>(config.post_seconds) * second;
+        clip.case_id = case_id;
         clip.id = ++next_id;
         for (auto it = first; it != gops.end(); ++it) {
             for (const auto& packet : it->video) {
@@ -317,9 +319,13 @@ struct EventClipRecorder::Impl {
             std::filesystem::remove(temporary, ignored);
             throw;
         }
-        std::lock_guard lock(mutex);
-        ++status.clips_saved_count;
-        status.latest_path = path.string();
+        const auto saved_path = path.string();
+        {
+            std::lock_guard lock(mutex);
+            ++status.clips_saved_count;
+            status.latest_path = saved_path;
+        }
+        if (config.on_saved) config.on_saved(clip.case_id, saved_path);
     }
     void run() noexcept {
         while (true) {
@@ -360,7 +366,9 @@ EventClipRecorder::EventClipRecorder(EventClipRecorderConfig config)
 EventClipRecorder::~EventClipRecorder() = default;
 void EventClipRecorder::append_video(const EncodedAccessUnit& packet) { impl_->append_video(packet); }
 void EventClipRecorder::append_audio(const EncodedAudioPacket& packet) { impl_->append_audio(packet); }
-bool EventClipRecorder::trigger(std::int64_t pts_us, bool extend_active) { return impl_->trigger(pts_us, extend_active); }
+bool EventClipRecorder::trigger(std::int64_t pts_us, bool extend_active, const std::string& case_id) {
+    return impl_->trigger(pts_us, extend_active, case_id);
+}
 void EventClipRecorder::close() noexcept { impl_->close(); }
 EventClipRecorderStats EventClipRecorder::stats() const {
     std::lock_guard lock(impl_->mutex);

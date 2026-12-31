@@ -187,6 +187,29 @@
       </section>
 
       <aside class="telemetry-grid telemetry-inspector" aria-label="Right engine telemetry and quality inspector">
+        <section class="case-card panel" aria-labelledby="caseTitle">
+          <header class="chart-head">
+            <h2 id="caseTitle"><label for="activeCaseSelect">Active Case</label></h2>
+            <span class="mono" id="caseCatalogCount">-- cases</span>
+            <button class="btn" id="refreshCasesBtn" type="button">Refresh</button>
+          </header>
+          <div class="select-wrap"><select class="mono" id="activeCaseSelect" disabled><option value="">Loading cases</option></select></div>
+          <p id="activeCaseNote" hidden></p>
+          <form id="createCaseForm" autocomplete="off">
+            <input type="text" id="caseNote" aria-label="Optional note for new case" aria-describedby="casePrivacy" placeholder="New case note (optional)" maxlength="1024" disabled>
+            <button class="btn btn-primary" id="createCaseBtn" type="submit" disabled>New Case</button>
+          </form>
+          <p class="research-note" id="casePrivacy">Saved locally. Do not enter identifying information.</p>
+          <p class="research-note" id="caseStatus" role="status"></p>
+          <details id="caseHistory">
+            <summary>Case history <span class="mono" id="caseHistoryCounts">-- clips · -- keyframes</span></summary>
+            <div class="case-assets">
+              <span>Latest EQI <b id="caseEqiScore">--</b> / 100 · Research only</span>
+              <strong>Event clips</strong><pre id="caseClips">--</pre>
+              <strong>DICOM keyframes</strong><pre id="caseDicoms">--</pre>
+            </div>
+          </details>
+        </section>
         <section class="runtime-config-card panel" aria-label="Live detection confidence control">
           <header class="chart-head"><h2>Detection Confidence</h2><b id="activeConfidence" class="mono">--</b></header>
           <div class="confidence-controls">
@@ -212,6 +235,28 @@
             <div>SRTCP authentication failures <strong id="srtcpAuthFailures">--</strong></div>
           </div>
           <p class="research-note">Actual preprocessing path, independent of inference EP. SRTCP counters describe authenticated native control traffic, not browser delivery or current receiver connectivity.</p>
+        </section>
+        <section class="latency-card panel" aria-labelledby="latencyMatrixTitle">
+          <header class="chart-head"><h2 id="latencyMatrixTitle">Latency Percentiles</h2><span class="research-tag">ROLLING · MS</span></header>
+          <div class="qc-readout stream-readout resource-readout">
+            <div title="Latest native frame during playback. A case change applies to the next frame.">Active case ID <strong id="activeCaseId">--</strong></div>
+            <div>Total cases <strong id="totalCasesCount">--</strong></div>
+            <div class="stream-active-path">GPU transfer mode <strong id="gpuTransferMode">--</strong></div>
+          </div>
+          <div class="latency-matrix">
+            <table aria-label="Native stage latency percentiles in milliseconds">
+              <thead><tr><th scope="col">Stage (ms)</th><th scope="col">P50</th><th scope="col">P95</th><th scope="col">P99</th></tr></thead>
+              <tbody id="latencyMatrixBody">
+                <tr><th scope="row">Decode</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">Preprocess</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">Infer</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">Track</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">OSD</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">Encode</th><td>--</td><td>--</td><td>--</td></tr>
+                <tr><th scope="row">E2E</th><td>--</td><td>--</td><td>--</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
         <section class="bento-grid" aria-label="Right engine metrics">
           <article class="metric-card panel">

@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "experiment": "av13",
+  "source_clip": "102",
+  "requested_frames": 242,
+  "measured_at_utc": "2026-12-31T02:33:58.873391+00:00",
+  "native": {
+    "frames": 242,
+    "sync_ms": 30.6622561983471,
+    "async_ms": 6.9143685950413225,
+    "max_abs_error": 5.960464477539063e-08,
+    "gpu_transfer_mode": "D3D11-AsyncPingPong",
+    "adapter": "Intel(R) Iris(R) Xe Graphics",
+    "historical_av12_ms": 4.202,
+    "sync_fps": 32.61338609694047,
+    "async_fps": 144.62636555377674,
+    "paired_speedup": 4.4345706736457045,
+    "vs_av12_speedup": 0.6077199880569698
+  },
+  "cases": {
+    "owner_case_id": "CASE-20261231-0001",
+    "active_case_id": "CASE-20261231-0002",
+    "total_cases_count": 2,
+    "restored": true,
+    "clips_saved_count": 2,
+    "decoded_h264_frames": 205,
+    "decoded_audio_samples": 392192,
+    "keyframe_count": 1,
+    "dicom_bytes": 809020,
+    "dicom_sha256": "8d5ba1ebb7ea24478c5403af29a9dd4622e439edc5e0d908b1c01c3cab6a2413",
+    "session_eqi_score": 48.56140625741747,
+    "eqi_score": 48.56140625741747
+  },
+  "pipeline": {
+    "schema_version": 20,
+    "active_case_id": "CASE-20261231-0002",
+    "total_cases_count": 2,
+    "gpu_transfer_mode": "D3D11-AsyncPingPong",
+    "latency_ms": {
+      "decode": {
+        "p50": 0.0629,
+        "p95": 0.1709,
+        "p99": 0.6387999999999999
+      },
+      "preprocess": {
+        "p50": 2.1318,
+        "p95": 5.8477,
+        "p99": 12.1472
+      },
+      "infer": {
+        "p50": 82.985,
+        "p95": 112.6703,
+        "p99": 139.27
+      },
+      "track": {
+        "p50": 28.9963,
+        "p95": 39.6965,
+        "p99": 57.9399
+      },
+      "osd": {
+        "p50": 0.9104,
+        "p95": 2.0761,
+        "p99": 5.2128
+      },
+      "encode": {
+        "p50": 8.2311,
+        "p95": 14.2079,
+        "p99": 17.5205
+      },
+      "e2e": {
+        "p50": 547.041,
+        "p95": 684.3386,
+        "p99": 785.1941
+      }
+    },
+    "frames_captured": 242,
+    "frames_inferred": 242,
+    "effective_fps": 11.42
+  },
+  "boundaries": {
+    "gpu": "Paired preprocessing wall time per frame on 102.mp4, including host transfer and drain. After warmup the order alternates by batch (up to 16 frames). Decode, inference and the elementwise CPU tensor check are excluded. The speedup compares synchronous BGR with asynchronous YUV, not buffering alone. The rounded AV-12 reference is historical, not paired. Throughput is for preprocessing alone, not application FPS or DirectML zero-readback.",
+    "cases": "A separate 242-frame stepped DLL run records a manual event and exports binary Secondary Capture. After the writer process exits, a fresh reader compares both cases, decodes H.264/AAC with SEI, and verifies the DICOM bytes and session EQI. Temporary media and the ledger are removed. EQI is a research heuristic, not a clinical index.",
+    "pipeline": "Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage quantiles. CPU detector (two threads), D3D11 YUV ping-pong, FFmpeg file clock, PHI masking off for this public test clip, SIMD OSD, H.264 event encoder and synthetic audio; asynchronous media, stage 2 and governor disabled. Stages can overlap."
+  },
+  "sha256": {
+    "data/test_videos/102.mp4": "ff1be46bf27fa49c13d9317ea04bfbc625f751181c093d76b4ee4a71fc3b1fcb",
+    "models/polyp_best_int8_qdq.onnx": "aaeabcade5446adeb8b6cfee7ce10ad8fd708f41bb44ebf39d491f9538b9fe88",
+    "cpp_engine/build/av13_probe.exe": "b872179b119b57f78e5df41b0a1d4789d84202bc74db9a4a6324e4317f89960d",
+    "cpp_engine/build/rt_engine_cli.exe": "2a4af34d6c01d51f7b507fb8b49a72d12fbd5da24da75a2c9d1679a925c64b7c",
+    "cpp_engine/build/rt_core.dll": "b7ed29a27176c36d9045b2778c1e35711bf9e428227eaf6bf774b6ff080e465d"
+  }
+}

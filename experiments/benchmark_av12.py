@@ -58,7 +58,7 @@ def quality_pass(native):
                 raise AssertionError("RTAV and P19 disagree on EQI")
             curve.append({"frame_index": telemetry.frame_index, "pts_us": telemetry.pts_us, **sample})
         health = core.health()
-        if health["schema_version"] != 19 or not math.isclose(health["eqi_score"], curve[-1]["eqi_score"], abs_tol=1e-6):
+        if health["schema_version"] < 19 or not math.isclose(health["eqi_score"], curve[-1]["eqi_score"], abs_tol=1e-6):
             raise AssertionError("Final health and P19 disagree")
         data = core.export_dicom_sc()
         inspect_dicom(data)

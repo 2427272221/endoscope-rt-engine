@@ -1802,6 +1802,9 @@ void test_av11_p18();
 void test_av12_srtcp();
 void test_av12_gpu();
 void test_av12_eqi();
+void test_av13_gpu();
+void test_av13_cases();
+void test_av13_p20();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1847,6 +1850,9 @@ int main(int argc, char** argv) {
         {"av12_srtcp_control_auth_and_replay", test_av12_srtcp},
         {"av12_gpu_preprocess_parity_and_fallback", test_av12_gpu},
         {"av12_eqi_bounds_and_p19_abi", test_av12_eqi},
+        {"av13_planar_gpu_and_ping_pong", test_av13_gpu},
+        {"av13_case_catalog_recovery", test_av13_cases},
+        {"av13_rolling_latency_and_p20_abi", test_av13_p20},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

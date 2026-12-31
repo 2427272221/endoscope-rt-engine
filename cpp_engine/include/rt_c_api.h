@@ -604,7 +604,31 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p19(
     void* engine, RtTelemetryP19* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
-/* Stopped only. auto uses CPU for host inference; unsupported/failed hardware uses CPU. */
+/* P20 appends to the complete 2032-byte P19 prefix. Nearest-rank P50/P95/P99
+ * per row: decode, preprocess, infer, track, osd, encode, e2e (last 256 samples).
+ * Empty stages report zero. Both labels are NUL terminated. sizeof 2272. */
+typedef struct RtTelemetryP20 {
+    RtTelemetryP19 p19;
+    double latency_ms[7][3];
+    char active_case_id[32];
+    uint64_t total_cases_count;
+    char gpu_transfer_mode[32];
+} RtTelemetryP20;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
+    void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Null path selects data/cases_catalog.jsonl; gpu_async is 0 or 1. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p20(
+    void* engine, const char* case_store, int32_t gpu_async);
+/* list/create/select, with empty value/note/case ID. HTTP status and UTF-8
+ * JSON borrowed until the next call on this thread. */
+RT_CORE_API const char* RT_CORE_CALL rt_cases_json(
+    const char* case_store, const char* action, const char* value, int32_t* status);
+
+/* Stopped only. auto can overlap planar GPU input with host inference;
+ * masked/non-planar host input and unsupported hardware use CPU. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_gpu_preprocess(
     void* engine, const char* mode);
 

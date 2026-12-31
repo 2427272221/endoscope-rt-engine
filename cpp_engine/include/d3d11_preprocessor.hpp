@@ -1,5 +1,7 @@
 #pragma once
 
+#include "yuv420_view.hpp"
+
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -20,7 +22,7 @@ struct RgbNormalization {
     std::array<float, 3> stddev{1, 1, 1};
 };
 
-// Synchronous, tightly packed BGR24 -> square RGB NCHW FP32.
+// Tightly packed BGR24 or signed-stride YUV420 -> square RGB NCHW FP32.
 // Instances are not thread-safe. Buffers and resize coefficients survive calls.
 class D3d11Preprocessor {
 public:
@@ -33,6 +35,18 @@ public:
 
     void process(const std::uint8_t* bgr, int width, int height,
                  int image_size, float* tensor_chw);
+    // At most two submissions. Receive once per frame in FIFO order, including
+    // at EOF. Keep borrowed planes immutable through receive for device-loss
+    // recovery; views from FFmpegVideoReader carry their own lifetime.
+    void submit_yuv(const Yuv420View& frame, int image_size);
+    void receive(float* tensor_chw);
+    // Synchronous equivalent; requires an empty submission queue.
+    void process_yuv(const Yuv420View& frame, int image_size, float* tensor_chw);
+
+    // The caller owns the shared NT handle. On success the opened buffer is
+    // retained here; dispatch_bound waits for GPU writes without mapping it.
+    bool bind_shared_output(void* shared_handle, int image_size);
+    void dispatch_bound(const Yuv420View& frame, int image_size);
     bool active() const noexcept;
     const std::string& adapter_name() const noexcept;
     // GPU compute uses timestamp queries. Upload/readback are host wall time;

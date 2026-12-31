@@ -212,8 +212,8 @@ assert.equal(unsafe.acoustic_alerts_played,null);assert.equal(unsafe.voice_marke
 assert.ok(!buildAudioReport(unsafe,[]).includes('PRIVATE'));
 ''')
         source = JS.read_text(encoding="utf-8")
-        names = "isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|eqiDecomposition|buildDicomSr"
-        helpers = re.search(r"  const EQI_COMPONENTS = .*?;", source).group() + "\n"
+        names = "isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|eqiDecomposition|buildDicomSr"
+        helpers = "\n".join(re.findall(r"  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS) = .*?;", source)) + "\n"
         helpers += "\n".join(source[match.start():source.index("\n  }", match.start()) + 4]
                             for match in re.finditer(r"  function (?:" + names + r")\(", source))
         result = subprocess.run(["node", "-"], input=helpers + "\nconsole.log(JSON.stringify(buildDicomSr({},[]).AudioSynchronization));",

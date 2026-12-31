@@ -10,6 +10,8 @@
 #include <bit>
 #endif
 
+#include "execution_provider.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
@@ -100,21 +102,43 @@ const char* provider_runtime_name(ExecutionProviderPreference preference) {
     return "CPUExecutionProvider";
 }
 
-// Use the factory exported by the already loaded ORT DLL, never a system
-// DirectML DLL or a second (potentially ABI-incompatible) ORT installation.
-void append_dml(Ort::SessionOptions& options, int gpu_id) {
+// Query the loaded ORT, not a separately installed provider or DirectML DLL.
+std::shared_ptr<DmlContext> append_dml(Ort::SessionOptions& options, int gpu_id) {
     options.DisableMemPattern();
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 #ifdef _WIN32
+    const void* extension = nullptr;
+    const Ort::Status lookup(Ort::GetApi().GetExecutionProviderApi(
+        "DML", ORT_API_VERSION, &extension));
+    if (lookup.IsOK() && extension) {
+        const auto* api = static_cast<const OrtDmlApi*>(extension);
+        Ort::ThrowOnError(api->SessionOptionsAppendExecutionProvider_DML(options, gpu_id));
+
+        // ORT owns the queue. GetDevice takes a reference to the exact D3D12
+        // device used by this provider, including on non-default adapters.
+        ID3D12CommandQueue* queue = nullptr;
+        if (api->GetDMLCommandQueue && api->CreateGPUAllocationFromD3DResource &&
+            api->FreeGPUAllocation &&
+            Ort::Status(api->GetDMLCommandQueue(options, &queue)).IsOK() && queue) {
+            auto context = std::make_shared<DmlContext>();
+            context->api = api;
+            if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(context->device.GetAddressOf())))) {
+                return context;
+            }
+        }
+        // A functioning DML session does not require external buffer sharing.
+        return {};
+    }
     using Factory = OrtStatus* (ORT_API_CALL*)(OrtSessionOptions*, int);
     if (auto module = GetModuleHandleW(L"onnxruntime.dll")) {
         if (auto fn = GetProcAddress(module, "OrtSessionOptionsAppendExecutionProvider_DML")) {
             Ort::ThrowOnError(std::bit_cast<Factory>(fn)(options, gpu_id));
-            return;
+            return {};
         }
     }
 #endif
     options.AppendExecutionProvider("DML", {{"device_id", std::to_string(gpu_id)}});
+    return {};
 }
 
 }  // namespace
@@ -138,8 +162,9 @@ SessionBundle create_session_bundle(
                     options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
                 }
                 std::string label;
+                std::shared_ptr<DmlContext> dml;
                 if (candidate == EP::Dml) {
-                    append_dml(options, gpu_id);
+                    dml = append_dml(options, gpu_id);
                     label = "DML:GPU" + std::to_string(gpu_id);
                 } else if (ov) {
                     const char* device = attempt == 0 ? "GPU" : "CPU";
@@ -163,7 +188,7 @@ SessionBundle create_session_bundle(
                 const bool host_binding = candidate == EP::Cpu || (ov && attempt == 1);
                 const bool fallback = attempt != 0 || (requested == EP::Auto
                     ? candidate == EP::Cpu || candidate != candidates.front() : candidate != requested);
-                return {std::move(session), provider, label, host_binding, fallback};
+                return {std::move(session), provider, std::move(label), host_binding, fallback, std::move(dml)};
             } catch (const Ort::Exception&) {
                 if (candidate == EP::Cpu) throw;
             }

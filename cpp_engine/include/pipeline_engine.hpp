@@ -79,6 +79,8 @@ struct PipelineConfig {
     bool serve = false;
     int serve_port = 2002;
     std::string web_dir = "web";
+    std::string case_store = "data/cases_catalog.jsonl";
+    bool gpu_async = true;
 };
 
 struct PipelineSummary {
@@ -148,6 +150,7 @@ struct PipelineSummary {
     std::string model_variant = "FP32";
     bool io_binding_enabled = false;
     bool io_binding_fallback = false;
+    std::string av13_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

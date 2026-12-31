@@ -379,8 +379,10 @@ handleFrame({right:{frame_index:0,e2e_latency_ms:12,clips_saved_count:0,active_c
 appState='finished';
 const final={available:true,native:true,rtsp_tcp_sessions:0,rtsp_udp_sessions:0,rtsp_audio_packets_sent:42,
  clips_saved_count:1,active_conf_threshold:0.5,latest_clip_path:'clips/final.mp4'};
-globalThis.fetch=async(url,options)=>{assert.ok(url.endsWith('/api/health'));assert.equal(options.cache,'no-store');
- return {ok:true,json:async()=>final};};
+globalThis.fetch=async(url,options)=>{
+ assert.equal(options.cache,'no-store');
+ if(url.endsWith('/api/cases'))return {ok:true,json:async()=>({active_case_id:'',cases:[]})};
+ assert.ok(url.endsWith('/api/health'));return {ok:true,json:async()=>final};};
 await refreshAv8Health();
 assert.equal(dom.clipsSavedCount.textContent,'1');assert.equal(dom.latestClipPath.textContent,'clips/final.mp4');
 assert.equal(latest.right.clips_saved_count,1);assert.equal(sessionTelemetry[0].av8.clips_saved_count,0);

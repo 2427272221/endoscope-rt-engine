@@ -410,6 +410,31 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #clipsSavedCount { color: var(--teal-bright); border-left: 1px solid var(--line); padding-left: 6px; }
 
 /* Clinical inspector */
+.case-card, .latency-card { order: -1; }
+.case-card { border-top: 2px solid var(--teal); }
+.case-card .chart-head, .latency-card .chart-head { gap: 8px; flex-wrap: wrap; }
+#caseCatalogCount { margin-left: auto; color: var(--muted); font-size: 11px; }
+#refreshCasesBtn { height: 26px; padding: 0 8px; font-size: 11px; }
+.case-card .select-wrap, #createCaseForm, .latency-matrix { margin-top: 9px; }
+#activeCaseSelect, #caseNote { background: var(--bg-inset); border: 1px solid var(--line); border-radius: 6px; padding-left: 10px; }
+#activeCaseSelect:enabled, #caseEqiScore, #gpuTransferMode { color: var(--teal-bright); }
+#activeCaseNote { margin-top: 6px; color: var(--soft); overflow-wrap: anywhere; white-space: pre-wrap; font-size: 12px; max-height: 6em; overflow: auto; }
+#createCaseForm { display: flex; gap: 6px; }
+#caseNote { flex: 1; font: inherit; color: var(--text); }
+#caseNote::placeholder { color: var(--muted); }
+#createCaseBtn { flex: none; }
+#caseStatus:empty { display: none; }
+#caseStatus { color: var(--signal, var(--soft)); }
+#caseHistory { border-top: 1px solid var(--line); padding-top: 9px; margin-top: 9px; font-size: 11px; }
+#caseHistory summary:hover, #caseHistory[open] summary { color: var(--teal-bright); }
+#caseHistoryCounts { margin-left: 5px; color: var(--soft); }
+.case-assets { display: grid; gap: 6px; margin-top: 9px; color: var(--soft); }
+.case-assets pre { margin: 0; padding: 7px; background: var(--bg-inset); border-radius: 5px; font: 11px/1.6 var(--font-mono); max-height: 120px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.latency-card .qc-readout strong::before { display: none; }
+.latency-matrix { overflow: auto; background: var(--bg-inset); border-radius: 6px; }
+.latency-matrix th:first-child { text-align: left; }
+.latency-matrix tbody th { position: static; background: transparent; font-weight: 400; }
+.latency-matrix tbody tr:last-child > * { color: var(--teal-bright); border: 0; background: var(--teal-soft); }
 .native-health-card { order: -1; border-top: 2px solid var(--teal); background: linear-gradient(120deg, var(--bg-surface), var(--bg-inset)); }
 .native-health-card .qc-readout strong::before { display: none; }
 .native-health-card .chart-head { gap: 8px; flex-wrap: wrap; }

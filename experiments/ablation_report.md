@@ -819,6 +819,51 @@ Sequential native DLL steps on 102.mp4, CPU detector with two threads and D3D11 
 
 The 200 pre-AV12 rows are retained. Each distinct AV12 archive adds three rows once.
 
+## 25. AV-13 / P20 YUV transfers, case recovery and FIFO latency
+
+[102.mp4: 242-frame archive](av13_20261231T023358873391Z.json)
+
+`--gpu-async on` (default) lets `auto` use D3D11 on eligible FFmpeg BT.601 limited-range YUV420P/NV12 frames even with CPU inference. `--gpu-preprocess d3d11 --gpu-async off` selects synchronous transfer. Tracking and OSD still need BGR. Masked frames use the redacted BGR image. DirectML needs a GPU input, a shareable D3D12 buffer opened on D3D11 and successful ORT IoBinding; only that path reports `D3D11-DirectML-IoBinding`.
+
+Use Active Case or `GET /api/cases`, `POST /api/cases` (`{"note":"demo"}`), `POST /api/cases/select` (`{"id":"..."}`). `--case-store` defaults to `data/cases_catalog.jsonl`. Use one writer process per ledger, no identifying notes. CRC32 detects accidental corruption, not tampering. Keep the associated files: paths, not media bytes, are journaled. Set `--clip-dir` to enable event recording. EQI is saved at a case boundary or clean shutdown.
+
+`rt_engine_poll_latest_view_p20` returns 2272 bytes with the unchanged 2032-byte P19 prefix. Schema 20 `latency_ms` uses nearest ranks over the last 256 samples per stage (zero when empty). Decode is decoder time; preprocess counts host submission and retrieval, not overlapped waiting. The offline HTML and research SR JSON carry the case ID and matrix. Binary DICOM remains Secondary Capture with private JSON at `(0011,1003)`.
+
+| Measurement | AV-13 / P20 |
+| --- | --- |
+| Adapter / transfer | Intel(R) Iris(R) Xe Graphics / D3D11-AsyncPingPong |
+| Historical AV-12 BGR sync / current BGR sync / YUV async, ms/frame | 4.202 / 30.662256 / 6.914369 |
+| Preprocessing throughput, sync / async, frames/s | 32.613 / 144.626 |
+| Async throughput ratio vs current sync / historical AV-12 | 4.4346x (+343.46%) / 0.6077x |
+| Maximum absolute error vs CPU YUV reference | 5.96046448e-08 |
+| Recovered cases / media owner / selected case | 2 / CASE-20261231-0001 / CASE-20261231-0002 |
+| Recovered MP4 clips / manual clip decoded frames / audio samples | 2 / 205 / 392192 |
+| DICOM SC keyframes / bytes / restored EQI | 1 / 809020 / 48.5614 |
+| FIFO captured / inferred / effective FPS | 242 / 242 / 11.420 |
+
+| P20 stage | P50 (ms) | P95 (ms) | P99 (ms) |
+| --- | --- | --- | --- |
+| decode | 0.062900 | 0.170900 | 0.638800 |
+| preprocess | 2.131800 | 5.847700 | 12.147200 |
+| infer | 82.985000 | 112.670300 | 139.270000 |
+| track | 28.996300 | 39.696500 | 57.939900 |
+| osd | 0.910400 | 2.076100 | 5.212800 |
+| encode | 8.231100 | 14.207900 | 17.520500 |
+| e2e | 547.041000 | 684.338600 | 785.194100 |
+
+Paired preprocessing wall time per frame on 102.mp4, including host transfer and drain. After warmup the order alternates by batch (up to 16 frames). Decode, inference and the elementwise CPU tensor check are excluded. The speedup compares synchronous BGR with asynchronous YUV, not buffering alone. The rounded AV-12 reference is historical, not paired. Throughput is for preprocessing alone, not application FPS or DirectML zero-readback.
+
+A separate 242-frame stepped DLL run records a manual event and exports binary Secondary Capture. After the writer process exits, a fresh reader compares both cases, decodes H.264/AAC with SEI, and verifies the DICOM bytes and session EQI. Temporary media and the ledger are removed. EQI is a research heuristic, not a clinical index.
+
+Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage quantiles. CPU detector (two threads), D3D11 YUV ping-pong, FFmpeg file clock, PHI masking off for this public test clip, SIMD OSD, H.264 event encoder and synthetic audio; asynchronous media, stage 2 and governor disabled. Stages can overlap.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av13.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av13-archive experiments/av13_20261231T023358873391Z.json
+```
+
+The 203 pre-AV13 rows are retained. Each distinct AV13 archive adds three rows once.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

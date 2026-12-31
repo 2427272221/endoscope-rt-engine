@@ -175,8 +175,9 @@ assert.deepEqual(group.ContentSequence.slice(1).map(item=>item.NumericValue),[2,
 for(const token of ['AVC codec string: avc1.640028','RTSP sessions reaped: 2','RTCP NACK received: 7',
  'RTP retransmitted packets: 11',`Shared-memory frames published: ${formatInteger(data.shm_frames_published)}`])assert.ok(html.includes(token),token);
 assert.ok(html.includes("connect-src 'none'"));assert.ok(!/<(?:script|link|img)[^>]+(?:src|href)\s*=\s*["']https?:/i.test(html));
-const row=html.match(/<tbody><tr>(.*?)<\/tr><\/tbody>/s)[1];
-assert.equal((row.match(/<td>/g)||[]).length,(html.match(/<th>/g)||[]).length,'P16 frame-history cells align with headers');
+const history=html.match(/<table><thead><tr><th>Frame<\/th>.*?<\/table>/s)[0];
+const row=history.match(/<tbody><tr>(.*?)<\/tr><\/tbody>/s)[1];
+assert.equal((row.match(/<td>/g)||[]).length,(history.match(/<th>/g)||[]).length,'P16 frame-history cells align with headers');
 handleFrame({right:{frame_index:1,e2e_latency_ms:13}});
 for(const id of ['avcCodecString','rtspSessionsReaped','rtcpNackReceived','rtpRetransmittedPackets','shmFramesPublished']){
  assert.equal(dom[id].textContent,'--',id);

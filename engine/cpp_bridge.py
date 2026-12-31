@@ -452,10 +452,41 @@ class RtTelemetryP19(RtTelemetryP18):
                 "srtcp_auth_failures": int(self.srtcp_auth_failures),
                 "gpu_preprocess_active": bool(self.gpu_preprocess_active),
                 "gpu_adapter_name": bytes(self.gpu_adapter_name).decode("utf-8", errors="replace"),
-                **{name: float(getattr(self, name)) for name, _ in self._fields_ if name.startswith("eqi_")}}
+                **{name: float(getattr(self, name)) for name, _ in RtTelemetryP19._fields_ if name.startswith("eqi_")}}
 
 
 AV12_FIELDS = tuple(name for name, _ in RtTelemetryP19._fields_)
+LATENCY_STAGES = ("decode", "preprocess", "infer", "track", "osd", "encode", "e2e")
+LATENCY_PERCENTILES = ("p50", "p95", "p99")
+
+
+class RtTelemetryP20(RtTelemetryP19):
+    _fields_ = [
+        ("latency_ms", (c_double * 3) * 7),
+        ("active_case_id", c_char * 32), ("total_cases_count", c_uint64),
+        ("gpu_transfer_mode", c_char * 32),
+    ]
+
+    def av13_dict(self):
+        return {
+            "latency_ms": {stage: dict(zip(LATENCY_PERCENTILES, row))
+                           for stage, row in zip(LATENCY_STAGES, self.latency_ms)},
+            "active_case_id": self.active_case_id.decode("utf-8", errors="replace"),
+            "total_cases_count": self.total_cases_count,
+            "gpu_transfer_mode": self.gpu_transfer_mode.decode("utf-8", errors="replace"),
+        }
+
+
+AV13_FIELDS = tuple(name for name, _ in RtTelemetryP20._fields_)
+
+
+def _validate_av13_config(case_store, gpu_async=True):
+    if not isinstance(gpu_async, bool):
+        raise ValueError("gpu_async must be a boolean")
+    if case_store is not None and (
+            not isinstance(case_store, (str, os.PathLike)) or not isinstance(os.fspath(case_store), str)
+            or not os.fspath(case_store) or "\x00" in os.fspath(case_store)):
+        raise ValueError("case_store must be a nonempty local path without NUL characters")
 
 
 def _validate_gpu_preprocess(mode):
@@ -672,6 +703,17 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p20"):
+            lib.rt_engine_poll_latest_view_p20.argtypes = [
+                c_void_p, POINTER(RtTelemetryP20), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p20.restype = c_int32
+        if hasattr(lib, "rt_engine_configure_p20"):
+            lib.rt_engine_configure_p20.argtypes = [c_void_p, c_char_p, c_int32]
+            lib.rt_engine_configure_p20.restype = c_int32
+        if hasattr(lib, "rt_cases_json"):
+            lib.rt_cases_json.argtypes = [c_char_p, c_char_p, c_char_p, POINTER(c_int32)]
+            lib.rt_cases_json.restype = c_char_p
         if hasattr(lib, "rt_engine_poll_latest_view_p19"):
             lib.rt_engine_poll_latest_view_p19.argtypes = [
                 c_void_p, POINTER(RtTelemetryP19), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -872,6 +914,22 @@ def _get_library(dll_path=None):
         return core
 
 
+def cases_json(case_store=None, action="list", value="", dll_path=None):
+    """Return HTTP status and UTF-8 JSON from the native catalog, even without a running stream."""
+    _validate_av13_config(case_store)
+    if action not in ("list", "create", "select") or not isinstance(value, str) or "\x00" in value:
+        raise ValueError("Invalid case request")
+    function = getattr(_get_library(dll_path).lib, "rt_cases_json", None)
+    if function is None:
+        raise CppCoreUnsupportedError("Case management requires the P20 DLL")
+    status = c_int32()
+    body = function(os.fsencode(case_store) if case_store is not None else None,
+                    action.encode("ascii"), value.encode("utf-8"), byref(status))
+    if not body:
+        raise CppCoreError("Native case catalog is unavailable")
+    return status.value, body
+
+
 class CppCoreEngine:
     """Owns one native engine handle. All calls are serialized per instance.
 
@@ -924,10 +982,13 @@ class CppCoreEngine:
         enhance_vascular="auto",
         srtp_key="",
         gpu_preprocess="auto",
+        case_store=None,
+        gpu_async=True,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
         self._handle = None
+        self._dicom_dir = None
         self._lock = threading.RLock()
         _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
@@ -937,7 +998,11 @@ class CppCoreEngine:
         _validate_enhance_vascular(enhance_vascular)
         _validate_srtp_key(srtp_key)
         _validate_gpu_preprocess(gpu_preprocess)
-        for suffix, telemetry in (("_p19", RtTelemetryP19), ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17), ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15), ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
+        _validate_av13_config(case_store, gpu_async)
+        for suffix, telemetry in (("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
+                                  ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
+                                  ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15),
+                                  ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
                                   ("_p12", RtTelemetryP12), ("_p11", RtTelemetryP11),
                                   ("_p10", RtTelemetryP10), ("_p9", RtTelemetryP9),
                                   ("_p8", RtTelemetryP8), ("_p7", RtTelemetryP7),
@@ -981,6 +1046,7 @@ class CppCoreEngine:
         self.height = int(height)
         self.capacity = int(capacity)
         try:
+            self.configure_p20(case_store, gpu_async)
             if self.supports_gpu_preprocess:
                 self.configure_gpu_preprocess(gpu_preprocess)
             elif gpu_preprocess != "auto":
@@ -1090,6 +1156,8 @@ class CppCoreEngine:
         enhance_vascular="auto",
         srtp_key="",
         gpu_preprocess="auto",
+        case_store=None,
+        gpu_async=True,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1098,7 +1166,27 @@ class CppCoreEngine:
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
-                   gpu_preprocess)
+                   gpu_preprocess, case_store, gpu_async)
+
+    def configure_p20(self, case_store=None, gpu_async=True):
+        _validate_av13_config(case_store, gpu_async)
+        with self._lock:
+            handle = self._require_handle()
+            function = getattr(self._lib, "rt_engine_configure_p20", None)
+            if function is None:
+                if case_store is not None or not gpu_async:
+                    raise CppCoreUnsupportedError("Case store and GPU transfer configuration require the P20 DLL")
+                return RT_RC_OK
+            path = os.fsencode(case_store) if case_store is not None else None
+            rc = self._check(function(handle, path, int(gpu_async)), "rt_engine_configure_p20")
+            self._dicom_dir = Path(case_store or "data/cases_catalog.jsonl").absolute().parent / "dicoms"
+            return rc
+
+    def av13_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP20):
+                raise CppCoreUnsupportedError("AV13 telemetry requires the P20 DLL")
+            return self._telemetry.av13_dict()
 
     @property
     def supports_gpu_preprocess(self):
@@ -1320,10 +1408,24 @@ class CppCoreEngine:
             function = getattr(self._lib, "rt_engine_export_dicom_sc", None)
             if function is None:
                 raise CppCoreError("DICOM Secondary Capture requires the P11 DLL")
-            with tempfile.TemporaryDirectory(prefix="endoscope_sc_") as directory:
-                path = Path(directory) / "keyframe.dcm"
-                self._check(function(self._require_handle(), os.fsencode(path)), "rt_engine_export_dicom_sc")
+            handle = self._require_handle()
+            directory = self._dicom_dir
+            if directory is not None:
+                directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, prefix="keyframe_", suffix=".dcm", delete=False) as output:
+                path = Path(output.name)
+            saved = False
+            try:
+                self._check(function(handle, os.fsencode(path)), "rt_engine_export_dicom_sc")
+                # The native writer records this exact path. Check after export so
+                # a concurrent first case creation cannot lose its keyframe.
+                saved = directory is not None
+                if saved and self.health()["total_cases_count"] == 0:
+                    saved = False
                 return path.read_bytes()
+            finally:
+                if not saved:
+                    path.unlink(missing_ok=True)
 
     def configure_audio(self, audio_source="auto", audio_mute=False):
         """Configure capture and cues; RTAV transports synthesized cues only."""

@@ -46,7 +46,7 @@ from engine.cpp_bridge import (
     CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
-    _validate_gpu_preprocess, AV12_FIELDS,
+    _validate_gpu_preprocess, _validate_av13_config, AV12_FIELDS, AV13_FIELDS, cases_json,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -59,6 +59,7 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
+OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS
 
 
 def _safe_clip_path(directory, filename):
@@ -534,7 +535,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 19, "state": state, "healthy": False,
+        "schema_version": 20, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -554,7 +555,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "srtp_active": None, "srtp_protected_packets": None, "srtp_auth_failures": None,
         "hls_variant_count": None,
         "vascular_enhance_active": None, "cold_start_first_frame_ms": None,
-        **dict.fromkeys(AV12_FIELDS),
+        **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
     }
 
 
@@ -644,6 +645,8 @@ class CompareEngine:
         enhance_vascular="auto",
         srtp_key="",
         gpu_preprocess="auto",
+        case_store=None,
+        gpu_async=True,
     ):
         if enhance_vascular not in {"auto", "on", "off"}:
             raise ValueError("enhance_vascular must be auto, on or off")
@@ -652,6 +655,9 @@ class CompareEngine:
         self.srtp_key = srtp_key
         _validate_gpu_preprocess(gpu_preprocess)
         self.gpu_preprocess = gpu_preprocess
+        _validate_av13_config(case_store, gpu_async)
+        self.case_store = case_store
+        self.gpu_async = gpu_async
         self.right_only = right_only
         self.latency_target_ms = latency_target_ms
         self.seg_model = seg_model
@@ -965,8 +971,8 @@ class CompareEngine:
                 pass
             try:
                 ctx.dicom_sc = ctx.native_engine.export_dicom_sc()
-            except CppCoreError:
-                pass  # No frame was processed, or an older DLL has no SC exporter.
+            except (CppCoreError, OSError):
+                pass  # A missing frame, unavailable exporter or unwritable path must not prevent teardown.
             try:
                 # EOF health must be captured before stop changes the core state.
                 self._health_locked(ctx)
@@ -976,7 +982,8 @@ class CompareEngine:
                 if ended_health is not None:
                     # Preserve EOF resource measurements; clip completion can occur during stop's drain.
                     for key in ("rtsp_active_sessions", "rtsp_tcp_sessions", "rtsp_udp_sessions", "rtsp_audio_packets_sent",
-                                "clips_saved_count", "active_conf_threshold", "latest_clip_path"):
+                                "clips_saved_count", "active_conf_threshold", "latest_clip_path", "latency_ms",
+                                "active_case_id", "total_cases_count"):
                         value = ctx.health_snapshot.get(key)
                         if value is not None:
                             ended_health[key] = value
@@ -1060,9 +1067,9 @@ class CompareEngine:
                         "cold_start_first_frame_ms", "srtp_active", "srtp_protected_packets",
                         "srtp_auth_failures", "hls_variant_count"):
                 snapshot.setdefault(key, None)
-            for key in AV12_FIELDS:
+            for key in OPTIONAL_TELEMETRY_FIELDS:
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=19, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=20, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -1184,6 +1191,7 @@ class CompareEngine:
                         enhance_vascular=self.enhance_vascular,
                         srtp_key=self.srtp_key,
                         gpu_preprocess=self.gpu_preprocess,
+                        case_store=self.case_store, gpu_async=self.gpu_async,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1200,6 +1208,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.case_store is not None or not self.gpu_async:
+                    raise CppCoreUnsupportedError("Case store and GPU transfer configuration require the native P20 engine")
                 if self.gpu_preprocess != "auto":
                     raise CppCoreUnsupportedError("GPU preprocessing configuration requires the native P19 engine")
                 if self.srtp_key:
@@ -1550,7 +1560,7 @@ class CompareEngine:
                     "nice_confidence": 0.0,
                     "jpeg_encode_ms": jpeg_encode_ms,
                     "jpeg_base64": jpeg_base64,
-                    **dict.fromkeys(AV12_FIELDS),
+                    **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
                 }
                 with ctx.condition:
                     if session is ctx.right_session[0]:
@@ -1693,6 +1703,8 @@ def create_app(
     enhance_vascular="auto",
     srtp_key="",
     gpu_preprocess="auto",
+    case_store=None,
+    gpu_async=True,
 ):
     if enhance_vascular not in ("auto", "on", "off"):
         raise ValueError("enhance_vascular must be auto, on or off")
@@ -1703,6 +1715,7 @@ def create_app(
     _validate_av9_config(rtsp_timeout_sec, shm_sink)
     _validate_srtp_key(srtp_key)
     _validate_gpu_preprocess(gpu_preprocess)
+    _validate_av13_config(case_store, gpu_async)
     resolved_video_dir = Path(video_dir) if video_dir is not None else DEFAULT_VIDEO_DIR
     resolved_model_path = Path(model_path) if model_path is not None else DEFAULT_MODEL
     resolved_web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
@@ -1731,6 +1744,7 @@ def create_app(
                 enhance_vascular=enhance_vascular,
                 srtp_key=srtp_key,
                 gpu_preprocess=gpu_preprocess,
+                case_store=case_store, gpu_async=gpu_async,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1754,10 +1768,21 @@ def create_app(
         engine = app.state.active_engine
         if engine is not None:
             health = getattr(engine, "health", None)
-            if health is not None:
-                return health()
-            return _unavailable_health(reason="Active gateway engine has no native health API")
-        return app.state.health_snapshot or _unavailable_health()
+            snapshot = health() if health is not None else _unavailable_health(
+                reason="Active gateway engine has no native health API")
+        else:
+            snapshot = app.state.health_snapshot or _unavailable_health()
+        # Case selection is available before opening a socket. Do not substitute
+        # a new selection for the owner of a cached, completed examination.
+        if snapshot.get("state") == "idle" and not snapshot.get("native"):
+            try:
+                status, body = cases_json(case_store)
+                if status == 200:
+                    catalog = json.loads(body)
+                    snapshot.update(active_case_id=catalog["active_case_id"], total_cases_count=len(catalog["cases"]))
+            except (CppCoreError, OSError, AttributeError):
+                pass  # Absent and legacy DLLs leave the catalog fields unavailable.
+        return snapshot
 
     def control_error(exc):
         status = (422 if isinstance(exc, ValueError) else
@@ -1772,22 +1797,57 @@ def create_app(
             raise ValueError("duplicate configuration field")
         return values
 
+    async def read_control_json(request, *, utf8_only=False):
+        limit = 32 * 1024
+        length = request.headers.get("content-length")
+        if length is not None and (not length.isascii() or not length.isdecimal() or
+                                   len(length) > 20 or int(length) > limit):
+            return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(chunk) > limit - len(body):
+                return JSONResponse({"detail": "HTTP request too large"}, status_code=400,
+                                    headers={"Cache-Control": "no-store"})
+            body.extend(chunk)
+        return json.loads(body.decode("utf-8") if utf8_only else body, object_pairs_hook=config_object)
+
+    async def case_request(action, request=None, field=None):
+        headers = {"Cache-Control": "no-store"}
+        try:
+            value = ""
+            if request is not None:
+                values = await read_control_json(request, utf8_only=True)
+                if isinstance(values, Response):
+                    return values
+                if not isinstance(values, dict) or values.keys() != {field} or not isinstance(values[field], str):
+                    raise ValueError("Invalid case request")
+                value = values[field]
+            status, body = await asyncio.to_thread(cases_json, case_store, action, value)
+            return Response(body, status_code=status, media_type="application/json", headers=headers)
+        except (ValueError, RecursionError):
+            return JSONResponse({"detail": "Invalid case request"}, status_code=400, headers=headers)
+        except (CppCoreError, OSError, AttributeError):
+            return JSONResponse({"detail": "Case catalog unavailable"}, status_code=503, headers=headers)
+
+    @app.get("/api/cases")
+    async def api_cases():
+        return await case_request("list")
+
+    @app.post("/api/cases")
+    async def api_create_case(request: Request):
+        return await case_request("create", request, "note")
+
+    @app.post("/api/cases/select")
+    async def api_select_case(request: Request):
+        return await case_request("select", request, "id")
+
     @app.post("/api/config")
     async def api_config(request: Request):
         try:
-            limit = 32 * 1024
-            length = request.headers.get("content-length")
-            if length is not None and (not length.isascii() or not length.isdecimal() or
-                                       len(length) > 20 or int(length) > limit):
-                return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400,
-                                    headers={"Cache-Control": "no-store"})
-            body = bytearray()
-            async for chunk in request.stream():
-                if len(chunk) > limit - len(body):
-                    return JSONResponse({"detail": "HTTP request too large"}, status_code=400,
-                                        headers={"Cache-Control": "no-store"})
-                body.extend(chunk)
-            values = json.loads(body, object_pairs_hook=config_object)
+            values = await read_control_json(request)
+            if isinstance(values, Response):
+                return values
             if not isinstance(values, dict) or not values:
                 raise ValueError("configuration must be a nonempty object")
             runtime_values = {key: value for key, value in values.items() if key != "enhance_vascular"}
@@ -2135,6 +2195,8 @@ if __name__ == "__main__":
     parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
     parser.add_argument("--gpu-preprocess", choices=("auto", "d3d11", "cpu"), default="auto")
+    parser.add_argument("--gpu-async", choices=("on", "off"), default="on")
+    parser.add_argument("--case-store", type=Path, help="Native case catalog (default: data/cases_catalog.jsonl)")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
     parser.add_argument("--depth-model", type=Path, help="Local relative depth model for native QC")
@@ -2162,7 +2224,8 @@ if __name__ == "__main__":
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
-                     srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess)
+                     srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
+                     case_store=args.case_store, gpu_async=args.gpu_async == "on")
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

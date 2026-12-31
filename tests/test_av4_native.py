@@ -40,7 +40,7 @@ class Av4NativeTests(unittest.TestCase):
 
     def engine(self, **options):
         return bridge.CppCoreEngine(self.model, 96, 80, ep="cpu", threads=1,
-                                    render_annotations=False, **options)
+                                    render_annotations=False, case_store=self.directory / "cases.jsonl", **options)
 
     def test_p11_prefix_and_failed_stopped_only_configuration(self):
         self.assertEqual(ctypes.sizeof(bridge.RtTelemetryP10), 936)
@@ -161,6 +161,7 @@ class Av4NativeTests(unittest.TestCase):
         port = free_port()
         origin = f"http://127.0.0.1:{port}"
         command = [CLI, "--serve", "--port", port, "--model", self.model,
+                   "--case-store", self.directory / "cases.jsonl",
                    "--audio-source", "synthetic", "--burn-osd", "--stream-codec", "mjpeg"]
         with child(command) as process:
             wait_http(origin + "/api/videos", process)

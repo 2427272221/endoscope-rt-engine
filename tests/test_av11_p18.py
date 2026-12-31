@@ -73,7 +73,7 @@ class P18BridgeTests(unittest.TestCase):
                         core.configure_srtp("")
                 core.stop()
                 health = core.health()
-                self.assertEqual(health["schema_version"], 19)
+                self.assertEqual(health["schema_version"], 20)
                 self.assertEqual(health["hls_variant_count"], 2)
                 self.assertGreater(health["srtp_protected_packets"], 0)
                 self.assertEqual(health["srtp_auth_failures"], 0)

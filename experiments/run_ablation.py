@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -483,6 +483,7 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
             str(metrics),
             "--trace",
             str(prefix.with_suffix(".json")),
+            *(() if "--case-store" in extra_args else ("--case-store", str(prefix.with_suffix(".jsonl")))),
             *extra_args,
         ],
         cwd=PROJECT_ROOT,
@@ -510,6 +511,9 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     run.update({key: counts[key] for key in CPP_COUNTERS})
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
+        for line in completed.stdout.splitlines():
+            if line.startswith("AV13 "):
+                run["av13"] = json.loads(line[5:])
         # The CLI includes a possible dropped prefix before the first result.
         run["effective_fps"] = float(re.search(r"effective_fps=([\d.]+)", completed.stdout)[1])
         run["span_s"] = run["frames_inferred"] / run["effective_fps"]
@@ -1522,6 +1526,147 @@ def refresh_av12(archive_path):
     print(f"Published AV12 observations from {source}; {count} rows", flush=True)
 
 
+AV12_SYNC_MS = 4.202
+AV13_STAGES = ("decode", "preprocess", "infer", "track", "osd", "encode", "e2e")
+AV13_PERCENTILES = ("p50", "p95", "p99")
+AV13_BOUNDARIES = {
+    "gpu": "Paired preprocessing wall time per frame on 102.mp4, including host transfer and drain. "
+           "After warmup the order alternates by batch (up to 16 frames). Decode, inference and the "
+           "elementwise CPU tensor check are excluded. The speedup compares synchronous BGR "
+           "with asynchronous YUV, not buffering alone. The rounded AV-12 reference is historical, not paired. "
+           "Throughput is for preprocessing alone, not application FPS or DirectML zero-readback.",
+    "cases": "A separate 242-frame stepped DLL run records a manual event and exports binary Secondary Capture. "
+             "After the writer process exits, a fresh reader compares both cases, decodes H.264/AAC with SEI, "
+             "and verifies the DICOM bytes and session EQI. Temporary media and the ledger are removed. "
+             "EQI is a research heuristic, not a clinical index.",
+    "pipeline": "Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage quantiles. "
+                "CPU detector (two threads), D3D11 YUV ping-pong, FFmpeg file clock, PHI masking off for this "
+                "public test clip, SIMD OSD, H.264 event encoder and synthetic audio; asynchronous media, "
+                "stage 2 and governor disabled. Stages can overlap.",
+}
+
+
+def validate_av13(result):
+    """Do not publish partial passes, fallbacks, invalid quantiles or missing case evidence."""
+    native, pipeline, cases = (result.get(key, {}) for key in ("native", "pipeline", "cases"))
+    frames = TEST_FRAMES["102.mp4"]
+
+    def positive(value):
+        return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+    if (result.get("experiment") != "av13" or result.get("source_clip") != "102" or result.get("smoke_only_no_archive")
+            or result.get("requested_frames") != frames or native.get("frames") != frames
+            or pipeline.get("frames_captured") != frames or pipeline.get("frames_inferred") != frames
+            or pipeline.get("schema_version") != 20 or not positive(pipeline.get("effective_fps"))):
+        raise ValueError("AV13 requires 242 paired frames and a complete FIFO P20 pass")
+    adapter = native.get("adapter")
+    error = native.get("max_abs_error")
+    if (not isinstance(adapter, str) or adapter.strip().lower() in ("", "cpu", "cpu-avx2", "warp")
+            or native.get("gpu_transfer_mode") != "D3D11-AsyncPingPong"
+            or pipeline.get("gpu_transfer_mode") != native["gpu_transfer_mode"]
+            or type(error) not in (int, float) or not 0 <= error < 1e-3
+            or not positive(native.get("sync_ms")) or not positive(native.get("async_ms"))
+            or native.get("historical_av12_ms") != AV12_SYNC_MS):
+        raise ValueError("AV13 requires paired hardware D3D11 preprocessing and tensor error below 1e-3")
+    expected = {"sync_fps": 1000 / native["sync_ms"], "async_fps": 1000 / native["async_ms"],
+                "paired_speedup": native["sync_ms"] / native["async_ms"], "vs_av12_speedup": AV12_SYNC_MS / native["async_ms"]}
+    for name, value in expected.items():
+        if not positive(native.get(name)) or not math.isclose(native[name], value):
+            raise ValueError(f"Invalid AV13 throughput comparison: {name}")
+    matrix = pipeline.get("latency_ms")
+    if not isinstance(matrix, dict) or set(matrix) != set(AV13_STAGES):
+        raise ValueError("AV13 requires all seven P20 stages")
+    for stage, sample in matrix.items():
+        if (not isinstance(sample, dict) or set(sample) != set(AV13_PERCENTILES)
+                or not all(positive(value) for value in sample.values())
+                or not sample["p50"] <= sample["p95"] <= sample["p99"]):
+            raise ValueError(f"Invalid AV13 latency percentiles for {stage}")
+    owner, active = cases.get("owner_case_id"), cases.get("active_case_id")
+    if (not all(isinstance(case, str) and case.strip() for case in (owner, active)) or owner == active
+            or active != pipeline.get("active_case_id") or cases.get("restored") is not True
+            or not all(type(cases.get(key)) is int and cases[key] > 0 for key in
+                       ("total_cases_count", "clips_saved_count", "decoded_h264_frames", "decoded_audio_samples", "dicom_bytes"))
+            or cases["total_cases_count"] < 2 or cases["total_cases_count"] != pipeline.get("total_cases_count")
+            or cases["decoded_h264_frames"] > frames or cases.get("keyframe_count") != 1
+            or cases["dicom_bytes"] <= 132 or not re.fullmatch(r"[0-9a-f]{64}", cases.get("dicom_sha256", ""))
+            or not all(positive(cases.get(key)) and cases[key] <= 100 for key in ("eqi_score", "session_eqi_score"))
+            or not math.isclose(cases["eqi_score"], cases["session_eqi_score"], abs_tol=.001)):
+        raise ValueError("AV13 requires two distinct restored cases with matching media, keyframe and EQI evidence")
+
+
+def refresh_av13(archive_path):
+    archive_path = Path(archive_path).resolve()
+    result = json.loads(archive_path.read_text(encoding="utf-8"))
+    validate_av13(result)
+    source = archive_path.relative_to(PROJECT_ROOT).as_posix()
+    gpu, pipeline, cases = result["native"], result["pipeline"], result["cases"]
+    matrix = pipeline["latency_ms"]
+    common = {"experiment": "av13", "phase": "P20", "source": source, "video": "102.mp4", "frames_captured": gpu["frames"]}
+    rows = [
+        {**common, "variant": "D3D11 BGR sync / YUV async", "scope": "paired-preprocessing",
+         "gpu_adapter_name": gpu["adapter"], **{key: gpu[key] for key in
+             ("gpu_transfer_mode", "historical_av12_ms", "sync_ms", "async_ms", "sync_fps", "async_fps",
+              "paired_speedup", "vs_av12_speedup", "max_abs_error")}, "limitations": AV13_BOUNDARIES["gpu"]},
+        {**common, "variant": "Case catalog restart", "scope": "native-case-recovery", "frames_inferred": gpu["frames"],
+         **{key: cases[key] for key in ("owner_case_id", "active_case_id", "total_cases_count", "restored", "clips_saved_count",
+             "decoded_h264_frames", "decoded_audio_samples", "keyframe_count", "dicom_bytes", "dicom_sha256",
+             "session_eqi_score", "eqi_score")}, "limitations": AV13_BOUNDARIES["cases"]},
+        {**common, "variant": "FIFO latency matrix", "scope": "rolling-p20",
+         **{key: pipeline[key] for key in ("frames_inferred", "effective_fps", "gpu_transfer_mode", "active_case_id", "total_cases_count")},
+         **{f"{p}_{stage}_ms": matrix[stage][p] for stage in AV13_STAGES for p in AV13_PERCENTILES},
+         "limitations": AV13_BOUNDARIES["pipeline"]},
+    ]
+    table = markdown_table(["Measurement", "AV-13 / P20"], [
+        ["Adapter / transfer", f"{gpu['adapter']} / {gpu['gpu_transfer_mode']}"],
+        ["Historical AV-12 BGR sync / current BGR sync / YUV async, ms/frame",
+         f"{AV12_SYNC_MS:.3f} / {gpu['sync_ms']:.6f} / {gpu['async_ms']:.6f}"],
+        ["Preprocessing throughput, sync / async, frames/s", f"{gpu['sync_fps']:.3f} / {gpu['async_fps']:.3f}"],
+        ["Async throughput ratio vs current sync / historical AV-12",
+         f"{gpu['paired_speedup']:.4f}x ({(gpu['paired_speedup'] - 1) * 100:+.2f}%) / {gpu['vs_av12_speedup']:.4f}x"],
+        ["Maximum absolute error vs CPU YUV reference", f"{gpu['max_abs_error']:.9g}"],
+        ["Recovered cases / media owner / selected case", f"{cases['total_cases_count']} / {cases['owner_case_id']} / {cases['active_case_id']}"],
+        ["Recovered MP4 clips / manual clip decoded frames / audio samples",
+         f"{cases['clips_saved_count']} / {cases['decoded_h264_frames']} / {cases['decoded_audio_samples']}"],
+        ["DICOM SC keyframes / bytes / restored EQI", f"{cases['keyframe_count']} / {cases['dicom_bytes']} / {cases['eqi_score']:.4f}"],
+        ["FIFO captured / inferred / effective FPS", f"{pipeline['frames_captured']} / {pipeline['frames_inferred']} / {pipeline['effective_fps']:.3f}"],
+    ])
+    latencies = markdown_table(["P20 stage", "P50 (ms)", "P95 (ms)", "P99 (ms)"], [
+        [stage, *(f"{matrix[stage][p]:.6f}" for p in AV13_PERCENTILES)] for stage in AV13_STAGES])
+    documents = []
+    for path, heading, marker in (
+            (REPORT_PATH, "## 25. AV-13 / P20 YUV transfers, case recovery and FIFO latency", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.18 AV-13 / P20 YUV 异步回读、病例恢复与全链路延迟", "## 3. 消融实验与传输实测")):
+        document = path.read_text(encoding="utf-8")
+        start, end = _av_section(document, 13, marker)
+        link = archive_path.relative_to(EXPERIMENTS).as_posix() if path == REPORT_PATH else source
+        usage = (
+            "`--gpu-async on` (default) lets `auto` use D3D11 on eligible FFmpeg BT.601 limited-range "
+            "YUV420P/NV12 frames even with CPU inference. `--gpu-preprocess d3d11 --gpu-async off` "
+            "selects synchronous transfer. Tracking and OSD still need BGR. Masked frames use the redacted "
+            "BGR image. DirectML needs a GPU input, a shareable D3D12 buffer opened on D3D11 and successful "
+            "ORT IoBinding; only that path reports `D3D11-DirectML-IoBinding`.\n\n"
+            "Use Active Case or `GET /api/cases`, `POST /api/cases` (`{\"note\":\"demo\"}`), "
+            "`POST /api/cases/select` (`{\"id\":\"...\"}`). `--case-store` defaults to `data/cases_catalog.jsonl`. "
+            "Use one writer process per ledger, no identifying notes. CRC32 detects accidental corruption, "
+            "not tampering. Keep the associated files: paths, not media bytes, are journaled. Set `--clip-dir` "
+            "to enable event recording. EQI is saved at a case boundary or clean shutdown.\n\n"
+            "`rt_engine_poll_latest_view_p20` returns 2272 bytes with the unchanged 2032-byte P19 prefix. "
+            "Schema 20 `latency_ms` uses nearest ranks over the last 256 samples per stage (zero when empty). "
+            "Decode is decoder time; preprocess counts host submission and retrieval, not overlapped waiting. "
+            "The offline HTML and research SR JSON carry the case ID and matrix. Binary DICOM remains Secondary "
+            "Capture with private JSON at `(0011,1003)`.\n\n"
+        )
+        section = (f"{heading}\n\n[102.mp4: 242-frame archive]({link})\n\n{usage}{table}\n\n{latencies}\n\n" +
+                   "\n\n".join(AV13_BOUNDARIES.values()) + "\n\n```bash\n.venv/Scripts/python.exe experiments/benchmark_av13.py\n"
+                   f".venv/Scripts/python.exe experiments/run_ablation.py --av13-archive {source}\n```\n\n"
+                   "The 203 pre-AV13 rows are retained. Each distinct AV13 archive adds three rows once.\n\n")
+        documents.append((path, document[:start] + section + document[end:]))
+    count = _append_measurements(rows, archive=True)
+    for path, text in documents:
+        path.write_text(text, encoding="utf-8")
+    print(f"Published AV13 observations from {source}; {count} rows", flush=True)
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -1901,6 +2046,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av13-archive":
+        refresh_av13(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av12-archive":
         refresh_av12(Path(sys.argv[2]))
         return
@@ -1930,7 +2079,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..12)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..13)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

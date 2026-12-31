@@ -18,6 +18,8 @@ public:
                                              const RtTelemetryP10& telemetry);
     static std::vector<std::uint8_t> encode(const cv::Mat& osd_bgr,
                                              const RtTelemetryP19& telemetry);
+    static std::vector<std::uint8_t> encode(const cv::Mat& osd_bgr,
+                                             const RtTelemetryP20& telemetry);
 };
 
 }  // namespace rt

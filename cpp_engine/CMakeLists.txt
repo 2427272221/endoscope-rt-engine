@@ -119,6 +119,9 @@ target_link_libraries(av11_probe PRIVATE rt_media)
 add_executable(av12_probe src/av12_probe.cpp src/preprocessor.cpp src/d3d11_preprocessor.cpp)
 target_link_libraries(av12_probe PRIVATE rt_media)
 
+add_executable(av13_probe src/av13_probe.cpp src/preprocessor.cpp src/d3d11_preprocessor.cpp)
+target_link_libraries(av13_probe PRIVATE rt_media)
+
 add_executable(av9_probe src/av9_probe.cpp)
 target_link_libraries(av9_probe PRIVATE rt_media)
 
@@ -192,6 +195,9 @@ add_executable(test_cpp_core
     tests/test_av12_srtcp.cpp
     tests/test_av12_gpu.cpp
     tests/test_av12_eqi.cpp
+    tests/test_av13_gpu.cpp
+    tests/test_av13_cases.cpp
+    tests/test_av13_p20.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
@@ -238,14 +244,18 @@ endforeach()
 foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
     target_sources(${target} PRIVATE src/phi_masker.cpp src/hard_example_miner.cpp src/d3d11_preprocessor.cpp)
 endforeach()
-target_sources(rt_media PRIVATE src/quality_scorer.cpp)
+target_sources(rt_media PRIVATE src/quality_scorer.cpp src/case_session_store.cpp)
+foreach(target IN ITEMS rt_engine_cli rt_core)
+    target_sources(${target} PRIVATE src/cases_api.cpp src/dml_binding.cpp)
+endforeach()
+target_sources(test_cpp_core PRIVATE src/dml_binding.cpp)
 if(WIN32)
-    foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core av12_probe)
+    foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core av12_probe av13_probe)
         target_link_libraries(${target} PRIVATE d3d11 dxgi d3dcompiler)
     endforeach()
     target_link_libraries(rt_media PRIVATE ole32 winmm uuid ws2_32 dbghelp bcrypt)
     foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
-        target_link_libraries(${target} PRIVATE windowscodecs ole32 psapi)
+        target_link_libraries(${target} PRIVATE windowscodecs ole32 psapi d3d12)
     endforeach()
     target_link_libraries(rt_engine_cli PRIVATE ws2_32)
     target_link_libraries(test_cpp_core PRIVATE ws2_32)
@@ -280,6 +290,7 @@ if(MSVC)
     target_compile_options(av9_probe PRIVATE /W4 /permissive-)
     target_compile_options(av11_probe PRIVATE /W4 /permissive-)
     target_compile_options(av12_probe PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(av13_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
@@ -292,7 +303,7 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
     set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

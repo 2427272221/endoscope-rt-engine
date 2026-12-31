@@ -24,9 +24,12 @@ class Element {
   append(...values){this.children.push(...values);}
   appendChild(value){this.children.push(value);}
   remove(){}
-  replaceChildren(){this.children=[];}
+  replaceChildren(...values){this.children=values;this.options=values;}
   insertRow(){return {insertCell:()=>new Element()};}
   click(){if(this.download)downloads.push(this.download);else if(!this.disabled)return this.listeners.click?.();}
+}
+class Option {
+  constructor(text, value){this.text=text;this.value=value;}
 }
 class FakeContext {
   constructor(){this.currentTime=10;this.state='suspended';this.destination={};this.sources=[];this.buffers=[];contexts.push(this);}
@@ -237,12 +240,14 @@ assert.equal(Object.getOwnPropertyDescriptor(window,'av4AudioState').writable,fa
         self.run_app(r'''
 socketConnected=true;latest.right={frame_index:0};bindEvents();updateButtons();
 const requests=[], bytes=new Uint8Array(132);bytes.set(new TextEncoder().encode('DICM'),128);
-globalThis.fetch=async(url,options)=>{requests.push({url,options});return {
-  ok:true,headers:new Headers({'Content-Type':'application/dicom','Content-Disposition':'attachment; filename="endoscope_keyframe_sc.dcm"'}),
+globalThis.fetch=async(url,options)=>{requests.push({url,options});
+  if(url.endsWith('/api/cases'))return {ok:true,json:async()=>({active_case_id:'',cases:[]})};
+  return {ok:true,headers:new Headers({'Content-Type':'application/dicom','Content-Disposition':'attachment; filename="endoscope_keyframe_sc.dcm"'}),
   blob:async()=>new Blob([bytes],{type:'application/dicom'})};};
 await dom.dicomExportBtn.click();
 assert.deepEqual(downloads,['endoscope_keyframe_sc.dcm']);
 assert.ok(requests[0].url.endsWith('/api/export/dicom'));assert.equal(requests[0].options.method,'GET');
+assert.ok(requests[1].url.endsWith('/api/cases'));
 assert.equal(blobs[0].type,'application/dicom');
 assert.equal(new TextDecoder().decode((await blobs[0].arrayBuffer()).slice(128)),'DICM');
 assert.ok(dom.notice.textContent.includes('not for clinical assessment'));

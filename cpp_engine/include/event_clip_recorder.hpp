@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -19,6 +20,8 @@ struct EventClipRecorderConfig {
     std::size_t max_bytes = 64 * 1024 * 1024;
     std::string audio_config = "1188";
     bool audio_enabled = true;
+    // Runs on the writer after final rename, with the owner captured at trigger.
+    std::function<void(const std::string&, const std::string&)> on_saved;
 };
 
 struct EventClipRecorderStats {
@@ -51,8 +54,8 @@ public:
     EventClipRecorder& operator=(const EventClipRecorder&) = delete;
     void append_video(const EncodedAccessUnit& packet);
     void append_audio(const EncodedAudioPacket& packet);
-    // Manual events can extend a collecting clip without admitting another job.
-    bool trigger(std::int64_t pts_us, bool extend_active = false);
+    // Only the same owner may extend a collecting clip.
+    bool trigger(std::int64_t pts_us, bool extend_active = false, const std::string& case_id = {});
     void close() noexcept;
     EventClipRecorderStats stats() const;
 private:

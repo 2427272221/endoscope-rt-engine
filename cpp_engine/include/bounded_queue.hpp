@@ -43,15 +43,12 @@ public:
         not_empty_.wait(lock, [this] {
             return closed_ || size_ > 0;
         });
-        if (size_ == 0) {
-            return false;
-        }
-        value = std::move(buffer_[head_]);
-        head_ = (head_ + 1) % capacity_;
-        --size_;
-        lock.unlock();
-        not_full_.notify_one();
-        return true;
+        return pop_locked(value, lock);
+    }
+
+    bool try_pop(T& value) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return pop_locked(value, lock);
     }
 
     void close() {
@@ -68,6 +65,16 @@ public:
     }
 
 private:
+    bool pop_locked(T& value, std::unique_lock<std::mutex>& lock) {
+        if (size_ == 0) return false;
+        value = std::move(buffer_[head_]);
+        head_ = (head_ + 1) % capacity_;
+        --size_;
+        lock.unlock();
+        not_full_.notify_one();
+        return true;
+    }
+
     std::vector<T> buffer_;
     std::size_t capacity_ = 0;
     std::size_t head_ = 0;

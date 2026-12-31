@@ -10,12 +10,15 @@
 
 namespace rt {
 
+struct DmlContext;
+
 struct SessionBundle {
     std::unique_ptr<Ort::Session> session;
     const char* active_ep = "unknown";
     std::string device_label;
     bool host_binding = false;
     bool fallback = false;
+    std::shared_ptr<DmlContext> dml;
 
     std::string_view preprocess_mode(std::string_view requested) const noexcept {
         // CPU and OpenVINO-CPU consume host tensors. Avoid synchronous GPU readback.

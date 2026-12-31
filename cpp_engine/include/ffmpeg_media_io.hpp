@@ -1,16 +1,20 @@
 #pragma once
 
+#include "yuv420_view.hpp"
+
 #include <opencv2/core.hpp>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace rt {
@@ -23,6 +27,7 @@ struct MediaFrame {
     double sws_ms = 0;
     bool hw_decode_active = false;
     bool yuv_simd_active = false;
+    Yuv420View yuv;
 };
 
 enum class MediaInputErrorKind { Timeout, Disconnected, Cancelled, Other };
@@ -53,7 +58,11 @@ public:
               std::stop_token cancel_open = {});
     // Configure before open(); preserved across close/open and reconnects.
     void set_yuv_simd_enabled(bool enabled) noexcept { yuv_simd_enabled_ = enabled; }
+    // Retain compatible decoder planes alongside BGR, without copying pixels.
+    void set_retain_yuv(bool enabled) noexcept { retain_yuv_ = enabled; }
     bool read(MediaFrame& frame);
+    // Look ahead only when a frame is buffered. read() reports EOF/errors.
+    bool try_read(MediaFrame& frame);
     // Permanently cancel this session without joining; read then returns false.
     // Resume/reconnect requires open(), never clearing an interrupted demuxer.
     void request_interrupt() noexcept;
@@ -66,6 +75,7 @@ private:
     struct Impl;
     std::atomic<std::shared_ptr<Impl>> impl_;
     bool yuv_simd_enabled_ = true;
+    bool retain_yuv_ = false;
 };
 
 struct EncodedAccessUnit {
@@ -165,11 +175,16 @@ public:
     FMP4VideoRecorder(const FMP4VideoRecorder&) = delete;
     FMP4VideoRecorder& operator=(const FMP4VideoRecorder&) = delete;
 
+    // Configure before open. Called on the worker at packet completion with
+    // the caller's capture timestamp and BGR/audio-to-encoded wall time.
+    void set_on_encoded(std::function<void(std::uint64_t, double)> callback) {
+        on_encoded_ = std::move(callback);
+    }
     void open(const std::string& path, int width, int height, double fps,
               std::size_t capacity = 8, bool audio_enabled = true);
     bool append(const cv::Mat& bgr, std::int64_t pts_us,
                 std::string_view metadata_json = {}, std::span<const float> pcm = {},
-                std::int64_t pcm_pts_us = -1);
+                std::int64_t pcm_pts_us = -1, std::uint64_t capture_ns = 0);
     void close() noexcept;
     std::string backend() const;
     std::string error() const;
@@ -187,6 +202,7 @@ public:
     std::uint64_t audio_overlap_samples() const;
 
 private:
+    std::function<void(std::uint64_t, double)> on_encoded_;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

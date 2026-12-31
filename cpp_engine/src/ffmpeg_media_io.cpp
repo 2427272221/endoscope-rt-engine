@@ -621,6 +621,7 @@ struct FFmpegVideoReader::Impl {
     double demux_pending_ms = 0;
     double decode_pending_ms = 0;
     bool yuv_simd_enabled = true;
+    bool retain_yuv = false;
 
     ~Impl() { close(); }
 
@@ -682,11 +683,11 @@ struct FFmpegVideoReader::Impl {
         result.bgr.create(frame->height, frame->width, CV_8UC3);
         // swscale's default for untagged YUV420P is limited-range BT.601.
         // Explicit full-range/other matrices retain their configured swscale path.
-        const bool bt601_limited = frame->format == AV_PIX_FMT_YUV420P &&
+        const bool bt601_limited =
             (color_range == AVCOL_RANGE_MPEG || color_range == AVCOL_RANGE_UNSPECIFIED) &&
             (colorspace == AVCOL_SPC_SMPTE170M || colorspace == AVCOL_SPC_BT470BG ||
              colorspace == AVCOL_SPC_UNSPECIFIED);
-        if (bt601_limited) {
+        if (bt601_limited && frame->format == AV_PIX_FMT_YUV420P) {
             result.yuv_simd_active = convert_yuv420p_to_bgr24(frame->data[0], frame->data[1],
                 frame->data[2], frame->linesize[0], frame->linesize[1], frame->linesize[2],
                 result.bgr.data, static_cast<std::ptrdiff_t>(result.bgr.step),
@@ -716,6 +717,18 @@ struct FFmpegVideoReader::Impl {
             const int rows = sws_scale(input->sws, frame->data, frame->linesize, 0,
                                       frame->height, destination, stride);
             if (rows != frame->height) throw std::runtime_error("incomplete decoded BGR conversion");
+        }
+        if (retain_yuv && bt601_limited &&
+            (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_NV12)) {
+            const bool nv12 = frame->format == AV_PIX_FMT_NV12;
+            // Move all AVBufferRefs out of the decoder's reusable AVFrame.
+            // A view copied into the inference queue can outlive the reader.
+            std::shared_ptr<AVFrame> retained(make_frame());
+            av_frame_move_ref(retained.get(), frame);
+            const auto& src = *retained;
+            result.yuv = {src.data[0], src.data[1], nv12 ? src.data[1] + 1 : src.data[2],
+                src.width, src.height, src.linesize[0], src.linesize[1],
+                src.linesize[nv12 ? 1 : 2], std::move(retained), nv12};
         }
         result.sws_ms = elapsed_ms(conversion_start);
         result.demux_ms = demux_pending_ms;
@@ -825,6 +838,7 @@ void FFmpegVideoReader::open(const std::string& path, bool prefer_hardware, int 
     auto next = std::make_shared<Impl>();
     next->path = path;
     next->yuv_simd_enabled = yuv_simd_enabled_;
+    next->retain_yuv = retain_yuv_;
     next->io.timeout_ms = timeout_ms;
     next->io.live = is_live_input(path);
     std::unique_lock lock(next->lifecycle_mutex);
@@ -862,6 +876,10 @@ bool FFmpegVideoReader::read(MediaFrame& frame) {
     std::lock_guard lock(state->failure_mutex);
     if (state->failure) std::rethrow_exception(state->failure);
     return false;
+}
+bool FFmpegVideoReader::try_read(MediaFrame& frame) {
+    const auto state = impl_.load(std::memory_order_acquire);
+    return state && !state->stopped && state->frames.try_pop(frame) && !state->stopped;
 }
 void FFmpegVideoReader::request_interrupt() noexcept {
     if (const auto state = impl_.load(std::memory_order_acquire)) state->request_interrupt();
@@ -1270,7 +1288,9 @@ struct FMP4VideoRecorder::Impl {
         std::string metadata_json;
         std::vector<float> pcm;
         std::int64_t pcm_pts_us = -1;
+        std::uint64_t capture_ns = 0;
     };
+    std::function<void(std::uint64_t, double)> on_encoded;
     mutable std::mutex mutex;
     std::condition_variable ready;
     std::vector<Pending> queue;
@@ -1304,7 +1324,12 @@ struct FMP4VideoRecorder::Impl {
     std::int64_t last_pts = -1;
     // Encoder timestamps, not queue order: hardware codecs can retain packets
     // until later submits or flush, even with all B frames disabled.
-    std::map<std::int64_t, std::string> metadata_by_pts;
+    struct Metadata {
+        std::string json;
+        std::uint64_t capture_ns;
+        Clock::time_point start;
+    };
+    std::map<std::int64_t, Metadata> metadata_by_pts;
 
     ~Impl() { close(); }
 
@@ -1462,7 +1487,9 @@ struct FMP4VideoRecorder::Impl {
                 if (packet->pts == AV_NOPTS_VALUE || metadata == metadata_by_pts.end()) {
                     throw std::runtime_error("recording packet has no matching input PTS");
                 }
-                if (!metadata->second.empty()) inject_sei(*packet, layout, metadata->second);
+                const auto& info = metadata->second;
+                if (on_encoded) on_encoded(info.capture_ns, elapsed_ms(info.start));
+                if (!info.json.empty()) inject_sei(*packet, layout, info.json);
                 metadata_by_pts.erase(metadata);
             }
             if (packet->duration <= 0) {
@@ -1494,6 +1521,7 @@ struct FMP4VideoRecorder::Impl {
     }
 
     void encode(Pending& pending) {
+        const auto start = on_encoded ? Clock::now() : Clock::time_point{};
         auto* frame = convert_bgr(*output, pending.bgr);
         if (origin_pts == AV_NOPTS_VALUE) origin_pts = pending.pts_us;
         encode_audio(pending);
@@ -1509,7 +1537,7 @@ struct FMP4VideoRecorder::Impl {
         frame->duration = av_rescale_q(1, av_inv_q(output->codec->framerate),
                                        output->codec->time_base);
         last_pts = pts;
-        metadata_by_pts.emplace(pts, std::move(pending.metadata_json));
+        metadata_by_pts.emplace(pts, Metadata{std::move(pending.metadata_json), pending.capture_ns, start});
         send(frame);
     }
 
@@ -1567,6 +1595,7 @@ void FMP4VideoRecorder::open(const std::string& path, int width, int height,
     next->width = width;
     next->height = height;
     next->queue.resize(capacity);
+    next->on_encoded = on_encoded_;
     next->output = open_output(path, width, height, fps, next->backend, audio_enabled);
     if (next->output->audio_codec) next->audio_backend = next->output->audio_codec->codec->name;
     next->open = true;
@@ -1576,7 +1605,7 @@ void FMP4VideoRecorder::open(const std::string& path, int width, int height,
 
 bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
                               std::string_view metadata_json, std::span<const float> pcm,
-                              std::int64_t pcm_pts_us) {
+                              std::int64_t pcm_pts_us, std::uint64_t capture_ns) {
     if (!impl_) return false;
     auto& state = *impl_;
     // Serialize only admission/copy, never wait for encoder work or queue space.
@@ -1597,6 +1626,7 @@ bool FMP4VideoRecorder::append(const cv::Mat& bgr, std::int64_t pts_us,
         slot.pts_us = pts_us;
         slot.metadata_json.assign(metadata_json);
         slot.pcm_pts_us = pcm_pts_us;
+        slot.capture_ns = capture_ns;
         if (state.output->audio_codec) slot.pcm.assign(pcm.begin(), pcm.end());
         else slot.pcm.clear();
         state.tail = (state.tail + 1) % state.queue.size();

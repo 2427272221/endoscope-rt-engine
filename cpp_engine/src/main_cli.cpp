@@ -66,7 +66,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--srtp-key hex_or_base64_master_key_and_salt]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
                 << "  [--enhance-vascular auto|on|off]\n"
-                << "  [--gpu-preprocess auto|d3d11|cpu]\n"
+                << "  [--gpu-preprocess auto|d3d11|cpu] [--gpu-async on|off] [--case-store path]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -147,6 +147,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             if (value != "auto" && value != "d3d11" && value != "cpu")
                 throw std::invalid_argument("--gpu-preprocess must be auto, d3d11 or cpu");
             config.gpu_preprocess = value;
+        } else if (flag == "--case-store") {
+            if (value.empty()) throw std::invalid_argument("empty case store path");
+            config.case_store = value;
         } else if (flag == "--aux-video") {
             config.aux_video = value;
         } else if (flag == "--log-file") {
@@ -175,10 +178,11 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             if (value != "on" && value != "off")
                 throw std::invalid_argument("--yuv-simd must be on or off");
             config.yuv_simd = value == "on";
-        } else if (flag == "--osd-simd" || flag == "--async-media") {
+        } else if (flag == "--osd-simd" || flag == "--async-media" || flag == "--gpu-async") {
             if (value != "on" && value != "off")
                 throw std::invalid_argument(flag + " must be on or off");
             if (flag == "--osd-simd") config.osd_simd = value == "on";
+            else if (flag == "--gpu-async") config.gpu_async = value == "on";
             else config.async_media = value == "on";
         } else if (flag == "--rtcp-port") {
             config.rtcp_port = to_int(value, "--rtcp-port");
@@ -330,6 +334,8 @@ int main_impl(int argc, char** argv) {
             server_config.stream_codec = config.stream_codec;
             server_config.enhance_vascular = config.enhance_vascular;
             server_config.gpu_preprocess = config.gpu_preprocess;
+            server_config.gpu_async = config.gpu_async;
+            server_config.case_store = config.case_store;
             server_config.srtp_key = config.srtp_key;
             server_config.audio_source = config.audio_source;
             server_config.audio_mute = config.audio_mute;
@@ -473,6 +479,7 @@ int main_impl(int argc, char** argv) {
             std::cout << "replay_path=" << config.replay_path
                       << " replay_speed=" << config.replay_speed << '\n';
         }
+        std::cout << "AV13 " << summary.av13_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';
