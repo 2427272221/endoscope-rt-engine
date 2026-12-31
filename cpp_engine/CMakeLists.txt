@@ -119,6 +119,9 @@ target_link_libraries(av11_probe PRIVATE rt_media)
 add_executable(av12_probe src/av12_probe.cpp src/preprocessor.cpp src/d3d11_preprocessor.cpp)
 target_link_libraries(av12_probe PRIVATE rt_media)
 
+add_executable(av14_probe src/av14_probe.cpp)
+target_link_libraries(av14_probe PRIVATE rt_media)
+
 add_executable(av13_probe src/av13_probe.cpp src/preprocessor.cpp src/d3d11_preprocessor.cpp)
 target_link_libraries(av13_probe PRIVATE rt_media)
 
@@ -198,6 +201,9 @@ add_executable(test_cpp_core
     tests/test_av13_gpu.cpp
     tests/test_av13_cases.cpp
     tests/test_av13_p20.cpp
+    tests/test_av14_yuv.cpp
+    tests/test_av14_flow.cpp
+    tests/test_av14_schedule.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
@@ -291,6 +297,7 @@ if(MSVC)
     target_compile_options(av11_probe PRIVATE /W4 /permissive-)
     target_compile_options(av12_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av13_probe PRIVATE /W4 /permissive- /arch:AVX2)
+    target_compile_options(av14_probe PRIVATE /W4 /permissive-)
     target_compile_options(segmentation_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(tracker_replay PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(smoke_infer PRIVATE /W4 /permissive- /arch:AVX2)
@@ -303,7 +310,7 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
     set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

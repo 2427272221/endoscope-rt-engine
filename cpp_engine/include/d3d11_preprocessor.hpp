@@ -2,7 +2,6 @@
 
 #include "yuv420_view.hpp"
 
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -14,12 +13,6 @@ struct D3d11PreprocessTimings {
     double upload_ms = 0.0;
     double compute_ms = 0.0;
     double readback_ms = 0.0;
-};
-
-// RGB plane order: (byte / 255 - mean) / stddev. Defaults match the detector.
-struct RgbNormalization {
-    std::array<float, 3> mean{};
-    std::array<float, 3> stddev{1, 1, 1};
 };
 
 // Tightly packed BGR24 or signed-stride YUV420 -> square RGB NCHW FP32.

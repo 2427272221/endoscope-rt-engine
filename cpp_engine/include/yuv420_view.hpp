@@ -1,9 +1,16 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 
 namespace rt {
+
+// RGB plane order: (byte / 255 - mean) / stddev. Defaults match the detector.
+struct RgbNormalization {
+    std::array<float, 3> mean{};
+    std::array<float, 3> stddev{1, 1, 1};
+};
 
 // BT.601 limited range. Pointers address the first visible row, even for
 // negative byte strides. Chroma dimensions round up. For NV12, u and v point

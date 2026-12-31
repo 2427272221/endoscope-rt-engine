@@ -22,6 +22,8 @@
 #include "load_governor.hpp"
 #include "bounded_queue.hpp"
 #include "detection_decoder.hpp"
+#include "detection_schedule.hpp"
+#include "simd_color.hpp"
 #include "flight_recorder.hpp"
 #include "ffmpeg_media_io.hpp"
 #include "frame_packet.hpp"
@@ -175,6 +177,8 @@ struct FrameRow {
     std::string_view transfer_mode;
     bool binding = false;
     bool gpu_preprocess_active = false;
+    bool infer_skipped = false, features_reused = false, yuv_direct = false;
+    BBox primary_box;
     std::int64_t pts_us = 0;
     RtTelemetryP10 audio{};
     int clock_domain = 0;
@@ -325,7 +329,8 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
               "abr_target_bitrate_kbps,rtcp_fraction_lost,rtcp_jitter_ms,rtcp_rr_received,"
               "encode_queue_depth,encode_dropped_frames,async_encode_ms,gpu_preprocess_active,"
               "eqi_score,eqi_stability_score,eqi_coverage_score,eqi_duration_score,"
-              "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds\n";
+              "eqi_modality_score,eqi_measurement_score,eqi_effective_seconds,"
+              "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -402,7 +407,10 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
                << ',' << row.gpu_preprocess_active << ',' << row.quality_index.score
                << ',' << row.quality_index.stability_score << ',' << row.quality_index.coverage_score
                << ',' << row.quality_index.duration_score << ',' << row.quality_index.modality_score
-               << ',' << row.quality_index.measurement_score << ',' << row.quality_index.effective_seconds << '\n';
+               << ',' << row.quality_index.measurement_score << ',' << row.quality_index.effective_seconds
+               << ',' << row.infer_skipped << ',' << row.features_reused << ',' << row.yuv_direct
+               << ',' << row.primary_box.x1 << ',' << row.primary_box.y1
+               << ',' << row.primary_box.x2 << ',' << row.primary_box.y2 << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -413,6 +421,9 @@ void write_metrics(const std::string& path, const std::vector<FrameRow>& rows,
 
 PipelineSummary run_pipeline(const PipelineConfig& config) {
     const bool is_ring = config.mode == "ring";
+    if (config.detect_interval < 0 || config.detect_interval > 3)
+        throw std::invalid_argument("invalid detection interval");
+    const bool scheduled = config.detect_interval != 1;
     if (!is_ring && config.mode != "fifo") {
         throw std::invalid_argument("pipeline mode must be ring or fifo");
     }
@@ -587,11 +598,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     std::unique_ptr<FlightReplay> replay;
     const bool yuv_source = config.replay_path.empty() && config.demuxer == "ffmpeg" && phi_mode != PhiMode::Corners;
     const bool prefer_host_bgr = config.gpu_preprocess == "auto" && session_bundle.host_binding;
-    D3d11Preprocessor gpu_preprocessor(yuv_source && config.gpu_async
-        ? std::string_view(config.gpu_preprocess) : session_bundle.preprocess_mode(config.gpu_preprocess));
+    D3d11Preprocessor gpu_preprocessor(session_bundle.preprocess_mode(config.gpu_preprocess));
     const std::string adapter_name = gpu_preprocessor.adapter_name();
-    const bool retain_yuv = yuv_source && gpu_preprocessor.active();
-    const bool async_yuv = retain_yuv && config.gpu_async;
+    const bool cpu_yuv = session_bundle.host_binding && config.gpu_preprocess != "d3d11";
+    const bool retain_yuv = yuv_source && (cpu_yuv || gpu_preprocessor.active());
+    const bool async_yuv = retain_yuv && gpu_preprocessor.active() && config.gpu_async && !scheduled;
     std::vector<Ort::Value> bound_outputs;
     DmlBinding dml;
     bool direct = false;
@@ -635,7 +646,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         video_fps = replay->fps();
         if (!(video_fps > 0.0)) video_fps = 25.0;
     } else if (config.demuxer == "ffmpeg") {
-        media_reader.open(config.video, true, config.io_timeout_ms);
+        media_reader.open(config.video, !cpu_yuv, config.io_timeout_ms);
         video_fps = media_reader.fps();
     } else {
         if (!capture.open(config.video)) {
@@ -647,6 +658,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     TrackerOptions tracker_options;
     tracker_options.fps = static_cast<float>(video_fps);
     tracker_options.depth_model = config.depth_model;
+    tracker_options.flow_scale = config.flow_scale;
+    tracker_options.reuse_features = config.reuse_features;
+    tracker_options.hsv_stride = config.hsv_stride;
     if (!config.optical_flow) {
         tracker_options.max_flow_points = 0;
     }
@@ -665,6 +679,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const auto cases = CaseSessionStore::open(config.case_store);
     const auto case_id = cases->active_id();
     LatencyMatrix latency;
+    AccelerationStats acceleration;
+    acceleration.interval = config.detect_interval;
     const auto fill_p20 = [&](RtTelemetryP20& p20, std::string_view mode) {
         latency.snapshot(p20.latency_ms);
         set_p20_labels(p20, case_id, cases->count(), mode);
@@ -825,6 +841,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         std::uint64_t work_ns = 0;
         bool submitted = false;
         bool binding = false;
+        bool yuv_direct = false;
+        bool skipped = false;
+        std::uint64_t flow_ns = 0;
         std::string_view mode = "CPU-AVX2";
     };
     std::array<Transfer, kDefaultArenaSlots> transfers{};
@@ -903,7 +922,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             receive_through(slot);
         } else {
             if (!bound) {
-                if (use_gpu && transfer.yuv && gpu_preprocessor.active() && !pending[0]) {
+                if (cpu_yuv && transfer.yuv && !transfer.yuv.nv12) {
+                    const bool simd = preprocess_yuv420p(transfer.yuv, kImageSize, slot->tensor, config.yuv_simd);
+                    transfer.yuv_direct = true;
+                    transfer.mode = simd ? "CPU-YUV-AVX2" : "CPU-YUV-Scalar";
+                } else if (use_gpu && transfer.yuv && gpu_preprocessor.active() && !pending[0]) {
                     gpu_preprocessor.process_yuv(transfer.yuv, kImageSize, slot->tensor);
                 } else if (use_gpu && gpu_preprocessor.active()) {
                     gpu_preprocessor.process(slot->bgr, kFrameWidth, kFrameHeight, kImageSize, slot->tensor);
@@ -961,6 +984,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         std::uint64_t read_start_ns, read_end_ns, capture_ns;
     };
     BoundedBlockingQueue<ReplaySample> playback(replay ? (160u << 20) / kRgbBytes : 1);
+    // T2 hands the tracker back immediately after association, before OSD and
+    // encoding. A single token also prevents a prepared flow being overwritten.
+    BoundedBlockingQueue<int> flow_budget(1);
+    if (scheduled) flow_budget.push(tracker_options.max_flow_points);
     // A failed thread constructor leaves earlier producers without consumers.
     // Wake blocked queue operations before the jthreads join during unwinding.
     const auto launch = [&](auto task) {
@@ -969,6 +996,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         } catch (...) {
             state.fail(std::current_exception());
             playback.close();
+            flow_budget.close();
             input_queue.close();
             output_queue.close();
             input_ring.close();
@@ -1056,7 +1084,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     try {
                         if (config.demuxer == "ffmpeg") {
                             if (reopen) {
-                                media_reader.open(config.video, true, config.io_timeout_ms);
+                                media_reader.open(config.video, !cpu_yuv, config.io_timeout_ms);
                                 reopen = false;
                                 rebase = true;
                             }
@@ -1202,6 +1230,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     });
 
     auto infer_thread = launch([&] {
+        DetectionSchedule schedule;
         FrameSlot* slot = nullptr;
         try {
             trace.register_thread(1, "T1_Preprocess_ORT");
@@ -1209,6 +1238,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 pin_current_thread(1);
             }
             while (!state.failed.load(std::memory_order_acquire)) {
+                int budget = 0;
+                if (scheduled && !flow_budget.pop(budget)) break;
                 const std::uint64_t ring_pop_start_us = profiler_now_us();
                 FrameSlot* incoming = nullptr;
                 if (is_ring) {
@@ -1242,7 +1273,22 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
 
                 slot = incoming;
-                process_slot(slot);
+                auto& input = transfer_for(slot);
+                if (scheduled) {
+                    const auto start = steady_now_ns();
+                    tracker.set_flow_limit(budget);
+                    const cv::Mat gray(kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
+                    input.skipped = schedule.skip(config.detect_interval, tracker, gray, static_cast<int>(slot->frame_index));
+                    input.flow_ns = steady_now_ns() - start;
+                }
+                if (input.skipped) {
+                    input.yuv = {};
+                    slot->infer_start_ns = slot->preprocess_done_ns = slot->infer_done_ns = steady_now_ns();
+                    latency.add(1, 0);
+                    latency.add(2, 0);
+                } else {
+                    process_slot(slot);
+                }
 
                 const std::uint64_t ring_push_start_us = profiler_now_us();
                 const std::uint64_t published_frame = slot->frame_index;
@@ -1316,6 +1362,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
                 slot = incoming;
                 if (state.failed.load(std::memory_order_acquire)) {
+                    flow_budget.close();
                     arena.release(slot);
                     slot = nullptr;
                     continue;
@@ -1323,8 +1370,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
                 try {
                     if (media_worker) media_worker->rethrow_if_failed();
+                    const cv::Mat gray_view(kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
+                    if (!scheduled && config.governor) tracker.set_flow_limit(governor.flow_limit(tracker_options.max_flow_points));
+                    const auto& transfer = transfer_for(slot);
+                    const bool skipped = transfer.skipped;
+                    if (skipped) {
+                        scratch.kept.clear();
+                        scratch.forceps.clear();
+                    }
                     const std::uint64_t postprocess_start_ns = steady_now_ns();
-                    const std::size_t detections = decode_detections(
+                    const std::size_t detections = skipped ? 0 : decode_detections(
                         slot->output,
                         detector.channels,
                         detector.boxes,
@@ -1340,10 +1395,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         converted.score = kept.score;
                         track_detections.push_back(converted);
                     }
-                    const cv::Mat gray_view(
-                        kFrameHeight, kFrameWidth, CV_8UC1, slot->gray);
                     const cv::Mat bgr(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr);
-                    if (config.governor) tracker.set_flow_limit(governor.flow_limit(tracker_options.max_flow_points));
                     const std::uint64_t tracker_start_ns = steady_now_ns();
                     const TrackerFrame tracked = tracker.update(
                         track_detections,
@@ -1355,8 +1407,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         [&](const char* name, std::uint64_t start_ns,
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
-                        }, bgr);
+                        }, bgr, skipped);
                     const std::uint64_t tracker_done_ns = steady_now_ns();
+                    if (scheduled) flow_budget.push(config.governor ? governor.flow_limit(tracker_options.max_flow_points)
+                                                                   : tracker_options.max_flow_points);
                     trace.record(
                         "Postprocess", 2, postprocess_start_ns, tracker_start_ns);
                     slot->postprocess_start_ns = postprocess_start_ns;
@@ -1383,10 +1437,21 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.postprocess_done_ns = slot->postprocess_done_ns;
                     row.queue_wait_ms =
                         static_cast<double>(slot->infer_start_ns - slot->capture_ns) / 1e6;
-                    const auto& transfer = transfer_for(slot);
                     row.preprocess_ms = static_cast<double>(transfer.work_ns) / 1e6;
-                    row.transfer_mode = transfer.mode;
-                    row.binding = transfer.binding;
+                    row.transfer_mode = skipped ? rows.back().transfer_mode : transfer.mode;
+                    row.binding = skipped ? rows.back().binding : transfer.binding;
+                    row.infer_skipped = skipped;
+                    row.features_reused = tracked.features_reused;
+                    row.yuv_direct = skipped ? rows.back().yuv_direct : transfer.yuv_direct;
+                    ++acceleration.processed;
+                    acceleration.skipped += skipped;
+                    acceleration.reused += tracked.features_reused;
+                    acceleration.yuv_direct = row.yuv_direct;
+                    for (const auto& track : tracked.tracks) {
+                        if (track.id != tracked.primary_track_id) continue;
+                        row.primary_box = track.box;
+                        break;
+                    }
                     row.infer_ms =
                         static_cast<double>(slot->infer_done_ns - slot->preprocess_done_ns) / 1e6;
                     row.e2e_freshness_ms =
@@ -1397,7 +1462,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                                      optical_modality);
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
-                    row.gpu_preprocess_active = slot->gpu_preprocess_active;
+                    row.gpu_preprocess_active = skipped ? rows.back().gpu_preprocess_active : slot->gpu_preprocess_active;
                     row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps);
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
@@ -1431,7 +1496,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.aspect_ratio = tracked.aspect_ratio;
                     row.velocity_px_s = tracked.velocity_px_s;
                     row.tracker_ms =
-                        static_cast<double>(tracker_done_ns - tracker_start_ns) / 1e6;
+                        static_cast<double>(tracker_done_ns - tracker_start_ns + transfer.flow_ns) / 1e6;
                     latency.add(3, row.tracker_ms);
                     row.cam_dx = tracked.cam_dx;
                     row.cam_dy = tracked.cam_dy;
@@ -1620,7 +1685,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto cues = audio.cue_pcm();
                             const auto submitted_ns = steady_now_ns();
                             auto output_media = [&, output = std::move(output), packet = frame_health, submitted_ns,
-                                mode = row.transfer_mode,
+                                mode = row.transfer_mode, stats_snapshot = acceleration,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1689,7 +1754,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     telemetry.p18.p17.cold_start_first_frame_ms = cold_start_first_frame_ms.load();
                                     fill_p20(packet, mode);
                                     recording_metadata.pack(packet, tracks, flows, session_bundle.active_ep,
-                                        binding, dropped, {}, encode_ms, capture_ns, network_parameters.codec(), true, frame_markers);
+                                        binding, dropped, {}, encode_ms, capture_ns, network_parameters.codec(), true,
+                                        frame_markers, {}, &stats_snapshot);
                                     const auto sei = H264SeiCodec::encode(recording_metadata.metadata_json());
                                     unit.annexb.insert(unit.annexb.begin(), sei.begin(), sei.end());
                                     if (rtsp) rtsp->send(unit.annexb, pts_us);
@@ -1721,7 +1787,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 if (mp4_recorder) {
                                     if (!stream_output) fill_p20(packet, mode);
                                     recording_metadata.pack(packet, tracks, flows, session_bundle.active_ep,
-                                        binding, dropped, {}, 0, capture_ns, {}, false, frame_markers);
+                                        binding, dropped, {}, 0, capture_ns, {}, false, frame_markers, {}, &stats_snapshot);
                                     mp4_recorder->append(output, pts_us, recording_metadata.metadata_json(),
                                         frame_pcm, health.p11.p10.audio_pts_us, capture_ns);
                                     const auto error = mp4_recorder->error();
@@ -1747,6 +1813,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     rows.push_back(row);
                 } catch (...) {
                     state.fail(std::current_exception());
+                    flow_budget.close();
                 }
                 arena.release(slot);
                 slot = nullptr;
@@ -1756,6 +1823,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
             if (slot != nullptr) {
                 arena.release(slot);
             }
+            flow_budget.close();
             if (is_ring) {
                 output_ring.close();
             } else {
@@ -1856,6 +1924,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av13_json = R"({"schema_version":20)";
     append_p20_json(std::back_inserter(summary.av13_json), final_health);
     summary.av13_json += '}';
+    summary.av14_json = R"({"schema_version":21)";
+    append_p20_json(std::back_inserter(summary.av14_json), final_health);
+    append_p21_json(std::back_inserter(summary.av14_json), acceleration);
+    summary.av14_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

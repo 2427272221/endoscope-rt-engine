@@ -46,7 +46,8 @@ from engine.cpp_bridge import (
     CppCoreEngine, CppCoreError, CppCoreStateError, CppCoreUnsupportedError, cpp_core_available,
     _validate_av5_config, _validate_av6_config, _validate_av7_config,
     _validate_av8_config, _validate_av9_config, _validate_runtime_config, _validate_srtp_key,
-    _validate_gpu_preprocess, _validate_av13_config, AV12_FIELDS, AV13_FIELDS, cases_json,
+    _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
+    AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, cases_json,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -59,7 +60,21 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS
+HEALTH_SCHEMA_VERSION = 21
+OPTIONAL_TELEMETRY_FIELDS = AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + ("frames_processed",)
+
+
+def _split_runtime_config(values):
+    if not isinstance(values, dict) or not values:
+        raise ValueError("configuration must be a nonempty object")
+    enhancement = values.get("enhance_vascular")
+    if "enhance_vascular" in values:
+        _validate_enhance_vascular(enhancement)
+    interval = _normalize_detect_interval(values["detect_interval"]) if "detect_interval" in values else None
+    runtime = {key: value for key, value in values.items() if key not in ("enhance_vascular", "detect_interval")}
+    if runtime:
+        _validate_runtime_config(runtime)
+    return runtime, enhancement, interval
 
 
 def _safe_clip_path(directory, filename):
@@ -535,7 +550,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
-        "schema_version": 20, "state": state, "healthy": False,
+        "schema_version": HEALTH_SCHEMA_VERSION, "state": state, "healthy": False,
         "available": False, "native": False, "backend": backend, "reason": reason,
         "working_set_mb": None, "queues": None, "stages_ms": None,
         "rtp": None, "vad": None, "pip_enabled": None,
@@ -647,9 +662,10 @@ class CompareEngine:
         gpu_preprocess="auto",
         case_store=None,
         gpu_async=True,
+        detect_interval=1,
     ):
-        if enhance_vascular not in {"auto", "on", "off"}:
-            raise ValueError("enhance_vascular must be auto, on or off")
+        self.detect_interval = _normalize_detect_interval(detect_interval)
+        _validate_enhance_vascular(enhance_vascular)
         self.enhance_vascular = enhance_vascular
         _validate_srtp_key(srtp_key)
         self.srtp_key = srtp_key
@@ -1069,7 +1085,7 @@ class CompareEngine:
                 snapshot.setdefault(key, None)
             for key in OPTIONAL_TELEMETRY_FIELDS:
                 snapshot.setdefault(key, None)
-            snapshot.update(schema_version=20, available=True, native=True, backend="cpp")
+            snapshot.update(schema_version=HEALTH_SCHEMA_VERSION, available=True, native=True, backend="cpp")
             if ctx.error:
                 snapshot.update(state="error", healthy=False)
             ctx.health_snapshot = snapshot
@@ -1092,14 +1108,7 @@ class CompareEngine:
 
     def update_runtime_config(self, **values):
         """Serialize the whole update with session transitions and native polling."""
-        runtime_values = dict(values)
-        enhancement = runtime_values.pop("enhance_vascular", None)
-        if "enhance_vascular" in values and enhancement not in ("auto", "on", "off"):
-            raise ValueError("enhance_vascular must be auto, on or off")
-        if runtime_values:
-            _validate_runtime_config(runtime_values)
-        elif enhancement is None:
-            raise ValueError("empty runtime configuration")
+        runtime_values, enhancement, interval = _split_runtime_config(values)
         with self._lock:
             ctx = self._ctx
             with ctx.condition:
@@ -1107,11 +1116,16 @@ class CompareEngine:
                     raise CppCoreStateError("Runtime configuration requires an active native session")
                 if enhancement is not None and not getattr(ctx.native_engine, "supports_vascular_enhancement", False):
                     raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
+                if interval is not None and not getattr(ctx.native_engine, "supports_detect_interval", False):
+                    raise CppCoreUnsupportedError("Detection interval requires the native P21 engine")
                 if runtime_values:
                     ctx.native_engine.update_runtime_config(**runtime_values)
                 if enhancement is not None:
                     ctx.native_engine.set_vascular_enhancement(enhancement)
                     self.enhance_vascular = enhancement
+                if interval is not None:
+                    ctx.native_engine.set_detect_interval(interval)
+                    self.detect_interval = interval
                 return self._health_locked(ctx)
 
     def get_hls_resource(self, name):
@@ -1192,6 +1206,7 @@ class CompareEngine:
                         srtp_key=self.srtp_key,
                         gpu_preprocess=self.gpu_preprocess,
                         case_store=self.case_store, gpu_async=self.gpu_async,
+                        detect_interval=self.detect_interval,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
                         forceps_span_mm=self.forceps_span_mm,
                         latency_target_ms=self.latency_target_ms,
@@ -1208,6 +1223,8 @@ class CompareEngine:
                 else:
                     fallback_reason = "rt_core.dll unavailable"
             if active_engine == "python":
+                if self.detect_interval != 1:
+                    raise CppCoreUnsupportedError("Detection interval requires the native P21 engine")
                 if self.case_store is not None or not self.gpu_async:
                     raise CppCoreUnsupportedError("Case store and GPU transfer configuration require the native P20 engine")
                 if self.gpu_preprocess != "auto":
@@ -1705,9 +1722,10 @@ def create_app(
     gpu_preprocess="auto",
     case_store=None,
     gpu_async=True,
+    detect_interval=1,
 ):
-    if enhance_vascular not in ("auto", "on", "off"):
-        raise ValueError("enhance_vascular must be auto, on or off")
+    detect_interval = _normalize_detect_interval(detect_interval)
+    _validate_enhance_vascular(enhance_vascular)
     _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
     _validate_av6_config(simd_enabled, async_media, rtcp_port)
     _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
@@ -1745,6 +1763,7 @@ def create_app(
                 srtp_key=srtp_key,
                 gpu_preprocess=gpu_preprocess,
                 case_store=case_store, gpu_async=gpu_async,
+                detect_interval=detect_interval,
                 depth_model=depth_model, ep=ep, gpu_id=gpu_id, io_binding=io_binding,
             )
 
@@ -1848,13 +1867,7 @@ def create_app(
             values = await read_control_json(request)
             if isinstance(values, Response):
                 return values
-            if not isinstance(values, dict) or not values:
-                raise ValueError("configuration must be a nonempty object")
-            runtime_values = {key: value for key, value in values.items() if key != "enhance_vascular"}
-            if "enhance_vascular" in values and values["enhance_vascular"] not in ("auto", "on", "off"):
-                raise ValueError("enhance_vascular must be auto, on or off")
-            if runtime_values:
-                _validate_runtime_config(runtime_values)
+            _split_runtime_config(values)
             engine = app.state.active_engine
             if engine is None:
                 raise CppCoreStateError("Runtime configuration requires an active native session")
@@ -2196,6 +2209,7 @@ if __name__ == "__main__":
     parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
     parser.add_argument("--gpu-preprocess", choices=("auto", "d3d11", "cpu"), default="auto")
     parser.add_argument("--gpu-async", choices=("on", "off"), default="on")
+    parser.add_argument("--detect-interval", choices=("auto", "1", "2", "3"), default="1")
     parser.add_argument("--case-store", type=Path, help="Native case catalog (default: data/cases_catalog.jsonl)")
     parser.add_argument("--record-mp4", type=Path, help="Record PHI-masked native frames as fragmented MP4")
     parser.add_argument("--seg-model", type=Path, help="Local ONNX ROI model for the C++ engine")
@@ -2225,7 +2239,8 @@ if __name__ == "__main__":
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
                      srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
-                     case_store=args.case_store, gpu_async=args.gpu_async == "on")
+                     case_store=args.case_store, gpu_async=args.gpu_async == "on",
+                     detect_interval=args.detect_interval)
     uvicorn.run(app, host="127.0.0.1" if args.right_only else HOST, port=PORT, log_level="info", ws_per_message_deflate=False)
 else:
     app = create_app()

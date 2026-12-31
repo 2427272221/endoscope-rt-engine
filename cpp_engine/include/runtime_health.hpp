@@ -235,4 +235,33 @@ inline std::string health_json(const RtTelemetryP20& p, std::string_view state) 
     return json;
 }
 
+struct AccelerationStats {
+    std::uint64_t processed = 0, skipped = 0, reused = 0;
+    bool yuv_direct = false;
+    int interval = 1;
+};
+
+inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
+    return {idle_p20(id, count), 0, 0, 0, interval};
+}
+
+template<class Output>
+inline void append_p21_json(Output out, const AccelerationStats& stats) {
+    std::format_to(out, R"(,"frames_processed":{},"infer_skipped_frames":{},"track_feature_reused_frames":{},)"
+                   R"("yuv_direct_preprocess_active":{},"detect_interval":)",
+                   stats.processed, stats.skipped, stats.reused, stats.yuv_direct);
+    if (stats.interval == 0) std::format_to(out, R"("auto")");
+    else std::format_to(out, "{}", stats.interval);
+}
+
+inline std::string health_json(const RtTelemetryP21& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p20, state);
+    json.replace(json.find("\"schema_version\":20"), 19, "\"schema_version\":21");
+    json.pop_back();
+    append_p21_json(std::back_inserter(json), {processed, p.infer_skipped_frames, p.track_feature_reused_frames,
+                                              p.yuv_direct_preprocess_active != 0, p.detect_interval});
+    json += '}';
+    return json;
+}
+
 } // namespace rt

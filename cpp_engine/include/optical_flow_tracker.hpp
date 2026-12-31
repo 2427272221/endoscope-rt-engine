@@ -41,6 +41,9 @@ struct TrackerOptions {
     bool similarity_flow = true;
     bool appearance_reid = true;
     std::string depth_model;
+    float flow_scale = 0.5f;
+    bool reuse_features = true;
+    int hsv_stride = 2;
 };
 
 enum class TrackState : std::int32_t {
@@ -125,6 +128,7 @@ struct TrackerFrame {
     int blind_spot_mask = 0;  // Bit 0..3 follows quadrant_coverage order.
     std::vector<TrackInfo> tracks;
     std::vector<FlowVector> flow_vectors;
+    bool features_reused = false;
 };
 
 using TrackerTraceCallback =
@@ -144,6 +148,8 @@ public:
 
     void set_flow_limit(int points);
     void set_profiler(ExecutionProfiler* profiler) noexcept;
+    // Optional pre-inference gate. The matching update consumes the same flow.
+    bool prepare_flow(const cv::Mat& gray, int frame_index);
     TrackerFrame update(const std::vector<TrackDetection>& detections,
                         int frame_index,
                         const cv::Mat& gray,
@@ -151,7 +157,8 @@ public:
                         double glare_ratio,
                         double timestamp_s,
                         const TrackerTraceCallback& trace = {},
-                        const cv::Mat& bgr = {});  // Optional, borrowed for Re-ID and depth.
+                        const cv::Mat& bgr = {},  // Borrowed for Re-ID and depth.
+                        bool skipped = false);  // Prediction only, not a missed detection.
 
 private:
     struct Impl;

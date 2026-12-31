@@ -105,9 +105,9 @@ struct FramePacket {
               int dropped, std::span<const uint8_t> payload, double encode_ms,
               std::uint64_t capture_ns = 0, std::string_view codec = {},
               bool h264 = false, std::span<const std::int64_t> markers = {},
-              std::span<const std::int16_t> cues = {}) {
+              std::span<const std::int16_t> cues = {}, const AccelerationStats* acceleration = nullptr) {
         pack(p20.p19, tracks, flows, ep, binding, dropped, payload, encode_ms,
-             capture_ns, codec, h264, markers, cues, &p20);
+             capture_ns, codec, h264, markers, cues, &p20, acceleration);
     }
 
     void pack(const RtTelemetryP19& p19,
@@ -116,7 +116,8 @@ struct FramePacket {
               int dropped, std::span<const uint8_t> payload, double encode_ms,
               std::uint64_t capture_ns = 0, std::string_view codec = {},
               bool h264 = false, std::span<const std::int64_t> markers = {},
-              std::span<const std::int16_t> cues = {}, const RtTelemetryP20* p20 = nullptr) {
+              std::span<const std::int16_t> cues = {}, const RtTelemetryP20* p20 = nullptr,
+              const AccelerationStats* acceleration = nullptr) {
         const auto& p18 = p19.p18;
         const auto& p17 = p18.p17;
         const auto& p16 = p17.p16;
@@ -126,7 +127,7 @@ struct FramePacket {
         const auto& p12 = p13.p12;
         pack(p12.p11.p10.p9, tracks, flows, ep, binding, dropped, payload, encode_ms,
              capture_ns, codec, h264, &p12.p11.p10, markers, cues, &p12.p11, &p12,
-             &p13, &p14, &p15, &p16, &p17, &p18, &p19, p20);
+             &p13, &p14, &p15, &p16, &p17, &p18, &p19, p20, acceleration);
     }
 
     void pack(const RtTelemetryP18& p18,
@@ -262,7 +263,7 @@ struct FramePacket {
               const RtTelemetryP14* p14 = nullptr, const RtTelemetryP15* p15 = nullptr,
               const RtTelemetryP16* p16 = nullptr, const RtTelemetryP17* p17 = nullptr,
               const RtTelemetryP18* p18 = nullptr, const RtTelemetryP19* p19 = nullptr,
-              const RtTelemetryP20* p20 = nullptr) {
+              const RtTelemetryP20* p20 = nullptr, const AccelerationStats* acceleration = nullptr) {
         const auto& p8 = p9.p8;
         const double jpeg_ms = h264 ? 0.0 : encode_ms;
         const auto& p7 = p8.p7;
@@ -288,6 +289,7 @@ struct FramePacket {
         if (p19) {
             append_p19_json(out, *p19);
             if (p20) append_p20_json(out, *p20);
+            if (acceleration) append_p21_json(out, *acceleration);
             data.push_back(',');
         }
         if (p18) {

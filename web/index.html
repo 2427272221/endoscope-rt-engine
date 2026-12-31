@@ -258,6 +258,30 @@
             </table>
           </div>
         </section>
+        <section class="acceleration-card panel" aria-labelledby="accelerationTitle">
+          <header class="chart-head">
+            <h2 id="accelerationTitle">Acceleration</h2>
+            <label class="stream-codec-control" for="detectIntervalSelect">Detect interval
+              <select id="detectIntervalSelect" aria-describedby="detectIntervalStatus" disabled>
+                <option value="" disabled selected>--</option>
+                <option value="auto">Auto</option>
+                <option value="1">1 frame</option>
+                <option value="2">2 frames</option>
+                <option value="3">3 frames</option>
+              </select>
+            </label>
+          </header>
+          <div class="qc-readout stream-readout resource-readout">
+            <div>Active interval <strong id="activeDetectInterval">--</strong></div>
+            <div>YUV direct to NCHW <strong id="yuvDirectPreprocess">--</strong></div>
+            <div>Frames processed <strong id="framesProcessed">--</strong></div>
+            <div>Inference skipped <strong id="inferSkippedFrames">--</strong></div>
+            <div>Feature reuse frames <strong id="trackFeatureReusedFrames">--</strong></div>
+            <div>Feature reuse rate <strong id="trackFeatureReuseRate">--</strong></div>
+          </div>
+          <p class="research-note">Skipped frames use flow prediction. Reuse is measured across all processed frames.</p>
+          <p class="research-note" id="detectIntervalStatus" role="status" aria-live="polite"></p>
+        </section>
         <section class="bento-grid" aria-label="Right engine metrics">
           <article class="metric-card panel">
             <h2>E2E Freshness</h2>

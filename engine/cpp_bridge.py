@@ -480,6 +480,32 @@ class RtTelemetryP20(RtTelemetryP19):
 AV13_FIELDS = tuple(name for name, _ in RtTelemetryP20._fields_)
 
 
+class RtTelemetryP21(RtTelemetryP20):
+    _fields_ = [
+        ("infer_skipped_frames", c_uint64), ("track_feature_reused_frames", c_uint64),
+        ("yuv_direct_preprocess_active", c_int32), ("detect_interval", c_int32),
+    ]
+
+    def av14_dict(self):
+        return {
+            "infer_skipped_frames": self.infer_skipped_frames,
+            "track_feature_reused_frames": self.track_feature_reused_frames,
+            "yuv_direct_preprocess_active": bool(self.yuv_direct_preprocess_active),
+            "detect_interval": self.detect_interval or "auto",
+        }
+
+
+AV14_FIELDS = tuple(name for name, _ in RtTelemetryP21._fields_)
+
+
+def _normalize_detect_interval(value):
+    if isinstance(value, str) and value in ("auto", "1", "2", "3"):
+        return value if value == "auto" else int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 3:
+        return value
+    raise ValueError("detect_interval must be auto, 1, 2 or 3")
+
+
 def _validate_av13_config(case_store, gpu_async=True):
     if not isinstance(gpu_async, bool):
         raise ValueError("gpu_async must be a boolean")
@@ -703,6 +729,14 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
+        if hasattr(lib, "rt_engine_poll_latest_view_p21"):
+            lib.rt_engine_poll_latest_view_p21.argtypes = [
+                c_void_p, POINTER(RtTelemetryP21), *lib.rt_engine_poll_latest_view.argtypes[2:]
+            ]
+            lib.rt_engine_poll_latest_view_p21.restype = c_int32
+        if hasattr(lib, "rt_engine_set_detect_interval"):
+            lib.rt_engine_set_detect_interval.argtypes = [c_void_p, c_int32]
+            lib.rt_engine_set_detect_interval.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p20"):
             lib.rt_engine_poll_latest_view_p20.argtypes = [
                 c_void_p, POINTER(RtTelemetryP20), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -984,6 +1018,7 @@ class CppCoreEngine:
         gpu_preprocess="auto",
         case_store=None,
         gpu_async=True,
+        detect_interval=1,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -999,7 +1034,9 @@ class CppCoreEngine:
         _validate_srtp_key(srtp_key)
         _validate_gpu_preprocess(gpu_preprocess)
         _validate_av13_config(case_store, gpu_async)
-        for suffix, telemetry in (("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
+        detect_interval = _normalize_detect_interval(detect_interval)
+        for suffix, telemetry in (("_p21", RtTelemetryP21),
+                                  ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
                                   ("_p18", RtTelemetryP18), ("_p17", RtTelemetryP17),
                                   ("_p16", RtTelemetryP16), ("_p15", RtTelemetryP15),
                                   ("_p14", RtTelemetryP14), ("_p13", RtTelemetryP13),
@@ -1047,6 +1084,10 @@ class CppCoreEngine:
         self.capacity = int(capacity)
         try:
             self.configure_p20(case_store, gpu_async)
+            if self.supports_detect_interval:
+                self.set_detect_interval(detect_interval)
+            elif detect_interval != 1:
+                raise CppCoreUnsupportedError("Detection interval requires the P21 DLL")
             if self.supports_gpu_preprocess:
                 self.configure_gpu_preprocess(gpu_preprocess)
             elif gpu_preprocess != "auto":
@@ -1158,6 +1199,7 @@ class CppCoreEngine:
         gpu_preprocess="auto",
         case_store=None,
         gpu_async=True,
+        detect_interval=1,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1166,7 +1208,27 @@ class CppCoreEngine:
                    clock_domain, burn_osd, live_loop, io_timeout_ms, pip_zoom, rtp_dst, sdp_out,
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
-                   gpu_preprocess, case_store, gpu_async)
+                   gpu_preprocess, case_store, gpu_async, detect_interval)
+
+    @property
+    def supports_detect_interval(self):
+        return hasattr(self._lib, "rt_engine_set_detect_interval")
+
+    def set_detect_interval(self, interval):
+        """Set the detector cadence before starting or on a live stream."""
+        interval = _normalize_detect_interval(interval)
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_set_detect_interval", None)
+            if function is None:
+                raise CppCoreUnsupportedError("Detection interval requires the P21 DLL")
+            return self._check(function(self._require_handle(), 0 if interval == "auto" else interval),
+                               "rt_engine_set_detect_interval")
+
+    def av14_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP21):
+                raise CppCoreUnsupportedError("AV14 telemetry requires the P21 DLL")
+            return self._telemetry.av14_dict()
 
     def configure_p20(self, case_store=None, gpu_async=True):
         _validate_av13_config(case_store, gpu_async)

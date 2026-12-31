@@ -328,6 +328,7 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
 struct HttpConfigPatch {
     RtRuntimeConfig runtime{};
     std::optional<std::string> enhancement;
+    std::optional<int> detect_interval;
 };
 
 HttpConfigPatch http_config_patch(std::string_view json) {
@@ -367,8 +368,16 @@ HttpConfigPatch http_config_patch(std::string_view json) {
             const auto delimiter = json.find_first_of(",} \t\r\n");
             const auto token = json.substr(0, delimiter);
             if (token.empty()) invalid();
-            if (runtime.size() > 1) runtime += ',';
-            runtime += '"'; runtime += key; runtime += "\":"; runtime += token;
+            if (key == "detect_interval") {
+                if (token == "\"auto\"") patch.detect_interval = 0;
+                else if (token == "1" || token == "\"1\"") patch.detect_interval = 1;
+                else if (token == "2" || token == "\"2\"") patch.detect_interval = 2;
+                else if (token == "3" || token == "\"3\"") patch.detect_interval = 3;
+                else invalid();
+            } else {
+                if (runtime.size() > 1) runtime += ',';
+                runtime += '"'; runtime += key; runtime += "\":"; runtime += token;
+            }
             json.remove_prefix(token.size());
         }
         space();
@@ -382,7 +391,7 @@ HttpConfigPatch http_config_patch(std::string_view json) {
     if (!json.empty()) invalid();
     runtime += '}';
     patch.runtime = parse_runtime_config_json(runtime);
-    if (!patch.runtime.mask && !patch.enhancement) invalid();
+    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval) invalid();
     return patch;
 }
 
@@ -894,7 +903,7 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p20(store->active_id(), store->count()), state);
+            json = health_json(idle_p21(store->active_id(), store->count(), config.detect_interval), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -991,6 +1000,10 @@ struct EmbeddedWsServer::Impl {
                     if (code >= 0 && patch.enhancement) {
                         code = rt_engine_set_vascular_enhancement(engine, patch.enhancement->c_str());
                         if (code >= 0) config.enhance_vascular = *patch.enhancement;
+                    }
+                    if (code >= 0 && patch.detect_interval) {
+                        code = rt_engine_set_detect_interval(engine, *patch.detect_interval);
+                        if (code >= 0) config.detect_interval = *patch.detect_interval;
                     }
                 } else code = rt_engine_trigger_event_clip(engine);
             } catch (const std::invalid_argument&) {
@@ -1159,6 +1172,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_srtp(engine, config.srtp_key.c_str()) < 0 ||
             rt_engine_configure_gpu_preprocess(engine, config.gpu_preprocess.c_str()) < 0 ||
             rt_engine_configure_p20(engine, config.case_store.c_str(), config.gpu_async) < 0 ||
+            rt_engine_set_detect_interval(engine, config.detect_interval) < 0 ||
             rt_engine_set_vascular_enhancement(engine, config.enhance_vascular.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
@@ -1478,6 +1492,10 @@ struct EmbeddedWsServer::Impl {
     }
 
     bool initialize(std::string& error) {
+        if (config.detect_interval < 0 || config.detect_interval > 3) {
+            error = "detect_interval must be auto, 1, 2 or 3";
+            return false;
+        }
         if (config.enhance_vascular != "auto" && config.enhance_vascular != "on" && config.enhance_vascular != "off") {
             error = "enhance_vascular must be auto, on or off";
             return false;

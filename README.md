@@ -11,7 +11,7 @@
 - C++ 右路显示扫查速度、分级提示和 Re-ID 恢复次数。首检确认耗时（TTFD）和每分钟误报事件数（FPM）依赖标注，仅在离线回放中统计。
 - 保留 Python/ONNX Runtime 基线。C++20 CLI 支持调度实验、原生 Web 服务和 `.rtrec` 录放，`rt_core.dll` 用于 Python 网关的 Web 播放和逐帧控制。两者共用异步 ROI 精修器与 PID 负载控制器。
 - C++ CLI 与 Python 网关的原生右路支持 `--ep auto|cpu|openvino|dml`。`auto` 依次尝试 DirectML、OpenVINO（GPU、CPU）和 ORT CPU。使用 `--list-eps` 查看原生运行库注册的 EP，通过 `active_ep`、`ep_device_label` 和 `ep_fallback` 核对检测器实际选择。
-- CPU 路径优先使用 `Ort::IoBinding` 复用输入和输出张量。AV-13 直接上传符合条件的 YUV 平面，默认用双缓冲与 CPU 推理重叠。仅当 DirectML 会话能绑定共享的 D3D12 输入资源时才跳过张量回读；检测结果仍传回 CPU。以 `gpu_transfer_mode` 为准。
+- CPU 路径优先使用 `Ort::IoBinding` 复用张量。AV-14 默认把符合条件的 YUV420P 直接转成 RGB NCHW，显式 `--gpu-preprocess d3d11` 可对照 AV-13 路径。`--detect-interval` 默认 `1`；`auto` 是实验选项。242 帧对照中，追踪中位耗时下降，但有效吞吐与标注覆盖率均下降，详见 2.19 节。
 - 工作站的 Active Case 可新建和切换脱敏病例。`--case-store` 指定 CRC32 追加账本；录像、关键帧路径和 EQI 按病例保存。七阶段延迟分位数可在工作站、离线 HTML 和研究型 DICOM-SR JSON 查看。
 - DLL 提供独立的 BGR 和 RTFR 借用视图。Web 右路由 C++ `FastJpegEncoder` 优先使用 Windows WIC 编码 JPEG，Python 不再重编码图像或拼装逐帧 JSON。
 - Web 工作站 Clinical Edge Cockpit 使用本地 HTML5、CSS3、Vanilla JS 和 `<canvas>`，支持切换引擎及模型精度、WLI/NBI/Auto 光学模态、暂停、单步、重置、导出离线 HTML 摘要和 Perfetto trace JSON。桌面采用双栏布局，窄屏按视频、图层、趋势和质控面板顺序排列。
@@ -87,7 +87,7 @@ CLI 与 Python 网关支持 `--phi-mask auto|corners|off`，默认 `auto`：仅�
 
 ### 2.6 AV-1 原生媒体、fMP4 与离线图表
 
-原生 CLI、DLL 和嵌入式服务默认使用 `--demuxer ffmpeg`。解复用、解码和 BGR 转换在独立有界线程队列执行；`--demuxer opencv` 保留原路径用于对照。Windows 优先尝试 D3D11VA，只有实际收到硬件帧才发布 `D3D11VA` / `hw_decode_active=true`；初始化或运行失败回退多线程 CPU，并发布 `FFmpeg-CPU`。顶部显示 `FFmpeg:D3D11VA`、`FFmpeg:CPU` 或 `OpenCV`，与检测器执行设备分开。视频时间戳 `pts_us` 为严格单调微秒序列；缺失、重复或倒退时间戳按帧率修正，不是墙钟时间。`demux_ms`、`media_decode_ms`、`sws_ms` 是媒体工作线程的阶段耗时，不应与主线程等待或旧的检测框解码耗时混同。
+原生 CLI、DLL 和嵌入式服务默认使用 `--demuxer ffmpeg`。解复用、解码和 BGR 转换在独立有界线程队列执行；`--demuxer opencv` 保留原路径用于对照。CPU 张量直通优先用软件解码取得 YUV420P；GPU 路径在 Windows 优先尝试 D3D11VA，只有实际收到硬件帧才发布 `D3D11VA` / `hw_decode_active=true`；初始化或运行失败回退多线程 CPU，并发布 `FFmpeg-CPU`。顶部显示 `FFmpeg:D3D11VA`、`FFmpeg:CPU` 或 `OpenCV`，与检测器执行设备分开。视频时间戳 `pts_us` 为严格单调微秒序列；缺失、重复或倒退时间戳按帧率修正，不是墙钟时间。`demux_ms`、`media_decode_ms`、`sws_ms` 是媒体工作线程的阶段耗时，不应与主线程等待或旧的检测框解码耗时混同。
 
 `--record-mp4 output.mp4` 在 PHI 处理后向独立有界队列提交自有 BGR 副本，不等待编码器或磁盘队列腾空；满时丢弃录制帧，并通过 `video_record_dropped` 如实计数，不阻塞推理。启动时按 `h264_nvenc`、`h264_qsv`、`h264_amf`、`libx264` 实际打开探测，`video_encoder_backend` 是打开成功的编码器。H.264 4:2:0 要求偶数宽高。停止/EOF 排空已接收任务并 flush。输出使用 `+frag_keyframe+empty_moov+default_base_moof`；截断最后片段后可能保留前面完整片段，但不是任意截断恢复、`fsync` 或硬件抗断电保证。P4 `--record output.rtrec` 与回放功能保留。
 
@@ -509,6 +509,51 @@ Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage qua
 ```
 
 The 203 pre-AV13 rows are retained. Each distinct AV13 archive adds three rows once.
+
+### 2.19 AV-14 / P21 运动感知调度与 CPU 直通张量
+
+[242-frame paired measurements](experiments/av14_20261231T042155266221Z.json) · effective FPS change **-29.45%**.
+
+| Stage (ms) | AV13 P50 | P95 | P99 | AV14 P50 | P95 | P99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| decode | 0.0675 | 0.2537 | 2.2440 | 0.0638 | 0.3939 | 5.6548 |
+| preprocess | 3.6203 | 21.0348 | 49.2796 | 2.6589 | 21.0012 | 123.9331 |
+| infer | 149.4975 | 254.6572 | 349.4480 | 154.2445 | 577.1812 | 753.1864 |
+| track | 53.7098 | 117.0206 | 300.4793 | 10.1193 | 96.5021 | 212.1124 |
+| osd | 1.1414 | 4.9879 | 11.0051 | 1.0845 | 5.3750 | 10.4703 |
+| encode | 12.8017 | 141.2825 | 288.1029 | 11.3087 | 24.1955 | 30.8427 |
+| e2e | 1369.4290 | 2059.3722 | 2285.2190 | 1155.6359 | 2631.4878 | 3279.6941 |
+
+| 102.mp4 | AV13 controls | AV14 auto |
+| --- | --- | --- |
+| Decoder | FFmpeg-CPU | FFmpeg-CPU |
+| Effective FPS | 6.176 | 4.357 |
+| CNN calls | 242 | 167 |
+| Predictions | 0 | 75 |
+| Reused background frames | 0 | 196 |
+| Labeled positives | 29 | 29 |
+| Measured primary coverage (%) | 75.862 | 44.828 |
+| Coverage including predictions (%) | 75.862 | 72.414 |
+| Adjacent primary pairs | 230 | 230 |
+| Same ID on adjacent pairs (%) | 99.565 | 99.565 |
+| Primary ID switches | 1 | 1 |
+
+Primary centers on 231 common frames: mean / P95 / max distance **7.859 / 31.478 / 63.868 px** at 560×480. Single sequential pair, not a clinical sensitivity or real-time guarantee. IoU >= 0.5 on labeled positive frames, primary track only; predictions are not observations. Coasting can keep a box visible after the lesion leaves. Missing labels are excluded. ID retention compares consecutive frames with a primary output, including predictions, not ground-truth identities. The sparse positive labels have no adjacent matched pairs.
+
+The [serialized pilot](experiments/av14_20261231T040418404384Z.json) regressed from 6.666 to 5.629 FPS. The final scheduler hands the tracker back after association so that the next flow decision and inference can overlap OSD and encoding. The CLI uses one OpenCV thread for half-scale LK to avoid nested worker contention. These are combined changes, not isolated effects. Compare tails as well as medians; host load and order are uncontrolled.
+
+The AV13 column is a fresh control run, not the historical 11.42 FPS archive. Both use FIFO capacity 4, three warmups, two CPU threads, QDQ INT8, FFmpeg file clock, synthetic audio, SIMD OSD and synchronous H.264 event output; no governor, stage 2 or PHI masking on this public clip. Control: `--detect-interval 1 --flow-scale 1 --flow-reuse off --hsv-stride 1 --gpu-preprocess d3d11 --gpu-async on`. AV14: `--detect-interval auto` with half-scale LK, cached background points, 2×2 HSV sampling and CPU YUV input. Effective FPS uses processed frames from first capture through last inference decision, not display FPS. E2E includes encode completion. Percentiles are independent nearest ranks over the last 256 samples; skipped CPU preprocessing and inference contribute zero. Tracking includes the motion gate. The median does not measure the cost of a CNN call when most frames skip it.
+
+416×416 AVX2 YUV420P → RGB NCHW FP32: **4.721213 ms/frame**, maximum absolute difference from scalar **0** across all 242 tensors. This excludes decode and verification. CPU inference prefers software planar decoding; BGR remains necessary for quality, display and appearance. Redacted images use masked BGR. An explicit D3D11 selection retains the GPU route.
+
+`--detect-interval 1` remains the default. Fixed `2`/`3` are periodic controls. `auto` requires confident confirmed tracks, stable current flow and no rapid withdrawal, and skips at most twice. A new lesion cannot be discovered by CNN until the next keyframe. `POST /api/config` accepts `{"detect_interval":"auto"}` or 1–3. Schema 21 and the offline HTML / research SR JSON report skipped frames, reused points per processed frame and the last tensor path. `rt_engine_poll_latest_view_p21` returns 2296 bytes with the original 2272-byte P20 prefix.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av14.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av14-archive experiments/av14_20261231T042155266221Z.json
+```
+
+All 206 historical rows are retained. Each distinct AV14 archive adds three rows once.
 
 ## 3. 消融实验与传输实测
 

@@ -191,7 +191,20 @@ void test_av10_http() {
     const int receive_size = 1024;
     setsockopt(slow.value, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receive_size), sizeof(receive_size));
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    require_http(fetch_http(config.port, "/api/health").status == 200, "slow clip download blocked the server event loop");
+    reply = fetch_http(config.port, "/api/health");
+    require_http(reply.status == 200, "slow clip download blocked the server event loop");
+    require_http(reply.body.find(R"("schema_version":21)") != std::string::npos &&
+                 reply.body.find(R"("detect_interval":1)") != std::string::npos &&
+                 reply.body.find(R"("frames_processed":0)") != std::string::npos,
+                 "idle embedded health lacks P21 defaults");
+    for (const auto* body : {R"({"detect_interval":"auto"})", R"({"detect_interval":2})",
+                             R"({"detect_interval":"3","enhance_vascular":"on","burn_osd":false})"})
+        require_http(fetch_http(config.port, "/api/config", {}, false, body).status == 409,
+                     "valid idle detector configuration must report inactive engine");
+    for (const auto* body : {R"({"detect_interval":0})", R"({"detect_interval":true})", R"({"detect_interval":1.0})",
+                             R"({"detect_interval":"4"})", R"({"detect_interval":1,"detect_interval":2})"})
+        require_http(fetch_http(config.port, "/api/config", {}, false, body).status == 422,
+                     "invalid detector interval must be rejected before checking session state");
     require_http(fetch_http(config.port, "/api/config", {}, false, R"({"burn_osd":true})").status == 409,
                  "valid idle configuration must report inactive engine");
     require_http(fetch_http(config.port, "/api/config", {}, false, R"({"conf_threshold":-1})").status == 422,

@@ -7,6 +7,7 @@
 #include "srtp_cipher.hpp"
 
 #include <onnxruntime_cxx_api.h>
+#include <opencv2/core.hpp>
 #include <cstdlib>
 #include <cmath>
 #include <iomanip>
@@ -67,6 +68,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
                 << "  [--enhance-vascular auto|on|off]\n"
                 << "  [--gpu-preprocess auto|d3d11|cpu] [--gpu-async on|off] [--case-store path]\n"
+                << "  [--detect-interval auto|1|2|3] [--flow-scale 0.5|1] [--flow-reuse on|off] [--hsv-stride 1|2]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
@@ -143,6 +145,19 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         } else if (flag == "--enhance-vascular") {
             rt::parse_vascular_enhancement_mode(value.c_str());
             config.enhance_vascular = value;
+        } else if (flag == "--detect-interval") {
+            if (value != "auto" && value != "1" && value != "2" && value != "3")
+                throw std::invalid_argument("--detect-interval must be auto, 1, 2 or 3");
+            config.detect_interval = value == "auto" ? 0 : value[0] - '0';
+        } else if (flag == "--flow-scale") {
+            if (value != "0.5" && value != "1") throw std::invalid_argument("--flow-scale must be 0.5 or 1");
+            config.flow_scale = value == "1" ? 1.0f : 0.5f;
+        } else if (flag == "--flow-reuse") {
+            if (value != "on" && value != "off") throw std::invalid_argument("--flow-reuse must be on or off");
+            config.reuse_features = value == "on";
+        } else if (flag == "--hsv-stride") {
+            if (value != "1" && value != "2") throw std::invalid_argument("--hsv-stride must be 1 or 2");
+            config.hsv_stride = value[0] - '0';
         } else if (flag == "--gpu-preprocess") {
             if (value != "auto" && value != "d3d11" && value != "cpu")
                 throw std::invalid_argument("--gpu-preprocess must be auto, d3d11 or cpu");
@@ -321,6 +336,8 @@ int main(int argc, char** argv) {
 int main_impl(int argc, char** argv) {
     try {
         const rt::PipelineConfig config = parse_args(argc, argv);
+        // Sparse half-size LK should not wake a machine-wide worker pool while ORT runs.
+        if (config.flow_scale < 1.0f) cv::setNumThreads(1);
         if (config.serve) {
             rt::EmbeddedWsServerConfig server_config;
             server_config.phi_mask = config.phi_mask;
@@ -335,6 +352,7 @@ int main_impl(int argc, char** argv) {
             server_config.enhance_vascular = config.enhance_vascular;
             server_config.gpu_preprocess = config.gpu_preprocess;
             server_config.gpu_async = config.gpu_async;
+            server_config.detect_interval = config.detect_interval;
             server_config.case_store = config.case_store;
             server_config.srtp_key = config.srtp_key;
             server_config.audio_source = config.audio_source;
@@ -480,6 +498,7 @@ int main_impl(int argc, char** argv) {
                       << " replay_speed=" << config.replay_speed << '\n';
         }
         std::cout << "AV13 " << summary.av13_json << '\n';
+        std::cout << "AV14 " << summary.av14_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

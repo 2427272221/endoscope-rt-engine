@@ -73,7 +73,7 @@ class P20BridgeTests(unittest.TestCase):
             self.assertEqual(client.get("/api/cases").status_code, 503)
             self.assertEqual(client.post("/api/cases", json={"note": "test"}).status_code, 503)
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 20)
+            self.assertEqual(health["schema_version"], 21)
             self.assertEqual({key: health[key] for key in bridge.AV13_FIELDS}, dict.fromkeys(bridge.AV13_FIELDS))
 
 
@@ -112,7 +112,7 @@ class P20NativeTests(unittest.TestCase):
             self.assertEqual(result.status_code, status, result.text)
         self.assertEqual(client.get("/api/cases").json(), selected)
         health = client.get("/api/health").json()
-        self.assertEqual(health["schema_version"], 20)
+        self.assertEqual(health["schema_version"], 21)
         self.assertEqual((health["active_case_id"], health["total_cases_count"]), (first, 2))
         return selected
 
@@ -161,7 +161,7 @@ class P20NativeTests(unittest.TestCase):
             with bridge.CppCoreEngine.create(self.model, 160, 120, ep="cpu", threads=1, gpu_preprocess="cpu",
                     case_store=self.store, gpu_async=False, async_media=False, stream_codec="h264",
                     burn_osd=True, audio_source="off", clip_dir=clips) as core:
-                self.assertIs(type(core.telemetry()), bridge.RtTelemetryP20)
+                self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP20)
                 gateway = CompareEngine(case_store=self.store)
                 gateway._ctx.native_engine = core
                 app.state.active_engine = gateway
@@ -183,7 +183,7 @@ class P20NativeTests(unittest.TestCase):
                     self.assertEqual(packet["gpu_transfer_mode"], view["gpu_transfer_mode"])
                     self.assert_matrix(packet["latency_ms"])
                 health = client.get("/api/health").json()
-                self.assertEqual(health["schema_version"], 20)
+                self.assertEqual(health["schema_version"], 21)
                 self.assert_matrix(health["latency_ms"])
                 for stage in STAGES:
                     for percentile in QUANTILES:

@@ -59,6 +59,10 @@ struct PipelineConfig {
     int capacity = 4;
     bool pin_cores = false;
     bool optical_flow = true;
+    int detect_interval = 1;
+    float flow_scale = 0.5f;
+    bool reuse_features = true;
+    int hsv_stride = 2;
     ExecutionProviderPreference execution_provider =
         ExecutionProviderPreference::Auto;
     int gpu_id = 0;  // DirectML DXGI adapter index.
@@ -151,6 +155,7 @@ struct PipelineSummary {
     bool io_binding_enabled = false;
     bool io_binding_fallback = false;
     std::string av13_json;
+    std::string av14_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

@@ -864,6 +864,51 @@ Final rolling P20 percentiles from a 242-frame FIFO pass, not a sum of stage qua
 
 The 203 pre-AV13 rows are retained. Each distinct AV13 archive adds three rows once.
 
+## 26. AV-14 / P21 motion-aware detection and direct CPU tensors
+
+[242-frame paired measurements](av14_20261231T042155266221Z.json) · effective FPS change **-29.45%**.
+
+| Stage (ms) | AV13 P50 | P95 | P99 | AV14 P50 | P95 | P99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| decode | 0.0675 | 0.2537 | 2.2440 | 0.0638 | 0.3939 | 5.6548 |
+| preprocess | 3.6203 | 21.0348 | 49.2796 | 2.6589 | 21.0012 | 123.9331 |
+| infer | 149.4975 | 254.6572 | 349.4480 | 154.2445 | 577.1812 | 753.1864 |
+| track | 53.7098 | 117.0206 | 300.4793 | 10.1193 | 96.5021 | 212.1124 |
+| osd | 1.1414 | 4.9879 | 11.0051 | 1.0845 | 5.3750 | 10.4703 |
+| encode | 12.8017 | 141.2825 | 288.1029 | 11.3087 | 24.1955 | 30.8427 |
+| e2e | 1369.4290 | 2059.3722 | 2285.2190 | 1155.6359 | 2631.4878 | 3279.6941 |
+
+| 102.mp4 | AV13 controls | AV14 auto |
+| --- | --- | --- |
+| Decoder | FFmpeg-CPU | FFmpeg-CPU |
+| Effective FPS | 6.176 | 4.357 |
+| CNN calls | 242 | 167 |
+| Predictions | 0 | 75 |
+| Reused background frames | 0 | 196 |
+| Labeled positives | 29 | 29 |
+| Measured primary coverage (%) | 75.862 | 44.828 |
+| Coverage including predictions (%) | 75.862 | 72.414 |
+| Adjacent primary pairs | 230 | 230 |
+| Same ID on adjacent pairs (%) | 99.565 | 99.565 |
+| Primary ID switches | 1 | 1 |
+
+Primary centers on 231 common frames: mean / P95 / max distance **7.859 / 31.478 / 63.868 px** at 560×480. Single sequential pair, not a clinical sensitivity or real-time guarantee. IoU >= 0.5 on labeled positive frames, primary track only; predictions are not observations. Coasting can keep a box visible after the lesion leaves. Missing labels are excluded. ID retention compares consecutive frames with a primary output, including predictions, not ground-truth identities. The sparse positive labels have no adjacent matched pairs.
+
+The [serialized pilot](av14_20261231T040418404384Z.json) regressed from 6.666 to 5.629 FPS. The final scheduler hands the tracker back after association so that the next flow decision and inference can overlap OSD and encoding. The CLI uses one OpenCV thread for half-scale LK to avoid nested worker contention. These are combined changes, not isolated effects. Compare tails as well as medians; host load and order are uncontrolled.
+
+The AV13 column is a fresh control run, not the historical 11.42 FPS archive. Both use FIFO capacity 4, three warmups, two CPU threads, QDQ INT8, FFmpeg file clock, synthetic audio, SIMD OSD and synchronous H.264 event output; no governor, stage 2 or PHI masking on this public clip. Control: `--detect-interval 1 --flow-scale 1 --flow-reuse off --hsv-stride 1 --gpu-preprocess d3d11 --gpu-async on`. AV14: `--detect-interval auto` with half-scale LK, cached background points, 2×2 HSV sampling and CPU YUV input. Effective FPS uses processed frames from first capture through last inference decision, not display FPS. E2E includes encode completion. Percentiles are independent nearest ranks over the last 256 samples; skipped CPU preprocessing and inference contribute zero. Tracking includes the motion gate. The median does not measure the cost of a CNN call when most frames skip it.
+
+416×416 AVX2 YUV420P → RGB NCHW FP32: **4.721213 ms/frame**, maximum absolute difference from scalar **0** across all 242 tensors. This excludes decode and verification. CPU inference prefers software planar decoding; BGR remains necessary for quality, display and appearance. Redacted images use masked BGR. An explicit D3D11 selection retains the GPU route.
+
+`--detect-interval 1` remains the default. Fixed `2`/`3` are periodic controls. `auto` requires confident confirmed tracks, stable current flow and no rapid withdrawal, and skips at most twice. A new lesion cannot be discovered by CNN until the next keyframe. `POST /api/config` accepts `{"detect_interval":"auto"}` or 1–3. Schema 21 and the offline HTML / research SR JSON report skipped frames, reused points per processed frame and the last tensor path. `rt_engine_poll_latest_view_p21` returns 2296 bytes with the original 2272-byte P20 prefix.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av14.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av14-archive experiments/av14_20261231T042155266221Z.json
+```
+
+All 206 historical rows are retained. Each distinct AV14 archive adds three rows once.
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

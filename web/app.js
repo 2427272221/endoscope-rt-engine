@@ -552,6 +552,14 @@
     confidenceRange: document.getElementById("confidenceRange"),
     confidenceInput: document.getElementById("confidenceInput"),
     activeConfidence: document.getElementById("activeConfidence"),
+    detectIntervalSelect: document.getElementById("detectIntervalSelect"),
+    detectIntervalStatus: document.getElementById("detectIntervalStatus"),
+    activeDetectInterval: document.getElementById("activeDetectInterval"),
+    framesProcessed: document.getElementById("framesProcessed"),
+    inferSkippedFrames: document.getElementById("inferSkippedFrames"),
+    trackFeatureReusedFrames: document.getElementById("trackFeatureReusedFrames"),
+    trackFeatureReuseRate: document.getElementById("trackFeatureReuseRate"),
+    yuvDirectPreprocess: document.getElementById("yuvDirectPreprocess"),
     runtimeConfigStatus: document.getElementById("runtimeConfigStatus"),
     rtspTransportSessions: document.getElementById("rtspTransportSessions"),
     rtspAudioPackets: document.getElementById("rtspAudioPackets"),
@@ -1342,6 +1350,7 @@
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending ||
       av10Snapshot(latest.right).vascular_enhance_active === null;
+    updateIntervalControl(av14Snapshot(latest.right).detect_interval);
   }
 
   function applyState(state, errorText) {
@@ -1647,6 +1656,86 @@
   }
   let vascularMode = "auto";
   let vascularPending = false;
+
+  function av14Snapshot(right) {
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const processed = count(right?.frames_processed);
+    const reused = count(right?.track_feature_reused_frames);
+    const direct = right?.yuv_direct_preprocess_active;
+    const interval = right?.detect_interval;
+    return {
+      frames_processed: processed,
+      infer_skipped_frames: count(right?.infer_skipped_frames),
+      track_feature_reused_frames: reused,
+      // Source indices include dropped frames; browser samples can omit processed ones.
+      track_feature_reuse_rate_pct: processed > 0 && reused !== null && reused <= processed
+        ? 100 * reused / processed : null,
+      yuv_direct_preprocess_active: typeof direct === "boolean" ? direct : direct === 0 ? false : direct === 1 ? true : null,
+      detect_interval: interval === "auto" || (Number.isInteger(interval) && interval >= 1 && interval <= 3) ? interval : null,
+    };
+  }
+
+  function av14Readout(data) {
+    return {
+      activeDetectInterval: data.detect_interval === "auto" ? "Auto" : formatInteger(data.detect_interval),
+      framesProcessed: formatInteger(data.frames_processed),
+      inferSkippedFrames: formatInteger(data.infer_skipped_frames),
+      trackFeatureReusedFrames: formatInteger(data.track_feature_reused_frames),
+      trackFeatureReuseRate: formatPct(data.track_feature_reuse_rate_pct),
+      yuvDirectPreprocess: data.yuv_direct_preprocess_active === null ? "--" : data.yuv_direct_preprocess_active ? "ON" : "OFF",
+    };
+  }
+
+  let intervalRequest = null;
+  let requestedInterval = null;
+
+  function updateIntervalControl(interval) {
+    const select = dom.detectIntervalSelect;
+    select.disabled = !!intervalRequest || interval === null || !socketConnected || rightDone ||
+      !(appState === "running" || appState === "paused");
+    if (interval === requestedInterval || interval === null) requestedInterval = null;
+    const value = String(requestedInterval ?? interval ?? "");
+    if (!intervalRequest && select.value !== value) select.value = value;
+  }
+
+  function cancelIntervalUpdate() {
+    intervalRequest?.abort();
+    intervalRequest = null;
+    requestedInterval = null;
+    dom.detectIntervalStatus.textContent = "";
+  }
+
+  async function updateDetectInterval() {
+    const select = dom.detectIntervalSelect;
+    if (select.disabled || !["auto", "1", "2", "3"].includes(select.value)) return;
+    const value = select.value === "auto" ? "auto" : Number(select.value);
+    const controller = new AbortController();
+    intervalRequest = controller;
+    select.disabled = true;
+    const status = dom.detectIntervalStatus;
+    status.dataset.level = "info";
+    status.textContent = "Updating detection interval...";
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const result = await postNativeControl("/api/config", { detect_interval: value }, controller.signal);
+      if (intervalRequest !== controller) return;
+      if (result.status !== "applied") throw new Error("Native update was not applied");
+      // While paused the frame's active interval may lag an accepted configuration.
+      requestedInterval = value;
+      status.dataset.level = "good";
+      status.textContent = `Interval ${value} accepted. Active interval follows native telemetry.`;
+    } catch (error) {
+      if (intervalRequest !== controller) return;
+      status.dataset.level = "error";
+      status.textContent = `Interval update failed: ${error.message}`;
+    } finally {
+      window.clearTimeout(timer);
+      if (intervalRequest === controller) {
+        intervalRequest = null;
+        updateIntervalControl(av14Snapshot(latest.right).detect_interval);
+      }
+    }
+  }
 
   const LATENCY_STAGES = ["decode", "preprocess", "infer", "track", "osd", "encode", "e2e"];
   const LATENCY_PERCENTILES = ["p50", "p95", "p99"];
@@ -2012,6 +2101,16 @@
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
         Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health), av12Snapshot(health));
+        // Health-only transports need one coherent snapshot; never divide counters from different polls.
+        if (health.detect_interval != null) {
+          const acceleration = av14Snapshot(health);
+          const processed = latest.right.frames_processed;
+          if (acceleration.detect_interval !== null && (processed == null ||
+              (acceleration.frames_processed !== null && acceleration.frames_processed >= processed))) {
+            latest.nativeAcceleration = acceleration;
+            Object.assign(latest.right, acceleration);
+          }
+        }
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2210,6 +2309,10 @@
     const health = av12Readout(right);
     for (const [key, value] of Object.entries(health)) dom[key].textContent = value;
     updateLatencyMatrix(right);
+    const acceleration = av14Snapshot(right);
+    for (const [key, value] of Object.entries(av14Readout(acceleration))) dom[key].textContent = value;
+    dom.yuvDirectPreprocess.dataset.level = acceleration.yuv_direct_preprocess_active ? "good" : "info";
+    updateIntervalControl(acceleration.detect_interval);
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
@@ -2385,6 +2488,7 @@
   }
 
   function clearTelemetry() {
+    cancelIntervalUpdate();
     av8HealthRevision += 1;
     av8HealthRequest = null;
     clipTriggerPending = false;
@@ -3102,6 +3206,9 @@
     if (right) {
       // Some transports carry P20 only in /api/health. Keep that snapshot until the next poll.
       if (!right.latency_ms && right.active_case_id == null && latest.nativeTiming) Object.assign(right, latest.nativeTiming);
+      if (right.detect_interval == null && right.infer_skipped_frames == null && latest.nativeAcceleration) {
+        Object.assign(right, latest.nativeAcceleration);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3470,6 +3577,7 @@
     const reliability = av9Snapshot(r);
     const quality = av12Snapshot(r);
     const timing = av13Snapshot(r);
+    const acceleration = av14Snapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -3509,6 +3617,7 @@
       NativeLiveReviewEnhancement: av10Snapshot(r),
       NativeSecureTransport: av11Snapshot(r),
       ...timing,
+      ...acceleration,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -3570,6 +3679,15 @@
             num("HLS media sequence", av10Snapshot(r).hls_sequence, "1"),
             num("Vascular enhancement active", av10Snapshot(r).vascular_enhance_active === null ? null : Number(av10Snapshot(r).vascular_enhance_active), "1"),
             num("Native first codec-produced packet", av10Snapshot(r).cold_start_first_frame_ms, "ms"),
+          ]),
+          group("Detection and tracking acceleration", [
+            { ValueType: "TEXT", ConceptName: "Detection interval", TextValue: acceleration.detect_interval?.toString() ?? null },
+            num("Frames processed", acceleration.frames_processed, "1"),
+            num("Inference skipped frames", acceleration.infer_skipped_frames, "1"),
+            num("Track feature reused frames", acceleration.track_feature_reused_frames, "1"),
+            num("Feature reuse rate per processed frame", acceleration.track_feature_reuse_rate_pct, "%"),
+            num("YUV direct preprocessing active", acceleration.yuv_direct_preprocess_active === null
+              ? null : Number(acceleration.yuv_direct_preprocess_active), "1"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -3758,6 +3876,14 @@
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>Media PTS (s)</th><th>EQI</th>${EQI_COMPONENTS.map(name => `<th>${name}</th>`).join("")}<th>Effective seconds</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
   }
 
+  function buildAv14Report(right) {
+    const view = av14Readout(av14Snapshot(right));
+    return `<section class="report-card"><h2>Detection and tracking acceleration</h2>
+      <p>Detection interval: ${view.activeDetectInterval} · YUV direct to NCHW: ${view.yuvDirectPreprocess}</p>
+      <p>Frames processed: ${view.framesProcessed} · Inference skipped: ${view.inferSkippedFrames} · Feature reuse frames: ${view.trackFeatureReusedFrames} · Feature reuse rate: ${view.trackFeatureReuseRate}</p>
+      <p>Latest native snapshot. Skipped frames use flow prediction. Feature reuse is measured across all processed frames, not source frames or browser samples.</p></section>`;
+  }
+
   function buildAv13Report(right) {
     const data = av13Snapshot(right);
     const rows = LATENCY_STAGES.map(stage => `<tr><th scope="row">${stage}</th>${LATENCY_PERCENTILES.map(key =>
@@ -3909,6 +4035,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${buildAv13Report(qc)}
+      ${buildAv14Report(qc)}
       <section class="report-card"><p>Actual decoder: <code>${escapeHtml(mediaBackendLabel(latestRouting))}</code> · Latest PTS: ${formatInteger(latestRouting?.pts_us)} us.</p>${summary}</section>
       ${charts}
       <section class="report-card"><h2>Frame telemetry · latest ${Math.min(valid.length, 200)} samples</h2><div class="table-wrap"><table><thead><tr><th>Frame</th><th>E2E</th><th>BBox area</th><th>Mask source</th><th>Mask Area / Circularity</th><th>Mask diameter</th><th>BBox overestimate</th><th>Load Governor</th><th>Stage 2 runs</th><th>Stage 2 Backend</th><th>Forceps</th><th>Scale</th><th>Physical Size (mm)</th><th>EP device</th><th>Calibrated sweep</th><th>Relative depth</th><th>Axial score</th><th>Depth source</th><th>Coverage S / I / L / R</th><th>Blind spots</th><th>JPEG encode</th><th>Decode / Quality / Preprocess / Infer / Postprocess / Tracker / Stream pack / Demux / Media decode / Color convert</th><th>RTP packets / bytes</th><th>RTP drops / send errors</th><th>300–3400 Hz RMS / ZCR</th><th>Noise suppressed</th><th>PiP</th><th>Working set</th><th>Worker state</th><th>Worker queue</th><th>Audio capture queue</th><th>Audio cue queue</th><th>Audio marker queue</th><th>Stream encode</th><th>ABR target / loss</th><th>RTCP feedback</th><th>RTCP jitter</th><th>Receiver reports</th><th>OSD SIMD</th><th>Async encode queue</th><th>Encode dropped frames</th><th>Async encode duration</th><th>RTSP status / port</th><th>RTSP active sessions</th><th>YUV SIMD</th><th>Auxiliary video</th><th>Log entries dropped</th><th>Log queue current / high-water</th><th>RTSP TCP / UDP sessions</th><th>AAC RTP packets sent</th><th>Event clips saved</th><th>Active confidence threshold</th><th>Latest saved clip</th><th>AVC codec string</th><th>RTSP sessions reaped</th><th>RTCP NACK received</th><th>RTP retransmitted packets</th><th>Shared-memory frames published</th><th>HLS segments / sequence</th><th>Vascular enhancement</th><th>Native first output</th></tr></thead><tbody>${rows}</tbody></table></div></section>
@@ -3991,6 +4118,7 @@
       }
       cuePlayer.reset("disconnect");
       av2Stream.close();
+      cancelIntervalUpdate();
       av8HealthRevision += 1;
       av8HealthRequest = null;
       clipTriggerPending = false;
@@ -4079,6 +4207,7 @@
     });
     dom.confidenceRange.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceRange));
     dom.confidenceInput.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceInput));
+    dom.detectIntervalSelect.addEventListener("change", updateDetectInterval);
     dom.saveClipBtn.addEventListener("click", requestEventClip);
     dom.clipReviewBtn.addEventListener("click", () => {
       if (!dom.clipReviewDrawer.open) dom.clipReviewDrawer.showModal();

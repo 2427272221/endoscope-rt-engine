@@ -171,7 +171,7 @@ def format_summary_row(row):
     for field in SUMMARY_FIELDS:
         value = row.get(field)
         # Keep separately archived measurements and qualitative evidence unchanged.
-        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "architecture"}:
+        if isinstance(value, str) or row.get("experiment") in {"p6", "p7", "av1", "av2", "av3", "av4", "av5", "av6", "av7", "av8", "av9", "av10", "av11", "av12", "av13", "av14", "architecture"}:
             formatted[field] = "" if value is None else str(value)
         elif field in (
             "frames_captured",
@@ -512,8 +512,8 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith("AV13 "):
-                run["av13"] = json.loads(line[5:])
+            if line.startswith(("AV13 ", "AV14 ")):
+                run[line[:4].lower()] = json.loads(line[5:])
         # The CLI includes a possible dropped prefix before the first result.
         run["effective_fps"] = float(re.search(r"effective_fps=([\d.]+)", completed.stdout)[1])
         run["span_s"] = run["frames_inferred"] / run["effective_fps"]
@@ -1667,6 +1667,124 @@ def refresh_av13(archive_path):
     print(f"Published AV13 observations from {source}; {count} rows", flush=True)
 
 
+def validate_av14(result):
+    n = TEST_FRAMES['102.mp4']
+    native = result['native']
+    if (result['experiment'] != 'av14' or result['source_clip'] != '102' or result['requested_frames'] != n or
+            native['frames'] != n or native['avx2'] is not True or not 0 < native['mean_ms'] < math.inf or
+            not 0 <= native['max_error'] < 1e-6):
+        raise ValueError('AV14 requires the full paired AVX2/scalar tensor probe')
+    pair_key = 'adjacent_primary_pairs' if result.get('schedule') == 'association-handoff' else 'adjacent_matches'
+    for key, mode in (('baseline', 'D3D11-AsyncPingPong'), ('accelerated', 'CPU-YUV-AVX2')):
+        sample = result[key]
+        fast = key == 'accelerated'
+        skips = sample['infer_skipped_frames']
+        if (sample['schema_version'] != 21 or sample['frames_captured'] != n or sample['frames_processed'] != n or
+                sample['frames_inferred'] + skips != n or sample['gpu_transfer_mode'] != mode or
+                sample['yuv_direct_preprocess_active'] is not fast or sample['reuse_features'] is not fast or
+                sample['flow_scale'] != (.5 if fast else 1) or sample['hsv_stride'] != (2 if fast else 1) or
+                sample['detect_interval'] != ('auto' if fast else 1) or not 0 < sample['effective_fps'] < math.inf or
+                not 0 <= skips <= n * 2 // 3 or len(set(sample['skipped_indices'])) != skips or
+                not 0 <= sample['track_feature_reused_frames'] < n or
+                (not fast and (skips or sample['track_feature_reused_frames'])) or
+                not 0 <= sample['observed_frames'] <= sample['matched_frames'] <= sample['positive_frames'] <= n or
+                not 0 <= sample['same_id_pairs'] <= sample[pair_key] < n or
+                len(sample['centers']) != sample['primary_frames'] or set(sample['latency_ms']) != set(AV13_STAGES)):
+            raise ValueError(f'Incomplete AV14 {key} observations')
+        for stage, values in sample['latency_ms'].items():
+            if (set(values) != set(AV13_PERCENTILES) or not 0 <= values['p50'] <= values['p95'] <= values['p99'] < math.inf or
+                    (values['p50'] == 0) != (stage in ('preprocess', 'infer') and skips * 2 >= n)):
+                raise ValueError(f'Invalid AV14 {key} {stage} percentiles')
+    a, b = result['baseline'], result['accelerated']
+    comparison = result['comparison']
+    if (a['positive_frames'] != b['positive_frames'] or not comparison['paired_frames'] or
+            comparison['paired_frames'] != len(a['centers'].keys() & b['centers'].keys()) or
+            not 0 <= comparison['center_mean_px'] <= comparison['center_max_px'] < math.inf or
+            not 0 <= comparison['center_p95_px'] <= comparison['center_max_px']):
+        raise ValueError('Missing or inconsistent paired tracking observations')
+
+
+def refresh_av14(archive_path):
+    path = Path(archive_path).resolve()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    validate_av14(result)
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    native, paired = result['native'], result['comparison']
+    a, b = result['baseline'], result['accelerated']
+    gain = (b['effective_fps'] / a['effective_fps'] - 1) * 100
+    common = dict(experiment='av14', phase='P21', source=source, video='102.mp4')
+    handoff = result.get('schedule') == 'association-handoff'
+    common['schedule'] = 'association-handoff' if handoff else 'serialized pilot'
+    limits = ('Single sequential pair, not a clinical sensitivity or real-time guarantee. '
+              'IoU >= 0.5 on labeled positive frames, primary track only; predictions are not observations.')
+    rows = []
+    for name, sample in (('AV13 controls', a), ('AV14 auto', b)):
+        rows.append({**common, 'scope': 'rolling-p21', 'variant': name, 'limitations': limits,
+                     **{k: v for k, v in sample.items() if k not in ('latency_ms', 'centers', 'skipped_indices')},
+                     **{f'{p}_{stage}_ms': sample['latency_ms'][stage][p] for stage in AV13_STAGES for p in AV13_PERCENTILES},
+                     **({**paired, 'fps_gain_pct': gain} if sample is b else {})})
+    rows.append({**common, 'scope': 'direct-tensor', 'variant': 'YUV420P AVX2 vs scalar',
+                 'frames_captured': native['frames'], 'mean_ms': native['mean_ms'], 'max_abs_error': native['max_error'],
+                 'limitations': 'AVX2 kernel only, excluding decode and scalar verification.'})
+    matrix = markdown_table(['Stage (ms)', 'AV13 P50', 'P95', 'P99', 'AV14 P50', 'P95', 'P99'], [
+        [stage, *(f"{sample['latency_ms'][stage][p]:.4f}" for sample in (a, b) for p in AV13_PERCENTILES)]
+        for stage in AV13_STAGES])
+    def show(sample, key):
+        value = sample[key]
+        return 'N/A' if value is None else f'{value:.3f}' if isinstance(value, float) else str(value)
+    metrics = markdown_table(['102.mp4', 'AV13 controls', 'AV14 auto'], [
+        [label, show(a, key), show(b, key)] for key, label in (
+            ('decoder', 'Decoder'), ('effective_fps', 'Effective FPS'), ('frames_inferred', 'CNN calls'),
+            ('infer_skipped_frames', 'Predictions'), ('track_feature_reused_frames', 'Reused background frames'),
+            ('positive_frames', 'Labeled positives'), ('observed_coverage_pct', 'Measured primary coverage (%)'),
+            ('matched_coverage_pct', 'Coverage including predictions (%)'),
+            (('adjacent_primary_pairs', 'Adjacent primary pairs') if handoff else ('adjacent_matches', 'Adjacent matched pairs')),
+            ('id_retention_pct', 'Same ID on adjacent pairs (%)'), ('id_switches', 'Primary ID switches'))])
+    if not handoff:
+        print(f'Published AV14 serialized pilot from {source}; {_append_measurements(rows, archive=True)} rows')
+        return
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 26. AV-14 / P21 motion-aware detection and direct CPU tensors', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.19 AV-14 / P21 运动感知调度与 CPU 直通张量', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 14, marker)
+        link = path.name if target == REPORT_PATH else source
+        pilot = 'av14_20261231T040418404384Z.json'
+        pilot_link = pilot if target == REPORT_PATH else 'experiments/' + pilot
+        section = f'''{heading}
+
+[242-frame paired measurements]({link}) · effective FPS change **{gain:+.2f}%**.
+
+{matrix}
+
+{metrics}
+
+Primary centers on {paired['paired_frames']} common frames: mean / P95 / max distance **{paired['center_mean_px']:.3f} / {paired['center_p95_px']:.3f} / {paired['center_max_px']:.3f} px** at 560×480. {limits} Coasting can keep a box visible after the lesion leaves. Missing labels are excluded. ID retention compares consecutive frames with a primary output, including predictions, not ground-truth identities. The sparse positive labels have no adjacent matched pairs.
+
+The [serialized pilot]({pilot_link}) regressed from 6.666 to 5.629 FPS. The final scheduler hands the tracker back after association so that the next flow decision and inference can overlap OSD and encoding. The CLI uses one OpenCV thread for half-scale LK to avoid nested worker contention. These are combined changes, not isolated effects. Compare tails as well as medians; host load and order are uncontrolled.
+
+The AV13 column is a fresh control run, not the historical 11.42 FPS archive. Both use FIFO capacity 4, three warmups, two CPU threads, QDQ INT8, FFmpeg file clock, synthetic audio, SIMD OSD and synchronous H.264 event output; no governor, stage 2 or PHI masking on this public clip. Control: `--detect-interval 1 --flow-scale 1 --flow-reuse off --hsv-stride 1 --gpu-preprocess d3d11 --gpu-async on`. AV14: `--detect-interval auto` with half-scale LK, cached background points, 2×2 HSV sampling and CPU YUV input. Effective FPS uses processed frames from first capture through last inference decision, not display FPS. E2E includes encode completion. Percentiles are independent nearest ranks over the last 256 samples; skipped CPU preprocessing and inference contribute zero. Tracking includes the motion gate. The median does not measure the cost of a CNN call when most frames skip it.
+
+416×416 AVX2 YUV420P → RGB NCHW FP32: **{native['mean_ms']:.6f} ms/frame**, maximum absolute difference from scalar **{native['max_error']:.9g}** across all 242 tensors. This excludes decode and verification. CPU inference prefers software planar decoding; BGR remains necessary for quality, display and appearance. Redacted images use masked BGR. An explicit D3D11 selection retains the GPU route.
+
+`--detect-interval 1` remains the default. Fixed `2`/`3` are periodic controls. `auto` requires confident confirmed tracks, stable current flow and no rapid withdrawal, and skips at most twice. A new lesion cannot be discovered by CNN until the next keyframe. `POST /api/config` accepts `{{"detect_interval":"auto"}}` or 1–3. Schema 21 and the offline HTML / research SR JSON report skipped frames, reused points per processed frame and the last tensor path. `rt_engine_poll_latest_view_p21` returns 2296 bytes with the original 2272-byte P20 prefix.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av14.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av14-archive {source}
+```
+
+All 206 historical rows are retained. Each distinct AV14 archive adds three rows once.
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV14 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2046,6 +2164,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av14-archive":
+        refresh_av14(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av13-archive":
         refresh_av13(Path(sys.argv[2]))
         return
@@ -2079,7 +2201,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..13)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..14)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

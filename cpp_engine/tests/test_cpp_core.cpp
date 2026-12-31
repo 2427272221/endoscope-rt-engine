@@ -1805,6 +1805,9 @@ void test_av12_eqi();
 void test_av13_gpu();
 void test_av13_cases();
 void test_av13_p20();
+void test_av14_yuv();
+void test_av14_flow();
+void test_av14_schedule();
 int run_av9_shm_reader(const char* name);
 
 int main(int argc, char** argv) {
@@ -1853,6 +1856,9 @@ int main(int argc, char** argv) {
         {"av13_planar_gpu_and_ping_pong", test_av13_gpu},
         {"av13_case_catalog_recovery", test_av13_cases},
         {"av13_rolling_latency_and_p20_abi", test_av13_p20},
+        {"av14_yuv_tensor", test_av14_yuv},
+        {"av14_flow", test_av14_flow},
+        {"av14_schedule_and_p21", test_av14_schedule},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},
         {"h264_sei_mixed_and_avcc", test_h264_sei_mixed_and_avcc},

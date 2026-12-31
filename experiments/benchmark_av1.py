@@ -295,6 +295,10 @@ def browser_benchmark(directory, executable=None):
                     time.sleep(.05)
                 cdp.evaluate("document.querySelector('#resetBtn').click()")
                 cdp.until("document.querySelector('#statePill').textContent.includes('IDLE')")
+                # IDLE still polls localhost. Unload the live document before
+                # blocking and counting requests from the exported document.
+                cdp.call("Page.navigate", {"url": "about:blank"})
+                cdp.until("location.href==='about:blank' && document.readyState==='complete'")
                 event_start = len(cdp.events)
                 cdp.call("Network.setBlockedURLs", {"urls": ["http://*", "https://*", "ws://*", "wss://*"]})
                 cdp.call("Page.navigate", {"url": report.as_uri()})

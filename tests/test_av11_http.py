@@ -155,7 +155,7 @@ class ClipTimelineHttpTests(unittest.TestCase):
 
     def test_health_unavailable_fields_are_null_and_invalid_srtp_is_rejected_without_echo(self):
         health = self.client.get("/api/health").json()
-        self.assertEqual(health["schema_version"], 20)
+        self.assertEqual(health["schema_version"], 21)
         for field in ("srtp_active", "srtp_protected_packets", "srtp_auth_failures", "hls_variant_count"):
             self.assertIsNone(health[field])
         for factory in (CompareEngine, create_app):

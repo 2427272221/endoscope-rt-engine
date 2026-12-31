@@ -615,6 +615,22 @@ typedef struct RtTelemetryP20 {
     char gpu_transfer_mode[32];
 } RtTelemetryP20;
 
+/* P21, 2296 bytes. Session counters refer to published frames, including
+ * predictions. detect_interval: 0 = motion-aware, 1..3 = fixed cadence. */
+typedef struct RtTelemetryP21 {
+    RtTelemetryP20 p20;
+    uint64_t infer_skipped_frames;
+    uint64_t track_feature_reused_frames;
+    int32_t yuv_direct_preprocess_active;
+    int32_t detect_interval;
+} RtTelemetryP21;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p21(
+    void* engine, RtTelemetryP21* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_detect_interval(void* engine, int32_t interval);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

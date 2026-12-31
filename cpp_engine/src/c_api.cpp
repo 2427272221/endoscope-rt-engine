@@ -37,6 +37,8 @@
 #include "quality_scorer.hpp"
 #include "case_session_store.hpp"
 #include "latency_matrix.hpp"
+#include "detection_schedule.hpp"
+#include "simd_color.hpp"
 #include "dml_binding.hpp"
 
 #include <opencv2/core.hpp>
@@ -121,6 +123,12 @@ static_assert(sizeof(RtTelemetryP19) == 2032 &&
 static_assert(sizeof(RtTelemetryP20) == 2272 && offsetof(RtTelemetryP20, p19) == 0 &&
               offsetof(RtTelemetryP20, latency_ms) == 2032 && offsetof(RtTelemetryP20, active_case_id) == 2200 &&
               offsetof(RtTelemetryP20, total_cases_count) == 2232 && offsetof(RtTelemetryP20, gpu_transfer_mode) == 2240);
+
+static_assert(sizeof(RtTelemetryP21) == 2296 && offsetof(RtTelemetryP21, p20) == 0 &&
+              offsetof(RtTelemetryP21, infer_skipped_frames) == sizeof(RtTelemetryP20) &&
+              offsetof(RtTelemetryP21, track_feature_reused_frames) == 2280 &&
+              offsetof(RtTelemetryP21, yuv_direct_preprocess_active) == 2288 &&
+              offsetof(RtTelemetryP21, detect_interval) == 2292);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -383,15 +391,14 @@ public:
                 throw std::invalid_argument("live network input requires the interruptible ffmpeg demuxer");
             int video_width = 0, video_height = 0;
             dml_.reset();
-            const auto mode = gpu_async_ && demuxer_ == "ffmpeg" ? std::string_view(gpu_preprocess_mode_)
-                : model_->runtime.preprocess_mode(gpu_preprocess_mode_);
+            const auto mode = model_->runtime.preprocess_mode(gpu_preprocess_mode_);
             gpu_preprocessor_ = std::make_unique<rt::D3d11Preprocessor>(mode);
             lookahead_ = {};
             dml_ = bind_dml(*model_);
             if (demuxer_ == "ffmpeg") {
                 media_reader_.set_yuv_simd_enabled(yuv_simd_);
-                media_reader_.set_retain_yuv(gpu_preprocessor_->active());
-                media_reader_.open(video_path, true, io_timeout_ms_);
+                media_reader_.set_retain_yuv(gpu_preprocessor_->active() || model_->runtime.host_binding);
+                media_reader_.open(video_path, !model_->runtime.host_binding || mode == "d3d11", io_timeout_ms_);
                 fps_ = media_reader_.fps();
                 video_width = media_reader_.width();
                 video_height = media_reader_.height();
@@ -526,6 +533,8 @@ public:
         {
             std::lock_guard<std::mutex> publish_lock(publish_mutex_);
             publish_version_ = 0;
+            acceleration_ = {};
+            schedule_ = {};
             last_poll_version_ = 0;
             last_packet_version_ = 0;
             latest_telemetry_ = {};
@@ -804,6 +813,12 @@ public:
         } catch (const std::exception& e) { return fail(RT_RC_ERR_RUNTIME, e.what()); }
     }
 
+    int32_t set_detect_interval(int32_t interval) {
+        if (interval < 0 || interval > 3) return fail(RT_RC_ERR_ARGUMENT, "invalid detection interval");
+        detect_interval_.store(interval);
+        return RT_RC_OK;
+    }
+
     int32_t configure_gpu_preprocess(const char* mode) {
         std::lock_guard lifecycle(lifecycle_mutex_);
         std::lock_guard control(control_mutex_);
@@ -845,6 +860,11 @@ public:
         latency_.snapshot(p.latency_ms);
         rt::set_p20_labels(p, cases_->active_id(), cases_->count(), latest_mode_);
         return p;
+    }
+
+    RtTelemetryP21 p21_snapshot(const RtTelemetryP13& p13) const {
+        return {p20_snapshot(p13), acceleration_.skipped, acceleration_.reused,
+                acceleration_.yuv_direct ? 1 : 0, detect_interval_.load()};
     }
 
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
@@ -1007,7 +1027,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p20_snapshot(p13), state);
+        result = rt::health_json(p21_snapshot(p13), state, publish_version_);
         return result.c_str();
     }
 
@@ -1144,6 +1164,7 @@ public:
             // before replacing either; a failed model load keeps both intact.
             dml_ = started_ ? bind_dml(*replacement) : nullptr;
             model_ = std::move(replacement);
+            schedule_ = {};
         } catch (const std::exception& error) {
             return fail(RT_RC_ERR_RUNTIME, error.what());
         }
@@ -1247,7 +1268,8 @@ public:
                         RtTelemetryP13* p13 = nullptr, RtTelemetryP14* p14 = nullptr,
                         RtTelemetryP15* p15 = nullptr, RtTelemetryP16* p16 = nullptr,
                         RtTelemetryP17* p17 = nullptr, RtTelemetryP18* p18 = nullptr,
-                        RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr) {
+                        RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
+                        RtTelemetryP21* p21 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1261,7 +1283,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p20) *p20 = p20_snapshot(latest_p13_);
+            if (p21) *p21 = p21_snapshot(latest_p13_);
+            else if (p20) *p20 = p20_snapshot(latest_p13_);
             else if (p19) *p19 = p19_snapshot(latest_p13_);
             else if (p18) *p18 = p18_snapshot(latest_p13_);
             else if (p17) *p17 = p17_snapshot(latest_p13_);
@@ -1274,7 +1297,7 @@ public:
             else if ((ended_ || errored_) && p10) *p10 = latest_p10_;
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
-            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
+            return (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 || p19 || p20 || p21) ? (errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK)) : RT_RC_OK;
         }
         const cv::Mat& frame = frame_pool_[latest_slot_];
         const int32_t required_frame_bytes = width_ * height_ * 3;
@@ -1283,7 +1306,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p20) *p20 = p20_snapshot(latest_p13_);
+        if (p21) *p21 = p21_snapshot(latest_p13_);
+        else if (p20) *p20 = p20_snapshot(latest_p13_);
         else if (p19) *p19 = p19_snapshot(latest_p13_);
         else if (p18) *p18 = p18_snapshot(latest_p13_);
         else if (p17) *p17 = p17_snapshot(latest_p13_);
@@ -1625,6 +1649,7 @@ private:
         bool gpu_active = false;
         std::array<char, 128> gpu_adapter{};
         const char* transfer_mode = "CPU-AVX2";
+        rt::AccelerationStats acceleration;
         std::string case_id;
     };
 
@@ -1783,7 +1808,7 @@ private:
         if (h264 || mp4_recorder_ || rtp_streamer_ || rtsp_server_ || clip_recorder_) {
             metadata_packet_.pack(packet, track_snapshot, flow_snapshot, job.active_ep.c_str(),
                 job.io_binding, job.dropped, {}, encode_ms, total_start_ns, codec, h264,
-                job.markers);
+                job.markers, {}, &job.acceleration);
             metadata = metadata_packet_.metadata_json();
         }
         if (h264) {
@@ -1885,7 +1910,7 @@ private:
         pending_packet_.pack(packet, track_snapshot, flow_snapshot, job.active_ep.c_str(),
             job.io_binding, job.dropped, h264 ? std::span<const uint8_t>(unit.annexb) :
             std::span<const uint8_t>(jpeg_), encode_ms, total_start_ns,
-            codec, h264, job.markers, job.cues);
+            codec, h264, job.markers, job.cues, &job.acceleration);
         stream_bitrate_kbps_ = pending_packet_.data.size() * fps_ * 8.0 / 1000.0;
         p9.stream_bitrate_kbps = stream_bitrate_kbps_;
         pending_packet_.set_stream_bitrate(stream_bitrate_kbps_);
@@ -1996,7 +2021,7 @@ private:
             try {
                 if (demuxer_ == "ffmpeg") {
                     if (reopen_requested_.exchange(false)) {
-                        media_reader_.open(video_path_, true, io_timeout_ms_);
+                        media_reader_.open(video_path_, !model_->runtime.host_binding || gpu_preprocess_mode_ == "d3d11", io_timeout_ms_);
                         rebase_requested_.store(true);
                     }
                     if (!lookahead_.media.bgr.empty()) {
@@ -2078,24 +2103,41 @@ private:
             finish_case();
             quality_case_ = case_id;
             quality_scorer_.reset();
+            schedule_ = {};
             confirmed_track_ids_.clear();
             export_has_lesion_ = false;
         }
         const auto phi_start = steady_now_ns();
         const int masked = prefetched ? prepared.masked : rt::mask_phi(frame, phi_mode_);
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
+        const auto quality_start_ns = steady_now_ns();
+        const auto quality = rt::eval_frame_quality(frame.data, width_, height_, gray_.data());
+        const auto quality_done_ns = steady_now_ns();
+        const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
+        const int interval = detect_interval_.load();
+        tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
+        const bool skipped = schedule_.skip(interval, *tracker_, gray_view, static_cast<int>(frame_index_));
+        const auto flow_done_ns = steady_now_ns();
         const auto preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "tensor_preprocess", "pipeline", frame_index_);
         auto& gpu = *gpu_preprocessor_;
-        const bool planar = prepared.submitted || (gpu.active() && media.yuv && !masked);
-        bool direct = planar && !prepared.submitted && dml_ != nullptr;
+        const bool yuv_direct = model_->runtime.host_binding && gpu_preprocess_mode_ != "d3d11" &&
+            media.yuv && !media.yuv.nv12 && !masked && !prepared.submitted;
+        const bool planar = prepared.submitted || (gpu.active() && media.yuv && !masked && !yuv_direct);
+        bool direct = !skipped && planar && !prepared.submitted && dml_ != nullptr;
+        bool simd = false;
         const bool host_bgr = !planar && model_->runtime.preprocess_mode(gpu_preprocess_mode_) == "cpu";
         float* tensor = model_->tensor.data();
         if (direct) {
             try { gpu.dispatch_bound(media.yuv, kModelSize); }
             catch (const std::exception&) { dml_.reset(); direct = false; }
         }
-        if (!direct) {
+        if (skipped) {
+            // A hot switch can leave one pre-submitted ticket from interval 1.
+            if (prepared.submitted) gpu.receive(tensor);
+        } else if (yuv_direct) {
+            simd = rt::preprocess_yuv420p(media.yuv, kModelSize, tensor, yuv_simd_);
+        } else if (!direct) {
             if (!planar) {
                 (host_bgr ? cpu_preprocessor_ : gpu).process(frame.data, width_, height_, kModelSize, tensor);
             } else if (!gpu_async_) {
@@ -2109,12 +2151,7 @@ private:
         preprocess_trace.end();
         bool gpu_active = !host_bgr && gpu.active();
         const bool used_async = planar && gpu_async_ && !direct;
-        if (gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
-
-        const std::uint64_t quality_start_ns = steady_now_ns();
-        const rt::FrameQuality quality =
-            rt::eval_frame_quality(frame.data, width_, height_, gray_.data());
-        const std::uint64_t quality_done_ns = steady_now_ns();
+        if (interval == 1 && gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
 
         const std::uint64_t infer_start_ns = steady_now_ns();
         ScopedTraceEvent infer_trace(&profiler_, "ort_infer", "pipeline", frame_index_);
@@ -2127,15 +2164,20 @@ private:
                 gpu_active = gpu.active();
             }
         }
-        if (!direct) model_->run();
+        if (!skipped && !direct) model_->run();
         const std::uint64_t infer_done_ns = steady_now_ns();
         infer_trace.end();
 
         const std::uint64_t postprocess_start_ns = steady_now_ns();
         ScopedTraceEvent postprocess_trace(&profiler_, "postprocess", "pipeline", frame_index_);
-        rt::DetectionScratch detection_scratch;
-        rt::decode_detections(model_->output.data(), model_->shape.channels, model_->shape.boxes,
-                              width_, height_, kModelSize, detection_scratch, frame_config.conf_threshold);
+        auto& detection_scratch = detection_scratch_;
+        if (skipped) {
+            detection_scratch.kept.clear();
+            detection_scratch.forceps.clear();
+        } else {
+            rt::decode_detections(model_->output.data(), model_->shape.channels, model_->shape.boxes,
+                                  width_, height_, kModelSize, detection_scratch, frame_config.conf_threshold);
+        }
         std::vector<rt::TrackDetection> track_detections;
         track_detections.reserve(detection_scratch.kept.size());
         for (const rt::Detection& kept : detection_scratch.kept) {
@@ -2147,13 +2189,11 @@ private:
         const std::uint64_t postprocess_done_ns = steady_now_ns();
         postprocess_trace.end();
 
-        const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const std::uint64_t tracker_start_ns = steady_now_ns();
-        tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
         const rt::TrackerFrame tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.blur_score, quality.glare_ratio,
-            static_cast<double>(frame_index_) / fps_, {}, frame);
+            static_cast<double>(frame_index_) / fps_, {}, frame, skipped);
         const std::uint64_t tracker_done_ns = steady_now_ns();
 
         const int requested_modality = modality_mode_.load(std::memory_order_acquire);
@@ -2231,13 +2271,14 @@ private:
         telemetry.fov_area = tracked.fov_area;
         telemetry.cam_dx = tracked.cam_dx;
         telemetry.cam_dy = tracked.cam_dy;
-        telemetry.last_preprocess_ms = prepared.submit_ms + ms_between(preprocess_start_ns, preprocess_done_ns);
+        telemetry.last_preprocess_ms = skipped && !prepared.submitted ? 0.0 :
+            prepared.submit_ms + ms_between(preprocess_start_ns, preprocess_done_ns);
         telemetry.last_quality_ms = ms_between(quality_start_ns, quality_done_ns);
-        telemetry.last_infer_ms = ms_between(infer_start_ns, infer_done_ns);
+        telemetry.last_infer_ms = skipped ? 0.0 : ms_between(infer_start_ns, infer_done_ns);
         telemetry.last_decode_ms = ms_between(decode_start_ns, decode_done_ns);
         telemetry.last_postprocess_ms =
             ms_between(postprocess_start_ns, postprocess_done_ns);
-        telemetry.last_tracker_ms = ms_between(tracker_start_ns, tracker_done_ns);
+        telemetry.last_tracker_ms = ms_between(quality_done_ns, flow_done_ns) + ms_between(tracker_start_ns, tracker_done_ns);
         telemetry.last_total_ms = ms_between(total_start_ns, render_done_ns);
         RtRadar radar{};
         std::copy_n(tracked.quadrant_coverage.begin(), 4, radar.quadrant_coverage);
@@ -2353,7 +2394,8 @@ private:
         media_job.vascular_enhance_active = enhanced;
         media_job.quality = quality_score;
         media_job.gpu_active = gpu_active;
-        media_job.transfer_mode = !gpu_active ? "CPU-AVX2" : direct ? "D3D11-DirectML-IoBinding" :
+        media_job.transfer_mode = yuv_direct ? (simd ? "CPU-YUV-AVX2" : "CPU-YUV-Scalar") :
+            !gpu_active ? "CPU-AVX2" : direct ? "D3D11-DirectML-IoBinding" :
             used_async ? "D3D11-AsyncPingPong" : "D3D11-Sync";
         const auto& adapter_name = (gpu_active ? gpu : cpu_preprocessor_).adapter_name();
         std::copy_n(adapter_name.data(), std::min(adapter_name.size(), media_job.gpu_adapter.size() - 1),
@@ -2367,6 +2409,13 @@ private:
             auto& p9 = p10.p9;
             latest_p13_ = p13;
             latest_quality_ = quality_score;
+            ++acceleration_.processed;
+            acceleration_.skipped += skipped;
+            acceleration_.reused += tracked.features_reused;
+            acceleration_.interval = interval;
+            if (skipped) media_job.transfer_mode = latest_mode_;
+            else acceleration_.yuv_direct = yuv_direct;
+            media_job.acceleration = acceleration_;
             latest_gpu_active_ = media_job.gpu_active;
             latest_mode_ = media_job.transfer_mode;
             latest_gpu_adapter_ = media_job.gpu_adapter.data();
@@ -2411,6 +2460,10 @@ private:
     bool gpu_async_ = true;
     const char* latest_mode_ = "CPU-AVX2";
     rt::LatencyMatrix latency_;
+    std::atomic<int> detect_interval_{1};
+    rt::DetectionSchedule schedule_;
+    rt::DetectionScratch detection_scratch_;
+    rt::AccelerationStats acceleration_;
     std::shared_ptr<rt::CaseSessionStore> cases_;
     std::string quality_case_, export_case_;
     std::mutex clip_mutex_;
@@ -3021,9 +3074,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p20(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p21(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":20,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":21,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3207,6 +3260,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_detect_interval(void* engine, int32_t interval) {
+    try {
+        return engine ? static_cast<Engine*>(engine)->set_detect_interval(interval) : RT_RC_ERR_ARGUMENT;
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p21(
+    void* engine, RtTelemetryP21* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 
