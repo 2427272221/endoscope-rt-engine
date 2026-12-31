@@ -41,7 +41,11 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 27)
+            self.assertEqual(data["schema_version"], 28)
+            self.assertIs(type(data["uncovered_quadrant_mask"]), int)
+            self.assertIn(data["uncovered_quadrant_mask"], range(16))
+            for key in ("sweep_depth_mm", "sweep_arc_length_px"):
+                self.assertGreaterEqual(data[key], 0, key)
             self.assertIs(type(data["frame_infer_skipped"]), bool)
             for key in ("kalman_cov_rx", "kalman_cov_ry", "last_frame_infer_ms", "last_frame_track_ms"):
                 self.assertGreaterEqual(data[key], 0, key)
@@ -136,7 +140,9 @@ class NativeStreamTests(unittest.TestCase):
                 check_hud(health, trail, radar)
                 self.assertEqual(stepped["active_track_trail_len"], health["active_track_trail_len"])
                 for key in ("kalman_cov_rx", "kalman_cov_ry", "kalman_cov_angle_rad",
-                            "last_frame_infer_ms", "last_frame_track_ms", "frame_infer_skipped"):
+                            "last_frame_infer_ms", "last_frame_track_ms", "frame_infer_skipped",
+                            "sweep_depth_mm", "sweep_arc_length_px", "uncovered_quadrant_mask",
+                            "sweep_dx_px", "sweep_dy_px"):
                     self.assertEqual(stepped[key], health[key], key)
                 self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (privacy, hud))
                 self.assertEqual(stepped["privacy_masked_ratio"] > 0, privacy != 3)

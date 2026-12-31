@@ -162,6 +162,7 @@ class P7Contracts(unittest.TestCase):
     def test_sr_download_and_missing_measurements(self):
         js = (ROOT/'web/app.js').read_text('utf8')
         names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|av14Snapshot|av15Snapshot|hasAv16Telemetry|av16Snapshot|av17Snapshot|av18Snapshot|nativeCount|nativeFlag|latencyValue|eqiDecomposition|buildDicomSr|exportDicomSr'
+        names += '|sweepSnapshot|sweepProjection'
         source = '\n'.join(re.findall(r'  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS|PRIVACY_MODES|HUD_STYLES) = .*?;', js)) + '\n'
         source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(',js))
@@ -172,7 +173,7 @@ const r={primary_track_id:7,mask_track_id:7,frame_index:9,mask_frame_index:8,pri
   phi_mode:1,phi_masked_regions:2,hard_cases_mined:3,quadrant_coverage:[0,75,80,99],caution_frames:1,rapid_frames:2,
   frame_width:560,frame_height:480};
 let blob, clicked=false;
-const latest={right:r}, lesionGroups=new Map([[7,lesionMeasurement(r)]]);
+const latest={right:r}, lesionGroups=new Map([[7,lesionMeasurement(r)]]), sweepPath=[];
 const link={click:()=>{clicked=true},remove:()=>{}},
   document={createElement:()=>link,body:{appendChild:()=>{}}},window={setTimeout:()=>{}};
 const URL={createObjectURL:b=>{blob=b;return 'blob:test'}};
@@ -215,6 +216,7 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
     def test_measurement_and_unknown_value_boundaries(self):
         js = (ROOT/'web/app.js').read_text('utf8')
         names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|av14Snapshot|av15Snapshot|hasAv16Telemetry|av16Snapshot|av17Snapshot|av18Snapshot|nativeCount|nativeFlag|latencyValue|eqiDecomposition|buildDicomSr'
+        names += '|sweepSnapshot'
         source = '\n'.join(re.findall(r'  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS|PRIVACY_MODES|HUD_STYLES) = .*?;', js)) + '\n'
         source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(', js))

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "quality_scorer.hpp"
 #include "rt_c_api.h"
 #include <algorithm>
 #include <cstdint>
@@ -280,6 +281,7 @@ struct AccelerationStats {
     VisualStats visuals{};
     bool clip_triggered = false;
     FramePredictionStats frame_prediction{};
+    SweepStats sweep{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -428,6 +430,29 @@ inline std::string health_json(const RtTelemetryP27& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":26"), 19, "\"schema_version\":27");
     json.pop_back();
     append_p27_json(std::back_inserter(json), p, p.last_frame_infer_ms, p.last_frame_track_ms);
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP28 idle_p28(std::string_view id, std::uint64_t count, int interval = 1,
+                              bool spin = false, bool fused = true, int privacy = RT_PRIVACY_VIGNETTE,
+                              int hud = RT_HUD_PRECISION, bool trail = true, bool radar = true) {
+    return {idle_p27(id, count, interval, spin, fused, privacy, hud, trail, radar), 0, 0, 0x0f, 0, 0};
+}
+
+template<class Output, class Stats>
+inline void append_p28_json(Output out, const Stats& stats) {
+    std::format_to(out, R"(,"sweep_depth_mm":{},"sweep_arc_length_px":{},"uncovered_quadrant_mask":{},)"
+                   R"("sweep_dx_px":{},"sweep_dy_px":{})",
+                   stats.sweep_depth_mm, stats.sweep_arc_length_px, stats.uncovered_quadrant_mask,
+                   stats.sweep_dx_px, stats.sweep_dy_px);
+}
+
+inline std::string health_json(const RtTelemetryP28& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p27, state, processed);
+    json.replace(json.find("\"schema_version\":27"), 19, "\"schema_version\":28");
+    json.pop_back();
+    append_p28_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }

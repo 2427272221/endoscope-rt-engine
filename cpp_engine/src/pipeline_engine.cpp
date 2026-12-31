@@ -344,7 +344,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "infer_skipped,features_reused,yuv_direct_preprocess_active,primary_x1,primary_y1,primary_x2,primary_y2,"
               "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns,"
               "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio,"
-              "gray_plane_reused,blur_suppressed,glare_suppressed\n";
+              "gray_plane_reused,blur_suppressed,glare_suppressed,"
+              "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -431,7 +432,10 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                << std::setprecision(6) << ',' << row.artifact_ms << ',' << row.blur_score << ',' << row.artifact_flagged
                << ',' << row.confidence_scale << ',' << row.artifact_suppressed << ',' << row.top_polyp_score
                << ',' << row.quality_index.clear_frame_ratio << ',' << row.gray_plane_reused
-               << ',' << row.blur_suppressed << ',' << row.glare_suppressed << '\n';
+               << ',' << row.blur_suppressed << ',' << row.glare_suppressed
+               << ',' << row.quality_index.sweep.sweep_depth_mm << ',' << row.quality_index.sweep.sweep_arc_length_px
+               << ',' << row.quality_index.sweep.uncovered_quadrant_mask
+               << ',' << row.quality_index.sweep.sweep_dx_px << ',' << row.quality_index.sweep.sweep_dy_px << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -1088,9 +1092,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 if (pace_fifo && !input_queue.wait_for_space()) break;
                 MediaFrame media;
                 std::uint64_t source_ts_us, capture_ns, read_start_ns, read_end_ns;
+                std::int64_t source_pts_us = -1;
                 if (replay) {
                     if (!playback.pop(sample)) break;
                     source_ts_us = sample.frame.capture_ts_us;
+                    source_pts_us = static_cast<std::int64_t>(source_ts_us);
                     frame = cv::Mat(kFrameHeight, kFrameWidth, CV_8UC3, sample.frame.payload.data());
                     read_start_ns = sample.read_start_ns;
                     read_end_ns = sample.read_end_ns;
@@ -1122,7 +1128,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 rebase = true;
                             }
                             ok = media_reader.read(media);
-                            if (ok) frame = std::move(media.bgr);
+                            if (ok) {
+                                source_pts_us = media.pts_us;
+                                frame = std::move(media.bgr);
+                            }
                         } else {
                             if (reopen) {
                                 if (!capture.open(config.video)) throw std::runtime_error("cannot reopen live-loop source");
@@ -1134,6 +1143,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto fallback = static_cast<std::int64_t>(std::llround(frame_index * 1e6 / fps));
                             media.pts_us = std::isfinite(timestamp) && timestamp >= 0 && timestamp < static_cast<double>(INT64_MAX)
                                 ? static_cast<std::int64_t>(std::llround(timestamp)) : fallback;
+                            source_pts_us = media.pts_us;
                             if (!rebase && media.pts_us <= last_opencv_pts)
                                 media.pts_us = std::max(fallback, last_opencv_pts +
                                     std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1e6 / fps))));
@@ -1213,6 +1223,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 slot->capture_ns = capture_ns;
                 slot->video_decode_ms = decode_ms;
                 slot->pts_us = static_cast<std::int64_t>(source_ts_us);
+                slot->source_pts_us = source_pts_us;
                 slot->demux_ms = media.demux_ms;
                 slot->media_decode_ms = media.decode_ms;
                 slot->sws_ms = media.sws_ms;
@@ -1525,8 +1536,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
                     row.gpu_preprocess_active = skipped ? previous->gpu_preprocess_active : slot->gpu_preprocess_active;
-                    row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->pts_us, video_fps,
-                                                            artifact.artifact_flagged);
+                    row.quality_index = scorer.observe_frame(tracked, mask, optical_modality, slot->source_pts_us,
+                                                            video_fps, artifact.artifact_flagged);
+                    acceleration.sweep = row.quality_index.sweep;
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
@@ -2033,6 +2045,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av19_json = R"({"schema_version":26)";
     append_p26_json(std::back_inserter(summary.av19_json), acceleration.visuals);
     summary.av19_json += '}';
+    summary.av21_json = R"({"schema_version":28)";
+    append_p28_json(std::back_inserter(summary.av21_json), acceleration.sweep);
+    summary.av21_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

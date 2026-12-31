@@ -456,10 +456,14 @@
     rafFrames: 0, videoFrames: 0, leftVideoFrames: 0,
     renderedVideoFrames: 0, leftRenderedVideoFrames: 0, chartRefreshes: 0,
     loupeSamples: 0, ellipsePaints: 0, contourPaints: 0, waterfallPaints: 0, extrapolatedRows: 0,
+    drawMs: 0, lumenPaints: 0, gpuLoupePaints: 0, gpuContourPaints: 0, anchorPaints: 0,
   };
   Object.defineProperty(window, "av1Performance", {
     value: () => Object.freeze({
       ...observedPerformance,
+      frameIndex: latestRightFrame, totalFrames: latest.totalFrames,
+      ...sweepSnapshot(latest.right),
+      lumenBackend: opticalCockpit?.backend, sweepSamples: sweepPath.length,
       timeOrigin: performance.timeOrigin,
       startedAt: performanceStartedAt,
       now: performance.now(),
@@ -990,17 +994,35 @@
     return ["scan", "LIVE SCAN"];
   }
 
-  function applySpectralContrast(ctx, width, height) {
-    const image = ctx.getImageData(0, 0, width, height);
-    const pixels = image.data;
-    // Preserve black and attenuate red. Green/blue supply the simulated narrowband contrast.
-    for (let i = 0; i < pixels.length; i += 4) {
-      const g = pixels[i + 1], b = pixels[i + 2];
-      pixels[i] = (g * .74 + b * .26) * .62;
-      pixels[i + 1] = (g - 64) * 1.42 + 64;
-      pixels[i + 2] = (g * .38 + b * .62 - 58) * 1.34 + 58;
+  // The fallback and event stills use the same sRGB matrix without JS pixel readback.
+  function drawSpectral(ctx, image, ...rect) {
+    ctx.save();
+    ctx.filter = "url(#nbiContrast)";
+    ctx.drawImage(image, ...rect);
+    ctx.restore();
+  }
+
+  const sweepPath = [];
+  function sweepSnapshot(frame) {
+    const mask = nativeCount(frame?.uncovered_quadrant_mask);
+    return {
+      sweep_depth_mm: latencyValue(frame?.sweep_depth_mm),
+      sweep_arc_length_px: latencyValue(frame?.sweep_arc_length_px),
+      uncovered_quadrant_mask: mask <= 15 ? mask : null,
+    };
+  }
+
+  function recordSweep(frame) {
+    const { sweep_depth_mm: z, sweep_arc_length_px: arc, uncovered_quadrant_mask: mask } = sweepSnapshot(frame);
+    if (z === null || arc === null || mask === null || !isFiniteNumber(frame.sweep_dx_px) || !isFiniteNumber(frame.sweep_dy_px)) return;
+    const last = sweepPath.at(-1);
+    // Bound long sessions, retaining the start and integrating every received delta exactly once.
+    if (sweepPath.length === 512) {
+      for (let i = 1; i < 256; ++i) sweepPath[i] = sweepPath[2 * i];
+      sweepPath.length = 256;
     }
-    ctx.putImageData(image, 0, 0);
+    sweepPath.push({ x: (last?.x ?? 0) + frame.sweep_dx_px, y: (last?.y ?? 0) + frame.sweep_dy_px,
+      z, arc, mask, coverage: radarCoverage(frame) ?? [0, 0, 0, 0] });
   }
 
   function bindWipe(input) {
@@ -1035,11 +1057,34 @@
       this.caption = get("wipeFrameInfo");
       this.applyWipe = bindWipe(this.slider);
       this.motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-      this.roi = document.createElement("canvas");
-      this.roi.width = this.roi.height = 144;
-      this.roiContext = this.roi.getContext("2d", { willReadFrequently: true });
+      this.effects = get("effectsToggle");
+      this.lumenToggle = get("lumenToggle");
+      this.mode = get("lumenMode");
+      this.lumenCanvas = get("lumenCanvas");
+      this.metrics = get("sweepMetrics");
+      this.hint = get("lumenHint");
+      this.backendLabel = get("lumenBackend");
+      const invalidate = () => { this.lumenDirty = true; this.schedule(); };
+      this.lumen = new window.LumenRenderer(this.lumenCanvas, get("lumenResetBtn"), invalidate);
+      this.filters = new window.OpticalFilters(get("opticalFilterCanvas"), () => this.schedule());
+      this.lumenVisible = true;
+      this.effects.addEventListener("change", () => {
+        document.body.classList.toggle("effects-off", !this.effects.checked);
+        this.overlay.hidden = !this.effects.checked;
+        if (!this.effects.checked) this.filters.begin(null);
+        rightView.draw();
+        this.refreshWaterfall();
+        invalidate();
+      });
+      this.lumenToggle.addEventListener("change", () => {
+        get("lumenPanel").hidden = !this.lumenToggle.checked;
+        invalidate();
+      });
+      this.mode.addEventListener("change", invalidate);
+      if (window.ResizeObserver) new ResizeObserver(invalidate).observe(this.lumenCanvas);
+      else window.addEventListener("resize", invalidate);
       this.capture = document.createElement("canvas");
-      this.captureContext = this.capture.getContext("2d", { willReadFrequently: true });
+      this.captureContext = this.capture.getContext("2d");
       const hatch = document.createElement("canvas");
       hatch.width = hatch.height = 6;
       const hatchContext = hatch.getContext("2d");
@@ -1050,9 +1095,13 @@
       this.hatch = this.trace.createPattern(hatch, "repeat");
       this.paint = now => {
         this.raf = 0;
+        if (!this.effects.checked) return;
+        const start = performance.now();
         const animate = this.opticsVisible && this.drawOptics(now);
         const scroll = this.waterfallDirty && this.drawWaterfall(now);
         this.waterfallDirty = scroll;
+        if (this.lumenDirty && this.lumenVisible && this.lumenToggle.checked && this.source) this.drawLumen();
+        observedPerformance.drawMs += performance.now() - start;
         if (animate || scroll) this.schedule();
       };
       this.button.addEventListener("click", () => this.toggleTheater());
@@ -1070,6 +1119,10 @@
       else window.addEventListener("resize", () => this.refreshWaterfall());
       if (window.IntersectionObserver) {
         this.traceVisible = false;
+        new IntersectionObserver(([entry]) => {
+          this.lumenVisible = entry.isIntersecting;
+          if (this.lumenVisible) invalidate();
+        }).observe(this.lumenCanvas);
         new IntersectionObserver(([entry]) => {
           this.opticsVisible = entry.isIntersecting;
           if (this.opticsVisible) this.schedule();
@@ -1093,6 +1146,12 @@
       this.keyframes = [];
       this.pendingEvents = new Map();
       this.source = this.pointer = this.target = this.sampled = null;
+      this.lumen.clear();
+      this.filters.begin(null);
+      this.backend = null;
+      this.backendLabel.textContent = "STANDBY";
+      this.metrics.textContent = "Depth -- mm · Arc -- px · Uncovered --";
+      this.hint.hidden = false;
       this.lastUpdate = 0;
       this.panel.dataset.rim = "scan";
       this.status.textContent = "STANDBY";
@@ -1113,6 +1172,7 @@
     }
 
     accept(frame, events) {
+      if (!this.effects.checked) return;
       const stages = stageSnapshot(frame);
       if (stages) {
         this.samples.push(stages);
@@ -1138,12 +1198,27 @@
         if (this.status.textContent !== label) this.status.textContent = label;
       }
       this.source = { image: view.image, frame, x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
+      if (!this.effects.checked) return;
+      this.lumenDirty = true;
       const events = this.pendingEvents.get(frame.frame_index);
       if (events) {
         this.pendingEvents.delete(frame.frame_index);
         this.captureKeyframe(view.image, width, height, frame.frame_index, events);
       }
       this.schedule();
+    }
+
+    drawLumen() {
+      const point = sweepPath.at(-1);
+      const track = this.target?.track;
+      const anchor = track?.state === 1 && nativeFlag(track.observed) && !nativeFlag(track.low_conf) ? this.target : null;
+      this.backend = this.lumen.draw(this.source, anchor, sweepPath, this.mode.value);
+      this.hint.hidden = true;
+      if (this.backendLabel.textContent !== this.backend.toUpperCase()) this.backendLabel.textContent = this.backend.toUpperCase();
+      if (point) this.metrics.textContent = `Depth ${point.z.toFixed(1)} mm · Arc ${point.arc.toFixed(1)} px · Uncovered ${blindSpotNames(point.mask).join("/") || "none"}`;
+      this.lumenDirty = false;
+      observedPerformance.lumenPaints += 1;
+      if (anchor && this.mode.value !== "sweep") observedPerformance.anchorPaints += 1;
     }
 
     drawOptics(now) {
@@ -1161,6 +1236,7 @@
       const motion = appState === "running" && !this.motion.matches;
       const ellipse = this.ellipseToggle.checked && target && frame.kalman_cov_rx > 0 && frame.kalman_cov_ry > 0;
       const heat = this.heatToggle.checked && target;
+      this.gpu = this.filters.begin(heat || this.loupeToggle.checked ? source : null);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.save();
       ctx.beginPath(); ctx.rect(x, y, width * scale, height * scale); ctx.clip();
@@ -1196,18 +1272,22 @@
       const rx = Math.max(10, (target.box[2] - target.box[0]) * scale / 2);
       const ry = Math.max(10, (target.box[3] - target.box[1]) * scale / 2);
       const angle = frame.kalman_cov_angle_rad || 0;
-      ctx.save(); ctx.translate(cx, cy); ctx.rotate(angle); ctx.scale(rx, ry);
-      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 2.45);
-      glow.addColorStop(0, "#ffa55a34"); glow.addColorStop(.48, "#42dfbf2a"); glow.addColorStop(1, "#08a6cd00");
-      ctx.fillStyle = glow; ctx.fillRect(-2.45, -2.45, 4.9, 4.9);
-      ctx.restore();
-      const colors = ["#ffcc867d", "#aafbd46e", "#59f4d15e", "#5ce8ff4c", "#4ed1ff38"];
-      ctx.lineWidth = 1;
-      colors.forEach((color, i) => {
-        ctx.strokeStyle = color;
-        const r = 1 + i * .29 + Math.sin(time / 490 + i * .5) * .035;
-        ctx.beginPath(); ctx.ellipse(cx, cy, rx * r, ry * r, angle, 0, 2 * Math.PI); ctx.stroke();
-      });
+      if (this.gpu) {
+        this.filters.contours(cx, cy, rx, ry, angle, time, source.dpr);
+        observedPerformance.gpuContourPaints += 1;
+      } else {
+        ctx.save(); ctx.translate(cx, cy); ctx.rotate(angle); ctx.scale(rx, ry);
+        const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 2.45);
+        glow.addColorStop(0, "#ffa55a34"); glow.addColorStop(.48, "#42dfbf2a"); glow.addColorStop(1, "#08a6cd00");
+        ctx.fillStyle = glow; ctx.fillRect(-2.45, -2.45, 4.9, 4.9);
+        ctx.restore();
+        ctx.lineWidth = 1;
+        ["#ffcc867d", "#aafbd46e", "#59f4d15e", "#5ce8ff4c", "#4ed1ff38"].forEach((color, i) => {
+          ctx.strokeStyle = color;
+          const r = 1 + i * .29 + Math.sin(time / 490 + i * .5) * .035;
+          ctx.beginPath(); ctx.ellipse(cx, cy, rx * r, ry * r, angle, 0, 2 * Math.PI); ctx.stroke();
+        });
+      }
       ctx.fillStyle = "#b8ffdc9c";
       const vectors = frame.flow_vectors;
       for (let i = 0; i < Math.min(36, vectors?.length ?? 0); ++i) {
@@ -1225,10 +1305,6 @@
       const diameter = radius * 2, sourceSide = diameter / (scale * LOUPE_ZOOM);
       const sx = clamp(px, 0, width), sy = clamp(py, 0, height);
       if (this.sampled?.x !== sx || this.sampled?.y !== sy || this.sampled?.side !== sourceSide) {
-        const size = this.roi.width;
-        this.roiContext.clearRect(0, 0, size, size);
-        this.roiContext.drawImage(source.image, sx - sourceSide / 2, sy - sourceSide / 2, sourceSide, sourceSide, 0, 0, size, size);
-        applySpectralContrast(this.roiContext, size, size);
         observedPerformance.loupeSamples += 1;
         this.sampled = { x: sx, y: sy, side: sourceSide };
       }
@@ -1240,8 +1316,15 @@
       ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(lx, ly); ctx.stroke();
       ctx.save();
       ctx.beginPath(); ctx.arc(lx, ly, radius, 0, 2 * Math.PI); ctx.clip();
-      ctx.fillStyle = "#06131b"; ctx.fillRect(lx - radius, ly - radius, diameter, diameter);
-      ctx.drawImage(this.roi, lx - radius, ly - radius, diameter, diameter);
+      if (this.gpu) {
+        this.filters.loupe(source, sx, sy, sourceSide, lx, ly, diameter);
+        observedPerformance.gpuLoupePaints += 1;
+        ctx.clearRect(lx - radius, ly - radius, diameter, diameter);
+      } else {
+        ctx.fillStyle = "#06131b"; ctx.fillRect(lx - radius, ly - radius, diameter, diameter);
+        drawSpectral(ctx, source.image, sx - sourceSide / 2, sy - sourceSide / 2, sourceSide, sourceSide,
+          lx - radius, ly - radius, diameter, diameter);
+      }
       ctx.restore();
       ctx.lineWidth = 1.5; ctx.stroke();
       ctx.beginPath(); ctx.arc(lx, ly, radius - 5, 0, 2 * Math.PI); ctx.stroke();
@@ -1311,7 +1394,7 @@
       this.capture.width = w; this.capture.height = h;
       this.captureContext.drawImage(image, 0, 0, w, h);
       const before = this.capture.toDataURL("image/jpeg", .84);
-      applySpectralContrast(this.captureContext, w, h);
+      drawSpectral(this.captureContext, image, 0, 0, w, h);
       const after = this.capture.toDataURL("image/jpeg", .84);
       const label = (events & TRACK_LOCK) && (events & ARTIFACT) ? "Lock / Artifact" : events & TRACK_LOCK ? "Track lock" : "Artifact suppression";
       this.keyframes.push({ frame, label, before, after, aspect: w / h, artifact: Boolean(events & ARTIFACT) });
@@ -1686,6 +1769,7 @@
       if (!this.ctx || this.cssWidth < 2 || this.cssHeight < 2) {
         return;
       }
+      const start = performance.now();
       const ctx = this.ctx;
       const width = this.cssWidth;
       const height = this.cssHeight;
@@ -1724,8 +1808,11 @@
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(this.image, offsetX, offsetY, drawWidth, drawHeight);
-      this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
-      if (this.side === "right") opticalCockpit?.setView(this, offsetX, offsetY, scale, imageWidth, imageHeight);
+      if (!opticalCockpit || opticalCockpit.effects.checked) this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
+      if (this.side === "right") {
+        opticalCockpit?.setView(this, offsetX, offsetY, scale, imageWidth, imageHeight);
+        observedPerformance.drawMs += performance.now() - start;
+      }
       return true;
     }
 
@@ -3349,6 +3436,7 @@
     latestRightFrame = null;
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
     clearHud();
+    sweepPath.length = 0;
     opticalCockpit?.reset();
     dom.dicomExportBtn.disabled = true;
     updateAudioReadout(null);
@@ -4262,6 +4350,7 @@
     }
     const events = newRight ? frameEvents(right) : 0;
     if (newRight) {
+      recordSweep(right);
       opticalCockpit?.accept(right, events);
       observedPerformance.videoFrames += 1;
       latestRightFrame = right.frame_index;
@@ -4576,7 +4665,33 @@
       /^(CPU(?::AVX2|:generic)?|DML:GPU\d{1,3}|OpenVINO:(CPU|GPU))$/.test(label) ? label : null;
   }
 
-  function buildDicomSr(r, measurements) {
+  function sweepProjection(points) {
+    if (!points.length) return null;
+    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+    const left = Math.min(...xs), top = Math.min(...ys);
+    const w = Math.max(...xs) - left, h = Math.max(...ys) - top;
+    const scale = Math.min(440 / Math.max(w, 1), 140 / Math.max(h, 1));
+    const xy = p => `${(240 + (p.x - left - w / 2) * scale).toFixed(2)},${(90 + (p.y - top - h / 2) * scale).toFixed(2)}`;
+    const end = points.at(-1);
+    const ticks = points.filter((_, i) => i % Math.ceil(points.length / 20) === 0).map(p =>
+      `<circle transform="translate(${xy(p)})" r="2.5" fill="${p.mask ? "#ffbf60" : "#64e5d2"}"><title>${p.z.toFixed(2)} mm · mask ${p.mask}</title></circle>`);
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 180" role="img" aria-label="Sweep XY projection with estimated depth samples">
+      <rect width="480" height="180" rx="8" fill="#06131b"/><path d="M240 0V180M0 90H480" stroke="#284050"/>
+      <polyline points="${points.map(xy).join(" ")}" stroke="#56bdd1" stroke-width="1.6" fill="none"/>${ticks.join("")}
+      <circle transform="translate(${xy(points[0])})" r="6" fill="none" stroke="#fff"/>
+      <circle transform="translate(${xy(end)})" r="4" fill="#ff668b"><title>${end.z.toFixed(2)} mm</title></circle></svg>`;
+  }
+
+  function sweepReport(frame) {
+    const s = sweepSnapshot(frame);
+    if (s.uncovered_quadrant_mask === null || s.sweep_depth_mm === null || s.sweep_arc_length_px === null) return "";
+    return `<section id="sweepReport" class="report-card"><h2>3D Lumen · Sweep XY projection</h2>
+      <p>Estimated depth: ${s.sweep_depth_mm.toFixed(2)} mm · Arc length: ${s.sweep_arc_length_px.toFixed(2)} px · Uncovered mask: ${s.uncovered_quadrant_mask} (${blindSpotNames(s.uncovered_quadrant_mask).join(" / ") || "none"})</p>
+      ${sweepProjection(sweepPath) ?? ""}
+      <p>White: start · Pink: latest · Amber: uncovered quadrants remain. Hover samples for depth. Received motion and image gradients are geometric proxies, not physical 3D reconstruction.</p></section>`;
+  }
+
+  function buildDicomSr(r, measurements, projection = null) {
     // TID 1500 semantic hierarchy, not a DICOM data-set encoding. Local concepts
     // carry explicit units. Missing values stay null (not zero measurements).
     const group = (name, children, code) => ({
@@ -4602,6 +4717,7 @@
     const resilience = av16Snapshot(r);
     const frontend = av17Snapshot(r);
     const visuals = av18Snapshot(r);
+    const spatial = sweepSnapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -4646,6 +4762,8 @@
       ...resilience,
       ...frontend,
       ...visuals,
+      ...spatial,
+      sweep_projection_svg: spatial.sweep_depth_mm === null ? null : projection,
       ...quality,
       EQI: eqiDecomposition(quality),
       Limitations: [
@@ -4668,6 +4786,11 @@
             num("Rapid events", count(r.rapid_events), "1")]),
           group("Mucosal coverage", ["Superior", "Inferior", "Left", "Right"].map((name, i) =>
             num(name, coverage?.[i], "%"))),
+          group("Sweep geometry proxy", [
+            num("Estimated sweep depth", spatial.sweep_depth_mm, "mm"),
+            num("Sweep arc length", spatial.sweep_arc_length_px, "px"),
+            num("Uncovered quadrant mask", spatial.uncovered_quadrant_mask, "1"),
+          ]),
           group("Privacy at latest snapshot", [
             { ValueType: "TEXT", ConceptName: "Corner masking", TextValue:
               Number.isInteger(r.phi_mode) ? ["auto", "corners", "off"][r.phi_mode] ?? null : null },
@@ -4794,7 +4917,7 @@
 
   function exportDicomSr() {
     if (!latest.right) return;
-    const report = buildDicomSr(latest.right, [...lesionGroups.values()]);
+    const report = buildDicomSr(latest.right, [...lesionGroups.values()], sweepProjection(sweepPath));
     const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type: "application/json"}));
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -5128,6 +5251,7 @@
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
+      ${sweepReport(qc)}
       ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}
       ${buildAv13Report(qc, scheduling)}
       ${buildAv14Report(qc, scheduling)}

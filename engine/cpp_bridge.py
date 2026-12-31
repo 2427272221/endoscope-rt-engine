@@ -588,6 +588,23 @@ class RtTelemetryP27(RtTelemetryP26):
 
 
 AV20_FIELDS = tuple(name for name, _ in RtTelemetryP27._fields_)
+
+
+class RtTelemetryP28(RtTelemetryP27):
+    _fields_ = [
+        ("sweep_depth_mm", c_double), ("sweep_arc_length_px", c_double),
+        ("uncovered_quadrant_mask", c_uint32), ("sweep_dx_px", c_float), ("sweep_dy_px", c_float),
+    ]
+
+    def av21_dict(self):
+        return {name: getattr(self, name) for name in AV21_FIELDS}
+
+
+AV21_FIELDS = tuple(name for name, _ in RtTelemetryP28._fields_)
+AV21_IDLE = {"sweep_depth_mm": 0.0, "sweep_arc_length_px": 0.0, "uncovered_quadrant_mask": 15,
+             "sweep_dx_px": 0.0, "sweep_dy_px": 0.0}
+_EXTENDED_POLLS = (("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+                   ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
 _UNCHANGED = object()
@@ -854,8 +871,8 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
-        for suffix, telemetry in (("p27", RtTelemetryP27), ("p26", RtTelemetryP26), ("p25", RtTelemetryP25)):
-            poll = getattr(lib, "rt_engine_poll_latest_view_" + suffix, None)
+        for suffix, telemetry in _EXTENDED_POLLS:
+            poll = getattr(lib, "rt_engine_poll_latest_view" + suffix, None)
             if poll is not None:
                 poll.argtypes = [c_void_p, POINTER(telemetry), *lib.rt_engine_poll_latest_view.argtypes[2:]]
                 poll.restype = c_int32
@@ -1203,7 +1220,7 @@ class CppCoreEngine:
         _visual_mode_codes(privacy_mode, hud_style)
         hud_trail = _normalize_hud_toggle("hud_trail", hud_trail)
         hud_radar = _normalize_hud_toggle("hud_radar", hud_radar)
-        for suffix, telemetry in (("_p27", RtTelemetryP27), ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25),
+        for suffix, telemetry in (*_EXTENDED_POLLS,
                                   ("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
                                   ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
@@ -1221,6 +1238,7 @@ class CppCoreEngine:
             if self._poll_view:
                 self._telemetry = telemetry()
                 break
+        self._reset_sweep()
         self._tracks = (RtTrackInfo * RT_MAX_TRACKS)()
         self._flows = (RtFlowVec * RT_MAX_FLOW_VECTORS)()
         self._track_count = c_int32()
@@ -1397,6 +1415,19 @@ class CppCoreEngine:
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
                    privacy_mode, hud_style, hud_trail, hud_radar)
+
+    def _reset_sweep(self):
+        # The borrowed view persists across starts, before the next frame is polled.
+        if isinstance(self._telemetry, RtTelemetryP28):
+            for key, value in AV21_IDLE.items():
+                setattr(self._telemetry, key, value)
+
+    def av21_telemetry(self):
+        """Read the last polled sweep estimate without advancing either cursor."""
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP28):
+                raise CppCoreUnsupportedError("AV21 telemetry requires the P28 DLL")
+            return self._telemetry.av21_dict()
 
     def av20_telemetry(self):
         with self._lock:
@@ -1957,10 +1988,12 @@ class CppCoreEngine:
             self.packet_ended = False
             self.view_ended = False
             self._borrowed = None
-            return self._check(
+            result = self._check(
                 self._lib.rt_engine_start(handle, os.fsencode(str(video_path))),
                 "rt_engine_start",
             )
+            self._reset_sweep()
+            return result
 
     def pause(self):
         with self._lock:

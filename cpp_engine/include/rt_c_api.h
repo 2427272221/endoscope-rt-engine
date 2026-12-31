@@ -734,6 +734,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p27(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+/* P28, 2488 bytes. Relative research trajectory, not a physical reconstruction. */
+typedef struct RtTelemetryP28 {
+    RtTelemetryP27 p27;
+    double sweep_depth_mm; /* integrated speed estimate, nominal 50 mm FOV diagonal */
+    double sweep_arc_length_px; /* sum of accepted, smoothed 2D step lengths */
+    uint32_t uncovered_quadrant_mask; /* bits 0..3: superior, inferior, left, right below 35% session peak */
+    float sweep_dx_px; /* current smoothed image-space step, zero without valid flow */
+    float sweep_dy_px;
+} RtTelemetryP28;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p28(
+    void* engine, RtTelemetryP28* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

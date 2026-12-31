@@ -86,7 +86,7 @@ class P26BridgeTests(unittest.TestCase):
         fixture = P19Library()
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 27)
+            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
             for key in FIELDS + bridge.AV20_FIELDS:
                 self.assertIsNone(health[key])
                 self.assertEqual(client.post("/api/config", json={key: True}).status_code, 422)
@@ -168,16 +168,16 @@ class P26NativeTests(unittest.TestCase):
             render_annotations=False, async_media=False, audio_source="off", stream_codec="mjpeg",
             phi_mask="off", case_store=self.store, **options)
 
-    def test_p8_through_p27_poll_sentinels_and_prestart_overrides(self):
+    def test_p8_through_p28_poll_sentinels_and_prestart_overrides(self):
         with self.engine(privacy_mode="solid", hud_style="classic", hud_trail="off", hud_radar=True) as core:
             core.start(self.video)
-            for version in range(8, 28):
+            for version in range(8, 29):
                 with self.subTest(version=version):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     view_type = getattr(bridge, f"RtTelemetryP{version}")
                     poll = getattr(core._lib, f"rt_engine_poll_latest_view_p{version}")
-                    # Leave enough guarded space even for a mistaken write of the full P27 ABI.
-                    raw = bytearray(b"\xa5" * (2456 + 32))
+                    # Guard even the largest view against a write past its tail.
+                    raw = bytearray(b"\xa5" * (ctypes.sizeof(bridge.RtTelemetryP28) + 32))
                     view, frame = view_type.from_buffer(raw), bridge.RtFrameView()
                     result = poll(core._handle, ctypes.byref(view), None, 0, None, None, 0, None, ctypes.byref(frame))
                     self.assertEqual(result, bridge.RT_RC_NEW_FRAME)
@@ -188,7 +188,7 @@ class P26NativeTests(unittest.TestCase):
                         self.assertEqual((view.privacy_mask_mode, view.hud_style_mode), (2, 1))
                     if version >= 26:
                         self.assertEqual(view.av19_dict(), dict(zip(FIELDS, (0, 1, 0))))
-                    if version == 27:
+                    if version >= 27:
                         self.assertEqual(view.last_frame_infer_ms, view.last_infer_ms)
                         self.assertEqual(view.last_frame_track_ms, view.last_tracker_ms)
 
@@ -199,7 +199,7 @@ class P26NativeTests(unittest.TestCase):
             gateway._ctx.native_engine = core
             gateway._ctx.active_engine, gateway._ctx.state = "cpp", "paused"
             client.app.state.active_engine = gateway
-            self.assertIs(type(core.telemetry()), bridge.RtTelemetryP27)
+            self.assertIsInstance(core.telemetry(), bridge.RtTelemetryP27)
             for args in ((-2, 0), (0, 2)):
                 self.assertEqual(core._lib.rt_engine_configure_p26(core._handle, *args), bridge.RT_RC_ERR_ARGUMENT)
             for patch in ({"hud_trail": False, "hud_radar": 0}, {"hud_trail": "off", "hud_style": "invalid"},

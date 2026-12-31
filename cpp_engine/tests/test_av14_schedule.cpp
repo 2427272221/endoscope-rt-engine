@@ -16,7 +16,12 @@ void test_av14_schedule() {
                   sizeof(RtTelemetryP20) == 2272 && sizeof(RtTelemetryP21) == 2296 &&
                   sizeof(RtTelemetryP22) == 2328 && sizeof(RtTelemetryP23) == 2360 &&
                   sizeof(RtTelemetryP24) == 2384 && sizeof(RtTelemetryP25) == 2400 &&
-                  sizeof(RtTelemetryP26) == 2416 && sizeof(RtTelemetryP27) == 2456);
+                  sizeof(RtTelemetryP26) == 2416 && sizeof(RtTelemetryP27) == 2456 &&
+                  sizeof(RtTelemetryP28) == 2488);
+    static_assert(offsetof(RtTelemetryP28, p27) == 0 && offsetof(RtTelemetryP28, sweep_depth_mm) == 2456 &&
+                  offsetof(RtTelemetryP28, sweep_arc_length_px) == 2464 &&
+                  offsetof(RtTelemetryP28, uncovered_quadrant_mask) == 2472 &&
+                  offsetof(RtTelemetryP28, sweep_dx_px) == 2476 && offsetof(RtTelemetryP28, sweep_dy_px) == 2480);
     static_assert(offsetof(RtTelemetryP27, p26) == 0 && offsetof(RtTelemetryP27, kalman_cov_rx) == 2416 &&
                   offsetof(RtTelemetryP27, kalman_cov_ry) == 2424 && offsetof(RtTelemetryP27, last_frame_infer_ms) == 2432 &&
                   offsetof(RtTelemetryP27, last_frame_track_ms) == 2440 &&

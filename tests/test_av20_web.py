@@ -40,7 +40,7 @@ class Av20WebTests(unittest.TestCase):
         css = (WEB / 'style.css').read_text(encoding='utf-8')
         self.assertNotRegex(css, r'(?i)@import|url\(\s*[\'\"]?(?:https?:)?//')
 
-    def test_stage_snapshot_signal_and_rgb_transform(self):
+    def test_stage_snapshot_and_lock_signal(self):
         self.run_app(r'''
 const frame={decode_ms:1,quality_ms:2,preprocess_ms:3,last_frame_infer_ms:0,infer_ms:100,
  postprocess_ms:4,last_frame_track_ms:5,tracker_ms:101,stream_encode_ms:6,frame_infer_skipped:true,
@@ -54,11 +54,6 @@ assert.equal(opticalSignal(frame,target)[0],'lock');
 assert.equal(opticalSignal({...frame,withdrawal_status:2},target)[0],'warning');
 assert.equal(opticalSignal({...frame,glare_ratio:.35},null)[0],'warning');
 assert.equal(opticalSignal(frame,null)[0],'scan');
-const data=new Uint8ClampedArray([200,0,0,255,180,125,86,255,242,245,242,210]);
-let pixels;applySpectralContrast({getImageData:()=>({data}),putImageData:image=>pixels=image.data},3,1);
-assert.deepEqual([...pixels.slice(0,4)],[0,0,0,255]);
-assert.ok(pixels[5]>125 && pixels[6]>86 && pixels[4]<180);
-assert.deepEqual([...pixels.slice(9)],[255,255,210]);
 ''')
 
     def test_offline_comparison_and_keyboard_split(self):

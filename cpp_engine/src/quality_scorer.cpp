@@ -20,10 +20,33 @@ const QualityScore& QualityScorer::observe(const QualityObservation& o) {
     return score_;
 }
 
+void QualityScorer::update_sweep(const QualityObservation& o, double seconds) {
+    auto& sweep = score_.sweep;
+    // LK spans the entire source interval. Don't attribute motion across missing
+    // frames, PTS discontinuities (allow half a frame of jitter), or scene cuts.
+    if (seconds <= 0 || o.frame_index != last_frame_ + 1 || !o.coherent_flow ||
+        static_cast<double>(o.pts_us - last_pts_us_) > 1.5e6 * o.frame_seconds ||
+        !std::isfinite(o.cam_dx) || !std::isfinite(o.cam_dy) ||
+        !std::isfinite(o.withdrawal_speed_mm_s) || o.withdrawal_speed_mm_s < 0) {
+        sweep.sweep_dx_px = sweep.sweep_dy_px = 0;
+        smoothing_sweep_ = false;
+        return;
+    }
+    constexpr float alpha = 0.3f; // Match the tracker speed EMA, seeding each new segment directly.
+    sweep.sweep_dx_px = smoothing_sweep_ ? std::lerp(sweep.sweep_dx_px, o.cam_dx, alpha) : o.cam_dx;
+    sweep.sweep_dy_px = smoothing_sweep_ ? std::lerp(sweep.sweep_dy_px, o.cam_dy, alpha) : o.cam_dy;
+    smoothing_sweep_ = true;
+    sweep.sweep_arc_length_px += std::hypot(static_cast<double>(sweep.sweep_dx_px),
+                                             static_cast<double>(sweep.sweep_dy_px));
+    sweep.sweep_depth_mm += o.withdrawal_speed_mm_s * seconds;
+}
+
 bool QualityScorer::accumulate(const QualityObservation& o) {
     // A poll, repeated PTS, backwards seek or duplicate frame is not new evidence.
-    if (o.frame_index <= last_frame_ || o.pts_us < 0 || o.pts_us <= last_pts_us_)
+    if (o.frame_index <= last_frame_ || o.pts_us < 0 || o.pts_us <= last_pts_us_) {
+        update_sweep(o, 0);
         return false;
+    }
     const bool usable = o.usable();
     double seconds = 0;
     if (last_pts_us_ >= 0 && usable && previous_usable_ &&
@@ -31,6 +54,7 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
         seconds = std::min(static_cast<double>(o.pts_us - last_pts_us_) / 1e6,
                            o.frame_seconds);
     }
+    update_sweep(o, seconds);
     last_frame_ = o.frame_index;
     last_pts_us_ = o.pts_us;
     score_.effective_seconds += seconds;
@@ -47,8 +71,11 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
     previous_usable_ = usable;
     previous_modality_ = o.optical_modality;
     if (usable) {
-        for (std::size_t i = 0; i < coverage_.size(); ++i)
+        for (std::size_t i = 0; i < coverage_.size(); ++i) {
             coverage_[i] = std::max(coverage_[i], score_.quadrant_coverage[i]);
+            if (coverage_[i] >= kQuadrantCoverageThreshold)
+                score_.sweep.uncovered_quadrant_mask &= ~(1u << i);
+        }
         for (const auto& lesion : o.lesions) observe_lesion(lesion);
     }
     return true;
@@ -94,6 +121,15 @@ const QualityScore& QualityScorer::observe_frame(const TrackerFrame& tracked,
     observation.rapid = tracked.withdrawal_status == 2;
     observation.optical_modality = optical_modality;
     observation.quadrant_coverage = tracked.quadrant_coverage;
+    // The tracker reports depth-weighted px/s, not physical velocity. Normalize
+    // by a nominal 50 mm field diagonal; a local lesion scale is not a camera scale.
+    if (tracked.frame_gap == 1 && tracked.coherent_flow &&
+        std::isfinite(tracked.fov_diag) && tracked.fov_diag > 0) {
+        observation.coherent_flow = true;
+        observation.cam_dx = tracked.cam_dx;
+        observation.cam_dy = tracked.cam_dy;
+        observation.withdrawal_speed_mm_s = 50.0 * tracked.calibrated_sweep_speed / tracked.fov_diag;
+    }
     if (!accumulate(observation)) return score_;
     if (observation.usable()) {
         // The refiner returns source-paired masks only for its measured primary;

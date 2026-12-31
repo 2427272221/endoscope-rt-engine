@@ -94,6 +94,8 @@ struct PositionCovarianceEllipse {
     float angle_rad = 0.0f;
 };
 
+inline constexpr float kQuadrantCoverageThreshold = 35.0f; // Percent, shared by radar and session coverage.
+
 struct TrackerFrame {
     std::vector<MiningEvent> mining_events;  // New events only, never inferred from cumulative counts.
     int frame_index = 0;
@@ -121,6 +123,7 @@ struct TrackerFrame {
     float fov_diag = 0.0f;
     float cam_dx = 0.0f;
     float cam_dy = 0.0f;
+    bool coherent_flow = false; // Background warp passed support and residual gates.
     float cam_dtheta = 0.0f;  // Radians in image coordinates.
     float cam_scale = 1.0f;
     float camera_sweep_px_s = 0.0f;

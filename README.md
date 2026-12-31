@@ -778,6 +778,26 @@ The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.303
 .venv/Scripts/python.exe experiments/run_ablation.py --av20-archive experiments/av20_20261231T125549647845Z.json
 ```
 
+### 2.26 AV-21 / P28 三维扫查与浏览器视觉层配对实测
+
+[AV-21 原始记录](experiments/av21_20261231T135343043608Z.json) · `Chrome/159.0.8154.113` headless，1440×960，单个浏览器和本地嵌入式服务，`102.mp4`，CPU INT8 QDQ、2 线程、检测间隔 2。按表序各回放一次，固定剧场布局、滚动位置与鼠标位置。在源帧索引 16–220 内，取两组共同观测到的最早与最晚帧为相同边界，以实际计数差和单调时钟计算。只切换 Effects，不改变原生处理、解码、遥测和图表。
+
+| Browser layers | Source window | Seconds | rAF FPS | Draw ms/frame | Received FPS | Rendered FPS | Received total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Effects Off | 17–219 | 11.229 | 55.93 | 0.140 | 12.11 | 12.11 | 168 |
+| Effects On | 17–219 | 10.049 | 55.73 | 7.381 | 13.83 | 13.83 | 170 |
+
+**On 相对 Off 的 rAF 变化：-0.35%**。rAF 是回调率；接收计数为解码后进入右侧应用的不同帧，绘制耗时是右侧视频、光学层、瀑布流和三维视口的主线程绘制提交总耗时除以成功绘制视频帧数，不含异步 GPU 完成或显示延迟。单组顺序实验不能消除负载与顺序效应。AV-20 的 17.82 FPS 来自不同轮次与采样窗，不能据此归因 GPU 加速。控制台错误 0，外部请求 0，离线网络请求 0。
+
+**操作与边界。** `3D Lumen` 独立开关；地形+轨迹、纯轨迹、地形网格三种视图，拖动旋转、滚轮缩放、Reset view 复位。WebGL2 顶点高度来自图像局部亮度梯度与清晰度，标柱随已锁定病灶移动；轨迹用接收帧的平滑全局光流与估计退镜深度，环带表示四象限覆盖。**三维黏膜微地形和扫查轨迹仅为图像梯度与光流的几何可视化代理，不是真实三维内镜深度重建或解剖测量。** WebGL2 片元着色器执行模拟 NBI 和等高线；无 WebGL2 时使用 Canvas 2D 等轴测、局部 SVG 颜色矩阵和矢量等高线。On 采样窗内三维绘制 127 次、GPU 放大镜 127 次、GPU 等高线 127 次。HTML 和研究用途的 SR JSON 包含指标与轨迹俯视 SVG。最新帧传输可能跳帧，浏览器轨迹不是无损记录。
+
+**独立无损复核。** 同一视频通过 DLL 同步逐帧处理 242 帧：`sweep_arc_length_px` = 921.292 px，`sweep_depth_mm` = 44.194 mm，`uncovered_quadrant_mask` 变化（零基帧号:掩码）为 0:0xF → 14:0xB → 16:0xA → 77:0x2。按上、下、左、右从低到高置位，可用帧中覆盖达到 35% 则清位。有效连续步长的二维位移采用 α=0.3 的 EMA；深度按图像扫查速度、源时间与名义 50 mm 视场对角线换算，会话重启清零。`rt_engine_poll_latest_view_p28` 与 `/api/health` schema 28 另提供 `sweep_dx_px`、`sweep_dy_px`；`RtTelemetryP28` 2488 B，前 2456 B 为 P27，保留 P8–P27。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av21.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av21-archive experiments/av21_20261231T135343043608Z.json
+```
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

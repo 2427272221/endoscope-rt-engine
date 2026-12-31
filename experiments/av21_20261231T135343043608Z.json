@@ -1,0 +1,97 @@
+{
+  "video": "102.mp4",
+  "schema_version": 28,
+  "browser": "Chrome/159.0.8154.113",
+  "pair": [
+    {
+      "variant": "Effects Off",
+      "pointer": {
+        "x": 715,
+        "y": 212.6953125
+      },
+      "received_total": 168,
+      "rendered_total": 168,
+      "source_frames": 242,
+      "backend": null,
+      "last_received": 241,
+      "sweep_samples": 168,
+      "first_frame": 17,
+      "last_frame": 219,
+      "observation_seconds": 11.22909999999404,
+      "received_frames": 136,
+      "received_fps": 12.111389158532045,
+      "rendered_frames": 136,
+      "rendered_fps": 12.111389158532045,
+      "raf_frames": 628,
+      "raf_fps": 55.926120526162684,
+      "draw_ms": 19.100000083446503,
+      "draw_ms_per_frame": 0.14044117708416545,
+      "ellipsePaints": 0,
+      "contourPaints": 0,
+      "loupeSamples": 0,
+      "waterfallPaints": 0,
+      "lumenPaints": 0,
+      "gpuLoupePaints": 0,
+      "gpuContourPaints": 0,
+      "anchorPaints": 0
+    },
+    {
+      "variant": "Effects On",
+      "pointer": {
+        "x": 715,
+        "y": 212.6953125
+      },
+      "received_total": 170,
+      "rendered_total": 170,
+      "source_frames": 242,
+      "backend": "webgl2",
+      "last_received": 241,
+      "sweep_samples": 170,
+      "controls_verified": true,
+      "first_frame": 17,
+      "last_frame": 219,
+      "observation_seconds": 10.048800000011921,
+      "received_frames": 139,
+      "received_fps": 13.832497412609973,
+      "rendered_frames": 139,
+      "rendered_fps": 13.832497412609973,
+      "raf_frames": 560,
+      "raf_fps": 55.72804712993946,
+      "draw_ms": 1026.0000001490116,
+      "draw_ms_per_frame": 7.381294965100803,
+      "ellipsePaints": 127,
+      "contourPaints": 127,
+      "loupeSamples": 127,
+      "waterfallPaints": 127,
+      "lumenPaints": 127,
+      "gpuLoupePaints": 127,
+      "gpuContourPaints": 127,
+      "anchorPaints": 7
+    }
+  ],
+  "external_requests": 0,
+  "console_errors": 0,
+  "offline_requests": 0,
+  "frames_processed": 242,
+  "sweep_arc_length_px": 921.2920632078542,
+  "sweep_depth_mm": 44.19404389981958,
+  "uncovered_quadrant_mask": 2,
+  "mask_transitions": [
+    [
+      0,
+      15
+    ],
+    [
+      14,
+      11
+    ],
+    [
+      16,
+      10
+    ],
+    [
+      77,
+      2
+    ]
+  ]
+}

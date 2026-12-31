@@ -2373,6 +2373,58 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av21(archive_path):
+    """Append one row per browser condition without rewriting earlier observations."""
+    from experiments.benchmark_av21 import validate
+
+    path = archive_path.resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding='utf-8'))
+    validate(data)
+    off, on = data['pair']
+    delta = 100 * (on['raf_fps'] / off['raf_fps'] - 1)
+    limits = 'One sequential pair; JS submission time is not GPU completion or display latency.'
+    common = {k: v for k, v in data.items() if k not in ('pair', 'mask_transitions')}
+    common.update(experiment='av21', phase='P28', source=source, scope='paired-browser', limitations=limits)
+    rows = [{**common, **{k: v for k, v in run.items() if k != 'pointer'}} for run in data['pair']]
+    table = markdown_table(
+        ['Browser layers', 'Source window', 'Seconds', 'rAF FPS', 'Draw ms/frame', 'Received FPS', 'Rendered FPS', 'Received total'],
+        [[r['variant'], f"{r['first_frame']}–{r['last_frame']}", f"{r['observation_seconds']:.3f}", f"{r['raf_fps']:.2f}",
+          f"{r['draw_ms_per_frame']:.3f}", f"{r['received_fps']:.2f}", f"{r['rendered_fps']:.2f}", r['received_total']]
+         for r in rows])
+    transitions = ' → '.join(f'{frame}:0x{mask:X}' for frame, mask in data['mask_transitions'])
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 33. AV-21 / P28 spatial sweep and paired browser effects', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.26 AV-21 / P28 三维扫查与浏览器视觉层配对实测', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 21, marker)
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[AV-21 原始记录]({link}) · `{data['browser']}` headless，1440×960，单个浏览器和本地嵌入式服务，`102.mp4`，CPU INT8 QDQ、2 线程、检测间隔 2。按表序各回放一次，固定剧场布局、滚动位置与鼠标位置。在源帧索引 16–220 内，取两组共同观测到的最早与最晚帧为相同边界，以实际计数差和单调时钟计算。只切换 Effects，不改变原生处理、解码、遥测和图表。
+
+{table}
+
+**On 相对 Off 的 rAF 变化：{delta:+.2f}%**。rAF 是回调率；接收计数为解码后进入右侧应用的不同帧，绘制耗时是右侧视频、光学层、瀑布流和三维视口的主线程绘制提交总耗时除以成功绘制视频帧数，不含异步 GPU 完成或显示延迟。单组顺序实验不能消除负载与顺序效应。AV-20 的 17.82 FPS 来自不同轮次与采样窗，不能据此归因 GPU 加速。控制台错误 {data['console_errors']}，外部请求 {data['external_requests']}，离线网络请求 {data['offline_requests']}。
+
+**操作与边界。** `3D Lumen` 独立开关；地形+轨迹、纯轨迹、地形网格三种视图，拖动旋转、滚轮缩放、Reset view 复位。WebGL2 顶点高度来自图像局部亮度梯度与清晰度，标柱随已锁定病灶移动；轨迹用接收帧的平滑全局光流与估计退镜深度，环带表示四象限覆盖。**三维黏膜微地形和扫查轨迹仅为图像梯度与光流的几何可视化代理，不是真实三维内镜深度重建或解剖测量。** WebGL2 片元着色器执行模拟 NBI 和等高线；无 WebGL2 时使用 Canvas 2D 等轴测、局部 SVG 颜色矩阵和矢量等高线。On 采样窗内三维绘制 {on['lumenPaints']} 次、GPU 放大镜 {on['gpuLoupePaints']} 次、GPU 等高线 {on['gpuContourPaints']} 次。HTML 和研究用途的 SR JSON 包含指标与轨迹俯视 SVG。最新帧传输可能跳帧，浏览器轨迹不是无损记录。
+
+**独立无损复核。** 同一视频通过 DLL 同步逐帧处理 {data['frames_processed']} 帧：`sweep_arc_length_px` = {data['sweep_arc_length_px']:.3f} px，`sweep_depth_mm` = {data['sweep_depth_mm']:.3f} mm，`uncovered_quadrant_mask` 变化（零基帧号:掩码）为 {transitions}。按上、下、左、右从低到高置位，可用帧中覆盖达到 35% 则清位。有效连续步长的二维位移采用 α=0.3 的 EMA；深度按图像扫查速度、源时间与名义 50 mm 视场对角线换算，会话重启清零。`rt_engine_poll_latest_view_p28` 与 `/api/health` schema 28 另提供 `sweep_dx_px`、`sweep_dy_px`；`RtTelemetryP28` 2488 B，前 2456 B 为 P27，保留 P8–P27。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av21.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av21-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV21 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2752,6 +2804,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av21-archive":
+        refresh_av21(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av20-archive":
         refresh_av20(Path(sys.argv[2]))
         return

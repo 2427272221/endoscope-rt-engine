@@ -67,6 +67,77 @@ void test_duration_and_no_lesion() {
     scorer.observe(observation(1));
     require_close(scorer.score().effective_seconds, 1, "reset must accept a fresh source timeline");
 }
+void test_sweep_motion_and_coverage() {
+    rt::QualityScorer scorer;
+    rt::TrackerFrame frame;
+    frame.coherent_flow = true;
+    frame.fov_diag = 500;
+    frame.calibrated_sweep_speed = 100; // Nominal 10 mm/s.
+    frame.cam_dx = 3;
+    frame.cam_dy = 4;
+    const auto observe = [&](int index, std::int64_t pts, bool artifact = false) {
+        frame.frame_index = index;
+        return scorer.observe_frame(frame, {}, 0, pts, 25, artifact).sweep;
+    };
+    const auto origin = observe(0, 0);
+    require(origin.sweep_depth_mm == 0 && origin.sweep_arc_length_px == 0 &&
+            origin.uncovered_quadrant_mask == 15, "first observation must establish a sweep origin");
+    frame.quadrant_coverage = {35, 34, 0, 0};
+    const auto first = observe(1, 40000);
+    require_close(first.sweep_depth_mm, 0.4, "depth must integrate depth-weighted speed in source time");
+    require_close(first.sweep_arc_length_px, 5, "first supported shift must seed the vector filter");
+    require(first.sweep_dx_px == 3 && first.sweep_dy_px == 4 && first.uncovered_quadrant_mask == 14,
+            "superior coverage must clear bit zero at the radar threshold");
+    frame.quadrant_coverage = {0, 45, 0, 0};
+    frame.cam_dx = -7;
+    frame.calibrated_sweep_speed = 200;
+    const auto turn = observe(2, 60000);
+    require_close(turn.sweep_depth_mm, 0.8, "a short source interval must not earn a full frame of depth");
+    require_close(turn.sweep_arc_length_px, 9, "arc must sum filtered vector lengths, not raw speed or net displacement");
+    require(std::abs(turn.sweep_dx_px) < 1e-6f && turn.sweep_dy_px == 4 && turn.uncovered_quadrant_mask == 12,
+            "turn smoothing or cumulative inferior coverage lost");
+    frame.quadrant_coverage = {0, 0, 90, 90};
+    const auto stopped = [&](const rt::SweepStats& sweep) {
+        require(sweep.sweep_depth_mm == turn.sweep_depth_mm && sweep.sweep_arc_length_px == turn.sweep_arc_length_px &&
+                sweep.sweep_dx_px == 0 && sweep.sweep_dy_px == 0,
+                "invalid interval advanced or replayed a trajectory step");
+    };
+    stopped(observe(2, 60000));
+    stopped(observe(3, 100000, true));
+    frame.is_degraded = true;
+    stopped(observe(4, 140000));
+    require(scorer.score().sweep.uncovered_quadrant_mask == 12, "duplicate or unusable coverage cleared a blind bit");
+    frame.is_degraded = false;
+    frame.quadrant_coverage = {0, 0, 60, 0};
+    stopped(observe(5, 180000));
+    require(scorer.score().sweep.uncovered_quadrant_mask == 8, "usable left coverage lost on recovery");
+    stopped(observe(7, 220000)); // A missing frame even with apparently contiguous PTS.
+    stopped(observe(8, 1000000)); // A PTS gap even with contiguous frame indices.
+    frame.coherent_flow = false;
+    stopped(observe(9, 1040000));
+    frame.coherent_flow = true;
+    frame.cam_dx = std::numeric_limits<float>::quiet_NaN();
+    stopped(observe(10, 1080000));
+    frame.cam_dx = -3;
+    frame.calibrated_sweep_speed = std::numeric_limits<float>::infinity();
+    stopped(observe(11, 1120000));
+    frame.calibrated_sweep_speed = 100;
+    frame.quadrant_coverage = {0, 0, 0, 50};
+    const auto resumed = observe(12, 1160000);
+    require_close(resumed.sweep_depth_mm, 1.2, "new segment must resume with just one interval");
+    require_close(resumed.sweep_arc_length_px, 14, "invalid flow must break the smoothing history");
+    require(resumed.sweep_dx_px == -3 && resumed.sweep_dy_px == 4 && resumed.uncovered_quadrant_mask == 0,
+            "right coverage must finish the four-quadrant session");
+    scorer.reset();
+    const auto reset = scorer.score().sweep;
+    require(reset.sweep_depth_mm == 0 && reset.sweep_arc_length_px == 0 && reset.uncovered_quadrant_mask == 15 &&
+            reset.sweep_dx_px == 0 && reset.sweep_dy_px == 0, "session reset retained a sweep or its coverage");
+    frame.quadrant_coverage = {};
+    frame.cam_dx = 3;
+    require(observe(0, 0).sweep_depth_mm == 0 && observe(1, 40000).sweep_dx_px == 3,
+            "restart must establish a new origin and independent filter");
+}
+
 void test_duplicates_gaps_and_quality() {
     rt::QualityScorer scorer;
     scorer.observe(observation(0));
@@ -343,6 +414,13 @@ void test_poll_canaries_and_restart() {
     Guard<RtTelemetryP26> p26;
     Guard<RtTelemetryP27> p27;
     RtFrameView view{};
+    Guard<RtTelemetryP28> p28;
+    const auto poll_sweep = [&] {
+        const auto code = rt_engine_poll_latest_view_p28(engine.get(), &p28.value, nullptr, 0, nullptr,
+                                                         nullptr, 0, nullptr, &view);
+        p28.check();
+        return code;
+    };
     const auto poll_prediction = [&] {
         const auto code = rt_engine_poll_latest_view_p27(engine.get(), &p27.value, nullptr, 0, nullptr,
                                                          nullptr, 0, nullptr, &view);
@@ -389,7 +467,13 @@ void test_poll_canaries_and_restart() {
     const std::string_view metadata(reinterpret_cast<const char*>(packet.data + 8),
                                     static_cast<std::size_t>(packet.header_bytes));
     const std::string_view health = rt_engine_get_health_json(engine.get());
-    for (const auto field : {R"("schema_version":27)", R"("fused_frontend_active":true)",
+    require(poll_sweep() == RT_RC_OK && p28.value.p27.p26.p25.p24.gray_plane_reused_frames == 2,
+            "P28 must share the P19 cursor and preserve the P24 prefix");
+    std::string sweep_fields;
+    rt::append_p28_json(std::back_inserter(sweep_fields), p28.value);
+    require(metadata.find(sweep_fields) != std::string_view::npos && health.find(sweep_fields) != std::string_view::npos,
+            "health, encoded packet and ABI poll must carry the same frame's sweep");
+    for (const auto field : {R"("schema_version":28)", R"("fused_frontend_active":true)",
                              R"("kalman_cov_rx":)", R"("kalman_cov_ry":)", R"("kalman_cov_angle_rad":)",
                              R"("last_frame_infer_ms":)", R"("last_frame_track_ms":)", R"("frame_infer_skipped":false)",
                              R"("hud_trail_active":1)", R"("hud_radar_active":1)", R"("active_track_trail_len":)",
@@ -450,6 +534,14 @@ void test_poll_canaries_and_restart() {
             view.data && p27.value.frame_infer_skipped == 0 && p27.value.last_frame_infer_ms > 0 &&
             p27.value.last_frame_track_ms > 0 && poll_layers() == RT_RC_OK,
             "P27 must publish the following detection with raw frame timings and a shared cursor");
+    require(rt_engine_step(engine.get()) == RT_RC_OK && poll_sweep() == RT_RC_NEW_FRAME && view.data &&
+            poll_prediction() == RT_RC_OK && p28.value.p27.last_frame_track_ms == p27.value.last_frame_track_ms &&
+            p28.value.p27.frame_infer_skipped == p27.value.frame_infer_skipped,
+            "P28 did not publish the new BGR view and corresponding P27 prediction");
+    const auto depth = p28.value.sweep_depth_mm;
+    const auto arc = p28.value.sweep_arc_length_px;
+    require(poll_sweep() == RT_RC_OK && p28.value.sweep_depth_mm == depth && p28.value.sweep_arc_length_px == arc,
+            "polling must not integrate a step twice");
     require(rt_engine_stop(engine.get()) == RT_RC_OK &&
             rt_engine_configure_p24(engine.get(), 0) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
@@ -466,12 +558,15 @@ void test_poll_canaries_and_restart() {
             p27.value.kalman_cov_angle_rad == 0 && p27.value.frame_infer_skipped == 0 &&
             p27.value.last_frame_infer_ms == 0 && p27.value.last_frame_track_ms == 0,
             "restart must clear P27 prediction and timing before a new frame");
+    require(poll_sweep() == RT_RC_OK && p28.value.sweep_depth_mm == 0 && p28.value.sweep_arc_length_px == 0 &&
+            p28.value.uncovered_quadrant_mask == 15 && p28.value.sweep_dx_px == 0 && p28.value.sweep_dy_px == 0,
+            "restart must clear the P28 trajectory before the first frame");
     require(rt_engine_step(engine.get()) == RT_RC_OK && poll_frontend() == RT_RC_NEW_FRAME &&
             p24.value.fused_frontend_active == 0 && p24.value.gray_plane_reused_frames == 0,
             "legacy processing must never claim fused gray-plane reuse");
     require(rt_engine_stop(engine.get()) == RT_RC_OK, "P19 engine fixture must stop");
 }
-void test_p27_packet_paths() {
+void test_p28_packet_paths() {
     auto telemetry = rt::empty_p20();
     auto& p12 = telemetry.p19.p18.p17.p16.p15.p14.p13.p12;
     auto& base = p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base;
@@ -483,6 +578,7 @@ void test_p27_packet_paths() {
     p12.stream_encode_ms = 9.0;  // An older media snapshot must not override this frame's encode time.
     rt::AccelerationStats stats;
     stats.frame_prediction = {8.5, 4.25, -0.5f, false};
+    stats.sweep = {12.75, 180.625, 6, -1.5f, 3.125f};
     rt::FramePacket packet;
     for (const bool h264 : {false, true}) {
         stats.frame_prediction.frame_infer_skipped = h264;
@@ -490,11 +586,13 @@ void test_p27_packet_paths() {
         packet.pack(telemetry, {}, {}, "CPU", false, 0, {}, 7.12567, 0,
                     h264 ? "avc1.42c01e" : "", h264, {}, {}, &stats);
         const auto json = packet.metadata_json();
-        for (const auto* field : {R"("schema_version":27)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
+        for (const auto* field : {R"("schema_version":28)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
+                                  R"("sweep_depth_mm":12.75)", R"("sweep_arc_length_px":180.625)",
+                                  R"("uncovered_quadrant_mask":6)", R"("sweep_dx_px":-1.5)", R"("sweep_dy_px":3.125)",
                                   R"("kalman_cov_angle_rad":-0.5)", R"("last_frame_track_ms":6.12567)",
                                   R"("decode_ms":1.25,)", R"("quality_ms":2.25,)", R"("preprocess_ms":3.25,)",
                                   R"("postprocess_ms":5.25,)", R"("tracker_ms":6.12567,)", R"("stream_encode_ms":7.12567,)"})
-            require(json.find(field) != std::string_view::npos, "frame packet lost native P27 values or stage timings");
+            require(json.find(field) != std::string_view::npos, "frame packet lost native P28 values or stage timings");
         require(json.find(R"("stream_encode_ms":)") == json.rfind(R"("stream_encode_ms":)") &&
                 json.find(h264 ? R"("last_frame_infer_ms":0,)" : R"("last_frame_infer_ms":0.000125,)") != std::string_view::npos &&
                 json.find(h264 ? R"("infer_ms":0,)" : R"("infer_ms":0.000125,)") != std::string_view::npos &&
@@ -514,11 +612,12 @@ void test_av12_eqi() {
                   offsetof(RtTelemetryP19, eqi_duration_score) == 2000 && offsetof(RtTelemetryP19, eqi_modality_score) == 2008 &&
                   offsetof(RtTelemetryP19, eqi_measurement_score) == 2016 && offsetof(RtTelemetryP19, eqi_effective_seconds) == 2024);
     test_duration_and_no_lesion();
+    test_sweep_motion_and_coverage();
     test_duplicates_gaps_and_quality();
     test_frame_rate_boundaries();
     test_coverage_modality_and_pairing();
     test_serialization_and_dicom();
-    test_p27_packet_paths();
+    test_p28_packet_paths();
     test_poll_canaries_and_restart();
     RtTelemetryP19 telemetry;
     RtFrameView view{};
@@ -529,4 +628,8 @@ void test_av12_eqi() {
     require(rt_engine_poll_latest_view_p27(nullptr, &prediction, nullptr, 0, nullptr, nullptr, 0, nullptr, &view)
                 == RT_RC_ERR_ARGUMENT,
             "P27 API must reject null handles");
+    RtTelemetryP28 sweep;
+    require(rt_engine_poll_latest_view_p28(nullptr, &sweep, nullptr, 0, nullptr, nullptr, 0, nullptr, &view)
+                == RT_RC_ERR_ARGUMENT,
+            "P28 API must reject null handles");
 }

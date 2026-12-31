@@ -27,8 +27,18 @@ struct QualityObservation {
     std::array<float, 4> quadrant_coverage{};
     std::span<const QualityLesionObservation> lesions;
     bool artifact_flagged = false;
+    bool coherent_flow = false;
+    float cam_dx = 0, cam_dy = 0;
+    double withdrawal_speed_mm_s = 0;
 
     bool usable() const noexcept { return !degraded && !artifact_flagged; }
+};
+
+struct SweepStats {
+    double sweep_depth_mm = 0; // Relative visualization proxy, not measured anatomy.
+    double sweep_arc_length_px = 0;
+    std::uint32_t uncovered_quadrant_mask = 0x0f;
+    float sweep_dx_px = 0, sweep_dy_px = 0; // Accepted step in source image coordinates.
 };
 
 struct QualityScore {
@@ -44,6 +54,7 @@ struct QualityScore {
     double clear_frame_ratio = 0;
     std::array<double, 4> quadrant_coverage{}; // Current sweep, not the session maxima.
     bool rapid = false;
+    SweepStats sweep;
 };
 
 // Heuristic research EQI, NOT a validated clinical index or a diagnosis.
@@ -64,12 +75,14 @@ public:
 
 private:
     bool accumulate(const QualityObservation& observation);
+    void update_sweep(const QualityObservation& observation, double seconds);
     void observe_lesion(const QualityLesionObservation& lesion);
     void update_score();
     QualityScore score_;
     std::int64_t last_frame_ = -1;
     std::int64_t last_pts_us_ = -1;
     bool previous_usable_ = false;
+    bool smoothing_sweep_ = false;
     int previous_modality_ = -1;
     std::uint64_t observed_frames_ = 0;
     std::uint64_t clear_frames_ = 0;

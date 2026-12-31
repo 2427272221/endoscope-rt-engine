@@ -9,6 +9,11 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs><filter id="nbiContrast" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="0 .4588 .1612 0 0  0 1.42 0 0 -.105412  0 .5092 .8308 0 -.077333  0 0 0 1 0"/>
+    </filter></defs>
+  </svg>
   <div class="app-shell">
     <header class="topbar control-bar" aria-label="Session controls">
       <div class="brand">
@@ -120,6 +125,7 @@
             </header>
             <div class="viewport" id="rightViewport">
               <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
+              <canvas id="opticalFilterCanvas" aria-hidden="true" hidden></canvas>
               <canvas id="opticalOverlayCanvas" aria-hidden="true"></canvas>
             </div>
             <div class="viewport-footer">
@@ -131,6 +137,8 @@
 
         <section class="debug-controls panel" role="group" aria-label="Debug overlays">
           <span class="field-label">Layers</span>
+          <label class="check-control optical-layer" title="Toggle browser overlays, glow, 3D, waterfall and optical review together"><input id="effectsToggle" type="checkbox" checked><span>Effects</span></label>
+          <label class="check-control optical-layer"><input id="lumenToggle" type="checkbox" checked aria-controls="lumenPanel"><span>3D Lumen</span></label>
           <label class="check-control"><input id="fovToggle" type="checkbox" checked><span>FOV</span></label>
           <label class="check-control flow-layer"><input id="flowToggle" type="checkbox"><span>Optical Flow</span></label>
           <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox"><span>Kalman</span></label>
@@ -235,12 +243,30 @@
           </div>
         </section>
         <section class="panel optical-trace" aria-label="Frame-level processing and optical review">
-          <header class="chart-head"><h2>Pipeline Waterfall</h2><span class="mono optical-budget">40 ms / 25 FPS budget</span></header>
-          <div class="pipeline-waterfall-wrap">
-            <canvas id="pipelineWaterfallCanvas" role="img" aria-label="Seven sequential frame stage costs, latest frames at the bottom. Red line: 40 ms. Hatching: extrapolation."></canvas>
-          </div>
-          <div class="waterfall-legend" aria-label="Stage legend">
-            <span>Decode</span><span>Quality</span><span>Preprocess</span><span>CNN</span><span>Postprocess</span><span>Track</span><span>Encode</span><span>Hatched: extrapolated</span>
+          <div class="spatial-grid">
+            <section id="lumenPanel" aria-label="3D Lumen and Trajectory">
+              <header class="chart-head">
+                <h2>3D Lumen <span id="lumenBackend" class="mono">STANDBY</span></h2>
+                <select id="lumenMode" aria-label="3D view" lang="zh-CN">
+                  <option value="both">地形+轨迹</option><option value="sweep">纯轨迹</option><option value="relief">地形网格</option>
+                </select>
+                <button id="lumenResetBtn" type="button" class="btn">Reset view</button>
+              </header>
+              <div class="lumen-stage">
+                <canvas id="lumenCanvas" aria-label="Image-derived relief and sweep proxy. Drag to orbit, wheel to zoom."></canvas>
+                <span id="lumenHint" class="mono">Waiting for image · Geometry proxy only</span>
+              </div>
+              <div class="sweep-meta mono"><span id="sweepMetrics">Depth -- mm · Arc -- px · Uncovered --</span><span>Drag / scroll · Proxy only</span></div>
+            </section>
+            <div class="trace-panel">
+              <header class="chart-head"><h2>Pipeline Waterfall</h2><span class="mono optical-budget">40 ms / 25 FPS budget</span></header>
+              <div class="pipeline-waterfall-wrap">
+                <canvas id="pipelineWaterfallCanvas" role="img" aria-label="Seven sequential frame stage costs, latest frames at the bottom. Red line: 40 ms. Hatching: extrapolation."></canvas>
+              </div>
+              <div class="waterfall-legend" aria-label="Stage legend">
+                <span>Decode</span><span>Quality</span><span>Preprocess</span><span>CNN</span><span>Postprocess</span><span>Track</span><span>Encode</span><span>Hatched: extrapolated</span>
+              </div>
+            </div>
           </div>
           <header class="chart-head filmstrip-head"><h2>Keyframe Filmstrip</h2><span class="mono">OPTICAL REVIEW / LAST 16 EVENTS</span></header>
           <svg id="keyframeTimeline" viewBox="0 0 400 18" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -619,6 +645,8 @@
     <p class="research-note">Same decoded frame on both sides. Compare the browser contrast filter, not pre-suppression tissue or a clinical NBI acquisition. Exported HTML embeds these event images.</p>
   </dialog>
   <script src="/vendor/echarts.min.js"></script>
+  <script src="/lumen.js"></script>
+  <script src="/optics.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

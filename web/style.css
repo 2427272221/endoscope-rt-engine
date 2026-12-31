@@ -729,7 +729,23 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 @keyframes optical-breath { 0%, 100% { opacity: .34; transform: scale(1); } 50% { opacity: .82; transform: scale(1.003); } }
 .ambient-status { margin-right: auto; font-size: 10px; letter-spacing: .1em; color: var(--rim); transition: color .35s; }
 #rightViewport { background-color: #050910; }
-#opticalOverlayCanvas { pointer-events: none; }
+#opticalOverlayCanvas, #opticalFilterCanvas { pointer-events: none; }
+.effects-off #optimizedPanel::before, .effects-off #optimizedPanel::after { content: none; }
+.effects-off .spatial-grid, .effects-off #ambientStatus { visibility: hidden; }
+.spatial-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(310px, 1fr); gap: 16px; }
+.spatial-grid:has(#lumenPanel[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.spatial-grid .chart-head { min-height: 30px; flex-wrap: wrap; }
+#lumenPanel h2 { margin-right: auto; }
+#lumenMode { width: auto; appearance: auto; background: var(--bg-inset); border: 1px solid var(--line); }
+#lumenPanel select, #lumenResetBtn { min-height: 26px; height: 26px; font-size: 11px; padding: 2px 8px; }
+#lumenBackend { color: var(--teal-bright); font-size: 10px; margin-left: 6px; }
+.lumen-stage { position: relative; height: 194px; margin: 9px 0; background: #06131b; border-radius: 5px; overflow: hidden; }
+#lumenCanvas { touch-action: none; cursor: grab; }
+#lumenCanvas:active { cursor: grabbing; }
+#lumenHint { position: absolute; inset: 0; display: grid; place-content: center; pointer-events: none; color: var(--muted); font-size: 11px; }
+.sweep-meta { display: flex; flex-wrap: wrap; gap: 5px; justify-content: space-between; color: var(--muted); font-size: 10px; }
+#sweepMetrics { color: #89e6dc; }
+@media (max-width: 840px) { .spatial-grid { grid-template-columns: minmax(0, 1fr); } }
 .optical-layer { --layer: #6ee7c6; }
 .optical-trace { padding: 12px; }
 .optical-budget { color: #ff8296; font-size: 11px; }

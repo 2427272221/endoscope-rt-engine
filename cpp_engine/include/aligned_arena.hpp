@@ -80,6 +80,7 @@ struct FrameSlot {
     double glare_ratio = 0.0;
     double video_decode_ms = 0.0;
     std::int64_t pts_us = 0;
+    std::int64_t source_pts_us = 0; // Unrebased observation time, independent of the audio master.
     double demux_ms = 0, media_decode_ms = 0, sws_ms = 0;
     bool hw_decode_active = false;
     bool gpu_preprocess_active = false;

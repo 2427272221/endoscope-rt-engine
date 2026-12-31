@@ -781,7 +781,7 @@ struct OpticalFlowTracker::Impl {
         for (int i = 0; i < 4; ++i) {
             auto& value = frame.quadrant_coverage[i];
             value *= 100.0f / 9.0f;
-            if (frame.withdrawal_status == 2 && value < 35.0f) frame.blind_spot_mask |= 1 << i;
+            if (frame.withdrawal_status == 2 && value < kQuadrantCoverageThreshold) frame.blind_spot_mask |= 1 << i;
         }
     }
 
@@ -1537,6 +1537,7 @@ struct OpticalFlowTracker::Impl {
         frame.fov_diag = fov_diagonal_;
         frame.cam_dx = flow.dx;
         frame.cam_dy = flow.dy;
+        frame.coherent_flow = flow.coherent;
         frame.cam_scale = flow.scale;
         frame.cam_dtheta = flow.angle;
         frame.reid_recoveries = reid_recoveries_;

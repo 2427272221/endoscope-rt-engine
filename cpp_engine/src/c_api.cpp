@@ -86,6 +86,13 @@ static_assert(sizeof(RtTelemetryEx) == 264 && sizeof(RtTelemetryP2) == 512 &&
 static_assert(sizeof(RtTelemetryP6) == 616 && sizeof(RtTelemetryP7) == 648 &&
               offsetof(RtTelemetryP7, phi_masked_regions) == 616);
 
+static_assert(offsetof(RtTelemetryP8, p7) == 0 && offsetof(RtTelemetryP9, p8) == 0 &&
+              offsetof(RtTelemetryP10, p9) == 0 && offsetof(RtTelemetryP11, p10) == 0 &&
+              offsetof(RtTelemetryP12, p11) == 0 && offsetof(RtTelemetryP13, p12) == 0 &&
+              offsetof(RtTelemetryP14, p13) == 0 && offsetof(RtTelemetryP15, p14) == 0 &&
+              offsetof(RtTelemetryP16, p15) == 0 && offsetof(RtTelemetryP17, p16) == 0 &&
+              offsetof(RtTelemetryP18, p17) == 0 && offsetof(RtTelemetryP19, p18) == 0);
+
 static_assert(sizeof(RtTelemetryP8) == 768 &&
               offsetof(RtTelemetryP8, demuxer_backend) == sizeof(RtTelemetryP7));
 
@@ -162,6 +169,11 @@ static_assert(sizeof(RtTelemetryP27) == 2456 && offsetof(RtTelemetryP27, p26) ==
               offsetof(RtTelemetryP27, last_frame_track_ms) == 2440 &&
               offsetof(RtTelemetryP27, kalman_cov_angle_rad) == 2448 &&
               offsetof(RtTelemetryP27, frame_infer_skipped) == 2452);
+static_assert(sizeof(RtTelemetryP28) == 2488 && offsetof(RtTelemetryP28, p27) == 0 &&
+              offsetof(RtTelemetryP28, sweep_depth_mm) == sizeof(RtTelemetryP27) &&
+              offsetof(RtTelemetryP28, sweep_arc_length_px) == 2464 &&
+              offsetof(RtTelemetryP28, uncovered_quadrant_mask) == 2472 &&
+              offsetof(RtTelemetryP28, sweep_dx_px) == 2476 && offsetof(RtTelemetryP28, sweep_dy_px) == 2480);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -972,6 +984,12 @@ public:
                 stats.kalman_cov_angle_rad, stats.frame_infer_skipped};
     }
 
+    RtTelemetryP28 p28_snapshot(const RtTelemetryP13& p13, bool current = false) const {
+        const auto& sweep = acceleration_.sweep;
+        return {p27_snapshot(p13, current), sweep.sweep_depth_mm, sweep.sweep_arc_length_px,
+                sweep.uncovered_quadrant_mask, sweep.sweep_dx_px, sweep.sweep_dy_px};
+    }
+
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
                                int enhancement = -1) const {
         RtTelemetryP18 p18;
@@ -1133,7 +1151,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p27_snapshot(p13, true), state, publish_version_);
+        result = rt::health_json(p28_snapshot(p13, true), state, publish_version_);
         return result.c_str();
     }
 
@@ -1385,7 +1403,7 @@ public:
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
                         RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
                         RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr,
-                        RtTelemetryP27* p27 = nullptr) {
+                        RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1399,7 +1417,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p27) *p27 = p27_snapshot(latest_p13_);
+            if (p28) *p28 = p28_snapshot(latest_p13_);
+            else if (p27) *p27 = p27_snapshot(latest_p13_);
             else if (p26) *p26 = p26_snapshot(latest_p13_);
             else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
             else if (p24) *p24 = p24_snapshot(latest_p13_);
@@ -1420,7 +1439,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1431,7 +1450,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p27) *p27 = p27_snapshot(latest_p13_);
+        if (p28) *p28 = p28_snapshot(latest_p13_);
+        else if (p27) *p27 = p27_snapshot(latest_p13_);
         else if (p26) *p26 = p26_snapshot(latest_p13_);
         else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
         else if (p24) *p24 = p24_snapshot(latest_p13_);
@@ -2584,6 +2604,7 @@ private:
             acceleration_.visuals = visuals;
             const auto& covariance = tracked.primary_prediction_covariance;
             acceleration_.frame_prediction = {covariance.rx, covariance.ry, covariance.angle_rad, skipped};
+            acceleration_.sweep = quality_score.sweep;
             media_job.acceleration = acceleration_;
             media_job.acceleration.clip_triggered = first_lock;
             latest_gpu_active_ = media_job.gpu_active;
@@ -3263,9 +3284,12 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p27(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p28(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":27,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) {
+        return R"({"schema_version":28,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
+               R"("uncovered_quadrant_mask":15,"sweep_dx_px":0,"sweep_dy_px":0})";
+    }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3542,6 +3566,22 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p27(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p28(
+    void* engine, RtTelemetryP28* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

@@ -536,6 +536,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV17 " << summary.av17_json << '\n';
         std::cout << "AV18 " << summary.av18_json << '\n';
         std::cout << "AV19 " << summary.av19_json << '\n';
+        std::cout << "AV21 " << summary.av21_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';
