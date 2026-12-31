@@ -570,6 +570,24 @@ class RtTelemetryP26(RtTelemetryP25):
 
 
 AV19_FIELDS = tuple(name for name, _ in RtTelemetryP26._fields_)
+
+
+class RtTelemetryP27(RtTelemetryP26):
+    _fields_ = [
+        ("kalman_cov_rx", c_double), ("kalman_cov_ry", c_double),
+        ("last_frame_infer_ms", c_double), ("last_frame_track_ms", c_double),
+        ("kalman_cov_angle_rad", c_float), ("frame_infer_skipped", c_int32),
+    ]
+
+    def av20_dict(self):
+        return {
+            "kalman_cov_rx": self.kalman_cov_rx, "kalman_cov_ry": self.kalman_cov_ry,
+            "last_frame_infer_ms": self.last_frame_infer_ms, "last_frame_track_ms": self.last_frame_track_ms,
+            "kalman_cov_angle_rad": self.kalman_cov_angle_rad, "frame_infer_skipped": bool(self.frame_infer_skipped),
+        }
+
+
+AV20_FIELDS = tuple(name for name, _ in RtTelemetryP27._fields_)
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
 _UNCHANGED = object()
@@ -836,11 +854,12 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
-        for suffix, telemetry in (("p26", RtTelemetryP26), ("p25", RtTelemetryP25)):
+        for suffix, telemetry in (("p27", RtTelemetryP27), ("p26", RtTelemetryP26), ("p25", RtTelemetryP25)):
             poll = getattr(lib, "rt_engine_poll_latest_view_" + suffix, None)
             if poll is not None:
                 poll.argtypes = [c_void_p, POINTER(telemetry), *lib.rt_engine_poll_latest_view.argtypes[2:]]
                 poll.restype = c_int32
+        for suffix in ("p26", "p25"):
             configure = getattr(lib, "rt_engine_configure_" + suffix, None)
             if configure is not None:
                 configure.argtypes = [c_void_p, c_int32, c_int32]
@@ -1184,7 +1203,7 @@ class CppCoreEngine:
         _visual_mode_codes(privacy_mode, hud_style)
         hud_trail = _normalize_hud_toggle("hud_trail", hud_trail)
         hud_radar = _normalize_hud_toggle("hud_radar", hud_radar)
-        for suffix, telemetry in (("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25),
+        for suffix, telemetry in (("_p27", RtTelemetryP27), ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25),
                                   ("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
                                   ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
@@ -1378,6 +1397,12 @@ class CppCoreEngine:
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
                    privacy_mode, hud_style, hud_trail, hud_radar)
+
+    def av20_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP27):
+                raise CppCoreUnsupportedError("AV20 telemetry requires the P27 DLL")
+            return self._telemetry.av20_dict()
 
     @property
     def supports_hud_overlays(self):

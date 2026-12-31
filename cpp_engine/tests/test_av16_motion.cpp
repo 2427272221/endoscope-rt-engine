@@ -112,6 +112,47 @@ void independent_predictions() {
             "opposing velocities must survive changes in CNN ordering and a skip without flow");
 }
 
+void predicted_center_covariance() {
+    rt::TrackerOptions options;
+    options.max_flow_points = 0;
+    options.min_hits = 1;
+    options.max_age = 2;
+    const cv::Mat gray(240, 320, CV_8UC1, cv::Scalar(100));
+    const rt::TrackDetection target{{80, 80, 160, 160}, 0.9f};
+    rt::OpticalFlowTracker tracker(gray.cols, gray.rows, options);
+    const auto initial = tracker.update({target}, 0, gray, 500, 0, 0);
+    require(initial.primary_track_id != 0 && initial.primary_prediction_covariance.rx == 0 &&
+            initial.primary_prediction_covariance.ry == 0, "a new track has no predicted center");
+
+    rt::KalmanFilter2D reference(120, 120);
+    reference.predict();
+    const auto matches_prior = [&](const rt::TrackerFrame& frame) {
+        const auto& ellipse = frame.primary_prediction_covariance;
+        return std::abs(ellipse.rx * ellipse.rx - reference.covariance()(0, 0)) < 1e-8 &&
+               std::abs(ellipse.ry * ellipse.ry - reference.covariance()(1, 1)) < 1e-8 &&
+               ellipse.angle_rad == 0;
+    };
+    const auto measurement = tracker.update({target}, 1, gray, 500, 0, 0.04);
+    require(measurement.primary_track_measured && matches_prior(measurement),
+            "measured frames must export predicted center uncertainty, not the smaller posterior");
+    require(reference.update(120, 120), "reference measurement rejected");
+    reference.predict(2);
+    const auto coast = tracker.update({}, 3, gray, 500, 0, 0.12, {}, {}, true);
+    require(!coast.primary_track_measured && matches_prior(coast),
+            "prediction-only frames must report uncertainty propagated across the source gap");
+    const auto lost = tracker.update({}, 6, gray, 500, 0, 0.24);
+    require(lost.primary_track_id == 0 && lost.primary_prediction_covariance.rx == 0 &&
+            lost.primary_prediction_covariance.ry == 0, "lost primaries must not leave stale uncertainty");
+
+    options.kalman_track = false;
+    rt::OpticalFlowTracker legacy(gray.cols, gray.rows, options);
+    legacy.update({target}, 0, gray, 500, 0, 0);
+    const auto legacy_prediction = legacy.update({target}, 1, gray, 500, 0, 0.04);
+    const auto& ellipse = legacy_prediction.primary_prediction_covariance;
+    require(legacy_prediction.primary_track_measured && std::abs(ellipse.rx - std::sqrt(134.0)) < 1e-8 &&
+            ellipse.rx == ellipse.ry, "legacy Kalman must export its own predicted covariance");
+}
+
 void target_flow_correction() {
     cv::Mat base(240, 320, CV_8UC1);
     cv::RNG rng(147);
@@ -137,6 +178,10 @@ void target_flow_correction() {
     const auto skip = tracker.update({}, 1, moved, 500, 0, 0.04, {}, {}, true);
     const auto& t = skip.tracks.at(0);
     const float correction = t.box.x1 - t.predicted_box.x1;
+    // Initial center/velocity variances (9 and 64) are warped into the predicted position.
+    const double prior_radius = std::sqrt(73.0) * skip.cam_scale;
+    require(skip.primary_prediction_covariance.ry >= prior_radius - 1e-5,
+            "target LK must not replace the covariance of the predicted center");
     require(correction > 0.5f && correction < 2.1f && !t.observed && t.hits == 1 &&
             t.missed == 0 && t.trail_count == 1,
             "target LK must correct the camera prior without fabricating a detector observation");
@@ -154,5 +199,6 @@ void test_av16_motion() {
     association_and_recovery(false);
     association_and_recovery(true);
     independent_predictions();
+    predicted_center_covariance();
     target_flow_correction();
 }

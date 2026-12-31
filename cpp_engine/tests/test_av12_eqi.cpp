@@ -341,7 +341,14 @@ void test_poll_canaries_and_restart() {
     Guard<RtTelemetryP24> p24;
     Guard<RtTelemetryP25> p25;
     Guard<RtTelemetryP26> p26;
+    Guard<RtTelemetryP27> p27;
     RtFrameView view{};
+    const auto poll_prediction = [&] {
+        const auto code = rt_engine_poll_latest_view_p27(engine.get(), &p27.value, nullptr, 0, nullptr,
+                                                         nullptr, 0, nullptr, &view);
+        p27.check();
+        return code;
+    };
     const auto poll_frontend = [&] {
         const auto code = rt_engine_poll_latest_view_p24(engine.get(), &p24.value, nullptr, 0, nullptr,
                                                          nullptr, 0, nullptr, &view);
@@ -382,7 +389,9 @@ void test_poll_canaries_and_restart() {
     const std::string_view metadata(reinterpret_cast<const char*>(packet.data + 8),
                                     static_cast<std::size_t>(packet.header_bytes));
     const std::string_view health = rt_engine_get_health_json(engine.get());
-    for (const auto field : {R"("schema_version":26)", R"("fused_frontend_active":true)",
+    for (const auto field : {R"("schema_version":27)", R"("fused_frontend_active":true)",
+                             R"("kalman_cov_rx":)", R"("kalman_cov_ry":)", R"("kalman_cov_angle_rad":)",
+                             R"("last_frame_infer_ms":)", R"("last_frame_track_ms":)", R"("frame_infer_skipped":false)",
                              R"("hud_trail_active":1)", R"("hud_radar_active":1)", R"("active_track_trail_len":)",
                              R"("privacy_mask_mode":0)", R"("hud_style_mode":0)", R"("privacy_masked_ratio":0.)",
                              R"("gray_plane_reused_frames":2)", R"("blur_suppressed_frames":)"})
@@ -402,6 +411,7 @@ void test_poll_canaries_and_restart() {
             rt_engine_configure_p25(engine.get(), 4, -1) == RT_RC_ERR_ARGUMENT &&
             rt_engine_configure_p25(nullptr, 0, 0) == RT_RC_ERR_ARGUMENT,
             "invalid visual modes accepted");
+    require(rt_engine_set_detect_interval(engine.get(), 2) == RT_RC_OK, "P27 fixture must switch to fixed cadence");
     require(rt_engine_configure_p25(engine.get(), RT_PRIVACY_OFF, RT_HUD_CLASSIC) == RT_RC_OK &&
             poll_visuals() == RT_RC_OK && p25.value.privacy_mask_mode == RT_PRIVACY_VIGNETTE &&
             rt_engine_step(engine.get()) == RT_RC_OK && poll_visuals() == RT_RC_NEW_FRAME &&
@@ -423,6 +433,23 @@ void test_poll_canaries_and_restart() {
             p26.value.hud_trail_active == 0 && p26.value.hud_radar_active == 1 &&
             p26.value.active_track_trail_len == 0 && poll_visuals() == RT_RC_OK,
             "P26 layer patch changed the previous frame, unrelated layer or P25 cursor");
+    require(poll_prediction() == RT_RC_OK && p27.value.p26.hud_trail_active == 0 &&
+            p27.value.frame_infer_skipped == 1 && p27.value.last_frame_infer_ms == 0 &&
+            p27.value.last_frame_track_ms > 0,
+            "P27 must share the P26 cursor and report the actual fixed-cadence skip");
+    require(rt_engine_poll_latest_packet(engine.get(), &packet) == RT_RC_NEW_FRAME && packet.data &&
+            packet.header_bytes > 0 && packet.size_bytes >= 8 + packet.header_bytes,
+            "P27 view must not consume the skipped frame's encoded packet");
+    const std::string_view skip_metadata(reinterpret_cast<const char*>(packet.data + 8),
+                                         static_cast<std::size_t>(packet.header_bytes));
+    require(skip_metadata.find(R"("frame_infer_skipped":true)") != std::string_view::npos &&
+            std::string_view(rt_engine_get_health_json(engine.get())).find(R"("frame_infer_skipped":true)")
+                != std::string_view::npos,
+            "packet and health must agree with the live skipped frame");
+    require(rt_engine_step(engine.get()) == RT_RC_OK && poll_prediction() == RT_RC_NEW_FRAME &&
+            view.data && p27.value.frame_infer_skipped == 0 && p27.value.last_frame_infer_ms > 0 &&
+            p27.value.last_frame_track_ms > 0 && poll_layers() == RT_RC_OK,
+            "P27 must publish the following detection with raw frame timings and a shared cursor");
     require(rt_engine_stop(engine.get()) == RT_RC_OK &&
             rt_engine_configure_p24(engine.get(), 0) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
@@ -435,11 +462,47 @@ void test_poll_canaries_and_restart() {
     require(poll_frontend() == RT_RC_OK && p24.value.fused_frontend_active == 0 &&
             p24.value.gray_plane_reused_frames == 0 && p24.value.blur_suppressed_frames == 0,
             "restart must clear P24 session counters before a new frame");
+    require(poll_prediction() == RT_RC_OK && p27.value.kalman_cov_rx == 0 && p27.value.kalman_cov_ry == 0 &&
+            p27.value.kalman_cov_angle_rad == 0 && p27.value.frame_infer_skipped == 0 &&
+            p27.value.last_frame_infer_ms == 0 && p27.value.last_frame_track_ms == 0,
+            "restart must clear P27 prediction and timing before a new frame");
     require(rt_engine_step(engine.get()) == RT_RC_OK && poll_frontend() == RT_RC_NEW_FRAME &&
             p24.value.fused_frontend_active == 0 && p24.value.gray_plane_reused_frames == 0,
             "legacy processing must never claim fused gray-plane reuse");
     require(rt_engine_stop(engine.get()) == RT_RC_OK, "P19 engine fixture must stop");
 }
+void test_p27_packet_paths() {
+    auto telemetry = rt::empty_p20();
+    auto& p12 = telemetry.p19.p18.p17.p16.p15.p14.p13.p12;
+    auto& base = p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base;
+    base.last_decode_ms = 1.25;
+    base.last_quality_ms = 2.25;
+    base.last_preprocess_ms = 3.25;
+    base.last_postprocess_ms = 5.25;
+    base.last_tracker_ms = 6.12567;
+    p12.stream_encode_ms = 9.0;  // An older media snapshot must not override this frame's encode time.
+    rt::AccelerationStats stats;
+    stats.frame_prediction = {8.5, 4.25, -0.5f, false};
+    rt::FramePacket packet;
+    for (const bool h264 : {false, true}) {
+        stats.frame_prediction.frame_infer_skipped = h264;
+        base.last_infer_ms = h264 ? 0.0 : 0.000125;
+        packet.pack(telemetry, {}, {}, "CPU", false, 0, {}, 7.12567, 0,
+                    h264 ? "avc1.42c01e" : "", h264, {}, {}, &stats);
+        const auto json = packet.metadata_json();
+        for (const auto* field : {R"("schema_version":27)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
+                                  R"("kalman_cov_angle_rad":-0.5)", R"("last_frame_track_ms":6.12567)",
+                                  R"("decode_ms":1.25,)", R"("quality_ms":2.25,)", R"("preprocess_ms":3.25,)",
+                                  R"("postprocess_ms":5.25,)", R"("tracker_ms":6.12567,)", R"("stream_encode_ms":7.12567,)"})
+            require(json.find(field) != std::string_view::npos, "frame packet lost native P27 values or stage timings");
+        require(json.find(R"("stream_encode_ms":)") == json.rfind(R"("stream_encode_ms":)") &&
+                json.find(h264 ? R"("last_frame_infer_ms":0,)" : R"("last_frame_infer_ms":0.000125,)") != std::string_view::npos &&
+                json.find(h264 ? R"("infer_ms":0,)" : R"("infer_ms":0.000125,)") != std::string_view::npos &&
+                json.find(h264 ? R"("frame_infer_skipped":true)" : R"("frame_infer_skipped":false)") != std::string_view::npos,
+                "frame packet must preserve raw inference time, actual skip, and a single current encode sample");
+    }
+}
+
 } // namespace
 
 void test_av12_eqi() {
@@ -455,10 +518,15 @@ void test_av12_eqi() {
     test_frame_rate_boundaries();
     test_coverage_modality_and_pairing();
     test_serialization_and_dicom();
+    test_p27_packet_paths();
     test_poll_canaries_and_restart();
     RtTelemetryP19 telemetry;
     RtFrameView view{};
     require(rt_engine_poll_latest_view_p19(nullptr, &telemetry, nullptr, 0, nullptr, nullptr, 0, nullptr, &view)
                 == RT_RC_ERR_ARGUMENT && rt_engine_configure_gpu_preprocess(nullptr, "cpu") == RT_RC_ERR_ARGUMENT,
             "P19 API must reject null handles");
+    RtTelemetryP27 prediction;
+    require(rt_engine_poll_latest_view_p27(nullptr, &prediction, nullptr, 0, nullptr, nullptr, 0, nullptr, &view)
+                == RT_RC_ERR_ARGUMENT,
+            "P27 API must reject null handles");
 }

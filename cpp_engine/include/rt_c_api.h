@@ -718,6 +718,22 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p26(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p26(
     void* engine, int32_t hud_trail, int32_t hud_radar);
 
+/* P27, 2456 bytes. Covariance describes the primary center before correction. */
+typedef struct RtTelemetryP27 {
+    RtTelemetryP26 p26;
+    double kalman_cov_rx; /* major 1-sigma semiaxis in frame pixels, zero without a prediction */
+    double kalman_cov_ry; /* minor 1-sigma semiaxis in frame pixels, zero without a prediction */
+    double last_frame_infer_ms;
+    double last_frame_track_ms;
+    float kalman_cov_angle_rad; /* major-axis angle from +x in image coordinates */
+    int32_t frame_infer_skipped; /* 1 when the detector was deliberately skipped */
+} RtTelemetryP27;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p27(
+    void* engine, RtTelemetryP27* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

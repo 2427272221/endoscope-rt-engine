@@ -761,6 +761,23 @@ The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.303
 .venv/Scripts/python.exe experiments/run_ablation.py --av19-archive experiments/av19_20261231T115426765525Z.json
 ```
 
+### 2.25 AV-20 / P27 剧院驾驶舱与关键帧对比
+
+[AV-20 browser observations](experiments/av20_20261231T125549647845Z.json) · One local headless replay; Canvas draws are not display presents, clinical imaging or native throughput.
+
+**Theater Focus (F).** Toggle the enlarged viewport and glass HUD. Cyan indicates scanning, amber indicates glare or withdrawal caution, and red indicates a confirmed observed primary track. The default 2.5× loupe samples only a local region of the decoded right feed on hover or lock. Its green/blue contrast is simulated, not acquired NBI. Tick marks are angular; a 1 mm reference appears only with a valid scale and sufficient space. The independent 95% ellipse uses the predicted center and native position covariance, not box size. Spatial Contours is a geometric attention proxy with optical-flow particles, not a probability map.
+
+**Frame review.** Pipeline Waterfall shows decode, quality, preprocess, infer, postprocess, track and encode costs against 40 ms / 25 FPS. Hatched rows indicate skipped inference; stage sums are not E2E latency. Scrolling uses animation frames while visible, not a fixed 60 FPS guarantee. The filmstrip retains up to 16 decoded lock/suppression events. Wipe compares the same received frame before and after browser contrast, never a different FIFO timestamp. Export HTML embeds event images and interactive sliders; avoid sharing sensitive content. Reset clears the session collection.
+
+**P27.** `rt_engine_poll_latest_view_p27` and `/api/health` schema 27 add `kalman_cov_rx`, `kalman_cov_ry` (one-sigma semiaxes in pixels; zero when unavailable natively), `kalman_cov_angle_rad`, `last_frame_infer_ms`, `last_frame_track_ms` and `frame_infer_skipped`. `RtTelemetryP27` is 2456 bytes with the original 2416-byte P26 prefix. P8–P26 polls remain available. No extra image transmission.
+
+**Replay.** Chrome/159.0.8154.113, 1440×960, embedded server, CPU INT8 QDQ, two threads, detect interval 2, `102.mp4`. Theater, loupe, ellipse and spatial contours enabled. Over 4.433 s after startup: 18 received (4.06 FPS), 18 successful right Canvas draws (4.06 FPS), 17.82 animation callbacks/s. Full run: 111 skipped-inference samples, 2 retained events. Live/offline split moved to 78% / 79%; 0 console errors, 0 external requests, 0 offline network requests.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av20.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av20-archive experiments/av20_20261231T125549647845Z.json
+```
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

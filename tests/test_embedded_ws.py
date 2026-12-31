@@ -41,7 +41,11 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 26)
+            self.assertEqual(data["schema_version"], 27)
+            self.assertIs(type(data["frame_infer_skipped"]), bool)
+            for key in ("kalman_cov_rx", "kalman_cov_ry", "last_frame_infer_ms", "last_frame_track_ms"):
+                self.assertGreaterEqual(data[key], 0, key)
+            self.assertLessEqual(abs(data["kalman_cov_angle_rad"]), 3.142)
             for key in ("hud_trail_active", "hud_radar_active", "active_track_trail_len"):
                 self.assertIs(type(data[key]), int)
             self.assertEqual((data["hud_trail_active"], data["hud_radar_active"]), (trail, radar))
@@ -131,6 +135,9 @@ class NativeStreamTests(unittest.TestCase):
                 health = json.loads(fetch("/api/health"))
                 check_hud(health, trail, radar)
                 self.assertEqual(stepped["active_track_trail_len"], health["active_track_trail_len"])
+                for key in ("kalman_cov_rx", "kalman_cov_ry", "kalman_cov_angle_rad",
+                            "last_frame_infer_ms", "last_frame_track_ms", "frame_infer_skipped"):
+                    self.assertEqual(stepped[key], health[key], key)
                 self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (privacy, hud))
                 self.assertEqual(stepped["privacy_masked_ratio"] > 0, privacy != 3)
             ws.send('{"type":"resume"}')

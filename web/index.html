@@ -76,6 +76,7 @@
         <button id="resetBtn" class="btn btn-quiet" type="button" title="Reset (R)" disabled>Reset</button>
         <button id="saveClipBtn" class="btn btn-quiet" type="button" title="Save the compressed pre/post-event clip locally; completion is reported by the saved count" disabled>Save Event Clip <span id="clipsSavedCount" class="mono" aria-label="Event clips saved">--</span></button>
         <button id="clipReviewBtn" class="btn btn-quiet" type="button" aria-haspopup="dialog" aria-controls="clipReviewDrawer">Saved Clips Review</button>
+        <button id="theaterModeBtn" class="btn theater-button" type="button" aria-pressed="false" aria-keyshortcuts="F" title="Theater focus (F)">Theater Focus <kbd aria-hidden="true">F</kbd></button>
         <button id="exportBtn" class="btn btn-quiet" type="button" title="Export Summary HTML" aria-label="Export HTML" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
@@ -108,9 +109,10 @@
               <div class="hud-foot">Frame <b id="leftFrameVal">--</b> <span class="hud-foot-sep">/</span> Backlog <b id="leftBacklogVal">--</b></div>
             </div>
           </article>
-          <article class="feed-panel panel" id="optimizedPanel">
+          <article class="feed-panel panel" id="optimizedPanel" data-rim="scan">
             <header class="panel-head">
               <h2 class="mode-tag mode-tag-optimized" title="Latest frame with persistent identity tracking">Ring + Tracking</h2>
+              <span id="ambientStatus" class="ambient-status mono">STANDBY</span>
               <div class="hud hud-optimized">
                 <span class="hud-row"><strong class="hud-value mono" id="rightFpsVal">--</strong> FPS</span>
                 <span class="hud-row"><span class="hud-label">E2E</span> <strong class="hud-value mono" id="rightLatencyVal">--</strong> ms</span>
@@ -118,6 +120,7 @@
             </header>
             <div class="viewport" id="rightViewport">
               <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
+              <canvas id="opticalOverlayCanvas" aria-hidden="true"></canvas>
             </div>
             <div class="viewport-footer">
               <span class="mono" id="rightFooter">RIGHT ENGINE · WAITING</span>
@@ -132,6 +135,9 @@
           <label class="check-control flow-layer"><input id="flowToggle" type="checkbox"><span>Optical Flow</span></label>
           <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox"><span>Kalman</span></label>
           <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
+          <label class="check-control optical-layer" title="Simulated spectral contrast, not native NBI"><input id="nbiLoupeToggle" type="checkbox" checked><span>2.5× NBI Loupe</span></label>
+          <label class="check-control kalman-layer" title="95% prediction ellipse when native covariance is available"><input id="confidenceEllipseToggle" type="checkbox" checked><span>Confidence Ellipse</span></label>
+          <label class="check-control optical-layer" title="Research attention proxy and optical flow, not tissue classification"><input id="spatialHeatmapToggle" type="checkbox"><span>Spatial Contours</span></label>
           <label class="stream-codec-control visual-control">Privacy Mask
             <select id="privacyModeSelect" aria-label="Privacy Mask" aria-describedby="visualModeNote" disabled>
               <option value="" disabled hidden selected>--</option>
@@ -227,6 +233,19 @@
             <canvas id="sessionTimeline" tabindex="0" aria-label="Research EQI and events across received frames. Hover or use arrow keys to inspect. Manual snapshots mark successful .DCM requests." aria-describedby="timelineTooltip"></canvas>
             <div id="timelineTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
           </div>
+        </section>
+        <section class="panel optical-trace" aria-label="Frame-level processing and optical review">
+          <header class="chart-head"><h2>Pipeline Waterfall</h2><span class="mono optical-budget">40 ms / 25 FPS budget</span></header>
+          <div class="pipeline-waterfall-wrap">
+            <canvas id="pipelineWaterfallCanvas" role="img" aria-label="Seven sequential frame stage costs, latest frames at the bottom. Red line: 40 ms. Hatching: extrapolation."></canvas>
+          </div>
+          <div class="waterfall-legend" aria-label="Stage legend">
+            <span>Decode</span><span>Quality</span><span>Preprocess</span><span>CNN</span><span>Postprocess</span><span>Track</span><span>Encode</span><span>Hatched: extrapolated</span>
+          </div>
+          <header class="chart-head filmstrip-head"><h2>Keyframe Filmstrip</h2><span class="mono">OPTICAL REVIEW / LAST 16 EVENTS</span></header>
+          <svg id="keyframeTimeline" viewBox="0 0 400 18" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div id="keyframeFilmstrip" class="keyframe-filmstrip" aria-label="Keyframe optical comparisons"></div>
+          <p id="keyframeEmpty" class="research-note">Waiting for a decoded lock or artifact-suppression frame.</p>
         </section>
       </section>
 
@@ -583,6 +602,21 @@
       </section>
     </div>
     <p class="research-note">Research playback only. The player seeks through local HTTP byte ranges. Saved SEI describes the recorded frames, not a new clinical assessment.</p>
+  </dialog>
+  <dialog id="wipeComparator" class="panel wipe-dialog" aria-labelledby="wipeComparatorTitle">
+    <form method="dialog" class="chart-head">
+      <h2 id="wipeComparatorTitle">Optical Wipe Comparator</h2>
+      <button class="btn" type="submit">Close</button>
+    </form>
+    <p id="wipeFrameInfo" class="mono"></p>
+    <div class="wipe-stage">
+      <img id="wipeAfterImage" alt="Simulated NBI contrast on the event frame">
+      <img id="wipeBeforeImage" alt="Event frame as received from the optimized stream">
+      <div class="wipe-divider" aria-hidden="true"></div>
+      <div class="wipe-labels" aria-hidden="true"><span>BEFORE / STREAM</span><span>AFTER / SIMULATED NBI</span></div>
+      <input id="wipeSlider" class="wipe-control" type="range" min="0" max="100" value="50" aria-label="Before and after split position">
+    </div>
+    <p class="research-note">Same decoded frame on both sides. Compare the browser contrast filter, not pre-suppression tissue or a clinical NBI acquisition. Exported HTML embeds these event images.</p>
   </dialog>
   <script src="/vendor/echarts.min.js"></script>
   <script src="/app.js"></script>

@@ -2,6 +2,7 @@
 #include "latency_matrix.hpp"
 #include "runtime_health.hpp"
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 
@@ -15,7 +16,11 @@ void test_av14_schedule() {
                   sizeof(RtTelemetryP20) == 2272 && sizeof(RtTelemetryP21) == 2296 &&
                   sizeof(RtTelemetryP22) == 2328 && sizeof(RtTelemetryP23) == 2360 &&
                   sizeof(RtTelemetryP24) == 2384 && sizeof(RtTelemetryP25) == 2400 &&
-                  sizeof(RtTelemetryP26) == 2416);
+                  sizeof(RtTelemetryP26) == 2416 && sizeof(RtTelemetryP27) == 2456);
+    static_assert(offsetof(RtTelemetryP27, p26) == 0 && offsetof(RtTelemetryP27, kalman_cov_rx) == 2416 &&
+                  offsetof(RtTelemetryP27, kalman_cov_ry) == 2424 && offsetof(RtTelemetryP27, last_frame_infer_ms) == 2432 &&
+                  offsetof(RtTelemetryP27, last_frame_track_ms) == 2440 &&
+                  offsetof(RtTelemetryP27, kalman_cov_angle_rad) == 2448 && offsetof(RtTelemetryP27, frame_infer_skipped) == 2452);
     auto p = rt::idle_p21("demo", 1, 0);
     const auto health = rt::health_json(p, "idle");
     if (health.find(R"("schema_version":21)") == std::string::npos ||

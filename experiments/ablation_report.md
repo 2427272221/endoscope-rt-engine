@@ -1109,6 +1109,23 @@ The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.303
 .venv/Scripts/python.exe experiments/run_ablation.py --av19-archive experiments/av19_20261231T115426765525Z.json
 ```
 
+## 32. AV-20 / P27 browser optical stage
+
+[AV-20 browser observations](av20_20261231T125549647845Z.json) · One local headless replay; Canvas draws are not display presents, clinical imaging or native throughput.
+
+**Theater Focus (F).** Toggle the enlarged viewport and glass HUD. Cyan indicates scanning, amber indicates glare or withdrawal caution, and red indicates a confirmed observed primary track. The default 2.5× loupe samples only a local region of the decoded right feed on hover or lock. Its green/blue contrast is simulated, not acquired NBI. Tick marks are angular; a 1 mm reference appears only with a valid scale and sufficient space. The independent 95% ellipse uses the predicted center and native position covariance, not box size. Spatial Contours is a geometric attention proxy with optical-flow particles, not a probability map.
+
+**Frame review.** Pipeline Waterfall shows decode, quality, preprocess, infer, postprocess, track and encode costs against 40 ms / 25 FPS. Hatched rows indicate skipped inference; stage sums are not E2E latency. Scrolling uses animation frames while visible, not a fixed 60 FPS guarantee. The filmstrip retains up to 16 decoded lock/suppression events. Wipe compares the same received frame before and after browser contrast, never a different FIFO timestamp. Export HTML embeds event images and interactive sliders; avoid sharing sensitive content. Reset clears the session collection.
+
+**P27.** `rt_engine_poll_latest_view_p27` and `/api/health` schema 27 add `kalman_cov_rx`, `kalman_cov_ry` (one-sigma semiaxes in pixels; zero when unavailable natively), `kalman_cov_angle_rad`, `last_frame_infer_ms`, `last_frame_track_ms` and `frame_infer_skipped`. `RtTelemetryP27` is 2456 bytes with the original 2416-byte P26 prefix. P8–P26 polls remain available. No extra image transmission.
+
+**Replay.** Chrome/159.0.8154.113, 1440×960, embedded server, CPU INT8 QDQ, two threads, detect interval 2, `102.mp4`. Theater, loupe, ellipse and spatial contours enabled. Over 4.433 s after startup: 18 received (4.06 FPS), 18 successful right Canvas draws (4.06 FPS), 17.82 animation callbacks/s. Full run: 111 skipped-inference samples, 2 retained events. Live/offline split moved to 78% / 79%; 0 console errors, 0 external requests, 0 offline network requests.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av20.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av20-archive experiments/av20_20261231T125549647845Z.json
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

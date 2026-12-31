@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 26
+HEALTH_SCHEMA_VERSION = 27
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + ("frames_processed",))
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + ("frames_processed",))
 
 
 def _split_runtime_config(values):
@@ -1108,6 +1108,11 @@ class CompareEngine:
                         "cold_start_first_frame_ms", "srtp_active", "srtp_protected_packets",
                         "srtp_auth_failures", "hls_variant_count"):
                 snapshot.setdefault(key, None)
+            # Legacy cores publish these same frame timings, but no covariance or skip decision.
+            stages = snapshot.get("stages_ms")
+            if isinstance(stages, dict):
+                snapshot.setdefault("last_frame_infer_ms", stages.get("infer"))
+                snapshot.setdefault("last_frame_track_ms", stages.get("tracker"))
             for key in OPTIONAL_TELEMETRY_FIELDS:
                 snapshot.setdefault(key, None)
             snapshot.update(schema_version=HEALTH_SCHEMA_VERSION, available=True, native=True, backend="cpp")
@@ -1561,7 +1566,11 @@ class CompareEngine:
                     "e2e_latency_ms": round(
                         (infer_done_ns - capture_ns) / 1_000_000.0, 3
                     ),
+                    **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
+                    "schema_version": HEALTH_SCHEMA_VERSION,
+                    "frame_infer_skipped": False,
                     "infer_ms": (infer_done_ns - prepared_ns) / 1e6,
+                    "postprocess_ms": (tracker_start_ns - infer_done_ns) / 1e6,
                     "decode_ms": item["media_decode_ms"],
                     "demuxer_backend": "OpenCV",
                     "hw_decode_active": False,
@@ -1624,9 +1633,11 @@ class CompareEngine:
                     "nice_type": 0,
                     "nice_confidence": 0.0,
                     "jpeg_encode_ms": jpeg_encode_ms,
+                    "stream_encode_ms": jpeg_encode_ms,
                     "jpeg_base64": jpeg_base64,
-                    **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
                 }
+                payload["last_frame_infer_ms"] = payload["infer_ms"]
+                payload["last_frame_track_ms"] = payload["tracker_ms"]
                 with ctx.condition:
                     if session is ctx.right_session[0]:
                         self._publish(ctx, "right", payload)

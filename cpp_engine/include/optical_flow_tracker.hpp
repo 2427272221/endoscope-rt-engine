@@ -88,6 +88,12 @@ struct MiningEvent {
     BBox box;
 };
 
+struct PositionCovarianceEllipse {
+    double rx = 0.0;  // Major 1-sigma semiaxis in frame pixels.
+    double ry = 0.0;
+    float angle_rad = 0.0f;
+};
+
 struct TrackerFrame {
     std::vector<MiningEvent> mining_events;  // New events only, never inferred from cumulative counts.
     int frame_index = 0;
@@ -102,6 +108,7 @@ struct TrackerFrame {
     int primary_missed = 0;
     bool primary_track_measured = false;
     bool primary_low_conf = false;
+    PositionCovarianceEllipse primary_prediction_covariance;
     float norm_area_pct = 0.0f;
     float eq_diameter_pct = 0.0f;
     float aspect_ratio = 0.0f;

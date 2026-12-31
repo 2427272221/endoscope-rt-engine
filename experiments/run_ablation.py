@@ -2323,6 +2323,56 @@ The <{BUDGET_MS:g} ms **mean** target was **{mean_target}**; {mask['privacy_over
     print(f'Published AV19 from {source}; {count} rows')
 
 
+def refresh_av20(archive_path):
+    """Append one browser observation per source, retaining every earlier experiment."""
+    path = archive_path.resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    link = path.relative_to(EXPERIMENTS).as_posix()
+    result = json.loads(path.read_text(encoding='utf-8'))
+    if (result['schema_version'] != 27 or result['video'] != '102.mp4' or
+            result['offline_events'] != result['keyframes'] or not result['keyframes'] or
+            any(result[key] for key in ('console_errors', 'external_requests', 'offline_requests'))):
+        raise ValueError('AV-20 requires a successful P27 browser run')
+    seconds = result['observation_seconds']
+    if any(result['sample_' + key] <= 0 for key in ('waterfallPaints', 'ellipsePaints', 'contourPaints', 'loupeSamples')):
+        raise ValueError('Missing concurrent visual layer evidence')
+    for metric in ('received', 'rendered', 'raf'):
+        if seconds < 4 or not math.isclose(result[metric + '_frames'] / seconds, result[metric + '_fps']):
+            raise ValueError('Inconsistent browser measurement')
+    limits = 'One local headless replay; Canvas draws are not display presents, clinical imaging or native throughput.'
+    row = dict(result, experiment='av20', phase='P27', scope='browser', variant='theater-optical',
+               source=source, limitations=limits)
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 32. AV-20 / P27 browser optical stage', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.25 AV-20 / P27 剧院驾驶舱与关键帧对比', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 20, marker)
+        section = f'''{heading}
+
+[AV-20 browser observations]({link if target == REPORT_PATH else source}) · {limits}
+
+**Theater Focus (F).** Toggle the enlarged viewport and glass HUD. Cyan indicates scanning, amber indicates glare or withdrawal caution, and red indicates a confirmed observed primary track. The default 2.5× loupe samples only a local region of the decoded right feed on hover or lock. Its green/blue contrast is simulated, not acquired NBI. Tick marks are angular; a 1 mm reference appears only with a valid scale and sufficient space. The independent 95% ellipse uses the predicted center and native position covariance, not box size. Spatial Contours is a geometric attention proxy with optical-flow particles, not a probability map.
+
+**Frame review.** Pipeline Waterfall shows decode, quality, preprocess, infer, postprocess, track and encode costs against 40 ms / 25 FPS. Hatched rows indicate skipped inference; stage sums are not E2E latency. Scrolling uses animation frames while visible, not a fixed 60 FPS guarantee. The filmstrip retains up to 16 decoded lock/suppression events. Wipe compares the same received frame before and after browser contrast, never a different FIFO timestamp. Export HTML embeds event images and interactive sliders; avoid sharing sensitive content. Reset clears the session collection.
+
+**P27.** `rt_engine_poll_latest_view_p27` and `/api/health` schema 27 add `kalman_cov_rx`, `kalman_cov_ry` (one-sigma semiaxes in pixels; zero when unavailable natively), `kalman_cov_angle_rad`, `last_frame_infer_ms`, `last_frame_track_ms` and `frame_infer_skipped`. `RtTelemetryP27` is 2456 bytes with the original 2416-byte P26 prefix. P8–P26 polls remain available. No extra image transmission.
+
+**Replay.** {result['browser']}, 1440×960, embedded server, CPU INT8 QDQ, two threads, detect interval 2, `102.mp4`. Theater, loupe, ellipse and spatial contours enabled. Over {seconds:.3f} s after startup: {result['received_frames']} received ({result['received_fps']:.2f} FPS), {result['rendered_frames']} successful right Canvas draws ({result['rendered_fps']:.2f} FPS), {result['raf_fps']:.2f} animation callbacks/s. Full run: {result['extrapolatedRows']} skipped-inference samples, {result['keyframes']} retained events. Live/offline split moved to {result['live_split_pct']}% / {result['offline_split_pct']}%; {result['console_errors']} console errors, {result['external_requests']} external requests, {result['offline_requests']} offline network requests.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av20.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av20-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements([row], archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV20 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2700,6 +2750,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av20-archive":
+        refresh_av20(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av19-archive":

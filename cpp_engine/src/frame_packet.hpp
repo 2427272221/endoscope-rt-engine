@@ -281,7 +281,7 @@ struct FramePacket {
         auto out = std::back_inserter(data);
         const auto audio_bytes = cues.size_bytes();
         std::format_to(out,
-            R"({{"pts_us":{},"keyframe":{},"is_keyframe":{},"codec":"{}","avc_codec_string":"{}","stream_encode_ms":{:.6f},)",
+            R"({{"pts_us":{},"keyframe":{},"is_keyframe":{},"codec":"{}","avc_codec_string":"{}","stream_encode_ms":{},)",
             p8.pts_us, p9.stream_keyframe != 0, p9.stream_keyframe != 0, codec, codec, encode_ms);
         std::format_to(out,
             R"("video_bytes":{},"audio_bytes":{},"audio_sample_rate":{},"audio_channels":1,"audio_format":"pcm_s16le","audio_pts_us":{},)",
@@ -293,10 +293,11 @@ struct FramePacket {
                 append_p21_json(out, *acceleration);
                 append_p22_json(out, acceleration->scheduling);
                 append_p23_json(out, acceleration->robustness);
-                std::format_to(out, R"(,"schema_version":26,"clip_triggered":{})", acceleration->clip_triggered);
+                std::format_to(out, R"(,"schema_version":27,"clip_triggered":{})", acceleration->clip_triggered);
                 append_p24_json(out, acceleration->frontend);
                 append_p25_json(out, acceleration->visuals);
                 append_p26_json(out, acceleration->visuals);
+                append_p27_json(out, acceleration->frame_prediction, t.last_infer_ms, t.last_tracker_ms);
             }
             data.push_back(',');
         }
@@ -316,8 +317,8 @@ struct FramePacket {
             R"("frame_index":{},"capture_ns":{},"active_ep":"{}","io_binding":{},"payload_bytes":{},)"
             R"("ep_device_label":"{}","ep_fallback":{},"io_binding_fallback":{},)"
             R"("telemetry":{{"frame_gap":{},"dropped_frames":{},"e2e_latency_ms":{:.3f},)"
-            R"("decode_ms":{:.3f},"quality_ms":{:.3f},"preprocess_ms":{:.3f},)"
-            R"("infer_ms":{:.3f},"postprocess_ms":{:.3f},"tracker_ms":{:.3f},"jpeg_ms":{:.3f},"jpeg_encode_ms":{:.6f},)"
+            R"("decode_ms":{},"quality_ms":{},"preprocess_ms":{},)"
+            R"("infer_ms":{},"postprocess_ms":{},"tracker_ms":{},"jpeg_ms":{:.3f},"jpeg_encode_ms":{:.6f},)"
             R"("blur_score":{},"glare_ratio":{},"is_degraded":{},"cam_dx":{},"cam_dy":{},)"
             R"("optical_modality":{},"nice_type":{},"nice_confidence":{},)"
             R"("tentative_tracks":{},"active_tracks":{},"confirmed_tracks":{},"coasting_tracks":{},)"
@@ -374,12 +375,12 @@ struct FramePacket {
                 R"("vad_noise_suppressed":{},"bandpass_rms_dbfs":{},"zero_crossing_rate":{},"pip_enabled":{},)"
                 R"("worker_busy":{},"worker_queue_depth":{},"worker_queue_high_water":{},)"
                 R"("audio_capture_depth":{},"audio_capture_high_water":{},"audio_cue_depth":{},"audio_cue_high_water":{},)"
-                R"("audio_marker_depth":{},"audio_marker_high_water":{},"stream_encode_ms":{},)",
+                R"("audio_marker_depth":{},"audio_marker_high_water":{},)",
                 p12->working_set_mb, p12->rtp_bytes_sent, p12->rtp_packets_dropped, p12->rtp_send_errors,
                 p12->vad_noise_suppressed, p12->bandpass_rms_dbfs, p12->zero_crossing_rate, p12->pip_enabled != 0,
                 p12->worker_busy != 0, p12->worker_queue_depth, p12->worker_queue_high_water,
                 p12->audio_capture_depth, p12->audio_capture_high_water, p12->audio_cue_depth, p12->audio_cue_high_water,
-                p12->audio_marker_depth, p12->audio_marker_high_water, p12->stream_encode_ms);
+                p12->audio_marker_depth, p12->audio_marker_high_water);
         }
         if (p13) {
             std::format_to(out,

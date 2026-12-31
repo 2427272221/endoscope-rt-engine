@@ -263,6 +263,13 @@ struct VisualStats {
     int active_track_trail_len = 0;
 };
 
+struct FramePredictionStats {
+    double kalman_cov_rx = 0.0;
+    double kalman_cov_ry = 0.0;
+    float kalman_cov_angle_rad = 0.0f;
+    bool frame_infer_skipped = false;
+};
+
 struct AccelerationStats {
     std::uint64_t processed = 0, skipped = 0, reused = 0;
     bool yuv_direct = false;
@@ -272,6 +279,7 @@ struct AccelerationStats {
     FrontEndStats frontend{};
     VisualStats visuals{};
     bool clip_triggered = false;
+    FramePredictionStats frame_prediction{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -397,6 +405,29 @@ inline std::string health_json(const RtTelemetryP26& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":25"), 19, "\"schema_version\":26");
     json.pop_back();
     append_p26_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP27 idle_p27(std::string_view id, std::uint64_t count, int interval = 1,
+                              bool spin = false, bool fused = true, int privacy = RT_PRIVACY_VIGNETTE,
+                              int hud = RT_HUD_PRECISION, bool trail = true, bool radar = true) {
+    return {idle_p26(id, count, interval, spin, fused, privacy, hud, trail, radar), 0, 0, 0, 0, 0, 0};
+}
+
+template<class Output, class Stats>
+inline void append_p27_json(Output out, const Stats& stats, double infer_ms, double track_ms) {
+    std::format_to(out, R"(,"kalman_cov_rx":{},"kalman_cov_ry":{},"kalman_cov_angle_rad":{},)"
+                   R"("last_frame_infer_ms":{},"last_frame_track_ms":{},"frame_infer_skipped":{})",
+                   stats.kalman_cov_rx, stats.kalman_cov_ry, stats.kalman_cov_angle_rad,
+                   infer_ms, track_ms, stats.frame_infer_skipped != 0);
+}
+
+inline std::string health_json(const RtTelemetryP27& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p26, state, processed);
+    json.replace(json.find("\"schema_version\":26"), 19, "\"schema_version\":27");
+    json.pop_back();
+    append_p27_json(std::back_inserter(json), p, p.last_frame_infer_ms, p.last_frame_track_ms);
     json += '}';
     return json;
 }

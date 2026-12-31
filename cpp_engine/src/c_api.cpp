@@ -155,6 +155,13 @@ static_assert(sizeof(RtTelemetryP26) == 2416 && offsetof(RtTelemetryP26, p25) ==
               offsetof(RtTelemetryP26, hud_trail_active) == sizeof(RtTelemetryP25) &&
               offsetof(RtTelemetryP26, hud_radar_active) == 2404 &&
               offsetof(RtTelemetryP26, active_track_trail_len) == 2408);
+static_assert(sizeof(RtTelemetryP27) == 2456 && offsetof(RtTelemetryP27, p26) == 0 &&
+              offsetof(RtTelemetryP27, kalman_cov_rx) == sizeof(RtTelemetryP26) &&
+              offsetof(RtTelemetryP27, kalman_cov_ry) == 2424 &&
+              offsetof(RtTelemetryP27, last_frame_infer_ms) == 2432 &&
+              offsetof(RtTelemetryP27, last_frame_track_ms) == 2440 &&
+              offsetof(RtTelemetryP27, kalman_cov_angle_rad) == 2448 &&
+              offsetof(RtTelemetryP27, frame_infer_skipped) == 2452);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -957,6 +964,14 @@ public:
                 stats.hud_trail_active, stats.hud_radar_active, stats.active_track_trail_len};
     }
 
+    RtTelemetryP27 p27_snapshot(const RtTelemetryP13& p13, bool current = false) const {
+        const auto& timing = p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base;
+        const auto& stats = acceleration_.frame_prediction;
+        return {p26_snapshot(p13, current), stats.kalman_cov_rx, stats.kalman_cov_ry,
+                timing.last_infer_ms, timing.last_tracker_ms,
+                stats.kalman_cov_angle_rad, stats.frame_infer_skipped};
+    }
+
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
                                int enhancement = -1) const {
         RtTelemetryP18 p18;
@@ -1118,7 +1133,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p26_snapshot(p13, true), state, publish_version_);
+        result = rt::health_json(p27_snapshot(p13, true), state, publish_version_);
         return result.c_str();
     }
 
@@ -1369,7 +1384,8 @@ public:
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
                         RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
-                        RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr) {
+                        RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr,
+                        RtTelemetryP27* p27 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1383,7 +1399,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p26) *p26 = p26_snapshot(latest_p13_);
+            if (p27) *p27 = p27_snapshot(latest_p13_);
+            else if (p26) *p26 = p26_snapshot(latest_p13_);
             else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
             else if (p24) *p24 = p24_snapshot(latest_p13_);
             else if (p23) *p23 = p23_snapshot(latest_p13_);
@@ -1403,7 +1420,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1414,7 +1431,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p26) *p26 = p26_snapshot(latest_p13_);
+        if (p27) *p27 = p27_snapshot(latest_p13_);
+        else if (p26) *p26 = p26_snapshot(latest_p13_);
         else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
         else if (p24) *p24 = p24_snapshot(latest_p13_);
         else if (p23) *p23 = p23_snapshot(latest_p13_);
@@ -2564,6 +2582,8 @@ private:
             if (skipped) media_job.transfer_mode = latest_mode_;
             else acceleration_.yuv_direct = yuv_direct;
             acceleration_.visuals = visuals;
+            const auto& covariance = tracked.primary_prediction_covariance;
+            acceleration_.frame_prediction = {covariance.rx, covariance.ry, covariance.angle_rad, skipped};
             media_job.acceleration = acceleration_;
             media_job.acceleration.clip_triggered = first_lock;
             latest_gpu_active_ = media_job.gpu_active;
@@ -3243,9 +3263,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p26(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p27(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":26,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":27,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3506,6 +3526,22 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p26(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p27(
+    void* engine, RtTelemetryP27* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

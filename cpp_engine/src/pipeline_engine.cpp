@@ -1651,6 +1651,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         t.last_postprocess_ms = row.postprocess_ms;
                         t.last_tracker_ms = row.tracker_ms;
                         t.last_total_ms = row.e2e_result_ms;
+                        const auto& covariance = tracked.primary_prediction_covariance;
+                        acceleration.frame_prediction = {covariance.rx, covariance.ry, covariance.angle_rad, skipped};
                         qc.cam_scale = tracked.cam_scale;
                         qc.camera_sweep_px_s = tracked.camera_sweep_px_s;
                         qc.withdrawal_status = tracked.withdrawal_status;
@@ -1867,7 +1869,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 if (mp4_recorder) {
                                     if (!stream_output) fill_p20(packet, mode);
                                     recording_metadata.pack(packet, tracks, flows, session_bundle.active_ep,
-                                        binding, dropped, {}, 0, capture_ns, {}, false, frame_markers, {}, &stats_snapshot);
+                                        binding, dropped, {}, health.stream_encode_ms, capture_ns, {}, false,
+                                        frame_markers, {}, &stats_snapshot);
                                     mp4_recorder->append(output, pts_us, recording_metadata.metadata_json(),
                                         frame_pcm, health.p11.p10.audio_pts_us, capture_ns);
                                     const auto error = mp4_recorder->error();

@@ -918,7 +918,7 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p26(store->active_id(), store->count(), config.detect_interval,
+            json = health_json(idle_p27(store->active_id(), store->count(), config.detect_interval,
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
                                         config.hud_trail, config.hud_radar), state);
         }

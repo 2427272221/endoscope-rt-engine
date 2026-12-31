@@ -455,6 +455,7 @@
   const observedPerformance = {
     rafFrames: 0, videoFrames: 0, leftVideoFrames: 0,
     renderedVideoFrames: 0, leftRenderedVideoFrames: 0, chartRefreshes: 0,
+    loupeSamples: 0, ellipsePaints: 0, contourPaints: 0, waterfallPaints: 0, extrapolatedRows: 0,
   };
   Object.defineProperty(window, "av1Performance", {
     value: () => Object.freeze({
@@ -766,6 +767,7 @@
   let exportInProgress = false;
   let leftView = null;
   let rightView = null;
+  let opticalCockpit = null;
   let actualEngine = null;
   let modelPrecision = null;
   let opticalModalityMode = "auto";
@@ -949,6 +951,405 @@
       points.push([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]);
       latest.trails.set(track.id, points);
       track.hudTrail = points;
+    }
+  }
+
+  const PIPELINE_STAGES = [
+    ["decode_ms", "#60a5fa"], ["quality_ms", "#22d3ee"], ["preprocess_ms", "#2dd4bf"],
+    ["last_frame_infer_ms", "#a78bfa", "infer_ms"], ["postprocess_ms", "#ec82b4"],
+    ["last_frame_track_ms", "#f7bd65", "tracker_ms"], ["stream_encode_ms", "#b0d788", "jpeg_encode_ms"],
+  ];
+  const WATERFALL_ROWS = 36;
+  const LOUPE_ZOOM = 2.5;
+  const CONFIDENCE_95 = Math.sqrt(5.991465);
+
+  function stageSnapshot(frame) {
+    let present = false;
+    const costs = PIPELINE_STAGES.map(([key, , fallback]) => {
+      const value = frame[key] ?? frame[fallback];
+      if (!isFiniteNumber(value) || value < 0) return 0;
+      present = true;
+      return value;
+    });
+    return present ? { costs, total: costs.reduce((a, b) => a + b, 0), skipped: nativeFlag(frame.frame_infer_skipped) === true } : null;
+  }
+
+  function primaryTarget(frame) {
+    const track = frame.tracks?.find(item => item.id === frame.primary_track_id);
+    const box = track?.box;
+    if (!Array.isArray(box) || box.length !== 4 || !box.every(isFiniteNumber) || box[2] <= box[0] || box[3] <= box[1]) return null;
+    return { track, box, x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2 };
+  }
+
+  function opticalSignal(frame, target) {
+    if (!frame) return ["scan", "STANDBY"];
+    if (frame.withdrawal_status > 0 || frame.glare_ratio >= .15) return ["warning", "SCAN CAUTION"];
+    if (target?.track.state === 1 && nativeFlag(target.track.observed) && !nativeFlag(target.track.low_conf)) {
+      return ["lock", "CONFIRMED TRACK"];
+    }
+    return ["scan", "LIVE SCAN"];
+  }
+
+  function applySpectralContrast(ctx, width, height) {
+    const image = ctx.getImageData(0, 0, width, height);
+    const pixels = image.data;
+    // Preserve black and attenuate red. Green/blue supply the simulated narrowband contrast.
+    for (let i = 0; i < pixels.length; i += 4) {
+      const g = pixels[i + 1], b = pixels[i + 2];
+      pixels[i] = (g * .74 + b * .26) * .62;
+      pixels[i + 1] = (g - 64) * 1.42 + 64;
+      pixels[i + 2] = (g * .38 + b * .62 - 58) * 1.34 + 58;
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function bindWipe(input) {
+    const set = () => {
+      input.parentElement.style.setProperty("--split", `${input.value}%`);
+      input.setAttribute("aria-valuetext", `${input.value}% before`);
+    };
+    input.addEventListener("input", set);
+    return set;
+  }
+
+  class OpticalCockpit {
+    constructor() {
+      const get = id => document.getElementById(id);
+      this.panel = get("optimizedPanel");
+      this.status = get("ambientStatus");
+      this.button = get("theaterModeBtn");
+      this.overlay = get("opticalOverlayCanvas");
+      this.optics = this.overlay.getContext("2d");
+      this.loupeToggle = get("nbiLoupeToggle");
+      this.ellipseToggle = get("confidenceEllipseToggle");
+      this.heatToggle = get("spatialHeatmapToggle");
+      this.waterfall = get("pipelineWaterfallCanvas");
+      this.trace = this.waterfall.getContext("2d");
+      this.film = get("keyframeFilmstrip");
+      this.timeline = get("keyframeTimeline");
+      this.empty = get("keyframeEmpty");
+      this.dialog = get("wipeComparator");
+      this.slider = get("wipeSlider");
+      this.before = get("wipeBeforeImage");
+      this.after = get("wipeAfterImage");
+      this.caption = get("wipeFrameInfo");
+      this.applyWipe = bindWipe(this.slider);
+      this.motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      this.roi = document.createElement("canvas");
+      this.roi.width = this.roi.height = 144;
+      this.roiContext = this.roi.getContext("2d", { willReadFrequently: true });
+      this.capture = document.createElement("canvas");
+      this.captureContext = this.capture.getContext("2d", { willReadFrequently: true });
+      const hatch = document.createElement("canvas");
+      hatch.width = hatch.height = 6;
+      const hatchContext = hatch.getContext("2d");
+      hatchContext.strokeStyle = "#e3f2ff9c";
+      hatchContext.beginPath();
+      hatchContext.moveTo(-1, 5); hatchContext.lineTo(5, -1);
+      hatchContext.moveTo(1, 7); hatchContext.lineTo(7, 1); hatchContext.stroke();
+      this.hatch = this.trace.createPattern(hatch, "repeat");
+      this.paint = now => {
+        this.raf = 0;
+        const animate = this.opticsVisible && this.drawOptics(now);
+        const scroll = this.waterfallDirty && this.drawWaterfall(now);
+        this.waterfallDirty = scroll;
+        if (animate || scroll) this.schedule();
+      };
+      this.button.addEventListener("click", () => this.toggleTheater());
+      for (const control of [this.loupeToggle, this.ellipseToggle, this.heatToggle]) {
+        control.addEventListener("change", () => this.schedule());
+      }
+      const viewport = get("rightViewport");
+      viewport.addEventListener("pointermove", event => {
+        const bounds = this.overlay.getBoundingClientRect();
+        this.pointer = [event.clientX - bounds.left, event.clientY - bounds.top];
+        this.schedule();
+      });
+      viewport.addEventListener("pointerleave", () => { this.pointer = null; this.schedule(); });
+      if (window.ResizeObserver) new ResizeObserver(() => this.refreshWaterfall()).observe(this.waterfall);
+      else window.addEventListener("resize", () => this.refreshWaterfall());
+      if (window.IntersectionObserver) {
+        this.traceVisible = false;
+        new IntersectionObserver(([entry]) => {
+          this.opticsVisible = entry.isIntersecting;
+          if (this.opticsVisible) this.schedule();
+        }).observe(this.overlay);
+        new IntersectionObserver(([entry]) => {
+          this.traceVisible = entry.isIntersecting;
+          if (this.traceVisible) this.refreshWaterfall();
+        }).observe(this.waterfall);
+      } else this.traceVisible = this.opticsVisible = true;
+      this.reset();
+    }
+
+    toggleTheater() {
+      const enabled = document.body.classList.toggle("theater-focus");
+      this.button.setAttribute("aria-pressed", String(enabled));
+      this.refreshWaterfall();
+    }
+
+    reset() {
+      this.samples = [];
+      this.keyframes = [];
+      this.pendingEvents = new Map();
+      this.source = this.pointer = this.target = this.sampled = null;
+      this.lastUpdate = 0;
+      this.panel.dataset.rim = "scan";
+      this.status.textContent = "STANDBY";
+      this.renderFilm();
+      if (this.dialog.open) this.dialog.close();
+      this.before.removeAttribute("src");
+      this.after.removeAttribute("src");
+      this.refreshWaterfall();
+    }
+
+    schedule() {
+      if (!this.raf) this.raf = window.requestAnimationFrame(this.paint);
+    }
+
+    refreshWaterfall() {
+      this.waterfallDirty = true;
+      this.schedule();
+    }
+
+    accept(frame, events) {
+      const stages = stageSnapshot(frame);
+      if (stages) {
+        this.samples.push(stages);
+        if (stages.skipped) observedPerformance.extrapolatedRows += 1;
+        if (this.samples.length > WATERFALL_ROWS) this.samples.shift();
+        this.lastUpdate = performance.now();
+        if (this.traceVisible) this.refreshWaterfall();
+      }
+      if (events & (TRACK_LOCK | ARTIFACT)) {
+        this.pendingEvents.set(frame.frame_index, events);
+        if (this.pendingEvents.size > 16) this.pendingEvents.delete(this.pendingEvents.keys().next().value);
+      }
+    }
+
+    setView(view, x, y, scale, width, height) {
+      const frame = view.overlay;
+      if (!frame) return;
+      if (this.source?.frame !== frame) {
+        this.sampled = null;
+        this.target = primaryTarget(frame);
+        const [rim, label] = opticalSignal(frame, this.target);
+        if (this.panel.dataset.rim !== rim) this.panel.dataset.rim = rim;
+        if (this.status.textContent !== label) this.status.textContent = label;
+      }
+      this.source = { image: view.image, frame, x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
+      const events = this.pendingEvents.get(frame.frame_index);
+      if (events) {
+        this.pendingEvents.delete(frame.frame_index);
+        this.captureKeyframe(view.image, width, height, frame.frame_index, events);
+      }
+      this.schedule();
+    }
+
+    drawOptics(now) {
+      const ctx = this.optics;
+      const source = this.source;
+      if (source && (this.overlay.width !== source.canvas.width || this.overlay.height !== source.canvas.height)) {
+        this.overlay.width = source.canvas.width;
+        this.overlay.height = source.canvas.height;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, this.overlay.width, this.overlay.height);
+      if (!source) return false;
+      const { x, y, scale, width, height, dpr, frame } = source;
+      const target = this.target;
+      const motion = appState === "running" && !this.motion.matches;
+      const ellipse = this.ellipseToggle.checked && target && frame.kalman_cov_rx > 0 && frame.kalman_cov_ry > 0;
+      const heat = this.heatToggle.checked && target;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x, y, width * scale, height * scale); ctx.clip();
+      if (heat) this.drawContours(source, target, motion ? now : 0);
+      if (ellipse) {
+        const prediction = target.track.predicted_bbox;
+        if (Array.isArray(prediction) && prediction.length === 4 && prediction.every(isFiniteNumber)) {
+          ctx.strokeStyle = "#c6b4ff";
+          ctx.globalAlpha = motion ? .66 + .24 * Math.sin(now / 360) : .88;
+          ctx.lineWidth = 1.25; ctx.setLineDash([4, 4]); ctx.beginPath();
+          ctx.ellipse(x + (prediction[0] + prediction[2]) * scale / 2, y + (prediction[1] + prediction[3]) * scale / 2,
+            frame.kalman_cov_rx * scale * CONFIDENCE_95, frame.kalman_cov_ry * scale * CONFIDENCE_95,
+            frame.kalman_cov_angle_rad || 0, 0, 2 * Math.PI);
+          ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+          observedPerformance.ellipsePaints += 1;
+        }
+      }
+      if (this.loupeToggle.checked) {
+        const px = this.pointer && (this.pointer[0] - x) / scale;
+        const py = this.pointer && (this.pointer[1] - y) / scale;
+        if (this.pointer && px >= 0 && px < width && py >= 0 && py < height) this.drawLoupe(source, px, py);
+        else if (target?.track.state === 1 && nativeFlag(target.track.observed)) this.drawLoupe(source, target.x, target.y);
+      }
+      ctx.restore();
+      return Boolean(motion && (ellipse || heat));
+    }
+
+    drawContours(source, target, time) {
+      observedPerformance.contourPaints += 1;
+      const ctx = this.optics;
+      const { x, y, scale, frame } = source;
+      const cx = x + target.x * scale, cy = y + target.y * scale;
+      const rx = Math.max(10, (target.box[2] - target.box[0]) * scale / 2);
+      const ry = Math.max(10, (target.box[3] - target.box[1]) * scale / 2);
+      const angle = frame.kalman_cov_angle_rad || 0;
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(angle); ctx.scale(rx, ry);
+      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 2.45);
+      glow.addColorStop(0, "#ffa55a34"); glow.addColorStop(.48, "#42dfbf2a"); glow.addColorStop(1, "#08a6cd00");
+      ctx.fillStyle = glow; ctx.fillRect(-2.45, -2.45, 4.9, 4.9);
+      ctx.restore();
+      const colors = ["#ffcc867d", "#aafbd46e", "#59f4d15e", "#5ce8ff4c", "#4ed1ff38"];
+      ctx.lineWidth = 1;
+      colors.forEach((color, i) => {
+        ctx.strokeStyle = color;
+        const r = 1 + i * .29 + Math.sin(time / 490 + i * .5) * .035;
+        ctx.beginPath(); ctx.ellipse(cx, cy, rx * r, ry * r, angle, 0, 2 * Math.PI); ctx.stroke();
+      });
+      ctx.fillStyle = "#b8ffdc9c";
+      const vectors = frame.flow_vectors;
+      for (let i = 0; i < Math.min(36, vectors?.length ?? 0); ++i) {
+        const v = vectors[i];
+        const phase = (time / 680 + i * .38196) % 1;
+        ctx.fillRect(x + (v.x + v.dx * phase) * scale, y + (v.y + v.dy * phase) * scale, 1.8, 1.8);
+      }
+    }
+
+    drawLoupe(source, px, py) {
+      const ctx = this.optics;
+      const { x, y, scale, width, height, frame } = source;
+      const radius = Math.min(78, Math.min(width, height) * scale * .21);
+      if (radius < 14) return;
+      const diameter = radius * 2, sourceSide = diameter / (scale * LOUPE_ZOOM);
+      const sx = clamp(px, 0, width), sy = clamp(py, 0, height);
+      if (this.sampled?.x !== sx || this.sampled?.y !== sy || this.sampled?.side !== sourceSide) {
+        const size = this.roi.width;
+        this.roiContext.clearRect(0, 0, size, size);
+        this.roiContext.drawImage(source.image, sx - sourceSide / 2, sy - sourceSide / 2, sourceSide, sourceSide, 0, 0, size, size);
+        applySpectralContrast(this.roiContext, size, size);
+        observedPerformance.loupeSamples += 1;
+        this.sampled = { x: sx, y: sy, side: sourceSide };
+      }
+      const tx = x + sx * scale, ty = y + sy * scale;
+      const gap = radius + 19;
+      const lx = clamp(tx + (sx * scale + gap + radius < width * scale ? gap : -gap), x + radius + 5, x + width * scale - radius - 5);
+      const ly = clamp(ty, y + radius + 5, y + height * scale - radius - 5);
+      ctx.lineWidth = 1; ctx.strokeStyle = "#b5fffbc0";
+      ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(lx, ly); ctx.stroke();
+      ctx.save();
+      ctx.beginPath(); ctx.arc(lx, ly, radius, 0, 2 * Math.PI); ctx.clip();
+      ctx.fillStyle = "#06131b"; ctx.fillRect(lx - radius, ly - radius, diameter, diameter);
+      ctx.drawImage(this.roi, lx - radius, ly - radius, diameter, diameter);
+      ctx.restore();
+      ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.beginPath(); ctx.arc(lx, ly, radius - 5, 0, 2 * Math.PI); ctx.stroke();
+      ctx.lineWidth = .8; ctx.beginPath();
+      for (let i = 0; i < 48; ++i) {
+        const a = i * Math.PI / 24, dx = Math.cos(a), dy = Math.sin(a);
+        const outer = radius - 2, inner = radius - (i % 6 === 0 ? 10 : 5);
+        ctx.moveTo(lx + dx * outer, ly + dy * outer); ctx.lineTo(lx + dx * inner, ly + dy * inner);
+      }
+      ctx.moveTo(lx - 10, ly + .5); ctx.lineTo(lx + 10, ly + .5);
+      ctx.moveTo(lx + .5, ly - 10); ctx.lineTo(lx + .5, ly + 10); ctx.stroke();
+      const millimeter = hasPhysicalScale(frame) ? scale * LOUPE_ZOOM / frame.scale_mm_per_px : 0;
+      const labelY = ly + radius * .58;
+      ctx.font = "bold 9px monospace"; ctx.textAlign = "center";
+      ctx.fillStyle = "#07131dea"; ctx.fillRect(lx - 34, labelY - 11, 68, 15);
+      ctx.fillStyle = "#d7fffb"; ctx.fillText("2.5× NBI SIM", lx, labelY);
+      if (millimeter >= 3 && millimeter <= radius) {
+        ctx.beginPath(); ctx.moveTo(lx - millimeter / 2, labelY + 8); ctx.lineTo(lx + millimeter / 2, labelY + 8); ctx.stroke();
+        ctx.fillText("1 mm", lx, labelY + 19);
+      }
+    }
+
+    drawWaterfall(now) {
+      if (!this.traceVisible) return false;
+      const canvas = this.waterfall, ctx = this.trace;
+      const width = canvas.clientWidth, height = canvas.clientHeight;
+      if (width < 2 || height < 2) return false;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.round(width * dpr), h = Math.round(height * dpr);
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const plotWidth = width - 24, top = 17, bottom = height - 8, left = 12;
+      observedPerformance.waterfallPaints += 1;
+      const rowHeight = (bottom - top) / WATERFALL_ROWS;
+      const max = Math.max(60, Math.ceil(this.samples.reduce((n, row) => Math.max(n, row.total), 0) / 20) * 20);
+      const step = plotWidth / max;
+      for (let i = 0; i <= 3; ++i) {
+        ctx.fillStyle = "#b3d5ee1a";
+        ctx.fillRect(left + (plotWidth - 1) * i / 3, top, 1, bottom - top);
+      }
+      const progress = this.motion.matches ? 1 : clamp((now - this.lastUpdate) / 34, 0, 1);
+      ctx.save(); ctx.beginPath(); ctx.rect(left, top, plotWidth, bottom - top); ctx.clip();
+      for (let i = 0; i < this.samples.length; ++i) {
+        const row = this.samples[i], y = bottom - (this.samples.length - i - 1 + progress) * rowHeight;
+        let x = left;
+        ctx.globalAlpha = row.skipped ? .47 : .91;
+        for (let j = 0; j < PIPELINE_STAGES.length; ++j) {
+          const span = row.costs[j] * step;
+          ctx.fillStyle = PIPELINE_STAGES[j][1]; ctx.fillRect(x, y, span, rowHeight - 1); x += span;
+        }
+        if (row.skipped) { ctx.globalAlpha = .75; ctx.fillStyle = this.hatch; ctx.fillRect(left, y, Math.max(4, x - left), rowHeight - 1); }
+      }
+      ctx.restore();
+      const budget = left + 40 * step;
+      ctx.fillStyle = "#ff5e79"; ctx.fillRect(budget, top, 1, bottom - top);
+      ctx.font = "10px monospace"; ctx.fillText("40 ms", budget + 4, 12);
+      ctx.fillStyle = "#a9bed0"; ctx.fillText("0", left, 12);
+      ctx.textAlign = "right"; ctx.fillText(`${max} ms`, width - 10, 12); ctx.textAlign = "left";
+      if (!this.samples.length) ctx.fillText("Waiting for stage timings", left + 7, top + 20);
+      return this.samples.length > 0 && progress < 1;
+    }
+
+    captureKeyframe(image, width, height, frame, events) {
+      const scale = Math.min(1, 640 / Math.max(width, height));
+      const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+      this.capture.width = w; this.capture.height = h;
+      this.captureContext.drawImage(image, 0, 0, w, h);
+      const before = this.capture.toDataURL("image/jpeg", .84);
+      applySpectralContrast(this.captureContext, w, h);
+      const after = this.capture.toDataURL("image/jpeg", .84);
+      const label = (events & TRACK_LOCK) && (events & ARTIFACT) ? "Lock / Artifact" : events & TRACK_LOCK ? "Track lock" : "Artifact suppression";
+      this.keyframes.push({ frame, label, before, after, aspect: w / h, artifact: Boolean(events & ARTIFACT) });
+      if (this.keyframes.length > 16) this.keyframes.shift();
+      this.renderFilm();
+    }
+
+    renderFilm() {
+      this.empty.hidden = this.keyframes.length > 0;
+      this.film.replaceChildren(); this.timeline.replaceChildren();
+      const marker = (name, attributes) => {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+        for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+        this.timeline.appendChild(node);
+      };
+      marker("path", { d: "M8 9H392", stroke: "currentColor", opacity: .5 });
+      const first = this.keyframes[0]?.frame, last = this.keyframes.at(-1)?.frame;
+      for (const frame of this.keyframes) {
+        const x = first === last ? 8 : 8 + (frame.frame - first) * 384 / (last - first);
+        marker("path", { d: `M${x} 4v10`, stroke: frame.artifact ? "#f7bd65" : "#58f0e0", "stroke-width": 2 });
+        const button = document.createElement("button");
+        button.className = "keyframe"; button.type = "button";
+        const image = document.createElement("img");
+        image.alt = ""; image.src = frame.before;
+        const label = document.createElement("span");
+        label.textContent = `${frame.label} · ${padFrame(frame.frame)}`;
+        button.append(image, label);
+        button.addEventListener("click", () => this.openWipe(frame));
+        this.film.appendChild(button);
+      }
+    }
+
+    openWipe(frame) {
+      this.caption.textContent = `${frame.label} · Frame ${padFrame(frame.frame)}`;
+      this.before.src = frame.before; this.after.src = frame.after;
+      this.slider.parentElement.style.setProperty("--wipe-width", `${62 * frame.aspect}vh`);
+      this.slider.value = 50; this.applyWipe(); this.dialog.showModal();
+      this.slider.focus();
     }
   }
 
@@ -1324,6 +1725,7 @@
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(this.image, offsetX, offsetY, drawWidth, drawHeight);
       this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
+      if (this.side === "right") opticalCockpit?.setView(this, offsetX, offsetY, scale, imageWidth, imageHeight);
       return true;
     }
 
@@ -1566,6 +1968,7 @@
       runningSince = state === "running" ? performance.now() : null;
     }
     appState = state;
+    opticalCockpit?.schedule();
     dom.statePill.textContent = STATE_LABELS[state];
     dom.statePill.dataset.state = state;
     if (errorText) {
@@ -2946,6 +3349,7 @@
     latestRightFrame = null;
     latest = { left: null, right: null, totalFrames: 0, capturedFrames: 0, video: dom.videoSelect.value || "" };
     clearHud();
+    opticalCockpit?.reset();
     dom.dicomExportBtn.disabled = true;
     updateAudioReadout(null);
     updateBrowserAudioReadout(cuePlayer.snapshot());
@@ -3856,7 +4260,9 @@
         leftView.update(left.jpeg_base64);
       }
     }
+    const events = newRight ? frameEvents(right) : 0;
     if (newRight) {
+      opticalCockpit?.accept(right, events);
       observedPerformance.videoFrames += 1;
       latestRightFrame = right.frame_index;
       captureTrails(right);
@@ -3932,7 +4338,7 @@
       const number = value => isFiniteNumber(value) ? value : null;
       sessionTelemetry.push({
         update: latencyUpdate,
-        events: frameEvents(right),
+        events,
         frame: number(right.frame_index),
         track: number(right.primary_track_id),
         baseline: number(latest.left?.e2e_latency_ms),
@@ -4612,6 +5018,17 @@
       ${scriptTag(`${continuousIntervals.toString()}\n${createTrendOption.toString()}\n${createRadarOption.toString()}\n(${initOfflineReport.toString()})();`)}`;
   }
 
+  function opticalReport(frames, escape) {
+    if (!frames?.length) return "";
+    const wipes = frames.map(({ frame, label, before, after }) => `<details class="optical-review">
+      <summary>${escape(label)} · Frame ${escape(padFrame(frame))}</summary>
+      <div class="split-view"><img src="${after}" alt="After simulated enhancement"><img src="${before}" alt="Before enhancement">
+        <input type="range" min="0" max="100" value="50" aria-label="Compare before and after frame ${escape(frame)}"></div></details>`).join("");
+    return `<section class="report-card"><h2>Optical Wipe Comparator</h2>
+      <p>Left: decoded stream. Right: simulated NBI. Drag the split or use arrow keys. Event images may contain identifying details. Research only.</p>
+      ${wipes}</section><script>document.querySelectorAll('.split-view input').forEach(${bindWipe.toString()});</script>`;
+  }
+
   async function exportSummary() {
     if (!sessionTelemetry.length || exportInProgress) return;
     exportInProgress = true;
@@ -4706,9 +5123,12 @@
       .report-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.report-trends>div{min-width:0}.report-chart{height:300px;width:100%;background:var(--inset);border-radius:6px}.report-radar{width:280px;height:260px;max-width:100%}h3{color:var(--text);font-size:12px;font-weight:600}label{color:var(--muted);font-size:12px}select{background:var(--inset);border:1px solid var(--line);color:var(--text);border-radius:4px;padding:5px;margin-bottom:6px}#offlineLatency{margin-top:37px}
       @media(max-width:700px){body{padding:16px}.report-stats,.report-trends{grid-template-columns:repeat(2,minmax(0,1fr))}.report-trends{grid-template-columns:minmax(0,1fr)}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}#offlineLatency{margin-top:0}}
       table.latency-matrix{min-width:0}.latency-matrix tr>:not(:first-child){text-align:right}.latency-matrix tbody tr:last-child>*{color:var(--teal)}
+      .report-header{border-color:#336c74;background:linear-gradient(115deg,#112a35,#101720)}.optical-review{margin:10px 0;padding:10px;background:var(--inset);border-radius:8px}.optical-review summary{cursor:pointer;color:var(--teal);font-family:var(--mono)}
+      .split-view{--split:50%;position:relative;width:fit-content;max-width:100%;margin:10px auto}.split-view img{display:block;max-width:100%}.split-view img+img{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}.split-view::after{content:"";position:absolute;inset:0 auto 0 var(--split);width:2px;background:white;pointer-events:none}.split-view input{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize;touch-action:none}.split-view:focus-within{outline:2px solid var(--teal)}
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
+      ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}
       ${buildAv13Report(qc, scheduling)}
       ${buildAv14Report(qc, scheduling)}
       ${buildAv16Report(qc)}
@@ -5000,8 +5420,11 @@
       if (tag === "select" || tag === "input" || tag === "textarea" || (target && target.isContentEditable)) {
         return;
       }
-      if (dom.clipReviewDrawer.open) return;
-      if (event.code === "Space") {
+      if (dom.clipReviewDrawer.open || opticalCockpit?.dialog.open) return;
+      if (event.code === "KeyF" && !event.repeat) {
+        event.preventDefault();
+        opticalCockpit?.toggleTheater();
+      } else if (event.code === "Space") {
         if (tag === "button" || tag === "summary") {
           return;
         }
@@ -5047,6 +5470,7 @@
     echartsSourceReady = loadEchartsSource();
     leftView = new VideoView(document.getElementById("leftFrameCanvas"), "BASELINE FEED · STANDBY", "left");
     rightView = new VideoView(document.getElementById("rightFrameCanvas"), "OPTIMIZED FEED · STANDBY", "right");
+    opticalCockpit = new OpticalCockpit();
     window.setInterval(updateFps, 250);
     window.setInterval(refreshAv8Health, 1000);
     window.setInterval(() => {

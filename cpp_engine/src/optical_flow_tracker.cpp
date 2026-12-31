@@ -122,6 +122,25 @@ bool invert4(const std::array<double, 16>& input, std::array<double, 16>& invers
     return true;
 }
 
+struct PositionCovariance {
+    double xx = 0.0, xy = 0.0, yy = 0.0;
+
+    PositionCovarianceEllipse ellipse() const {
+        if (xx == yy && xy == 0.0) {
+            if (!(xx > 0.0) || !std::isfinite(xx)) return {};
+            const double radius = std::sqrt(xx);
+            return {radius, radius, 0.0f};
+        }
+        const double half_difference = (xx - yy) * 0.5;
+        const double half_trace = (xx + yy) * 0.5;
+        const double spread = std::hypot(half_difference, xy);
+        const double major = half_trace + spread;
+        if (!(major > 0.0) || !std::isfinite(major)) return {};
+        return {std::sqrt(major), std::sqrt(std::max(0.0, half_trace - spread)),
+                static_cast<float>(0.5 * std::atan2(xy, half_difference))};
+    }
+};
+
 struct Kalman8 {
     Vec8 state{};
     Mat8 covariance{};
@@ -471,6 +490,7 @@ struct OpticalFlowTracker::Impl {
         bool bright_candidate = false;
         BBox box;
         BBox predicted_box;
+        PositionCovariance predicted_covariance;
         float raw_area_px = 0.0f;
         float smooth_area_px = 0.0f;
         float smooth_aspect = 1.0f;
@@ -1442,6 +1462,8 @@ struct OpticalFlowTracker::Impl {
                     motion->filter.predict(frame_gap, 1, 0, 0, 0, retention, warp_variance);
                 }
                 track.predicted_box = motion->box(width_, height_);
+                const auto& covariance = motion->filter.covariance();
+                track.predicted_covariance = {covariance(0, 0), covariance(0, 1), covariance(1, 1)};
                 track.box = track.predicted_box;
                 if (skipped && flow.can_skip) {
                     // Only reciprocal target LK can correct a skip; background LK
@@ -1455,6 +1477,8 @@ struct OpticalFlowTracker::Impl {
                 predict_kalman(legacy, frame_gap, flow);
                 track.previous_center = flow.warp(track.previous_center);
                 track.predicted_box = box_from_state(legacy.state, width_, height_);
+                const auto& covariance = legacy.covariance;
+                track.predicted_covariance = {entry(covariance, 0, 0), entry(covariance, 0, 1), entry(covariance, 1, 1)};
                 track.box = track.predicted_box;
             }
             track.observed = false;
@@ -1546,6 +1570,8 @@ struct OpticalFlowTracker::Impl {
         frame.active_tracks = static_cast<int>(frame.tracks.size());
         frame.primary_track_id = primary_id;
         if (primary != nullptr) {
+            // Export the same prior as predicted_box, before CNN or target-LK correction.
+            frame.primary_prediction_covariance = primary->predicted_covariance.ellipse();
             frame.primary_track_measured = primary->observed;
             frame.primary_missed = primary->missed;
             frame.primary_low_conf = primary->low_conf;

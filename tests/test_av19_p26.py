@@ -1,4 +1,4 @@
-"""AV19 HUD controls: append-only ABI, strict patches, live telemetry and legacy negotiation."""
+"""AV19 HUD controls and AV20 frame telemetry: append-only ABI and legacy negotiation."""
 import ctypes
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
 from test_av1 import video_fixture
@@ -30,12 +30,64 @@ class P26BridgeTests(unittest.TestCase):
         self.assertEqual(view.av19_dict(), dict(zip(FIELDS, (0, 1, 16))))
         self.assertEqual(bridge.RtTelemetryP26._fields_, [(key, ctypes.c_int32) for key in FIELDS])
 
+    def test_p27_decodes_full_precision_axes_and_timings_after_p26_padding(self):
+        self.assertTrue(issubclass(bridge.RtTelemetryP27, bridge.RtTelemetryP26))
+        offsets = {"kalman_cov_rx": 2416, "kalman_cov_ry": 2424, "last_frame_infer_ms": 2432,
+                   "last_frame_track_ms": 2440, "kalman_cov_angle_rad": 2448, "frame_infer_skipped": 2452}
+        for name, offset in offsets.items():
+            self.assertEqual(getattr(bridge.RtTelemetryP27, name).offset, offset, name)
+        raw = bytearray(b"\xa5" * 2456)
+        values = (12 + 1 / 3, 4 + 1 / 7, 0.0, 1 / 11, -0.375, True)
+        struct.pack_into("<iii4xddddfi", raw, 2400, 1, 0, 13, *values)
+        view = bridge.RtTelemetryP27.from_buffer(raw)
+        self.assertEqual(view.av19_dict(), dict(zip(FIELDS, (1, 0, 13))))
+        self.assertEqual(view.av20_dict(), dict(zip(offsets, values)))
+        self.assertIs(view.av20_dict()["frame_infer_skipped"], True)
+
+    def test_p26_dll_retains_hud_configuration_without_claiming_p27_measurements(self):
+        fixture = P19Library()
+        poll19 = fixture.lib.rt_engine_poll_latest_view_p19
+        tail = fixture.lib.rt_engine_poll_latest_view.argtypes[2:]
+        modes = [1, 1]
+
+        @ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(bridge.RtTelemetryP26), *tail)
+        def poll26(handle, telemetry, *args):
+            rc = poll19(handle, ctypes.cast(telemetry, ctypes.POINTER(bridge.RtTelemetryP19)), *args)
+            telemetry.contents.hud_trail_active, telemetry.contents.hud_radar_active = modes
+            return rc
+
+        @ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32)
+        def configure26(handle, trail, radar):
+            if trail >= 0:
+                modes[0] = trail
+            if radar >= 0:
+                modes[1] = radar
+            return bridge.RT_RC_OK
+
+        fixture.lib.rt_engine_poll_latest_view_p26 = poll26
+        fixture.lib.rt_engine_configure_p26 = configure26
+        fixture.bound._bind()
+        with fixture.create(hud_radar=False) as core:
+            self.assertIs(type(core.telemetry()), bridge.RtTelemetryP26)
+            self.assertEqual(core.poll_latest_view().frame_index, 21)
+            self.assertEqual(core.av19_telemetry(), dict(zip(FIELDS, (1, 0, 0))))
+            core.configure_p26(hud_trail=False)
+            core.poll_latest_view()
+            self.assertEqual(core.av19_telemetry(), dict(zip(FIELDS, (0, 0, 0))))
+            with self.assertRaises(bridge.CppCoreUnsupportedError):
+                core.av20_telemetry()
+            gateway = CompareEngine()
+            gateway._ctx.native_engine = core
+            health = gateway.health()
+            for key in bridge.AV20_FIELDS:
+                self.assertIsNone(health[key], key)
+
     def test_strict_validation_before_session_check_and_null_idle_health(self):
         fixture = P19Library()
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 26)
-            for key in FIELDS:
+            self.assertEqual(health["schema_version"], 27)
+            for key in FIELDS + bridge.AV20_FIELDS:
                 self.assertIsNone(health[key])
                 self.assertEqual(client.post("/api/config", json={key: True}).status_code, 422)
             for key in ("hud_trail", "hud_radar"):
@@ -96,9 +148,9 @@ class P26BridgeTests(unittest.TestCase):
                 self.assertEqual(fixture.runtime, before)
                 self.assertEqual(modes, [0, 1])
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 26)
-            for key in FIELDS:
-                self.assertIsNone(health[key])
+            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
+            for key in FIELDS + bridge.AV20_FIELDS:
+                self.assertIsNone(health[key], key)
 
 
 @unittest.skipUnless(os.name == "nt" and bridge.DEFAULT_DLL_PATH.is_file(), "Built Windows native DLL required")
@@ -116,16 +168,16 @@ class P26NativeTests(unittest.TestCase):
             render_annotations=False, async_media=False, audio_source="off", stream_codec="mjpeg",
             phi_mask="off", case_store=self.store, **options)
 
-    def test_p8_through_p26_poll_sentinels_and_prestart_overrides(self):
+    def test_p8_through_p27_poll_sentinels_and_prestart_overrides(self):
         with self.engine(privacy_mode="solid", hud_style="classic", hud_trail="off", hud_radar=True) as core:
             core.start(self.video)
-            for version in range(8, 27):
+            for version in range(8, 28):
                 with self.subTest(version=version):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     view_type = getattr(bridge, f"RtTelemetryP{version}")
                     poll = getattr(core._lib, f"rt_engine_poll_latest_view_p{version}")
-                    # Leave enough guarded space even for a mistaken write of the full P26 ABI.
-                    raw = bytearray(b"\xa5" * (2416 + 32))
+                    # Leave enough guarded space even for a mistaken write of the full P27 ABI.
+                    raw = bytearray(b"\xa5" * (2456 + 32))
                     view, frame = view_type.from_buffer(raw), bridge.RtFrameView()
                     result = poll(core._handle, ctypes.byref(view), None, 0, None, None, 0, None, ctypes.byref(frame))
                     self.assertEqual(result, bridge.RT_RC_NEW_FRAME)
@@ -134,8 +186,11 @@ class P26NativeTests(unittest.TestCase):
                     self.assertEqual(raw[end:], b"\xa5" * (len(raw) - end))
                     if version >= 25:
                         self.assertEqual((view.privacy_mask_mode, view.hud_style_mode), (2, 1))
-                    if version == 26:
+                    if version >= 26:
                         self.assertEqual(view.av19_dict(), dict(zip(FIELDS, (0, 1, 0))))
+                    if version == 27:
+                        self.assertEqual(view.last_frame_infer_ms, view.last_infer_ms)
+                        self.assertEqual(view.last_frame_track_ms, view.last_tracker_ms)
 
     def test_live_toggles_match_frame_packet_and_health_without_truncating_tracks(self):
         gateway = CompareEngine(case_store=self.store)
@@ -144,7 +199,7 @@ class P26NativeTests(unittest.TestCase):
             gateway._ctx.native_engine = core
             gateway._ctx.active_engine, gateway._ctx.state = "cpp", "paused"
             client.app.state.active_engine = gateway
-            self.assertIs(type(core.telemetry()), bridge.RtTelemetryP26)
+            self.assertIs(type(core.telemetry()), bridge.RtTelemetryP27)
             for args in ((-2, 0), (0, 2)):
                 self.assertEqual(core._lib.rt_engine_configure_p26(core._handle, *args), bridge.RT_RC_ERR_ARGUMENT)
             for patch in ({"hud_trail": False, "hud_radar": 0}, {"hud_trail": "off", "hud_style": "invalid"},
@@ -177,8 +232,14 @@ class P26NativeTests(unittest.TestCase):
                 if not patch:
                     self.assertEqual(length, 16)
                 packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
+                frame = core.av20_telemetry()
+                self.assertAlmostEqual(frame["last_frame_infer_ms"], packet["telemetry"]["infer_ms"], delta=0.00051)
+                self.assertAlmostEqual(frame["last_frame_track_ms"], packet["telemetry"]["tracker_ms"], delta=0.00051)
                 for snapshot in (packet, core.health(), client.get("/api/health").json()):
-                    self.assertEqual(snapshot["schema_version"], 26)
+                    self.assertEqual(snapshot["schema_version"], HEALTH_SCHEMA_VERSION)
+                    self.assertIs(snapshot["frame_infer_skipped"], frame["frame_infer_skipped"])
+                    for key, value in frame.items():
+                        self.assertAlmostEqual(snapshot[key], value, places=5, msg=key)
                     for key, value in expected.items():
                         self.assertIs(type(snapshot[key]), int)
                         self.assertEqual(snapshot[key], value, key)
