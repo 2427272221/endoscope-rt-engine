@@ -590,6 +590,11 @@
     vascularEnhanceSelect: document.getElementById("vascularEnhanceSelect"),
     privacyModeSelect: document.getElementById("privacyModeSelect"),
     hudStyleSelect: document.getElementById("hudStyleSelect"),
+    hudTrailSelect: document.getElementById("hudTrailSelect"),
+    hudRadarSelect: document.getElementById("hudRadarSelect"),
+    hudTrailActive: document.getElementById("hudTrailActive"),
+    hudRadarActive: document.getElementById("hudRadarActive"),
+    activeTrackTrailLen: document.getElementById("activeTrackTrailLen"),
     privacyMaskMode: document.getElementById("privacyMaskMode"),
     hudStyleMode: document.getElementById("hudStyleMode"),
     privacyMaskedRatio: document.getElementById("privacyMaskedRatio"),
@@ -682,6 +687,8 @@
     legendAreaVal: document.getElementById("legendAreaVal"),
     latencyChart: document.getElementById("latencyChart"),
     areaChart: document.getElementById("areaChart"),
+    sessionTimeline: document.getElementById("sessionTimeline"),
+    timelineTooltip: document.getElementById("timelineTooltip"),
     pipelineStatus: document.getElementById("pipelineStatus"),
     transportStatus: document.getElementById("transportStatus"),
     eventStatus: document.getElementById("eventStatus"),
@@ -925,6 +932,26 @@
     return isFiniteNumber(value) ? `ID ${String(Math.round(value)).padStart(2, "0")}` : "--";
   }
 
+  // Packet trajectories are raw detections. Keep the filtered centers with the frame
+  // that owns them so a delayed MJPEG decode or resize never paints future points.
+  function captureTrails(right) {
+    const previous = latest.trails;
+    latest.trails = null;
+    if (right.hud_trail_active !== 1 || nativeFlag(right.osd_enabled) || !right.tracks?.length) return;
+    latest.trails = new Map();
+    for (const track of right.tracks) {
+      const box = track.box;
+      if (!(nativeCount(track.id) > 0) || !Array.isArray(box) || box.length !== 4 || !box.every(isFiniteNumber) ||
+          box[2] <= box[0] || box[3] <= box[1]) continue;
+      const length = track.id === right.primary_track_id ? nativeCount(right.active_track_trail_len) : null;
+      const keep = length > 0 && length <= 16 ? length - 1 : 15;
+      const points = keep ? previous?.get(track.id)?.slice(-keep) ?? [] : [];
+      points.push([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]);
+      latest.trails.set(track.id, points);
+      track.hudTrail = points;
+    }
+  }
+
   class VideoView {
     constructor(canvas, placeholder, side) {
       this.canvas = canvas;
@@ -1036,6 +1063,38 @@
       image.src = `data:image/jpeg;base64,${base64Jpeg}`;
     }
 
+    drawTrail(ctx, points, point, color) {
+      if (!points || points.length < 2) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineCap = "round";
+      ctx.lineWidth = 1.6;
+      let [x, y] = point(...points[0]);
+      let dx, dy;
+      for (let i = 1; i < points.length; ++i) {
+        const [nextX, nextY] = point(...points[i]);
+        ctx.globalAlpha = 0.12 + 0.78 * i / (points.length - 1);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(nextX, nextY);
+        ctx.stroke();
+        dx = nextX - x; dy = nextY - y;
+        x = nextX; y = nextY;
+      }
+      const speed = Math.hypot(dx, dy);
+      if (speed > 0.25) {
+        const length = clamp(speed * 3, 9, 30);
+        const ux = dx / speed, uy = dy / speed;
+        const tx = x + length * ux, ty = y + length * uy;
+        ctx.beginPath();
+        ctx.moveTo(x, y); ctx.lineTo(tx, ty);
+        ctx.lineTo(tx - 5 * ux - 3 * uy, ty - 5 * uy + 3 * ux);
+        ctx.moveTo(tx, ty); ctx.lineTo(tx - 5 * ux + 3 * uy, ty - 5 * uy - 3 * ux);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     drawTracks(ctx, overlay, point, scale, left, top, width, height) {
       const precision = overlay.hud_style_mode === 0;
       const right = left + width, bottom = top + height;
@@ -1104,7 +1163,9 @@
         const tag = !track.observed ? " PRED" : track.low_conf ? " LOW" : "";
         const color = !track.observed ? COLOR.kalman : track.low_conf ? COLOR.warn : COLOR.optimizedBright;
 
-        if (Array.isArray(track.trajectory) && track.trajectory.length > 1) {
+        if (overlay.hud_trail_active === 1) {
+          this.drawTrail(ctx, track.hudTrail, point, color);
+        } else if (overlay.hud_trail_active == null && Array.isArray(track.trajectory) && track.trajectory.length > 1) {
           ctx.save();
           ctx.strokeStyle = `${color}99`;
           ctx.lineWidth = 0.9;
@@ -1138,6 +1199,51 @@
         } else drawCornerBrackets(x, y, boxWidth, boxHeight, color, track.observed ? 1.6 : 1.2);
         drawLabel(x, y, boxHeight, `${label}${confidenceLabel}${tag}`, color);
       }
+      ctx.restore();
+    }
+
+    drawQuadrantRadar(ctx, overlay, right, bottom, radius) {
+      const coverage = radarCoverage(overlay);
+      if (!coverage || radius < 25) return;
+      const x = right - radius - 6, y = bottom - radius - 6;
+      const north = -Math.PI / 2, turn = 2 * Math.PI;
+      const ring = (r, start, extent, color, thickness) => {
+        ctx.beginPath();
+        ctx.arc(x, y, r, start, start + extent);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = thickness;
+        ctx.stroke();
+      };
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, turn);
+      ctx.fillStyle = "rgba(11,14,20,0.80)";
+      ctx.fill();
+      const base = "rgba(148,163,184,0.28)";
+      // Native order is superior, inferior, left, right.
+      const angles = [north, -north, Math.PI, 0], sector = Math.PI / 2 - 0.1;
+      for (let i = 0; i < 4; ++i) {
+        const start = angles[i] - Math.PI / 4 + 0.05;
+        ring(radius * 0.51, start, sector, base, radius * 0.2);
+        if (coverage[i] > 0) ring(radius * 0.51, start, sector * coverage[i] / 100,
+          overlay.blind_spot_mask & (1 << i) ? COLOR.warn : COLOR.optimizedBright, radius * 0.2);
+      }
+      const score = value => isFiniteNumber(value) && value >= 0 && value <= 100 ? value : null;
+      const eqi = score(overlay.eqi_score), stability = score(overlay.eqi_stability_score);
+      ring(radius * 0.73, north, turn, base, 2);
+      if (stability > 0) ring(radius * 0.73, north, turn * stability / 100,
+        overlay.withdrawal_status === 2 ? COLOR.baseline : overlay.withdrawal_status === 1 ? COLOR.warn : COLOR.kalman, 2);
+      ring(radius * 0.88, north, turn, base, 2.5);
+      if (eqi > 0) ring(radius * 0.88, north, turn * eqi / 100, COLOR.optimizedBright, 2.5);
+      ctx.fillStyle = COLOR.tick;
+      for (const angle of angles) {
+        ctx.fillRect(x + Math.cos(angle) * radius * 0.96 - 1, y + Math.sin(angle) * radius * 0.96 - 1, 2, 2);
+      }
+      ctx.fillStyle = COLOR.text;
+      ctx.font = 'bold 11px "Segoe UI", sans-serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(formatInteger(eqi), x, y);
       ctx.restore();
     }
 
@@ -1247,11 +1353,14 @@
         ctx.restore();
       }
       // Native media already carries privacy masking; only the unburned HUD belongs on canvas.
-      if (!burned && (overlay.packet_bytes || overlay.hud_style_mode != null)) {
+      if (!burned && (overlay.packet_bytes || overlay.hud_style_mode != null || hasHudTelemetry(overlay))) {
         const width = imageWidth * scale, height = imageHeight * scale;
         if (overlay.tracks?.length) this.drawTracks(ctx, overlay, point, scale, offsetX, offsetY, width, height);
         if (overlay.hud_style_mode === 0 && width >= 96 && height >= 60) {
           this.drawStatusArcs(ctx, overlay, offsetX, offsetY + height);
+        }
+        if (overlay.hud_radar_active === 1) {
+          this.drawQuadrantRadar(ctx, overlay, offsetX + width, offsetY + height, Math.min(39, width / 6, height / 5));
         }
       }
       if (overlayState.fov && overlay.fov) {
@@ -1768,21 +1877,33 @@
 
   const PRIVACY_MODES = ["vignette", "frosted", "solid", "off"];
   const HUD_STYLES = ["precision", "classic"];
+  const HUD_SWITCH = ["off", "on"];
   const visualControls = [
     { select: dom.privacyModeSelect, key: "privacy_mode", field: "privacy_mask_mode", names: PRIVACY_MODES },
     { select: dom.hudStyleSelect, key: "hud_style", field: "hud_style_mode", names: HUD_STYLES },
+    { select: dom.hudTrailSelect, key: "hud_trail", field: "hud_trail_active", names: HUD_SWITCH },
+    { select: dom.hudRadarSelect, key: "hud_radar", field: "hud_radar_active", names: HUD_SWITCH },
   ];
 
   function hasAv18Telemetry(data) {
     return data.privacy_mask_mode != null || data.hud_style_mode != null || data.privacy_masked_ratio != null;
   }
 
+  function hasHudTelemetry(data) {
+    return data.hud_trail_active != null || data.hud_radar_active != null || data.active_track_trail_len != null;
+  }
+
   function av18Snapshot(right) {
     const privacy = right?.privacy_mask_mode, hud = right?.hud_style_mode, ratio = right?.privacy_masked_ratio;
+    const flag = value => value === 0 || value === 1 ? value : null;
+    const trail = flag(right?.hud_trail_active), points = nativeCount(right?.active_track_trail_len);
     return {
       privacy_mask_mode: Number.isInteger(privacy) && PRIVACY_MODES[privacy] ? privacy : null,
       hud_style_mode: Number.isInteger(hud) && HUD_STYLES[hud] ? hud : null,
       privacy_masked_ratio: isFiniteNumber(ratio) && ratio >= 0 && ratio <= 1 ? ratio : null,
+      hud_trail_active: trail,
+      hud_radar_active: flag(right?.hud_radar_active),
+      active_track_trail_len: points <= 16 && (trail !== 0 || points === 0) ? points : null,
     };
   }
 
@@ -1791,6 +1912,9 @@
       privacyMaskMode: PRIVACY_MODES[data.privacy_mask_mode] ?? "--",
       hudStyleMode: HUD_STYLES[data.hud_style_mode] ?? "--",
       privacyMaskedRatio: formatPct(data.privacy_masked_ratio === null ? null : 100 * data.privacy_masked_ratio),
+      hudTrailActive: HUD_SWITCH[data.hud_trail_active] ?? "--",
+      hudRadarActive: HUD_SWITCH[data.hud_radar_active] ?? "--",
+      activeTrackTrailLen: formatInteger(data.active_track_trail_len),
     };
   }
 
@@ -2353,7 +2477,13 @@
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
         const data = av8Snapshot(health);
-        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health), av12Snapshot(health));
+        const quality = av12Snapshot(health);
+        // A delayed poll must not put another frame's EQI on the displayed radar.
+        const frameQuality = sessionTelemetry.at(-1)?.av12;
+        if (frameQuality?.eqi_score != null) {
+          for (const key in quality) if (key.startsWith("eqi_")) quality[key] = frameQuality[key];
+        }
+        Object.assign(latest.right, data, av9Snapshot(health), av10Snapshot(health), av11Snapshot(health), quality);
         // Health-only transports need one coherent snapshot; never divide counters from different polls.
         if (health.detect_interval != null) {
           const acceleration = av14Snapshot(health);
@@ -2377,12 +2507,20 @@
           latest.nativeFrontend = av17Snapshot(health);
           Object.assign(latest.right, latest.nativeFrontend);
         }
-        if (latest.nativeVisuals || (!hasAv18Telemetry(latest.right) && hasAv18Telemetry(health))) {
-          const previousStyle = latest.right.hud_style_mode;
-          latest.nativeVisuals = av18Snapshot(health);
-          Object.assign(latest.right, latest.nativeVisuals);
-          if (previousStyle !== latest.right.hud_style_mode && rightView?.overlay === latest.right) rightView.draw();
+        // P25 output modes and P26 layers may arrive on different transports.
+        const { hud_trail_active, hud_radar_active, active_track_trail_len, ...modes } = av18Snapshot(health);
+        const right = latest.right;
+        const style = right.hud_style_mode, trail = right.hud_trail_active, radar = right.hud_radar_active;
+        if (latest.nativeVisuals || (!hasAv18Telemetry(right) && hasAv18Telemetry(health))) {
+          latest.nativeVisuals = modes;
+          Object.assign(right, modes);
         }
+        if (latest.nativeHud || (!hasHudTelemetry(right) && hasHudTelemetry(health))) {
+          latest.nativeHud = { hud_trail_active, hud_radar_active, active_track_trail_len };
+          Object.assign(right, latest.nativeHud);
+        }
+        if (rightView?.overlay === right && (style !== right.hud_style_mode || trail !== right.hud_trail_active ||
+            radar !== right.hud_radar_active)) rightView.draw();
         // A selection made while paused must not relabel the previous case's frame.
         if (health.latency_ms) {
           latest.nativeTiming = av13Snapshot(health);
@@ -2390,6 +2528,8 @@
             Object.assign(latest.right, latest.nativeTiming);
           }
         }
+        const sample = sessionTelemetry.at(-1);
+        if (sample) markTimeline(sample, counterEvents(right));
         if (data.clips_saved_count !== lastClipCount) {
           lastClipCount = data.clips_saved_count;
           if (lastClipCount > 0) syncCases();
@@ -2457,12 +2597,14 @@
   async function requestEventClip() {
     if (dom.saveClipBtn.disabled || clipTriggerPending) return;
     const revision = av8HealthRevision;
+    const sample = sessionTelemetry.at(-1);
     clipTriggerPending = true;
     updateButtons();
     try {
       const result = await postNativeControl("/api/clip/trigger");
       if (revision !== av8HealthRevision) return;
       if (result.accepted !== true || result.status !== "queued") throw new Error("Native clip request was not accepted");
+      markTimeline(sample, CLIP_TRIGGER);
       runtimeNotice("Event clip queued. Saved count and path update only after the file is complete.", "good");
       addEvent("Event clip queued; waiting for post-event video.", "info");
     } catch (error) {
@@ -2784,6 +2926,8 @@
     latencySamples = [];
     areaSamples = [];
     sessionTelemetry = [];
+    timelinePlot = null;
+    inspectTimeline(null);
     lesionGroups.clear();
     lastClipCount = null;
     dom.dicomSrBtn.disabled = true;
@@ -3146,6 +3290,171 @@
   const inspectArea = bindChart(dom.areaChart, () => areaSamples, sample =>
     `Frame ${padFrame(sample.frame)} · ${formatTrackId(sample.id)}\nBBox ${formatPct(sample.value)}\nMask ${formatPct(sample.mask)} · ${padFrame(sample.source)}`);
 
+  const TRACK_LOCK = 1, ARTIFACT = 2, CLIP_TRIGGER = 4, SNAPSHOT = 8, CLIP_SAVED = 16;
+  const timelineEvents = [
+    [TRACK_LOCK, "Tracking lock", "#38BDF8"], [ARTIFACT, "Artifact suppression", COLOR.warn],
+    [CLIP_TRIGGER, "Event clip trigger", COLOR.kalman], [SNAPSHOT, "Manual snapshot", COLOR.baseline],
+    [CLIP_SAVED, "Clip saved (legacy)", COLOR.kalman],
+  ];
+  let timelinePlot = null, timelineCursor = null;
+
+  function markTimeline(sample, events) {
+    if (!sample || !events) return;
+    sample.events |= events;
+    scheduleChartRender();
+  }
+
+  function counterEvents(right) {
+    // Counters indicate the first received sample showing a change, not an
+    // interpolated frame. A legacy save is completion, not the trigger time.
+    let events = 0;
+    const suppressed = nativeCount(right.artifact_suppressed_frames);
+    if (suppressed !== null) {
+      if (suppressed > (latest.suppressed ?? 0)) events |= ARTIFACT;
+      latest.suppressed = suppressed;
+    }
+    const saved = nativeCount(right.clips_saved_count);
+    if (saved !== null) {
+      if (right.clip_triggered == null && saved > (latest.saved ?? saved)) events |= CLIP_SAVED;
+      latest.saved = saved;
+    }
+    return events;
+  }
+
+  function frameEvents(right) {
+    const previous = sessionTelemetry.at(-1);
+    if (nativeCount(right.pts_us) === null || (previous && right.pts_us <= previous.pts)) latest.sampleAxis = true;
+    let events = counterEvents(right);
+    const confirmed = nativeCount(right.confirmed_tracks);
+    const measured = nativeFlag(right.primary_track_measured) && nativeCount(right.primary_track_id) > 0
+      ? right.primary_track_id : null;
+    if (confirmed !== null) {
+      if (confirmed > (latest.confirmed ?? 0)) events |= TRACK_LOCK;
+      latest.confirmed = confirmed;
+    } else if (measured && measured !== latest.measured) events |= TRACK_LOCK;
+    latest.measured = measured;
+    if (nativeFlag(right.clip_triggered)) events |= CLIP_TRIGGER;
+    return events;
+  }
+
+  function inspectTimeline(index) {
+    timelineCursor = index;
+    const sample = index === null ? null : sessionTelemetry[index];
+    const tooltip = dom.timelineTooltip;
+    tooltip.hidden = !sample;
+    if (!sample) return;
+    const x = timelinePlot.x(index);
+    dom.sessionTimeline.parentElement.style.setProperty("--cursor-x", `${x}px`);
+    tooltip.style.left = x > timelinePlot.width / 2 ? "8px" : "auto";
+    tooltip.style.right = x > timelinePlot.width / 2 ? "auto" : "8px";
+    const labels = timelineEvents.filter(([flag]) => sample.events & flag).map(([, label]) => label);
+    const time = nativeCount(sample.pts) === null ? "--" : (sample.pts / 1e6).toFixed(3);
+    tooltip.textContent = `Frame ${padFrame(sample.frame)} · PTS ${time} s\nEQI ${formatFixed(sample.av12.eqi_score, 1)} / 100\n${labels.join(" · ") || "No events"}`;
+  }
+
+  function bindTimeline() {
+    const canvas = dom.sessionTimeline;
+    const hover = event => {
+      if (!timelinePlot) return;
+      const { x, last } = timelinePlot;
+      const rect = canvas.getBoundingClientRect();
+      const target = event.clientX - rect.left;
+      let lo = 0, hi = last;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (x(mid) < target) lo = mid + 1; else hi = mid;
+      }
+      let nearest = lo && target - x(lo - 1) < x(lo) - target ? lo - 1 : lo;
+      // Even in a dense session the marker lanes can be inspected independently.
+      const lane = Math.floor((event.clientY - rect.top - (rect.height - 32)) / 4);
+      if (lane >= 0 && lane < 4) {
+        const mask = lane === 2 ? CLIP_TRIGGER | CLIP_SAVED : timelineEvents[lane][0];
+        let distance = 4;
+        for (let i = lo - 1; i >= 0 && target - x(i) <= distance; --i) {
+          if (sessionTelemetry[i].events & mask) { nearest = i; distance = target - x(i); break; }
+        }
+        for (let i = lo; i <= last && Math.abs(x(i) - target) < distance; ++i) {
+          if (sessionTelemetry[i].events & mask) { nearest = i; break; }
+        }
+      }
+      inspectTimeline(nearest);
+    };
+    canvas.addEventListener("pointermove", hover);
+    canvas.addEventListener("pointerdown", hover);
+    canvas.addEventListener("pointerleave", () => inspectTimeline(null));
+    canvas.addEventListener("focus", () => {
+      if (timelineCursor === null && timelinePlot) inspectTimeline(timelinePlot.last);
+    });
+    canvas.addEventListener("blur", () => inspectTimeline(null));
+    canvas.addEventListener("keydown", event => {
+      if (event.key === "Escape") return inspectTimeline(null);
+      if (!timelinePlot || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.stopPropagation();
+      event.preventDefault();
+      const delta = event.key === "ArrowLeft" ? -1 : 1;
+      inspectTimeline(clamp((timelineCursor ?? timelinePlot.last) + delta, 0, timelinePlot.last));
+    });
+  }
+
+  function drawTimeline() {
+    const chart = prepareChart(dom.sessionTimeline);
+    if (!chart) return;
+    const { ctx, width, height } = chart;
+    const last = sessionTelemetry.length - 1;
+    if (last < 0) return drawNoData(ctx, chartGeometry(width, height), "Awaiting session frames");
+    const left = 28, span = width - left - 8, bottom = height - 36;
+    const firstPts = sessionTelemetry[0].pts;
+    const duration = sessionTelemetry[last].pts - firstPts;
+    const timed = !latest.sampleAxis;
+    const x = i => left + span * (last === 0 ? 0 : timed ? (sessionTelemetry[i].pts - firstPts) / duration : i / last);
+    timelinePlot = { x, last, width };
+    ctx.font = '10px "Cascadia Mono", Consolas, monospace';
+    ctx.fillStyle = COLOR.tick;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const score of [0, 50, 100]) {
+      const y = bottom - (bottom - 7) * score / 100;
+      ctx.fillText(String(score), left - 6, y);
+      ctx.fillStyle = COLOR.grid;
+      ctx.fillRect(left, y, span, 1);
+      ctx.fillStyle = COLOR.tick;
+    }
+    const ticks = Math.max(1, Math.min(last, Math.floor(span / 140)));
+    for (let tick = 0; tick <= ticks; ++tick) {
+      const i = Math.round(last * tick / ticks);
+      ctx.textAlign = tick === 0 ? "left" : tick === ticks ? "right" : "center";
+      const label = timed ? `${((firstPts + duration * tick / ticks) / 1e6).toFixed(2)} s` : `F ${padFrame(sessionTelemetry[i].frame)}`;
+      ctx.fillText(label, timed ? left + span * tick / ticks : x(i), height - 8);
+      if (!last) break;
+    }
+    ctx.beginPath();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = COLOR.optimizedBright;
+    let connected = false;
+    for (let i = 0; i <= last; ++i) {
+      const sample = sessionTelemetry[i], px = x(i), score = sample.av12.eqi_score;
+      if (sample.events) {
+        for (const [flag, , color] of timelineEvents) {
+          if (!(sample.events & flag)) continue;
+          ctx.fillStyle = color;
+          const lane = flag === CLIP_SAVED ? 2 : Math.log2(flag);
+          ctx.fillRect(px - 2, height - 32 + lane * 4, 5, 3);
+        }
+      }
+      if (score === null) { connected = false; continue; }
+      const y = bottom - (bottom - 7) * score / 100;
+      if (connected) ctx.lineTo(px, y);
+      else {
+        ctx.moveTo(px, y);
+        ctx.fillStyle = COLOR.optimizedBright;
+        ctx.fillRect(px - 1, y - 1, 3, 3);
+        connected = true;
+      }
+    }
+    ctx.stroke();
+    if (timelineCursor !== null) inspectTimeline(timelineCursor);
+  }
+
   // Both live and exported charts consume this numeric-only allowlist.
   function numericTrendSamples(samples) {
     const number = value => isFiniteNumber(value) ? value : null;
@@ -3307,6 +3616,7 @@
         inspectLatency();
         inspectArea();
       }
+      drawTimeline();
       observedPerformance.chartRefreshes += 1;
     }), delay);
   }
@@ -3507,6 +3817,10 @@
         if (hasAv18Telemetry(right)) latest.nativeVisuals = null;
         else Object.assign(right, latest.nativeVisuals);
       }
+      if (latest.nativeHud) {
+        if (hasHudTelemetry(right)) latest.nativeHud = null;
+        else Object.assign(right, latest.nativeHud);
+      }
       if (latest.right && right.active_case_id !== latest.right.active_case_id) lesionGroups.clear();
       if (right.frame_index !== latestRightFrame) {
         recordScanEvents(right, latest.right);
@@ -3545,6 +3859,7 @@
     if (newRight) {
       observedPerformance.videoFrames += 1;
       latestRightFrame = right.frame_index;
+      captureTrails(right);
       if (appState === "running") fpsWindow.right.push(activeTime());
       if (blob && right.protocol === "RTAV") {
         rightView.updateVideoFrame(blob, right);
@@ -3617,6 +3932,7 @@
       const number = value => isFiniteNumber(value) ? value : null;
       sessionTelemetry.push({
         update: latencyUpdate,
+        events: frameEvents(right),
         frame: number(right.frame_index),
         track: number(right.primary_track_id),
         baseline: number(latest.left?.e2e_latency_ms),
@@ -4018,6 +4334,9 @@
             { ValueType: "TEXT", ConceptName: "Privacy Mask", TextValue: PRIVACY_MODES[visuals.privacy_mask_mode] ?? null },
             { ValueType: "TEXT", ConceptName: "HUD Style", TextValue: HUD_STYLES[visuals.hud_style_mode] ?? null },
             num("Masked frame area ratio", visuals.privacy_masked_ratio, "1"),
+            num("Trajectory Trail", visuals.hud_trail_active, "1"),
+            num("Quadrant Radar", visuals.hud_radar_active, "1"),
+            num("Active track trail length", visuals.active_track_trail_len, "1"),
           ]),
           group("Rolling native latency percentiles", LATENCY_STAGES.map(stage =>
             group(stage, LATENCY_PERCENTILES.map(key => num(key.toUpperCase(), timing.latency_ms[stage][key], "ms"))))),
@@ -4033,6 +4352,7 @@
 
   async function exportDicom() {
     if (dicomExportInProgress || !socketConnected || !latest.right) return;
+    const revision = av8HealthRevision, sample = sessionTelemetry.at(-1);
     dicomExportInProgress = true;
     updateButtons();
     try {
@@ -4043,6 +4363,7 @@
       }
       const blob = await response.blob();
       if (!blob.size) throw new Error("Empty DICOM response");
+      if (revision !== av8HealthRevision) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -4052,6 +4373,7 @@
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 60000);
       syncCases();
+      markTimeline(sample, SNAPSHOT);
       addEvent("Research secondary-capture .DCM exported; masking does not guarantee de-identification.", "good");
       setNotice("Research .DCM downloaded. Review for identifying information before sharing; not for clinical assessment.", "info");
     } catch (error) {
@@ -4210,6 +4532,7 @@
     const view = av18Readout(av18Snapshot(right));
     return `<section class="report-card"><h2>Optical privacy and HUD</h2>
       <p>Privacy Mask: ${view.privacyMaskMode} · HUD Style: ${view.hudStyleMode} · Masked frame area: ${view.privacyMaskedRatio}</p>
+      <p>Trajectory Trail: ${view.hudTrailActive} · Quadrant Radar: ${view.hudRadarActive} · Active track trail length: ${view.activeTrackTrailLen}</p>
       <p>Latest native output only. Edge masking is independent of upstream PHI masking and does not guarantee de-identification.</p></section>`;
   }
 
@@ -4564,6 +4887,7 @@
     dom.confidenceInput.addEventListener("input", () => queueConfidenceUpdate(dom.confidenceInput));
     dom.detectIntervalSelect.addEventListener("change", updateDetectInterval);
     dom.saveClipBtn.addEventListener("click", requestEventClip);
+    bindTimeline();
     dom.clipReviewBtn.addEventListener("click", () => {
       if (!dom.clipReviewDrawer.open) dom.clipReviewDrawer.showModal();
       return loadReviewClips();
@@ -4707,6 +5031,7 @@
       const observer = new ResizeObserver(resized);
       observer.observe(dom.latencyChart.parentElement);
       observer.observe(dom.areaChart.parentElement);
+      observer.observe(dom.sessionTimeline.parentElement);
       observer.observe(dom.mucosalRadar.parentElement);
     }
     window.addEventListener("resize", resized);

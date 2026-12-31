@@ -10,6 +10,8 @@
 
 namespace rt {
 
+class SpatialHud;
+
 struct OsdPipDiagnostics {
     bool visible = false;
     int track_id = 0;
@@ -47,7 +49,8 @@ public:
     // Reuses caller-owned storage. After a size/layout warm-up this performs no
     // heap allocation. Source and destination must not share storage.
     void render_into(const cv::Mat& bgr, cv::Mat& output, const RtTelemetryP10& telemetry,
-                     std::span<const RtTrackInfo> tracks, bool hud = true, bool pip = true);
+                     std::span<const RtTrackInfo> tracks, bool hud = true, bool pip = true,
+                     const SpatialHud* spatial = nullptr);
     // Copies the latest asynchronous source snapshot; empty clears the feed.
     // Serialized with render/render_into, like all compositor configuration.
     void set_aux_frame(const cv::Mat& bgr);
@@ -70,9 +73,9 @@ private:
     struct PipHorizontalMap : PipAxis {
         std::array<int, 144> first_shift, second_shift;
     };
-    void apply_privacy(cv::Mat& image);
+    void apply_privacy(const cv::Mat& source, cv::Mat& image);
     void cache_vignette(cv::Size core);
-    void frost(cv::Mat corner, bool right, bool bottom);
+    void frost(const cv::Mat& input, cv::Mat output, bool right, bool bottom);
     void render_hud(cv::Mat& image, const RtTelemetryP10& telemetry,
                     std::span<const RtTrackInfo> tracks);
     void precision_track(cv::Mat& image, const RtTrackInfo& track, cv::Point first,
@@ -107,10 +110,11 @@ private:
     std::vector<FeatherRow> feather_rows_;
     std::vector<std::uint16_t> feather_weights_;
     double vignette_ratio_ = 0;
-    std::vector<std::array<std::uint32_t, 3>> integral_;
     std::vector<int> frost_widths_;
     double frost_ratio_ = 0;
-    cv::Mat frost_tile_;
+    std::vector<std::uint64_t> frost_small_, frost_temp_;
+    std::vector<unsigned char> frost_line_, frost_tint_;
+    std::vector<short> frost_rows_;
     cv::Mat pip_tile_;
 
     bool simd_enabled_ = true;

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 
 from engine import cpp_bridge as bridge
-from engine.web_server import CompareEngine, create_app
+from engine.web_server import CompareEngine, HEALTH_SCHEMA_VERSION, create_app
 from experiments.benchmark_av4 import unpack_packet
 from experiments.eval_segmentation import fixture_detector
 from test_av1 import video_fixture
@@ -19,14 +19,14 @@ from test_av12_p19 import P19Library
 
 
 class P25BridgeTests(unittest.TestCase):
-    def test_p8_to_p25_native_layout_and_prefix(self):
+    def test_p8_to_p26_native_layout_and_prefix(self):
         sizes = (768, 832, 936, 952, 1080, 1136, 1176, 1720, 1768,
-                 1800, 1824, 2032, 2272, 2296, 2328, 2360, 2384, 2400)
+                 1800, 1824, 2032, 2272, 2296, 2328, 2360, 2384, 2400, 2416)
         first_fields = ("demuxer_backend", "stream_codec_label", "audio_backend_label", "clock_domain",
                         "working_set_mb", "osd_simd_active", "rtsp_active_sessions", "rtsp_tcp_sessions",
                         "avc_codec_string", "hls_active_segments", "srtp_active", "srtcp_protected_packets",
                         "latency_ms", "infer_skipped_frames", "queue_wait_p50_ms", "glare_ratio",
-                        "fused_frontend_active", "privacy_mask_mode")
+                        "fused_frontend_active", "privacy_mask_mode", "hud_trail_active")
         previous = 648
         for version, (size, first) in enumerate(zip(sizes, first_fields, strict=True), 8):
             view = getattr(bridge, f"RtTelemetryP{version}")
@@ -77,7 +77,7 @@ class P25BridgeTests(unittest.TestCase):
                 self.assertEqual(fixture.runtime, before)
                 self.assertEqual(fixture.enhancement_mode, b"auto")
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 25)
+            self.assertEqual(health["schema_version"], HEALTH_SCHEMA_VERSION)
             for field in ("privacy_mask_mode", "hud_style_mode", "privacy_masked_ratio"):
                 self.assertIsNone(health[field])
 
@@ -172,7 +172,7 @@ class P25NativeTests(unittest.TestCase):
                         self.assertGreater(corner, 60)
                 native, health = core.health(), client.get("/api/health").json()
                 for snapshot in (native, health):
-                    self.assertEqual(snapshot["schema_version"], 25)
+                    self.assertEqual(snapshot["schema_version"], HEALTH_SCHEMA_VERSION)
                 for snapshot in (packet, native, health):
                     self.assertIs(type(snapshot["privacy_mask_mode"]), int)
                     self.assertIs(type(snapshot["hud_style_mode"]), int)

@@ -1,4 +1,5 @@
 #include "osd_compositor.hpp"
+#include "spatial_hud.hpp"
 #include "phi_masker.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -22,6 +23,11 @@ namespace rt {
 namespace detail {
 // Implemented in the only translation unit compiled with AVX2 enabled.
 void osd_vignette_avx2(unsigned char*, const std::uint16_t*, int) noexcept;
+void osd_frost_downsample_avx2(const unsigned char*, std::size_t, std::uint64_t*, int) noexcept;
+void osd_frost_box_avx2(const std::uint64_t*, std::uint64_t*, int, int, int) noexcept;
+void osd_frost_horizontal_avx2(const unsigned char*, short*, int) noexcept;
+void osd_frost_vertical_avx2(const short*, const short*, const unsigned char*,
+                             unsigned char*, int, int) noexcept;
 void osd_blend_avx2(cv::Vec3b*, int, const cv::Vec3b&, int) noexcept;
 void osd_pip_vertical_avx2(const short*, const short*, unsigned char*, int, int) noexcept;
 void osd_pip_horizontal_avx2(const unsigned char*, short*, const int*, const int*,
@@ -290,9 +296,12 @@ void OsdCompositor::reset() {
     masked_ratio_ = 0;
     feather_rows_.clear();
     feather_weights_.clear();
-    integral_.clear();
     frost_widths_.clear();
-    frost_tile_.release();
+    frost_small_.clear();
+    frost_temp_.clear();
+    frost_line_.clear();
+    frost_tint_.clear();
+    frost_rows_.clear();
     pip_tile_.release();
     mask_.release();
     static_spans_.clear();
@@ -346,65 +355,123 @@ void OsdCompositor::cache_vignette(cv::Size core) {
     vignette_ratio_ = pixels / (double(size_.width) * size_.height);
 }
 
-void OsdCompositor::frost(cv::Mat output, bool right, bool lower) {
-    output.copyTo(frost_tile_);
-    cv::Mat& corner = frost_tile_;
-    // Three wide boxes approximate a Gaussian. Rebuild the SAT before each
-    // in-place pass; clipping each window to this ROI keeps surrounding tissue
-    // out of the mask. Unsigned prefix sums cancel modulo 2^32; even the largest
-    // local window is only 129 x 129 x 255 per channel.
-    const int radius = std::clamp(std::min(corner.cols, corner.rows) * 2 / 3, 16, 64);
-    const std::size_t pitch = std::size_t(corner.cols) + 1;
-    integral_.resize(pitch * (corner.rows + 1));
-    std::fill_n(integral_.data(), pitch, std::array<std::uint32_t, 3>{});
-    for (int pass = 0; pass < 3; ++pass) {
-        for (int y = 0; y < corner.rows; ++y) {
-            const auto* pixels = corner.ptr<cv::Vec3b>(y);
-            auto* above = integral_.data() + y * pitch;
-            auto* row = above + pitch;
-            row[0] = {};
-            std::array<std::uint32_t, 3> sum{};
-            for (int x = 0; x < corner.cols; ++x) {
-                for (int c = 0; c < 3; ++c) {
-                    sum[c] += pixels[x][c];
-                    row[x + 1][c] = above[x + 1][c] + sum[c];
-                }
-            }
+namespace {
+// Three independent 16-bit sums fit in one word: even a 32-sample box
+// accumulates at most 8160 per channel. No carry can cross a lane.
+void frost_downsample(const cv::Mat& roi, std::uint64_t* dst, bool simd) noexcept {
+    for (int y = 0; y < roi.rows; y += 4) {
+        const int height = std::min(4, roi.rows - y);
+        const int pairs = simd && height == 4 ? roi.cols / 8 : 0;
+        if (pairs) {
+            detail::osd_frost_downsample_avx2(roi.ptr(y), roi.step[0], dst, pairs);
+            dst += pairs * 2;
         }
-        for (int y = 0; y < corner.rows; ++y) {
-            const int y0 = std::max(0, y - radius), y1 = std::min(corner.rows, y + radius + 1);
-            const auto* top = integral_.data() + y0 * pitch;
-            const auto* bottom = integral_.data() + y1 * pitch;
-            auto* pixels = corner.ptr<cv::Vec3b>(y);
-            for (int x = 0; x < corner.cols; ++x) {
-                const int x0 = std::max(0, x - radius), x1 = std::min(corner.cols, x + radius + 1);
-                const unsigned area = static_cast<unsigned>((x1 - x0) * (y1 - y0));
-                for (int c = 0; c < 3; ++c) {
-                    const auto sum = bottom[x1][c] - top[x1][c] - bottom[x0][c] + top[x0][c];
-                    pixels[x][c] = static_cast<unsigned char>((sum + area / 2) / area);
+        for (int x = pairs * 8; x < roi.cols; x += 4) {
+            const int width = std::min(4, roi.cols - x), area = width * height;
+            std::uint64_t pixel = 0;
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int j = 0; j < height; ++j) {
+                    const auto* row = roi.ptr(y + j) + x * 3;
+                    for (int i = 0; i < width; ++i) sum += row[i * 3 + c];
                 }
+                pixel |= std::uint64_t((sum + area / 2) / area) << (16 * c);
             }
-            if (pass == 2) blend_span_(pixels, corner.cols, slate, 176);
-        }
-    }
-    const cv::Vec3b rim(218, 206, 189);
-    for (int y = 0; y < corner.rows; ++y) {
-        const int width = frost_widths_[y];
-        const int x = right ? corner.cols - width : 0;
-        const int row = lower ? corner.rows - 1 - y : y;
-        auto* dst = output.ptr<cv::Vec3b>(row) + x;
-        std::copy_n(corner.ptr<cv::Vec3b>(row) + x, width, dst);
-        if (width < 4 || corner.rows < 4) continue;
-        if (!y || y == corner.rows - 1) blend_span_(dst, width, rim, 14);
-        else {
-            const int edge = std::max(1, width - frost_widths_[y + 1]);
-            blend_span(dst + (right ? width - 1 : 0), 1, rim, 14);
-            blend_span_(dst + (right ? 0 : width - edge), edge, rim, 14);
+            *dst++ = pixel;
         }
     }
 }
 
-void OsdCompositor::apply_privacy(cv::Mat& image) {
+// Transpose on write. Opposite half-pixel anchors cancel over two passes;
+// replicate boundary samples so tiny tiles also have unit DC gain.
+void frost_box(const std::uint64_t* src, std::uint64_t* dst, int width, int height, int left, bool simd) noexcept {
+    const int columns = simd ? width / 4 * 4 : 0;
+    if (columns) detail::osd_frost_box_avx2(src, dst, width, height, left);
+    const int right = 31 - left;
+    for (int x = columns; x < width; ++x) {
+        const auto load = [&](int y) { return src[std::size_t(y) * width + x]; };
+        std::uint64_t sum = 0x001000100010ULL + load(0) * left;
+        for (int i = 0; i < right; ++i) sum += load(std::min(i, height - 1));
+        for (int y = 0; y < height; ++y) {
+            sum += load(std::min(y + right, height - 1));
+            dst[std::size_t(x) * height + y] = (sum >> 5) & 0x00ff00ff00ffULL;
+            sum -= load(std::max(0, y - left));
+        }
+    }
+}
+
+// At 4x magnification the sample centers lie at 1.5, 5.5, ... . Keep the
+// horizontal weights in eighths until the final vertical interpolation.
+void frost_expand(unsigned char* src, int width, short* dst, int cols, bool simd) noexcept {
+    const auto scalar = [&](int x) {
+        const int next = (x + 2) / 4;
+        const int t = ((x + 2) % 4) * 2 + 1;
+        const auto* left = src + std::max(0, next - 1) * 3;
+        const auto* right = src + std::min(width - 1, next) * 3;
+        for (int c = 0; c < 3; ++c)
+            dst[x * 3 + c] = static_cast<short>(left[c] * (8 - t) + right[c] * t);
+    };
+    if (simd && cols >= 18) {
+        scalar(0);
+        scalar(1);
+        // Pad only the scratch row: the final vector may cross the last sample.
+        const int blocks = (cols - 2 + 15) / 16;
+        for (int i = width; i <= blocks * 4; ++i)
+            std::memcpy(src + 3 * i, src + 3 * (width - 1), 3);
+        detail::osd_frost_horizontal_avx2(src, dst + 6, blocks);
+        return;
+    }
+    for (int x = 0; x < cols; ++x) scalar(x);
+}
+}  // namespace
+
+void OsdCompositor::frost(const cv::Mat& input, cv::Mat output, bool right, bool lower) {
+    const int w = (output.cols + 3) / 4, h = (output.rows + 3) / 4;
+    auto* small = frost_small_.data();
+    auto* temp = frost_temp_.data();
+    frost_downsample(input, small, simd_active_);
+    for (const int left : {15, 16}) {
+        frost_box(small, temp, w, h, left, simd_active_);
+        frost_box(temp, small, h, w, left, simd_active_);
+    }
+    const std::size_t pitch = std::size_t(output.cols) * 3 + 48;
+    // Only the two rows bracketing the output scanline need expansion.
+    auto* line = frost_line_.data();
+    const auto expand = [&](int i) {
+        for (int j = 0; j < w; ++j) {
+            const auto pixel = *small++;
+            line[3 * j] = static_cast<unsigned char>(pixel);
+            line[3 * j + 1] = static_cast<unsigned char>(pixel >> 16);
+            line[3 * j + 2] = static_cast<unsigned char>(pixel >> 32);
+        }
+        frost_expand(line, w, frost_rows_.data() + (i & 1) * pitch, output.cols, simd_active_);
+    };
+    int expanded = -1;
+    const auto* base = frost_tint_.data() + (right ? frost_tint_.size() / 2 : 0);
+    for (int row = 0; row < output.rows; ++row) {
+        const int y = lower ? output.rows - 1 - row : row;
+        const int width = frost_widths_[y];
+        const int x = right ? output.cols - width : 0;
+        const int next = (row + 2) / 4, t = ((row + 2) % 4) * 2 + 1;
+        const int last = std::min(h - 1, next);
+        if (last > expanded) expand(++expanded);
+        const auto* upper = frost_rows_.data() + (std::max(0, next - 1) & 1) * pitch + x * 3;
+        const auto* bottom = frost_rows_.data() + (last & 1) * pitch + x * 3;
+        const auto* tint = base + std::size_t(y) * output.cols * 3;
+        auto* bytes = output.ptr(row) + x * 3;
+        const int channels = width * 3;
+        if (simd_active_ && channels >= 16) {
+            detail::osd_frost_vertical_avx2(upper, bottom, tint, bytes, channels, t);
+        } else {
+            for (int i = 0; i < channels; ++i)
+                bytes[i] = static_cast<unsigned char>(tint[i] + ((upper[i] * (8 - t) + bottom[i] * t + 128) >> 8));
+        }
+    }
+}
+
+void OsdCompositor::apply_privacy(const cv::Mat& source, cv::Mat& image) {
+    if (privacy_mode_ == frosted) image.create(source.size(), source.type());
+    else source.copyTo(image);
     if (privacy_mode_ == privacy_off) { masked_ratio_ = 0; return; }
     const auto core = privacy_core(size_);
     if (privacy_mode_ == vignette) {
@@ -451,16 +518,52 @@ void OsdCompositor::apply_privacy(cv::Mat& image) {
                 pixels += frost_widths_.back();
             }
             frost_ratio_ = pixels * nx * ny / (double(image.cols) * image.rows);
+            const std::size_t cols = frost_widths_.front(), height = frost_widths_.size();
+            const auto small_cols = (cols + 3) / 4, small_rows = (height + 3) / 4;
+            frost_small_.resize(small_cols * small_rows);
+            frost_line_.resize(small_cols * 3 + 16);
+            frost_temp_.resize(frost_small_.size());
+            frost_rows_.resize((cols * 3 + 48) * 2);
+            // Cache the 75% deep teal contribution and monochrome +/-1 grain.
+            // The other 25% is folded into the bilinear normalization above.
+            // Bake the one-pixel rim into the additive tint, including the
+            // steps along the curved boundary. Both lower corners flip in Y.
+            const auto plane = cols * height * 3;
+            frost_tint_.resize(plane * 2);
+            std::uint32_t seed = 1;
+            for (std::size_t y = 0; y < height; ++y) {
+                const int width = frost_widths_[y];
+                const bool cap = y == 0 || y + 1 == height;
+                const int edge = cap ? width : std::max(1, width - frost_widths_[y + 1]);
+                auto* row = frost_tint_.data() + y * cols * 3;
+                for (int x = 0; x < width; ++x) {
+                    seed = seed * 1664525u + 1013904223u;
+                    const int grain = int(seed >> 31) - int((seed >> 30) & 1);
+                    const int rim = width >= 4 && height >= 4 && (!x || x >= width - edge) ? 8 : 0;
+                    auto* a = row + x * 3;
+                    auto* b = row + plane + (width - 1 - x) * 3;
+                    a[0] = b[0] = static_cast<unsigned char>(48 + grain + rim);
+                    a[1] = b[1] = static_cast<unsigned char>(42 + grain + rim);
+                    a[2] = b[2] = static_cast<unsigned char>(9 + grain + rim);
+                }
+            }
         }
         w = frost_widths_.front();
         h = static_cast<int>(frost_widths_.size());
         masked_ratio_ = frost_ratio_;
+        // Never copy the source pixels that the upsampler overwrites.
+        for (int row = 0; row < image.rows; ++row) {
+            const int y = std::min(row, image.rows - 1 - row);
+            const int skip = y < h ? frost_widths_[y] : 0;
+            const int count = image.cols - nx * skip;
+            if (count) std::memcpy(image.ptr(row) + skip * 3, source.ptr(row) + skip * 3, std::size_t(count) * 3);
+        }
     } else masked_ratio_ = double(w) * h * nx * ny / (double(image.cols) * image.rows);
     for (int j = 0; j < ny; ++j) {
         for (int i = 0; i < nx; ++i) {
-            auto corner = image(cv::Rect(i ? image.cols - w : 0, j ? image.rows - h : 0, w, h));
-            if (privacy_mode_ == solid) corner.setTo(0);
-            else frost(corner, i != 0, j != 0);
+            const cv::Rect bounds(i ? image.cols - w : 0, j ? image.rows - h : 0, w, h);
+            if (privacy_mode_ == solid) image(bounds).setTo(0);
+            else frost(source(bounds), image(bounds), i != 0, j != 0);
         }
     }
 }
@@ -811,7 +914,8 @@ cv::Mat OsdCompositor::render(const cv::Mat& bgr, const RtTelemetryP10& telemetr
 
 void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
                                 const RtTelemetryP10& telemetry,
-                                std::span<const RtTrackInfo> tracks, bool hud, bool pip) {
+                                std::span<const RtTrackInfo> tracks, bool hud, bool pip,
+                                const SpatialHud* spatial) {
     if (bgr.empty() || bgr.dims != 2 || bgr.type() != CV_8UC3)
         throw std::invalid_argument("OSD requires a nonempty two-dimensional CV_8UC3 image");
     if (!image.empty() && reinterpret_cast<std::uintptr_t>(image.datastart) <
@@ -827,10 +931,10 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
         static_spans_.clear();
         pip_ = {};
     }
-    bgr.copyTo(image);
-    apply_privacy(image);
+    apply_privacy(bgr, image);
     if (!pip) pip_ = {};
     else if (privacy_mode_ != privacy_off) render_pip(image, image, tracks, hud);
+    if (hud && spatial) spatial->draw(image);
     if (hud) render_hud(image, telemetry, tracks);
     if (pip && privacy_mode_ == privacy_off) render_pip(bgr, image, tracks, hud);
     if (pip_.visible) {

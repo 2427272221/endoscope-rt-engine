@@ -1080,6 +1080,35 @@ The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pa
 .venv/Scripts/python.exe experiments/run_ablation.py --av18-archive experiments/av18_20261231T103737537997Z.json
 ```
 
+## 31. AV-19 / P26 frosted privacy and HUD layers
+
+[AV-19 observations](av19_20261231T115426765525Z.json) · [AV-18 historical reference](av18_20261231T103737537997Z.json) · One sequential pair on one workstation and clip. Synthetic glyph attenuation is not OCR, a de-identification guarantee or clinical validation.
+
+**Mask only.** The same native AV-18 probe rotates mode order on all 242 decoded 560×480 frames of `102.mp4`. It times the BGR copy and privacy pass, not HUD, PiP, glyph drawing or scoring. P95 uses nearest rank including frame zero. Reduction = 100 × (1 − output / input) for squared horizontal and vertical BGR differences in four 112×48 glyph patches, pooled over 968 corners and separately for the worst corner. Center error is the maximum absolute channel difference in the 280×240 crop across all frames, not a claim about the burned HUD.
+
+| Frosted probe | Mean / P95 ms | Masked area | Gradient reduction (pooled / worst) | Center max error |
+| --- | --- | --- | --- | --- |
+| AV-18 historical | 9.9783 / 18.3310 | 27.12% | 99.94364% / 99.89591% | 0 |
+| AV-19 | 0.3149 / 0.5114 | 27.12% | 99.90049% / 99.83158% | 0 |
+
+The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.3032 ms). The ≥98% **per-corner** target was **met**. Historical / current mean time: 31.69×. AV-18 was a different run and build, not a same-round speedup measurement.
+
+**Paired throughput.** Two lossless FIFO passes in table order, each with 242 outputs and CNN decisions. Both burn the actual precision HUD with `--privacy-mode frosted --burn-osd on --hud-style precision --phi-mask off`, CPU INT8 QDQ, two threads, spin off, fused front end, Kalman tracking and synchronous H.264 media. Only `--hud-trail` and `--hud-radar` change together. Wall FPS divides outputs by native pipeline wall seconds; effective FPS stops at the last inference decision. The paired delta uses AV-19 both off, not AV-18. It cannot separate the two layers or exclude order effects.
+
+| Frosted + precision HUD | OSD mean / P95 ms | Wall FPS | vs layers off | Effective FPS | Final trail length |
+| --- | --- | --- | --- | --- | --- |
+| AV-18 historical | 16.9442 / 25.1123 | 7.184 | — | 7.212 | — |
+| AV-19 both off | 0.9802 / 1.8927 | 18.893 | +0.00% | 18.956 | 0 |
+| AV-19 both on | 1.9039 / 2.8791 | 17.914 | -5.18% | 17.966 | 16 |
+
+**Controls and telemetry.** `--hud-trail on|off` and `--hud-radar on|off` both default to `on`. `POST /api/config` accepts `hud_trail` and `hud_radar` independently as booleans or `"on"` / `"off"`, not numbers. For example, `{"hud_trail":false,"hud_radar":"on"}` changes the next frame. `GET /api/health` schema 26 and `rt_engine_poll_latest_view_p26` expose `hud_trail_active` and `hud_radar_active` (configured 0/1, not pixel visibility) and `active_track_trail_len` (0–16, zero when disabled). The 2416-byte `RtTelemetryP26` extends the unchanged 2400-byte P25 prefix; P8–P25 layouts and polls are retained.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av19.py
+# Regenerate from the published archive, or substitute the new path printed above.
+.venv/Scripts/python.exe experiments/run_ablation.py --av19-archive experiments/av19_20261231T115426765525Z.json
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

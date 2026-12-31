@@ -62,6 +62,8 @@ struct PipelineConfig {
     bool fused_frontend = true;
     int privacy_mode = RT_PRIVACY_VIGNETTE;
     int hud_style = RT_HUD_PRECISION;
+    bool hud_trail = true;
+    bool hud_radar = true;
     int fec_group = 0;
     int warmup = 3;
     int capacity = 4;
@@ -168,6 +170,7 @@ struct PipelineSummary {
     std::string av16_json;
     std::string av17_json;
     std::string av18_json;
+    std::string av19_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

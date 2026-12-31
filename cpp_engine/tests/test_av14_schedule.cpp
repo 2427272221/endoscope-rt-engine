@@ -14,7 +14,8 @@ void test_av14_schedule() {
                   sizeof(RtTelemetryP18) == 1824 && sizeof(RtTelemetryP19) == 2032 &&
                   sizeof(RtTelemetryP20) == 2272 && sizeof(RtTelemetryP21) == 2296 &&
                   sizeof(RtTelemetryP22) == 2328 && sizeof(RtTelemetryP23) == 2360 &&
-                  sizeof(RtTelemetryP24) == 2384 && sizeof(RtTelemetryP25) == 2400);
+                  sizeof(RtTelemetryP24) == 2384 && sizeof(RtTelemetryP25) == 2400 &&
+                  sizeof(RtTelemetryP26) == 2416);
     auto p = rt::idle_p21("demo", 1, 0);
     const auto health = rt::health_json(p, "idle");
     if (health.find(R"("schema_version":21)") == std::string::npos ||

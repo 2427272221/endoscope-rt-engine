@@ -20,6 +20,10 @@
 - C++ 右路用四角框标注追踪目标，可独立开关 `FOV`、`Optical Flow`、`Kalman`、`Polyp Contour`。暂停后也可切换图层。将指针移到趋势图上，或聚焦图表后用左右方向键查看样本；`Samples` 切换到对应数据表。
 - 页面 FPS 统计最近 2 秒播放时间内浏览器收到的不同帧，暂停及手动单步不计入；与下文离线实验的全程有效 FPS 口径不同。五段耗时条按解码、质控、预处理、推理、跟踪耗时的相对比例绘制，后处理和封包耗时单列，不把各段之和当作 E2E。
 
+- AV-19 的 `frosted` 仅在四角取 4×4 块均值，在 1/4 宽高上做两轮水平、垂直盒式滤波，双线性放大后叠加深青灰底色与细粒噪声。AVX2 不可用时使用同一整数权重的标量路径。它是输出效果，不替代采集侧 PHI 处理或人工复核。
+- `Trajectory Trail` 显示同一 ID 最近 16 帧的卡尔曼中心和运动方向；`Quadrant Radar` 显示上、下、左、右四区运动覆盖、退镜平稳度与 EQI。两层可独立切换。会话时间轴支持悬停查看帧时间、EQI 和事件；指标均为研究演示，不代表诊断或已验证的临床覆盖率。
+- [AV-19 首轮试测](experiments/av19_20261231T111617965634Z.json)仅对升采样使用 AVX2，纯脱敏均值 1.1758 ms，P95 2.1484 ms。第 2.24 节与 CSV 使用降采样、盒式滤波也已向量化的最终版本，不混合两次观测。
+
 ## 2. C++20 + Python 混合流水线
 
 FastAPI 在 `/ws/compare` 上复用一个连接。控制、状态和左路 Python FIFO 基线仍用 JSON。右路默认由 `rt_core.dll` 独立解码、推理、追踪并发布最新结果；选择 Python Ring 或 DLL 不可用时，右路改用 Python 覆盖环和 Base64 JSON。
@@ -726,6 +730,35 @@ The 239 earlier CSV records are preserved. Each valid AV-17 archive adds four pa
 ```bash
 .venv/Scripts/python.exe experiments/benchmark_av18.py
 .venv/Scripts/python.exe experiments/run_ablation.py --av18-archive experiments/av18_20261231T103737537997Z.json
+```
+
+### 2.24 AV-19 / P26 毛玻璃脱敏与轨迹、雷达实测
+
+[AV-19 observations](experiments/av19_20261231T115426765525Z.json) · [AV-18 historical reference](experiments/av18_20261231T103737537997Z.json) · One sequential pair on one workstation and clip. Synthetic glyph attenuation is not OCR, a de-identification guarantee or clinical validation.
+
+**Mask only.** The same native AV-18 probe rotates mode order on all 242 decoded 560×480 frames of `102.mp4`. It times the BGR copy and privacy pass, not HUD, PiP, glyph drawing or scoring. P95 uses nearest rank including frame zero. Reduction = 100 × (1 − output / input) for squared horizontal and vertical BGR differences in four 112×48 glyph patches, pooled over 968 corners and separately for the worst corner. Center error is the maximum absolute channel difference in the 280×240 crop across all frames, not a claim about the burned HUD.
+
+| Frosted probe | Mean / P95 ms | Masked area | Gradient reduction (pooled / worst) | Center max error |
+| --- | --- | --- | --- | --- |
+| AV-18 historical | 9.9783 / 18.3310 | 27.12% | 99.94364% / 99.89591% | 0 |
+| AV-19 | 0.3149 / 0.5114 | 27.12% | 99.90049% / 99.83158% | 0 |
+
+The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.3032 ms). The ≥98% **per-corner** target was **met**. Historical / current mean time: 31.69×. AV-18 was a different run and build, not a same-round speedup measurement.
+
+**Paired throughput.** Two lossless FIFO passes in table order, each with 242 outputs and CNN decisions. Both burn the actual precision HUD with `--privacy-mode frosted --burn-osd on --hud-style precision --phi-mask off`, CPU INT8 QDQ, two threads, spin off, fused front end, Kalman tracking and synchronous H.264 media. Only `--hud-trail` and `--hud-radar` change together. Wall FPS divides outputs by native pipeline wall seconds; effective FPS stops at the last inference decision. The paired delta uses AV-19 both off, not AV-18. It cannot separate the two layers or exclude order effects.
+
+| Frosted + precision HUD | OSD mean / P95 ms | Wall FPS | vs layers off | Effective FPS | Final trail length |
+| --- | --- | --- | --- | --- | --- |
+| AV-18 historical | 16.9442 / 25.1123 | 7.184 | — | 7.212 | — |
+| AV-19 both off | 0.9802 / 1.8927 | 18.893 | +0.00% | 18.956 | 0 |
+| AV-19 both on | 1.9039 / 2.8791 | 17.914 | -5.18% | 17.966 | 16 |
+
+**Controls and telemetry.** `--hud-trail on|off` and `--hud-radar on|off` both default to `on`. `POST /api/config` accepts `hud_trail` and `hud_radar` independently as booleans or `"on"` / `"off"`, not numbers. For example, `{"hud_trail":false,"hud_radar":"on"}` changes the next frame. `GET /api/health` schema 26 and `rt_engine_poll_latest_view_p26` expose `hud_trail_active` and `hud_radar_active` (configured 0/1, not pixel visibility) and `active_track_trail_len` (0–16, zero when disabled). The 2416-byte `RtTelemetryP26` extends the unchanged 2400-byte P25 prefix; P8–P25 layouts and polls are retained.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av19.py
+# Regenerate from the published archive, or substitute the new path printed above.
+.venv/Scripts/python.exe experiments/run_ablation.py --av19-archive experiments/av19_20261231T115426765525Z.json
 ```
 
 ## 3. 消融实验与传输实测

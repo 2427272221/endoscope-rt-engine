@@ -558,6 +558,18 @@ class RtTelemetryP25(RtTelemetryP24):
 
 
 AV18_FIELDS = tuple(name for name, _ in RtTelemetryP25._fields_)
+
+
+class RtTelemetryP26(RtTelemetryP25):
+    _fields_ = [
+        ("hud_trail_active", c_int32), ("hud_radar_active", c_int32), ("active_track_trail_len", c_int32),
+    ]
+
+    def av19_dict(self):
+        return {name: getattr(self, name) for name in AV19_FIELDS}
+
+
+AV19_FIELDS = tuple(name for name, _ in RtTelemetryP26._fields_)
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
 _UNCHANGED = object()
@@ -570,6 +582,14 @@ def _visual_mode_codes(privacy_mode=_UNCHANGED, hud_style=_UNCHANGED):
         raise ValueError("hud_style must be precision or classic")
     return (-1 if privacy_mode is _UNCHANGED else PRIVACY_MODES.index(privacy_mode),
             -1 if hud_style is _UNCHANGED else HUD_STYLES.index(hud_style))
+
+
+def _normalize_hud_toggle(name, value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value in ("on", "off"):
+        return value == "on"
+    raise ValueError(f"{name} must be a boolean or 'on'/'off'")
 
 
 def _validate_fused_frontend(fused_frontend):
@@ -816,14 +836,15 @@ class _CoreLibrary:
                 c_void_p, POINTER(RtTelemetryEx), *lib.rt_engine_poll_latest_view.argtypes[2:]
             ]
             lib.rt_engine_poll_latest_view_ex.restype = c_int32
-        if hasattr(lib, "rt_engine_poll_latest_view_p25"):
-            lib.rt_engine_poll_latest_view_p25.argtypes = [
-                c_void_p, POINTER(RtTelemetryP25), *lib.rt_engine_poll_latest_view.argtypes[2:]
-            ]
-            lib.rt_engine_poll_latest_view_p25.restype = c_int32
-        if hasattr(lib, "rt_engine_configure_p25"):
-            lib.rt_engine_configure_p25.argtypes = [c_void_p, c_int32, c_int32]
-            lib.rt_engine_configure_p25.restype = c_int32
+        for suffix, telemetry in (("p26", RtTelemetryP26), ("p25", RtTelemetryP25)):
+            poll = getattr(lib, "rt_engine_poll_latest_view_" + suffix, None)
+            if poll is not None:
+                poll.argtypes = [c_void_p, POINTER(telemetry), *lib.rt_engine_poll_latest_view.argtypes[2:]]
+                poll.restype = c_int32
+            configure = getattr(lib, "rt_engine_configure_" + suffix, None)
+            if configure is not None:
+                configure.argtypes = [c_void_p, c_int32, c_int32]
+                configure.restype = c_int32
         if hasattr(lib, "rt_engine_poll_latest_view_p24"):
             lib.rt_engine_poll_latest_view_p24.argtypes = [
                 c_void_p, POINTER(RtTelemetryP24), *lib.rt_engine_poll_latest_view.argtypes[2:]
@@ -1140,6 +1161,8 @@ class CppCoreEngine:
         fused_frontend=True,
         privacy_mode="vignette",
         hud_style="precision",
+        hud_trail=True,
+        hud_radar=True,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1159,7 +1182,9 @@ class CppCoreEngine:
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
         _visual_mode_codes(privacy_mode, hud_style)
-        for suffix, telemetry in (("_p25", RtTelemetryP25),
+        hud_trail = _normalize_hud_toggle("hud_trail", hud_trail)
+        hud_radar = _normalize_hud_toggle("hud_radar", hud_radar)
+        for suffix, telemetry in (("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25),
                                   ("_p24", RtTelemetryP24), ("_p23", RtTelemetryP23),
                                   ("_p22", RtTelemetryP22), ("_p21", RtTelemetryP21),
                                   ("_p20", RtTelemetryP20), ("_p19", RtTelemetryP19),
@@ -1250,6 +1275,10 @@ class CppCoreEngine:
                 self.configure_p25(privacy_mode, hud_style)
             elif privacy_mode != "vignette" or hud_style != "precision":
                 raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the P25 DLL")
+            if self.supports_hud_overlays:
+                self.configure_p26(hud_trail, hud_radar)
+            elif not hud_trail or not hud_radar:
+                raise CppCoreUnsupportedError("HUD trail and radar configuration require the P26 DLL")
             if isinstance(self._telemetry, RtTelemetryP11):
                 self.configure_p11(clock_domain, burn_osd, live_loop, io_timeout_ms)
             elif (clock_domain, burn_osd, live_loop, io_timeout_ms) != ("auto", False, False, 2000):
@@ -1337,6 +1366,8 @@ class CppCoreEngine:
         fused_frontend=True,
         privacy_mode="vignette",
         hud_style="precision",
+        hud_trail=True,
+        hud_radar=True,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1346,7 +1377,27 @@ class CppCoreEngine:
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
-                   privacy_mode, hud_style)
+                   privacy_mode, hud_style, hud_trail, hud_radar)
+
+    @property
+    def supports_hud_overlays(self):
+        return hasattr(self._lib, "rt_engine_configure_p26")
+
+    def configure_p26(self, hud_trail=_UNCHANGED, hud_radar=_UNCHANGED):
+        """Set HUD overlays before start or live, leaving omitted flags unchanged."""
+        trail = -1 if hud_trail is _UNCHANGED else int(_normalize_hud_toggle("hud_trail", hud_trail))
+        radar = -1 if hud_radar is _UNCHANGED else int(_normalize_hud_toggle("hud_radar", hud_radar))
+        with self._lock:
+            if not self.supports_hud_overlays:
+                raise CppCoreUnsupportedError("HUD trail and radar configuration require the P26 DLL")
+            return self._check(self._lib.rt_engine_configure_p26(self._require_handle(), trail, radar),
+                               "rt_engine_configure_p26")
+
+    def av19_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP26):
+                raise CppCoreUnsupportedError("AV19 telemetry requires the P26 DLL")
+            return self._telemetry.av19_dict()
 
     @property
     def supports_visual_modes(self):

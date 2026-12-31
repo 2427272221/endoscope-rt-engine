@@ -213,7 +213,9 @@ option { background: var(--bg-surface); }
 /* Video and overlays */
 .left-column {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto minmax(165px, 30%);
+  grid-template-rows: minmax(270px, 1fr) auto minmax(218px, 28%) auto;
+  overflow-y: auto;
+  scrollbar-width: thin;
   min-height: 0;
   gap: var(--gap);
 }
@@ -357,7 +359,18 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 /* Local ECharts surfaces never reuse the fallback canvases. */
 [hidden] { display: none !important; }
 .echarts-host { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 6px; overflow: hidden; }
-.chart-wrap { min-height: 135px; }
+.chart-wrap { min-height: 0; }
+.session-timeline { padding: 8px 12px; }
+.session-timeline .chart-head { flex-wrap: wrap; margin-bottom: 5px; }
+.session-timeline h2 span { color: var(--teal-bright); font-size: 11px; margin-left: 6px; }
+.session-timeline .chart-legend { width: auto; gap: 4px 12px; }
+.session-timeline .legend-swatch { width: 7px; border-top: 4px solid var(--sky); }
+.session-timeline .legend-item:nth-child(2) i { border-color: var(--amber); }
+.session-timeline .legend-item:nth-child(3) i { border-color: var(--purple); }
+.session-timeline .legend-item:nth-child(4) i { border-color: var(--coral); }
+.session-timeline .chart-wrap { height: clamp(72px, 9vh, 104px); cursor: crosshair; }
+.session-timeline .chart-wrap:has(.chart-tooltip:not([hidden]))::after { top: 4px; bottom: 16px; }
+.session-timeline .chart-tooltip { max-width: calc(100% - 16px); top: auto; bottom: 6px; }
 .chart-engine { margin-left: 6px; font-size: 9px; font-weight: 400; color: var(--muted); }
 .echarts-only { display: none; }
 .echarts-active .echarts-only { display: flex; }
@@ -370,6 +383,7 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .stream-codec-control select { width: auto; height: 28px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg-inset); }
 .visual-control { color: var(--soft); white-space: nowrap; }
 .visual-control select { appearance: auto; min-width: 88px; color-scheme: dark; }
+.hud-layer select { min-width: 55px; }
 .visual-control select:enabled { border-color: rgba(45, 212, 191, .35); color: var(--teal-bright); }
 .visual-control select:enabled:hover { background: var(--teal-soft); }
 #privacyMaskMode[data-level="warn"] { color: var(--amber); }
@@ -648,6 +662,7 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
   .selectors { max-width: none; }
   .control-actions { flex-wrap: wrap; }
   .workspace, .left-column { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  .left-column { overflow: visible; }
   .viewport { aspect-ratio: 7 / 6; }
   .telemetry-inspector { overflow: visible; }
   .chart-card { height: 256px; }

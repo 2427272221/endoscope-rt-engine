@@ -37,6 +37,9 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
     ++observed_frames_;
     clear_frames_ += usable;
     nonrapid_frames_ += !o.rapid;
+    score_.rapid = o.rapid;
+    for (std::size_t i = 0; i < coverage_.size(); ++i)
+        score_.quadrant_coverage[i] = percent(o.quadrant_coverage[i]);
     if (o.optical_modality == previous_modality_) {
         if (o.optical_modality == 0) wli_seconds_ += seconds;
         if (o.optical_modality == 1) nbi_seconds_ += seconds;
@@ -45,7 +48,7 @@ bool QualityScorer::accumulate(const QualityObservation& o) {
     previous_modality_ = o.optical_modality;
     if (usable) {
         for (std::size_t i = 0; i < coverage_.size(); ++i)
-            coverage_[i] = std::max(coverage_[i], percent(o.quadrant_coverage[i]));
+            coverage_[i] = std::max(coverage_[i], score_.quadrant_coverage[i]);
         for (const auto& lesion : o.lesions) observe_lesion(lesion);
     }
     return true;

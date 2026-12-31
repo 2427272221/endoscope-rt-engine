@@ -84,9 +84,11 @@ void mask_geometry() {
                     "AV18 feather length or opaque text core changed");
         } else if (mode == 1) {
             const auto tint = result.at<cv::Vec3b>(15, 35);
+            double lo = 0, hi = 0;
+            cv::minMaxLoc(blue(cv::Rect(1, 1, 110, 46)), &lo, &hi);
             require(tint[0] > tint[1] && tint[1] > tint[2] && tint[2] > 15 && tint[0] < 255 &&
-                    blue.at<unsigned char>(0, 35) > tint[0] && blue.at<unsigned char>(1, 35) == tint[0],
-                    "AV18 frosted tint or one-pixel inner stroke missing");
+                    blue.at<unsigned char>(0, 35) > hi && hi - lo == 2,
+                    "Frosted tint, subtle grain or one-pixel inner stroke missing");
             require(blue.at<unsigned char>(90, 50) < 255 && blue.at<unsigned char>(30, 135) < 255 &&
                     blue.at<unsigned char>(120, 140) == 255,
                     "AV18 frosted glass leaves ingress mosaic strips or enters the central crop");
@@ -114,7 +116,8 @@ double gradient_energy(const cv::Mat& patch) {
 }
 
 void glyph_suppression() {
-    cv::Mat source(481, 561, CV_8UC3);
+    cv::Mat storage(485, 570, CV_8UC3);
+    auto source = storage(cv::Rect(3, 2, 561, 481));
     cv::RNG rng(12389);
     rng.fill(source, cv::RNG::UNIFORM, 0, 256);
     const std::array<cv::Rect, 4> corners{{{0, 0, 112, 48}, {449, 0, 112, 48},
@@ -125,11 +128,17 @@ void glyph_suppression() {
         cv::putText(patch, "X83 M4", {1, 20}, cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar::all(255), 2);
         cv::putText(patch, "H9Z 376", {1, 43}, cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar::all(255), 2);
     }
-    rt::OsdCompositor osd;
+    rt::OsdCompositor osd, scalar(false);
+    cv::Mat destination(485, 572, CV_8UC3, cv::Scalar::all(193));
+    auto filtered = destination(cv::Rect(1, 2, 561, 481));
     const cv::Rect center(140, 120, 281, 241);
     for (int mode : {0, 1, 2}) {
         osd.set_visual_modes(mode, 0);
-        const auto filtered = osd.render(source, {}, {}, false, false);
+        scalar.set_visual_modes(mode, 0);
+        osd.render_into(source, filtered, {}, {}, false, false);
+        const auto baseline = scalar.render(source, {}, {}, false, false);
+        require(cv::norm(filtered, baseline, cv::NORM_INF) == 0,
+                "Strided glyph mask differs between scalar and SIMD");
         for (const auto& rect : corners) {
             const double energy = gradient_energy(source(rect));
             require(energy > 0 && gradient_energy(filtered(rect)) <= energy * 0.02,
@@ -147,6 +156,30 @@ void glyph_suppression() {
         require(cv::norm(inset(pip.destination_roi), reference, cv::NORM_INF) <= 1,
                 "AV18 lesion PiP exposed unfiltered corner pixels");
     }
+}
+
+void tiny_frost() {
+    cv::Mat storage(11, 21, CV_8UC3, cv::Scalar::all(255));
+    auto source = storage(cv::Rect(2, 1, 15, 9));
+    source.setTo(cv::Scalar::all(0));
+    rt::OsdCompositor osd, scalar(false);
+    osd.set_visual_modes(RT_PRIVACY_FROSTED, RT_HUD_PRECISION);
+    scalar.set_visual_modes(RT_PRIVACY_FROSTED, RT_HUD_PRECISION);
+    const auto black = osd.render(source, {}, {}, false, false);
+    source.setTo(cv::Scalar::all(255));
+    const auto white = osd.render(source, {}, {}, false, false);
+    require(cv::norm(white, scalar.render(source, {}, {}, false, false), cv::NORM_INF) == 0,
+            "Tiny partial frost tiles differ between scalar and SIMD");
+    for (int x : {1, 13}) {
+        for (int y : {1, 7}) {
+            const auto a = black.at<cv::Vec3b>(y, x), b = white.at<cv::Vec3b>(y, x);
+            for (int c = 0; c < 3; ++c)
+                require(b[c] - a[c] == 64, "Tiny frost sampled outside the ROI or lost its background");
+        }
+    }
+    const cv::Rect center(3, 2, 9, 5);
+    require(cv::norm(white(center), source(center), cv::NORM_INF) == 0,
+            "Tiny frost escaped the corner mask");
 }
 
 void precision_hud() {
@@ -240,6 +273,7 @@ void test_av18_osd() {
     strided_parity();
     mask_geometry();
     glyph_suppression();
+    tiny_frost();
     precision_hud();
     clipped_hud();
 }

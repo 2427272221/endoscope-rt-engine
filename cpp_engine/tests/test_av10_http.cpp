@@ -193,7 +193,10 @@ void test_av10_http() {
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     reply = fetch_http(config.port, "/api/health");
     require_http(reply.status == 200, "slow clip download blocked the server event loop");
-    require_http(reply.body.find(R"("schema_version":25)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":26)") != std::string::npos &&
+                 reply.body.find(R"("hud_trail_active":1)") != std::string::npos &&
+                 reply.body.find(R"("hud_radar_active":1)") != std::string::npos &&
+                 reply.body.find(R"("active_track_trail_len":0)") != std::string::npos &&
                  reply.body.find(R"("privacy_mask_mode":0)") != std::string::npos &&
                  reply.body.find(R"("hud_style_mode":0)") != std::string::npos &&
                  reply.body.find(R"("privacy_masked_ratio":0)") != std::string::npos &&
@@ -208,7 +211,7 @@ void test_av10_http() {
                  reply.body.find(R"("ort_spinning_enabled":false)") != std::string::npos &&
                  reply.body.find(R"("queue_wait_p95_ms":0)") != std::string::npos &&
                  reply.body.find(R"("frames_processed":0)") != std::string::npos,
-                 "idle embedded health lacks P25 defaults");
+                 "idle embedded health lacks P26 defaults");
     require_http(fetch_http(config.port, "/api/config", {}, false,
                  R"({"privacy_mode":"frosted","hud_style":"classic"})").status == 409,
                  "valid visual patch must reach the inactive session check");

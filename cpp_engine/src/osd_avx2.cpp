@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #if defined(_MSC_VER)
@@ -27,6 +28,124 @@ RT_OSD_NOINLINE void osd_vignette_avx2(unsigned char* pixels, const std::uint16_
         _mm_storeu_si128(reinterpret_cast<__m128i*>(pixels + c), _mm_packus_epi16(
             _mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1)));
     }
+}
+
+// Each lane reduces one four-pixel BGR group. The loads overlap by eight
+// bytes so even the very last pair reads exactly within the source row.
+RT_OSD_NOINLINE void osd_frost_downsample_avx2(const unsigned char* src, std::size_t stride,
+                                               std::uint64_t* dst, int pairs) noexcept {
+    const auto order = _mm256_setr_epi8(
+        0,3,1,4,2,5,-1,-1,6,9,7,10,8,11,-1,-1,
+        4,7,5,8,6,9,-1,-1,10,13,11,14,12,15,-1,-1);
+    const auto ones = _mm256_set1_epi8(1);
+    for (int i = 0; i < pairs; ++i, src += 24, dst += 2) {
+        const auto row = [&](const unsigned char* p) {
+            const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 8));
+            const auto pixels = _mm256_set_m128i(hi, lo);
+            return _mm256_maddubs_epi16(_mm256_shuffle_epi8(pixels, order), ones);
+        };
+        const auto top = _mm256_add_epi16(row(src), row(src + stride));
+        const auto bottom = _mm256_add_epi16(row(src + 2 * stride), row(src + 3 * stride));
+        const auto sums = _mm256_add_epi16(top, bottom);
+        const auto full = _mm256_add_epi16(sums, _mm256_srli_si256(sums, 8));
+        const auto mean = _mm256_srli_epi16(_mm256_add_epi16(full, _mm256_set1_epi16(8)), 4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi64(
+            _mm256_castsi256_si128(mean), _mm256_extracti128_si256(mean, 1)));
+    }
+}
+
+// Filter four columns together, transposing each 4x4 block on write. The
+// next axis then uses the same contiguous loads without a gather.
+RT_OSD_NOINLINE void osd_frost_box_avx2(const std::uint64_t* src, std::uint64_t* dst,
+                                        int width, int height, int left) noexcept {
+    const int right = 31 - left;
+    for (int x = 0; x + 4 <= width; x += 4) {
+        const auto load = [&](int y) {
+            return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + y * width + x));
+        };
+        auto sum = _mm256_add_epi16(_mm256_mullo_epi16(load(0), _mm256_set1_epi16(static_cast<short>(left))),
+                                    _mm256_set1_epi16(16));
+        for (int y = 0; y < right; ++y) sum = _mm256_add_epi16(sum, load(std::min(y, height - 1)));
+        const auto next = [&](int y) {
+            sum = _mm256_add_epi16(sum, load(std::min(y + right, height - 1)));
+            const auto mean = _mm256_srli_epi16(sum, 5);
+            sum = _mm256_sub_epi16(sum, load(std::max(0, y - left)));
+            return mean;
+        };
+        int y = 0;
+        for (; y + 4 <= height; y += 4) {
+            const auto a = next(y), b = next(y + 1), c = next(y + 2), d = next(y + 3);
+            const auto ab0 = _mm256_unpacklo_epi64(a, b), ab1 = _mm256_unpackhi_epi64(a, b);
+            const auto cd0 = _mm256_unpacklo_epi64(c, d), cd1 = _mm256_unpackhi_epi64(c, d);
+            const auto store = [&](int column, __m256i pixels) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + column * height + y), pixels);
+            };
+            store(x, _mm256_permute2x128_si256(ab0, cd0, 0x20));
+            store(x + 1, _mm256_permute2x128_si256(ab1, cd1, 0x20));
+            store(x + 2, _mm256_permute2x128_si256(ab0, cd0, 0x31));
+            store(x + 3, _mm256_permute2x128_si256(ab1, cd1, 0x31));
+        }
+        for (; y < height; ++y) {
+            const auto pixels = next(y);
+            dst[x * height + y] = _mm256_extract_epi64(pixels, 0);
+            dst[(x + 1) * height + y] = _mm256_extract_epi64(pixels, 1);
+            dst[(x + 2) * height + y] = _mm256_extract_epi64(pixels, 2);
+            dst[(x + 3) * height + y] = _mm256_extract_epi64(pixels, 3);
+        }
+    }
+}
+
+// Sixteen output pixels span five source pixels. Gather adjacent BGR channel
+// pairs within each 128-bit lane, then dot with the four repeating 4x phases.
+RT_OSD_NOINLINE void osd_frost_horizontal_avx2(const unsigned char* src, short* dst,
+                                               int blocks) noexcept {
+    struct Pairs {
+        std::array<unsigned char, 32> index, weight;
+    };
+    static constexpr auto pairs = [] {
+        std::array<Pairs, 3> result{};
+        for (int i = 0; i < 48; ++i) {
+            auto& group = result[i / 16];
+            const int j = (i % 16) * 2, x = i / 3;
+            const int left = (x / 4) * 3 + i % 3, t = (x % 4) * 2 + 1;
+            group.index[j] = static_cast<unsigned char>(left);
+            group.index[j + 1] = static_cast<unsigned char>(left + 3);
+            group.weight[j] = static_cast<unsigned char>(8 - t);
+            group.weight[j + 1] = static_cast<unsigned char>(t);
+        }
+        return result;
+    }();
+    for (int i = 0; i < blocks; ++i, src += 12, dst += 48) {
+        const auto samples = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+        for (int j = 0; j < 3; ++j) {
+            const auto index = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pairs[j].index.data()));
+            const auto weights = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pairs[j].weight.data()));
+            const auto value = _mm256_maddubs_epi16(_mm256_shuffle_epi8(samples, index), weights);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j * 16), value);
+        }
+    }
+}
+
+RT_OSD_NOINLINE void osd_frost_vertical_avx2(const short* upper, const short* lower,
+                                             const unsigned char* tint, unsigned char* dst,
+                                             int channels, int weight) noexcept {
+    const auto t = _mm256_set1_epi16(static_cast<short>(weight));
+    const auto rounding = _mm256_set1_epi16(128);
+    const auto block = [&](int i) {
+        const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(upper + i));
+        const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lower + i));
+        const auto sum = _mm256_add_epi16(_mm256_slli_epi16(a, 3),
+            _mm256_mullo_epi16(_mm256_sub_epi16(b, a), t));
+        const auto value = _mm256_srli_epi16(_mm256_add_epi16(sum, rounding), 8);
+        const auto pixels = _mm_packus_epi16(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
+        const auto base = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tint + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_add_epi8(pixels, base));
+    };
+    // Input is independent of output; overlap the final block, never the guard.
+    for (int i = 0; i < channels - 16; i += 16) block(i);
+    block(channels - 16);
 }
 
 RT_OSD_NOINLINE void osd_blend_avx2(cv::Vec3b* pixels, int count,

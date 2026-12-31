@@ -79,6 +79,8 @@ struct EmbeddedWsServerConfig {
     bool fused_frontend = true;
     int privacy_mode = RT_PRIVACY_VIGNETTE;
     int hud_style = RT_HUD_PRECISION;
+    bool hud_trail = true;
+    bool hud_radar = true;
 };
 
 class EmbeddedWsServer {

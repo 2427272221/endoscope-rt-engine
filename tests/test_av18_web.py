@@ -60,7 +60,8 @@ const sr=JSON.parse(await blobs[0].text()),html=await blobs[1].text();
 for(const [field,value] of Object.entries(values))assert.equal(sr[field],value,field);
 const items=sr.ContentSequence[1].ContentSequence.find(g=>g.ConceptName==='Optical privacy and HUD').ContentSequence;
 assert.deepEqual(Object.fromEntries(items.map(i=>[i.ConceptName,i.TextValue??[i.NumericValue,i.Unit]])),
- {'Privacy Mask':'frosted','HUD Style':'precision','Masked frame area ratio':[.125,'1']});
+ {'Privacy Mask':'frosted','HUD Style':'precision','Masked frame area ratio':[.125,'1'],
+  'Trajectory Trail':[null,'1'],'Quadrant Radar':[null,'1'],'Active track trail length':[null,'1']});
 for(const text of ['Privacy Mask: frosted','HUD Style: precision','Masked frame area: 12.50 %',"connect-src 'none'"])
  assert.ok(html.includes(text),text);
 assert.doesNotMatch(html,/<(?:script|img|link)\b[^>]*(?:src|href)=["']https?:/i);

@@ -514,7 +514,7 @@ def run_cpp_case(mode, video_path, model_path, workdir, extra_args=()):
     if extra_args:
         run["frames"] = read_csv_rows(metrics)
         for line in completed.stdout.splitlines():
-            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ", "AV17 ", "AV18 ")):
+            if line.startswith(("AV13 ", "AV14 ", "AV15 ", "AV16 ", "AV17 ", "AV18 ", "AV19 ")):
                 run[line[:4].lower()] = json.loads(line[5:])
         if "av15" in run:
             run["pipeline_wall_s"] = float(re.search(r"\bpipeline_wall_s=([\d.]+)", completed.stdout)[1])
@@ -2258,6 +2258,71 @@ def refresh_av18(archive_path):
     print(f'Published AV18 from {source}; {count} rows')
 
 
+def refresh_av19(archive_path):
+    """Publish the isolated frosted probe once, alongside the paired HUD passes."""
+    from experiments.benchmark_av19 import BUDGET_MS, HISTORICAL, summarize
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    mask, pair, old = summarize(json.loads(path.read_text(encoding='utf-8')))
+    limits = ('One sequential pair on one workstation and clip. Synthetic glyph attenuation is not OCR, '
+              'a de-identification guarantee or clinical validation.')
+    base = dict(experiment='av19', phase='P26', source=source, limitations=limits)
+    rows = [dict(base, scope='privacy-only', **mask)]
+    rows.extend(dict(base, scope='paired-round', **s) for s in pair)
+    probe_table = markdown_table(
+        ['Frosted probe', 'Mean / P95 ms', 'Masked area', 'Gradient reduction (pooled / worst)', 'Center max error'],
+        [[label, f"{s['privacy_mean_ms']:.4f} / {s['privacy_p95_ms']:.4f}", f"{s['privacy_masked_ratio']:.2%}",
+          f"{s['gradient_suppression_pct']:.5f}% / {s['worst_corner_suppression_pct']:.5f}%", s['center_max_error']]
+         for label, s in (('AV-18 historical', old), ('AV-19', mask))])
+    pipeline_table = markdown_table(
+        ['Frosted + precision HUD', 'OSD mean / P95 ms', 'Wall FPS', 'vs layers off', 'Effective FPS', 'Final trail length'],
+        [[label, f"{s['osd_compose_mean_ms']:.4f} / {s['osd_compose_p95_ms']:.4f}", f"{s['pipeline_wall_fps']:.3f}",
+          '—' if s is old else f"{s['pipeline_wall_fps_delta_pct']:+.2f}%", f"{s['effective_fps']:.3f}",
+          s.get('active_track_trail_len', '—')]
+         for label, s in zip(('AV-18 historical', 'AV-19 both off', 'AV-19 both on'), (old, *pair), strict=True)])
+    n = mask['frames_processed']
+    mean_target = 'met' if mask['privacy_mean_ms'] < BUDGET_MS else 'not met'
+    suppression_target = 'met' if mask['worst_corner_suppression_pct'] >= 98 else 'not met'
+    historical_ratio = old['privacy_mean_ms'] / mask['privacy_mean_ms']
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 31. AV-19 / P26 frosted privacy and HUD layers', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.24 AV-19 / P26 毛玻璃脱敏与轨迹、雷达实测', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 19, marker)
+        link = path.relative_to(EXPERIMENTS).as_posix() if target == REPORT_PATH else source
+        previous = HISTORICAL.name if target == REPORT_PATH else f'experiments/{HISTORICAL.name}'
+        section = f'''{heading}
+
+[AV-19 observations]({link}) · [AV-18 historical reference]({previous}) · {limits}
+
+**Mask only.** The same native AV-18 probe rotates mode order on all {n} decoded 560×480 frames of `102.mp4`. It times the BGR copy and privacy pass, not HUD, PiP, glyph drawing or scoring. P95 uses nearest rank including frame zero. Reduction = 100 × (1 − output / input) for squared horizontal and vertical BGR differences in four 112×48 glyph patches, pooled over {4*n} corners and separately for the worst corner. Center error is the maximum absolute channel difference in the 280×240 crop across all frames, not a claim about the burned HUD.
+
+{probe_table}
+
+The <{BUDGET_MS:g} ms **mean** target was **{mean_target}**; {mask['privacy_over_budget_frames']}/{n} frames took ≥{BUDGET_MS:g} ms (max {mask['privacy_max_ms']:.4f} ms). The ≥98% **per-corner** target was **{suppression_target}**. Historical / current mean time: {historical_ratio:.2f}×. AV-18 was a different run and build, not a same-round speedup measurement.
+
+**Paired throughput.** Two lossless FIFO passes in table order, each with {n} outputs and CNN decisions. Both burn the actual precision HUD with `--privacy-mode frosted --burn-osd on --hud-style precision --phi-mask off`, CPU INT8 QDQ, two threads, spin off, fused front end, Kalman tracking and synchronous H.264 media. Only `--hud-trail` and `--hud-radar` change together. Wall FPS divides outputs by native pipeline wall seconds; effective FPS stops at the last inference decision. The paired delta uses AV-19 both off, not AV-18. It cannot separate the two layers or exclude order effects.
+
+{pipeline_table}
+
+**Controls and telemetry.** `--hud-trail on|off` and `--hud-radar on|off` both default to `on`. `POST /api/config` accepts `hud_trail` and `hud_radar` independently as booleans or `"on"` / `"off"`, not numbers. For example, `{{"hud_trail":false,"hud_radar":"on"}}` changes the next frame. `GET /api/health` schema 26 and `rt_engine_poll_latest_view_p26` expose `hud_trail_active` and `hud_radar_active` (configured 0/1, not pixel visibility) and `active_track_trail_len` (0–16, zero when disabled). The 2416-byte `RtTelemetryP26` extends the unchanged 2400-byte P25 prefix; P8–P25 layouts and polls are retained.
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av19.py
+# Regenerate from the published archive, or substitute the new path printed above.
+.venv/Scripts/python.exe experiments/run_ablation.py --av19-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    count = _append_measurements(rows, archive=True)
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'Published AV19 from {source}; {count} rows')
+
+
 def markdown_table(headers, rows):
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -2637,6 +2702,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av19-archive":
+        refresh_av19(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av18-archive":
         refresh_av18(Path(sys.argv[2]))
         return
@@ -2690,7 +2759,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..18)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..19)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

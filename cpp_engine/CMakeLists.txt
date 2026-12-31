@@ -86,7 +86,7 @@ foreach(dll IN LISTS RUNTIME_DLLS)
 endforeach()
 
 add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
-    src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/dicom_writer.cpp
+    src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
     src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp
     src/rtsp_server.cpp src/shm_video_sink.cpp src/runtime_diag.cpp src/simd_color.cpp src/simd_color_avx2.cpp
     src/aux_video_source.cpp src/rtp_aac_packetizer.cpp src/event_clip_recorder.cpp
@@ -214,6 +214,7 @@ add_executable(test_cpp_core
     tests/test_av16_vision.cpp
     tests/test_av16_network.cpp
     tests/test_av18_osd.cpp
+    tests/test_av19_hud.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp

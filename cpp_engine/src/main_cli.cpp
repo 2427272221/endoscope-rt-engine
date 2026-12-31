@@ -73,6 +73,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--kalman-track 0|1] [--fec-group 0|2..32] [--fused-frontend 0|1]\n"
                 << "  [--phi-mask auto|corners|off] [--mine-dir path]\n"
                 << "  [--privacy-mode vignette|frosted|solid|off] [--hud-style precision|classic]\n"
+                << "  [--hud-trail on|off] [--hud-radar on|off] (both default on)\n"
                 << "  [--serve --port 2002 --web-dir web]\n";
             std::exit(0);
         }
@@ -209,10 +210,13 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             if (value != "on" && value != "off")
                 throw std::invalid_argument("--yuv-simd must be on or off");
             config.yuv_simd = value == "on";
-        } else if (flag == "--osd-simd" || flag == "--async-media" || flag == "--gpu-async") {
+        } else if (flag == "--osd-simd" || flag == "--async-media" || flag == "--gpu-async" ||
+                   flag == "--hud-trail" || flag == "--hud-radar") {
             if (value != "on" && value != "off")
                 throw std::invalid_argument(flag + " must be on or off");
             if (flag == "--osd-simd") config.osd_simd = value == "on";
+            else if (flag == "--hud-trail") config.hud_trail = value == "on";
+            else if (flag == "--hud-radar") config.hud_radar = value == "on";
             else if (flag == "--gpu-async") config.gpu_async = value == "on";
             else config.async_media = value == "on";
         } else if (flag == "--rtcp-port") {
@@ -363,6 +367,8 @@ int main_impl(int argc, char** argv) {
             server_config.phi_mask = config.phi_mask;
             server_config.privacy_mode = config.privacy_mode;
             server_config.hud_style = config.hud_style;
+            server_config.hud_trail = config.hud_trail;
+            server_config.hud_radar = config.hud_radar;
             server_config.mine_dir = config.mine_dir;
             server_config.port = config.serve_port;
             server_config.web_dir = config.web_dir;
@@ -529,6 +535,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV16 " << summary.av16_json << '\n';
         std::cout << "AV17 " << summary.av17_json << '\n';
         std::cout << "AV18 " << summary.av18_json << '\n';
+        std::cout << "AV19 " << summary.av19_json << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "rt_engine_cli error: " << error.what() << '\n';

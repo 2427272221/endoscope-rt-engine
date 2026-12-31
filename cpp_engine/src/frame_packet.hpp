@@ -293,9 +293,10 @@ struct FramePacket {
                 append_p21_json(out, *acceleration);
                 append_p22_json(out, acceleration->scheduling);
                 append_p23_json(out, acceleration->robustness);
-                std::format_to(out, R"(,"schema_version":25)");
+                std::format_to(out, R"(,"schema_version":26,"clip_triggered":{})", acceleration->clip_triggered);
                 append_p24_json(out, acceleration->frontend);
                 append_p25_json(out, acceleration->visuals);
+                append_p26_json(out, acceleration->visuals);
             }
             data.push_back(',');
         }

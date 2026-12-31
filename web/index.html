@@ -80,7 +80,7 @@
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg>
           <span>Export HTML</span>
         </button>
-        <button id="dicomExportBtn" class="btn btn-quiet" type="button" title="Download research DICOM secondary capture (.dcm), not DICOM-SR" aria-describedby="srExportDisclaimer" disabled>Export .DCM</button>
+        <button id="dicomExportBtn" class="btn btn-quiet" type="button" title="Manual snapshot: download research DICOM secondary capture (.dcm), not DICOM-SR" aria-describedby="srExportDisclaimer" disabled>Export .DCM</button>
         <button id="dicomSrBtn" class="btn btn-quiet" type="button" title="Local TID 1500-inspired semantic research JSON; not a conformant DICOM dataset or binary SR" aria-describedby="srExportDisclaimer" disabled>Export DICOM-SR JSON</button>
         <button id="traceExportBtn" class="btn btn-quiet" type="button" title="Export Perfetto trace JSON" aria-label="Export Perfetto trace" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h4"/></svg>
@@ -148,6 +148,18 @@
               <option value="classic" lang="zh-CN">经典框</option>
             </select>
           </label>
+          <label class="stream-codec-control visual-control hud-layer">Trajectory Trail
+            <select id="hudTrailSelect" aria-label="Trajectory Trail" aria-describedby="visualModeNote" disabled>
+              <option value="" disabled hidden selected>--</option>
+              <option value="on">On</option><option value="off">Off</option>
+            </select>
+          </label>
+          <label class="stream-codec-control visual-control hud-layer">Quadrant Radar
+            <select id="hudRadarSelect" aria-label="Quadrant Radar" aria-describedby="visualModeNote" disabled>
+              <option value="" disabled hidden selected>--</option>
+              <option value="on">On</option><option value="off">Off</option>
+            </select>
+          </label>
           <label class="stream-codec-control">Stream <select id="streamCodecSelect" aria-label="Requested stream codec"><option value="h264">H.264</option><option value="mjpeg">MJPEG fallback</option></select></label>
           <label class="stream-codec-control">Vascular <select id="vascularEnhanceSelect" aria-label="Vascular enhancement mode" disabled><option value="auto">Auto (NBI)</option><option value="on">On</option><option value="off">Off</option></select></label>
           <div class="wire" title="Binary WebSocket packet size; Base64 comparison uses payload bytes only">
@@ -200,6 +212,22 @@
             </details>
           </article>
         </section>
+
+        <section class="session-timeline panel" aria-labelledby="timelineTitle">
+          <header class="chart-head">
+            <h2 id="timelineTitle">Session Timeline <span class="mono">EQI · 0–100</span></h2>
+            <div class="chart-legend" aria-label="Events on received frames">
+              <span class="legend-item"><i class="legend-swatch"></i>Tracking lock</span>
+              <span class="legend-item"><i class="legend-swatch"></i>Artifact suppression</span>
+              <span class="legend-item"><i class="legend-swatch"></i>Event clip</span>
+              <span class="legend-item"><i class="legend-swatch"></i>Manual snapshot</span>
+            </div>
+          </header>
+          <div class="chart-wrap">
+            <canvas id="sessionTimeline" tabindex="0" aria-label="Research EQI and events across received frames. Hover or use arrow keys to inspect. Manual snapshots mark successful .DCM requests." aria-describedby="timelineTooltip"></canvas>
+            <div id="timelineTooltip" class="chart-tooltip mono" role="tooltip" hidden></div>
+          </div>
+        </section>
       </section>
 
       <aside class="telemetry-grid telemetry-inspector" aria-label="Right engine telemetry and quality inspector">
@@ -247,8 +275,11 @@
             <div>Privacy Mask <strong id="privacyMaskMode">--</strong></div>
             <div>HUD Style <strong id="hudStyleMode">--</strong></div>
             <div class="stream-active-path">Masked frame area <strong id="privacyMaskedRatio">-- %</strong></div>
+            <div>Trajectory Trail <strong id="hudTrailActive">--</strong></div>
+            <div>Quadrant Radar <strong id="hudRadarActive">--</strong></div>
+            <div class="stream-active-path">Active track trail length <strong id="activeTrackTrailLen">--</strong></div>
           </div>
-          <p class="research-note" id="visualModeNote">P25 native output only. Changes apply on the next frame. Edge masking is separate from upstream PHI masking and does not guarantee de-identification.</p>
+          <p class="research-note" id="visualModeNote">Changes apply on the next native frame. P26 adds up to 16 trail points and a radar with coverage sectors, stability arc and EQI ring. Edge masking is separate from upstream PHI masking and does not guarantee de-identification.</p>
           <div class="qc-readout stream-readout resource-readout">
             <div>GPU preprocessing <strong id="gpuPreprocess">--</strong></div>
             <div>SRTCP status <strong id="srtcpStatus">--</strong></div>

@@ -42,6 +42,8 @@ struct QualityScore {
     std::uint64_t confirmed_lesions = 0;
     std::uint64_t measured_lesions = 0;
     double clear_frame_ratio = 0;
+    std::array<double, 4> quadrant_coverage{}; // Current sweep, not the session maxima.
+    bool rapid = false;
 };
 
 // Heuristic research EQI, NOT a validated clinical index or a diagnosis.

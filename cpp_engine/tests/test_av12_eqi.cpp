@@ -158,6 +158,12 @@ void test_coverage_modality_and_pairing() {
     }
     require_close(covered.score().coverage_score, 70, "coverage must use all four quadrants");
     require(covered.score().score > blind.score().score, "coverage must improve EQI");
+    auto rapid = observation(20);
+    rapid.rapid = true;
+    rapid.quadrant_coverage = {17, 19, 20, 22};
+    const auto& sweep = covered.observe(rapid);
+    require(sweep.rapid && sweep.quadrant_coverage == std::array<double, 4>{17, 19, 20, 22} &&
+            sweep.coverage_score == 70, "live radar must decay independently of cumulative EQI coverage");
     require_close(wli.score().modality_score, 50, "WLI alone must not invent NBI observation");
     require_close(dual.score().modality_score, 100, "observed WLI/NBI must improve modality score");
     rt::QualityScorer scorer;
@@ -334,6 +340,7 @@ void test_poll_canaries_and_restart() {
     Guard<RtTelemetryP23> p23;
     Guard<RtTelemetryP24> p24;
     Guard<RtTelemetryP25> p25;
+    Guard<RtTelemetryP26> p26;
     RtFrameView view{};
     const auto poll_frontend = [&] {
         const auto code = rt_engine_poll_latest_view_p24(engine.get(), &p24.value, nullptr, 0, nullptr,
@@ -375,7 +382,8 @@ void test_poll_canaries_and_restart() {
     const std::string_view metadata(reinterpret_cast<const char*>(packet.data + 8),
                                     static_cast<std::size_t>(packet.header_bytes));
     const std::string_view health = rt_engine_get_health_json(engine.get());
-    for (const auto field : {R"("schema_version":25)", R"("fused_frontend_active":true)",
+    for (const auto field : {R"("schema_version":26)", R"("fused_frontend_active":true)",
+                             R"("hud_trail_active":1)", R"("hud_radar_active":1)", R"("active_track_trail_len":)",
                              R"("privacy_mask_mode":0)", R"("hud_style_mode":0)", R"("privacy_masked_ratio":0.)",
                              R"("gray_plane_reused_frames":2)", R"("blur_suppressed_frames":)"})
         require(metadata.find(field) != std::string_view::npos && health.find(field) != std::string_view::npos,
@@ -399,6 +407,22 @@ void test_poll_canaries_and_restart() {
             rt_engine_step(engine.get()) == RT_RC_OK && poll_visuals() == RT_RC_NEW_FRAME &&
             p25.value.privacy_mask_mode == RT_PRIVACY_OFF && p25.value.hud_style_mode == RT_HUD_CLASSIC &&
             p25.value.privacy_masked_ratio == 0, "P25 change must take effect at the next publication");
+    const auto poll_layers = [&] {
+        const auto rc = rt_engine_poll_latest_view_p26(engine.get(), &p26.value, nullptr, 0, nullptr,
+                                                       nullptr, 0, nullptr, &view);
+        p26.check();
+        return rc;
+    };
+    require(rt_engine_configure_p26(engine.get(), 0, 2) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p26(engine.get(), -2, 0) == RT_RC_ERR_ARGUMENT &&
+            rt_engine_configure_p26(nullptr, 0, 0) == RT_RC_ERR_ARGUMENT,
+            "P26 accepted invalid layer configuration");
+    require(rt_engine_configure_p26(engine.get(), 0, -1) == RT_RC_OK && poll_layers() == RT_RC_OK &&
+            p26.value.hud_trail_active == 1 && p26.value.p25.privacy_mask_mode == RT_PRIVACY_OFF &&
+            rt_engine_step(engine.get()) == RT_RC_OK && poll_layers() == RT_RC_NEW_FRAME &&
+            p26.value.hud_trail_active == 0 && p26.value.hud_radar_active == 1 &&
+            p26.value.active_track_trail_len == 0 && poll_visuals() == RT_RC_OK,
+            "P26 layer patch changed the previous frame, unrelated layer or P25 cursor");
     require(rt_engine_stop(engine.get()) == RT_RC_OK &&
             rt_engine_configure_p24(engine.get(), 0) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,

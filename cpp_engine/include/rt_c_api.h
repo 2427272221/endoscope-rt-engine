@@ -702,6 +702,22 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p25(
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p25(
     void* engine, int32_t privacy_mode, int32_t hud_style);
 
+/* P26, 2416 bytes. Layer flags are independent of server-side OSD burning. */
+typedef struct RtTelemetryP26 {
+    RtTelemetryP25 p25;
+    int32_t hud_trail_active;
+    int32_t hud_radar_active;
+    int32_t active_track_trail_len;
+} RtTelemetryP26;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p26(
+    void* engine, RtTelemetryP26* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Next frame: -1 unchanged, 0 off, 1 on (default for both). */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p26(
+    void* engine, int32_t hud_trail, int32_t hud_radar);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

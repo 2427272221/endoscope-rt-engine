@@ -1843,6 +1843,7 @@ void test_av16_motion();
 void test_av16_vision();
 void test_av17_frontend();
 void test_av18_osd();
+void test_av19_hud();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1900,6 +1901,7 @@ int main(int argc, char** argv) {
         {"av16_artifacts_eqi", test_av16_vision},
         {"av17_fused_frontend", test_av17_frontend},
         {"av18_optical_privacy_and_hud", test_av18_osd},
+        {"av19_spatial_hud", test_av19_hud},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

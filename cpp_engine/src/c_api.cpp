@@ -5,6 +5,7 @@
 #include "srtp_cipher.hpp"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
+#include "spatial_hud.hpp"
 #include "media_output_worker.hpp"
 #include <deque>
 #include "rtp_udp_streamer.hpp"
@@ -62,6 +63,7 @@
 #include <memory>
 #include <string_view>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -149,6 +151,10 @@ static_assert(sizeof(RtTelemetryP25) == 2400 && offsetof(RtTelemetryP25, p24) ==
               offsetof(RtTelemetryP25, privacy_mask_mode) == sizeof(RtTelemetryP24) &&
               offsetof(RtTelemetryP25, hud_style_mode) == 2388 &&
               offsetof(RtTelemetryP25, privacy_masked_ratio) == 2392);
+static_assert(sizeof(RtTelemetryP26) == 2416 && offsetof(RtTelemetryP26, p25) == 0 &&
+              offsetof(RtTelemetryP26, hud_trail_active) == sizeof(RtTelemetryP25) &&
+              offsetof(RtTelemetryP26, hud_radar_active) == 2404 &&
+              offsetof(RtTelemetryP26, active_track_trail_len) == 2408);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -239,29 +245,6 @@ void draw_annotations(cv::Mat& canvas, const rt::TrackerFrame& frame,
                 ? cv::Scalar(0, 150, 255)
                 : (track.low_conf ? cv::Scalar(0, 190, 255)
                                   : cv::Scalar(60, 220, 60));
-        const int segments = std::max(1, track.trail_count - 1);
-        for (int index = 1; index < track.trail_count; ++index) {
-            const float fade =
-                0.15f + 0.75f * static_cast<float>(index) /
-                            static_cast<float>(segments);
-            const cv::Scalar color(base[0] * fade, base[1] * fade,
-                                   base[2] * fade);
-            const int ax = std::clamp(
-                static_cast<int>(std::lround(track.trail_x[index - 1])), 0,
-                width - 1);
-            const int ay = std::clamp(
-                static_cast<int>(std::lround(track.trail_y[index - 1])), 0,
-                height - 1);
-            const int bx = std::clamp(
-                static_cast<int>(std::lround(track.trail_x[index])), 0,
-                width - 1);
-            const int by = std::clamp(
-                static_cast<int>(std::lround(track.trail_y[index])), 0,
-                height - 1);
-            cv::line(canvas, cv::Point(ax, ay), cv::Point(bx, by), color, 2,
-                     cv::LINE_AA);
-        }
-
         const cv::Rect predicted =
             clipped_rect(track.predicted_box.x1, track.predicted_box.y1,
                          track.predicted_box.x2, track.predicted_box.y2,
@@ -777,6 +760,15 @@ public:
         return RT_RC_OK;
     }
 
+    int32_t configure_p26(int trail, int radar) {
+        if (trail < -1 || trail > 1 || radar < -1 || radar > 1)
+            return fail(RT_RC_ERR_ARGUMENT, "invalid HUD layer state");
+        std::lock_guard lock(runtime_mutex_);
+        if (trail >= 0) visuals_.hud_trail_active = trail;
+        if (radar >= 0) visuals_.hud_radar_active = radar;
+        return RT_RC_OK;
+    }
+
     int32_t configure_p14(int port, int simd, const char* aux, const char* log) {
         std::lock_guard lifecycle(lifecycle_mutex_);
         std::lock_guard control(control_mutex_);
@@ -948,7 +940,7 @@ public:
                 stats.gray_plane_reused_frames, stats.blur_suppressed_frames};
     }
 
-    RtTelemetryP25 p25_snapshot(const RtTelemetryP13& p13, bool current = false) const {
+    RtTelemetryP26 p26_snapshot(const RtTelemetryP13& p13, bool current = false) const {
         auto stats = acceleration_.visuals;
         // Health acknowledges a pending update immediately; poll/packets describe
         // the rendered frame, not a later control request.
@@ -957,8 +949,12 @@ public:
             if (stats.privacy_mask_mode != visuals_.privacy_mask_mode) stats.privacy_masked_ratio = 0;
             stats.privacy_mask_mode = visuals_.privacy_mask_mode;
             stats.hud_style_mode = visuals_.hud_style_mode;
+            stats.hud_trail_active = visuals_.hud_trail_active;
+            stats.hud_radar_active = visuals_.hud_radar_active;
+            if (!stats.hud_trail_active) stats.active_track_trail_len = 0;
         }
-        return {p24_snapshot(p13), stats.privacy_mask_mode, stats.hud_style_mode, stats.privacy_masked_ratio};
+        return {{p24_snapshot(p13), stats.privacy_mask_mode, stats.hud_style_mode, stats.privacy_masked_ratio},
+                stats.hud_trail_active, stats.hud_radar_active, stats.active_track_trail_len};
     }
 
     RtTelemetryP18 p18_snapshot(const RtTelemetryP13& p13, float confidence = -1,
@@ -1122,7 +1118,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p25_snapshot(p13, true), state, publish_version_);
+        result = rt::health_json(p26_snapshot(p13, true), state, publish_version_);
         return result.c_str();
     }
 
@@ -1134,6 +1130,7 @@ public:
         auto telemetry = rt::empty_p20();
         auto& p10 = telemetry.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10;
         std::vector<RtTrackInfo> tracks;
+        rt::SpatialHud spatial;
         {
             std::lock_guard lock(publish_mutex_);
             if (export_frame_.empty()) return fail(RT_RC_ERR_STATE, "DICOM export requires a frame");
@@ -1147,13 +1144,15 @@ public:
             latency_.snapshot(telemetry.latency_ms);
             rt::set_p20_labels(telemetry, owner, store->count(), latest_mode_);
             tracks = export_tracks_;
+            spatial = export_spatial_;
         }
         try {
             rt::VisualStats visuals;
             runtime_snapshot(&visuals);
             rt::OsdCompositor compositor;
             compositor.set_visual_modes(visuals.privacy_mask_mode, visuals.hud_style_mode);
-            const auto annotated = compositor.render(source, p10, tracks);
+            cv::Mat annotated;
+            compositor.render_into(source, annotated, p10, tracks, true, true, &spatial);
             const auto bytes = rt::DicomWriter::encode(annotated, telemetry);
             std::ofstream output(rt::utf8_path(path), std::ios::binary | std::ios::trunc);
             if (!output) throw std::runtime_error("cannot open DICOM output");
@@ -1370,7 +1369,7 @@ public:
                         RtTelemetryP19* p19 = nullptr, RtTelemetryP20* p20 = nullptr,
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
                         RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
-                        RtTelemetryP25* p25 = nullptr) {
+                        RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1384,7 +1383,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p25) *p25 = p25_snapshot(latest_p13_);
+            if (p26) *p26 = p26_snapshot(latest_p13_);
+            else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
             else if (p24) *p24 = p24_snapshot(latest_p13_);
             else if (p23) *p23 = p23_snapshot(latest_p13_);
             else if (p22) *p22 = p22_snapshot(latest_p13_);
@@ -1403,7 +1403,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1414,7 +1414,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p25) *p25 = p25_snapshot(latest_p13_);
+        if (p26) *p26 = p26_snapshot(latest_p13_);
+        else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
         else if (p24) *p24 = p24_snapshot(latest_p13_);
         else if (p23) *p23 = p23_snapshot(latest_p13_);
         else if (p22) *p22 = p22_snapshot(latest_p13_);
@@ -1758,6 +1759,7 @@ private:
         std::uint64_t submitted_ns = 0;
         bool vascular_enhance_active = false;
         rt::QualityScore quality;
+        std::optional<rt::SpatialHud> shm_spatial;
         bool gpu_active = false;
         std::array<char, 128> gpu_adapter{};
         const char* transfer_mode = "CPU-AVX2";
@@ -1862,7 +1864,8 @@ private:
         if (shm_sink_) {
             if (!job.runtime.burn_osd) {
                 shm_osd_.set_visual_modes(RT_PRIVACY_OFF, job.acceleration.visuals.hud_style_mode);
-                shm_osd_.render_into(output_frame, shm_frame_, p10, track_snapshot, true, false);
+                shm_osd_.render_into(output_frame, shm_frame_, p10, track_snapshot, true, false,
+                                     job.shm_spatial ? &*job.shm_spatial : nullptr);
             }
             shm_sink_->publish(job.runtime.burn_osd ? output_frame : shm_frame_, p9.p8.pts_us,
                                p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
@@ -2228,6 +2231,7 @@ private:
             finish_case();
             quality_case_ = case_id;
             quality_scorer_.reset();
+            spatial_ = {};
             schedule_ = {};
             confirmed_track_ids_.clear();
             export_has_lesion_ = false;
@@ -2346,8 +2350,8 @@ private:
         const std::uint64_t render_done_ns = steady_now_ns();
 
         audio_.process(tracked, media.pts_us);
+        bool first_lock = false;
         if (!clip_dir_.empty()) {
-            bool first_lock = false;
             for (const auto& track : tracked.tracks)
                 if (track.state == rt::TrackState::Confirmed && confirmed_track_ids_.insert(track.id).second)
                     first_lock = true;
@@ -2416,6 +2420,10 @@ private:
         current_.nice_confidence = refinement.nice_confidence;
 
         auto track_snapshot = rt::snapshot_tracks(tracked);
+        if (tracked.frame_gap > 1) spatial_ = {};
+        spatial_.observe(track_snapshot, tracked.primary_track_id, quality_score,
+                         visuals.hud_trail_active != 0, visuals.hud_radar_active != 0);
+        visuals.active_track_trail_len = spatial_.trail_length();
         auto flow_snapshot = rt::snapshot_flows(tracked);
         telemetry.track_count = static_cast<int32_t>(track_snapshot.size());
         telemetry.flow_count = static_cast<int32_t>(flow_snapshot.size());
@@ -2491,14 +2499,17 @@ private:
         if (compose) {
             const auto osd_start = steady_now_ns();
             osd_.set_visual_modes(visuals.privacy_mask_mode, visuals.hud_style_mode);
-            osd_.render_into(display_frame, osd_output_, p10, track_snapshot, burn_osd, pip);
+            osd_.render_into(display_frame, osd_output_, p10, track_snapshot, burn_osd, pip, &spatial_);
             visuals.privacy_masked_ratio = osd_.privacy_masked_ratio();
             output_frame = osd_output_;
             p11.osd_compose_ms = ms_between(osd_start, steady_now_ns());
         } else if (render_annotations_) {
             output_frame = display_frame.clone();
         }
-        if (render_annotations_) draw_annotations(output_frame, tracked, width_, height_);
+        if (render_annotations_) {
+            if (!burn_osd) spatial_.draw(output_frame);
+            draw_annotations(output_frame, tracked, width_, height_);
+        }
         const cv::Mat& record_frame = compose ? output_frame : display_frame;
         if (logger_) logger_->log("info", "frame_published");
 
@@ -2524,6 +2535,7 @@ private:
         media_job.capture_ns = total_start_ns;
         media_job.vascular_enhance_active = enhanced;
         media_job.quality = quality_score;
+        if (shm_sink_ && !burn_osd && !render_annotations_) media_job.shm_spatial = spatial_;
         media_job.gpu_active = gpu_active;
         media_job.transfer_mode = yuv_direct ? (simd ? "CPU-YUV-AVX2" : "CPU-YUV-Scalar") :
             !gpu_active ? "CPU-AVX2" : direct ? "D3D11-DirectML-IoBinding" :
@@ -2553,6 +2565,7 @@ private:
             else acceleration_.yuv_direct = yuv_direct;
             acceleration_.visuals = visuals;
             media_job.acceleration = acceleration_;
+            media_job.acceleration.clip_triggered = first_lock;
             latest_gpu_active_ = media_job.gpu_active;
             latest_mode_ = media_job.transfer_mode;
             latest_gpu_adapter_ = media_job.gpu_adapter.data();
@@ -2567,6 +2580,7 @@ private:
                 export_case_ = case_id;
                 export_telemetry_ = p10;
                 export_tracks_ = track_snapshot;
+                export_spatial_ = spatial_;
                 export_has_lesion_ = tracked.primary_track_id > 0;
             }
             latest_tracks_ = std::move(track_snapshot);
@@ -2625,6 +2639,7 @@ private:
     std::unique_ptr<rt::H264StreamEncoder> rtp_encoder_;
     std::unique_ptr<rt::RtpUdpStreamer> rtp_streamer_;
     rt::OsdCompositor osd_;
+    rt::SpatialHud spatial_, export_spatial_;
     rt::OsdCompositor shm_osd_;
     cv::Mat shm_frame_;
     cv::Mat osd_output_;
@@ -3228,9 +3243,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p25(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::idle_p26(store->active_id(), store->count()), "idle");
         return json.c_str();
-    } catch (...) { return "{\"schema_version\":25,\"state\":\"error\",\"healthy\":false}"; }
+    } catch (...) { return "{\"schema_version\":26,\"state\":\"error\",\"healthy\":false}"; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p12(
@@ -3470,6 +3485,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p23(
             nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p26(void* engine, int32_t trail, int32_t radar) {
+    try { return engine ? static_cast<Engine*>(engine)->configure_p26(trail, radar) : RT_RC_ERR_ARGUMENT; }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p26(
+    void* engine, RtTelemetryP26* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

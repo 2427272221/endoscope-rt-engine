@@ -22,7 +22,7 @@ class NativeStreamTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         server = subprocess.Popen([CLI, "--serve", "--port", str(port), "--web-dir", "web",
-                                   "--stream-codec", "mjpeg"], cwd=ROOT)
+                                   "--stream-codec", "mjpeg", "--hud-trail", "off", "--hud-radar", "on"], cwd=ROOT)
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
 
@@ -32,12 +32,20 @@ class NativeStreamTests(unittest.TestCase):
                 if patch is None:
                     http.request("GET", path)
                 else:
-                    http.request("POST", path, json.dumps(patch), {"Content-Type": "application/json"})
+                    body = patch if isinstance(patch, bytes) else json.dumps(patch)
+                    http.request("POST", path, body, {"Content-Type": "application/json"})
                 response = http.getresponse()
                 self.assertEqual(response.status, expected)
                 return response.read()
             finally:
                 http.close()
+
+        def check_hud(data, trail, radar):
+            self.assertEqual(data["schema_version"], 26)
+            for key in ("hud_trail_active", "hud_radar_active", "active_track_trail_len"):
+                self.assertIs(type(data[key]), int)
+            self.assertEqual((data["hud_trail_active"], data["hud_radar_active"]), (trail, radar))
+            self.assertIn(data["active_track_trail_len"], range(17) if trail else (0,))
 
         deadline = time.monotonic() + 10
         while True:
@@ -90,15 +98,28 @@ class NativeStreamTests(unittest.TestCase):
             stepped = receive("packet")
             self.assertGreater(stepped["frame_index"], frame["frame_index"])
             self.assertEqual(stepped["telemetry"]["optical_modality"], 1)
-            self.assertEqual((stepped["schema_version"], stepped["privacy_mask_mode"], stepped["hud_style_mode"]),
-                             (25, 0, 0))
+            check_hud(stepped, 0, 1)
+            self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (0, 0))
             fetch("/api/config", {"privacy_mode": "off", "hud_style": "invalid"}, 422)
-            self.assertEqual(json.loads(fetch("/api/health"))["privacy_mask_mode"], 0)
-            for patch, privacy, hud in (({"privacy_mode": "frosted", "hud_style": "classic"}, 1, 1),
-                                        ({"privacy_mode": "solid"}, 2, 1),
-                                        ({"hud_style": "precision", "privacy_mode": "off"}, 3, 0),
-                                        ({"privacy_mode": "vignette"}, 0, 0)):
-                health = json.loads(fetch("/api/config", patch))["health"]
+            for field in ("hud_trail", "hud_radar"):
+                for value in (None, 0, 1, -1, 1.0, "0", "true", "OFF", " on", "off\0", [], {}):
+                    fetch("/api/config", {"privacy_mode": "off", field: value}, 422)
+            for patch in (b'{"hud_trail":true,"hud_trail":"off"}', b'{"hud_radar":"on","hud_radar":false}',
+                          {"hud_trail": True, "hud_radar": 1}, {"hud_radar_active": False}):
+                fetch("/api/config", patch, 422)
+            health = json.loads(fetch("/api/health"))
+            check_hud(health, 0, 1)
+            self.assertEqual(health["privacy_mask_mode"], 0)
+            updates = (({"hud_radar": False}, 0, 0, 0, 0),
+                       ({"privacy_mode": "frosted", "hud_style": "classic", "hud_trail": True, "hud_radar": "on"}, 1, 1, 1, 1),
+                       ({"privacy_mode": "solid", "hud_radar": "off"}, 2, 1, 1, 0),
+                       ({"hud_style": "precision", "privacy_mode": "off", "hud_trail": "off"}, 3, 0, 0, 0),
+                       ({"privacy_mode": "vignette", "hud_trail": "on", "hud_radar": True}, 0, 0, 1, 1))
+            for patch, privacy, hud, trail, radar in updates:
+                response = json.loads(fetch("/api/config", patch))
+                self.assertEqual(response["updated"], patch)
+                health = response["health"]
+                check_hud(health, trail, radar)
                 self.assertEqual((health["privacy_mask_mode"], health["hud_style_mode"]), (privacy, hud))
                 ws.send('{"type":"step"}')
                 self.assertEqual(receive("ack")["action"], "step")
@@ -106,6 +127,10 @@ class NativeStreamTests(unittest.TestCase):
                 previous = stepped["frame_index"]
                 stepped = receive("packet")
                 self.assertEqual(stepped["frame_index"], previous + 1)
+                check_hud(stepped, trail, radar)
+                health = json.loads(fetch("/api/health"))
+                check_hud(health, trail, radar)
+                self.assertEqual(stepped["active_track_trail_len"], health["active_track_trail_len"])
                 self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (privacy, hud))
                 self.assertEqual(stepped["privacy_masked_ratio"] > 0, privacy != 3)
             ws.send('{"type":"resume"}')

@@ -331,6 +331,8 @@ struct HttpConfigPatch {
     std::optional<int> detect_interval;
     int privacy = -1;
     int hud = -1;
+    int trail = -1;
+    int radar = -1;
 };
 
 HttpConfigPatch http_config_patch(std::string_view json) {
@@ -374,7 +376,12 @@ HttpConfigPatch http_config_patch(std::string_view json) {
             const auto delimiter = json.find_first_of(",} \t\r\n");
             const auto token = json.substr(0, delimiter);
             if (token.empty()) invalid();
-            if (key == "detect_interval") {
+            if (key == "hud_trail" || key == "hud_radar") {
+                int& layer = key == "hud_trail" ? patch.trail : patch.radar;
+                if (token == "true" || token == "\"on\"") layer = 1;
+                else if (token == "false" || token == "\"off\"") layer = 0;
+                else invalid();
+            } else if (key == "detect_interval") {
                 if (token == "\"auto\"") patch.detect_interval = 0;
                 else if (token == "1" || token == "\"1\"") patch.detect_interval = 1;
                 else if (token == "2" || token == "\"2\"") patch.detect_interval = 2;
@@ -397,7 +404,8 @@ HttpConfigPatch http_config_patch(std::string_view json) {
     if (!json.empty()) invalid();
     runtime += '}';
     patch.runtime = parse_runtime_config_json(runtime);
-    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 && patch.hud < 0)
+    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 &&
+        patch.hud < 0 && patch.trail < 0 && patch.radar < 0)
         invalid();
     return patch;
 }
@@ -910,8 +918,9 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(idle_p25(store->active_id(), store->count(), config.detect_interval,
-                                        config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style), state);
+            json = health_json(idle_p26(store->active_id(), store->count(), config.detect_interval,
+                                        config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
+                                        config.hud_trail, config.hud_radar), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1013,6 +1022,11 @@ struct EmbeddedWsServer::Impl {
                         code = rt_engine_configure_p25(engine, patch.privacy, patch.hud);
                         if (code >= 0 && patch.privacy >= 0) config.privacy_mode = patch.privacy;
                         if (code >= 0 && patch.hud >= 0) config.hud_style = patch.hud;
+                    }
+                    if (code >= 0 && (patch.trail >= 0 || patch.radar >= 0)) {
+                        code = rt_engine_configure_p26(engine, patch.trail, patch.radar);
+                        if (code >= 0 && patch.trail >= 0) config.hud_trail = patch.trail != 0;
+                        if (code >= 0 && patch.radar >= 0) config.hud_radar = patch.radar != 0;
                     }
                     if (code >= 0 && patch.detect_interval) {
                         code = rt_engine_set_detect_interval(engine, *patch.detect_interval);
@@ -1181,6 +1195,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p24(engine, config.fused_frontend) < 0 ||
             rt_engine_configure_p25(engine, config.privacy_mode, config.hud_style) < 0 ||
+            rt_engine_configure_p26(engine, config.hud_trail, config.hud_radar) < 0 ||
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,
                                    config.aux_video.c_str(), config.log_file.c_str()) < 0 ||
             rt_engine_configure_p15(engine, config.rtsp_auth.c_str(), config.clip_dir.c_str()) < 0 ||

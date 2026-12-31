@@ -3,6 +3,7 @@
 #include "optical_modality.hpp"
 #include "clinical_audio.hpp"
 #include "osd_compositor.hpp"
+#include "spatial_hud.hpp"
 #include "rtp_udp_streamer.hpp"
 #include "rtsp_server.hpp"
 #include "runtime_diag.hpp"
@@ -65,6 +66,7 @@
 #include <sstream>
 #include <span>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -726,7 +728,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     OsdCompositor compositor;
     compositor.set_simd_enabled(config.osd_simd);
     compositor.set_visual_modes(config.privacy_mode, config.hud_style);
-    acceleration.visuals = {config.privacy_mode, config.hud_style, 0};
+    SpatialHud spatial;
+    acceleration.visuals = {config.privacy_mode, config.hud_style, 0, config.hud_trail, config.hud_radar, 0};
     OsdCompositor shm_osd(config.osd_simd);
     shm_osd.set_visual_modes(RT_PRIVACY_OFF, config.hud_style);
     cv::Mat shm_frame;
@@ -823,7 +826,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         auto& p12 = p13.p12;
         auto& p9 = p12.p11.p10.p9;
         auto& p8 = p9.p8;
-        p13.osd_simd_active = (config.burn_osd || pip_enabled || config.privacy_mode == RT_PRIVACY_VIGNETTE)
+        p13.osd_simd_active = (config.burn_osd || pip_enabled || config.privacy_mode == RT_PRIVACY_VIGNETTE ||
+                               config.privacy_mode == RT_PRIVACY_FROSTED)
                               && compositor.simd_active();
         if (mp4_recorder) {
             const auto backend = mp4_recorder->backend();
@@ -1577,6 +1581,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         for (const auto& track : tracked.tracks)
                             if (track.state == TrackState::Confirmed && confirmed_track_ids.insert(track.id).second)
                                 first_lock = true;
+                        acceleration.clip_triggered = first_lock;
                         if (first_lock) clip_trigger_pts.store(slot->pts_us, std::memory_order_release);
                     }
                     audio.fill(row.audio);
@@ -1687,6 +1692,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         p8.media_decode_ms = slot->media_decode_ms;
                         p8.sws_ms = slot->sws_ms;
                         auto tracks = snapshot_tracks(tracked);
+                        if (tracked.frame_gap > 1) spatial = {};
+                        spatial.observe(tracks, tracked.primary_track_id, row.quality_index, config.hud_trail, config.hud_radar);
+                        acceleration.visuals.active_track_trail_len = spatial.trail_length();
                         auto flows = snapshot_flows(tracked);
                         t.track_count = static_cast<int32_t>(tracks.size());
                         t.flow_count = static_cast<int32_t>(flows.size());
@@ -1698,7 +1706,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         cv::Mat rendered;
                         if (config.burn_osd || pip_enabled || !aux_frame.empty() || config.privacy_mode != RT_PRIVACY_OFF) {
                             const auto compose_start = steady_now_ns();
-                            compositor.render_into(display, osd_output, p10, tracks, config.burn_osd, pip_enabled);
+                            compositor.render_into(display, osd_output, p10, tracks, config.burn_osd, pip_enabled, &spatial);
                             rendered = osd_output;
                             acceleration.visuals.privacy_masked_ratio = compositor.privacy_masked_ratio();
                             p11.osd_compose_ms = row.osd_compose_ms =
@@ -1745,6 +1753,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             const auto cues = audio.cue_pcm();
                             auto output_media = [&, output = std::move(output), packet = frame_health,
                                 mode = row.transfer_mode, stats_snapshot = acceleration,
+                                shm_spatial = shm && !config.burn_osd ? std::optional{spatial} : std::nullopt,
                                 tracks = std::move(tracks), flows = std::move(flows),
                                 pcm_view = pcm, markers_view = markers, cues_view = cues,
                                 cues = media_worker && aac ? std::vector<std::int16_t>(cues.begin(), cues.end()) : std::vector<std::int16_t>{},
@@ -1789,7 +1798,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 if (shm) {
                                     const auto start = steady_now_ns();
                                     if (!config.burn_osd)
-                                        shm_osd.render_into(output, shm_frame, health.p11.p10, tracks, true, false);
+                                        shm_osd.render_into(output, shm_frame, health.p11.p10, tracks, true, false, &*shm_spatial);
                                     if (!config.burn_osd) latency.add(4, health.p11.osd_compose_ms +
                                         static_cast<double>(steady_now_ns() - start) / 1e6);
                                     shm->publish(config.burn_osd ? output : shm_frame, pts_us,
@@ -2018,6 +2027,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av18_json = R"({"schema_version":25)";
     append_p25_json(std::back_inserter(summary.av18_json), acceleration.visuals);
     summary.av18_json += '}';
+    summary.av19_json = R"({"schema_version":26)";
+    append_p26_json(std::back_inserter(summary.av19_json), acceleration.visuals);
+    summary.av19_json += '}';
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;
