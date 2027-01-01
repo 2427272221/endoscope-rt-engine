@@ -1,0 +1,217 @@
+"""Strict reader for the project's explicit-length DICOM SR and FHIR R4 export profiles.
+
+This is a regression oracle for the emitted subset, not a general DICOM/FHIR validator.
+"""
+import math
+import re
+import struct
+
+
+SOP = "1.2.840.10008.5.1.4.1.1.88.33"
+TRANSFER = "1.2.840.10008.1.2.1"
+METRICS = {
+    "lesion-area": ("42798000", "SCT", "mm2", "lesion_area_mm2"),
+    "lesion-diameter": ("81827009", "SCT", "mm", "lesion_diameter_mm"),
+    "lesion-irregularity": ("IRREGULARITY", "99RT", "1", "lesion_irregularity_index"),
+}
+UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
+DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
+SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
+LONG = {"OB", "SQ", "UT"}
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def _dataset(raw, pos, end, depth=0):
+    """仅接受本项目写出的显式长度小端编码，每一层必须恰好耗尽。"""
+    require(depth <= 12, "SQ nesting too deep")
+    fields = {}
+    previous = -1
+    while pos < end:
+        require(pos + 8 <= end, "truncated tag")
+        group, element, code, length = struct.unpack_from("<HH2sH", raw, pos)
+        tag = group << 16 | element
+        vr = code.decode("ascii")
+        require(previous < tag and vr in SHORT | LONG, f"tag order/VR {tag:08x}")
+        previous = tag
+        pos += 8
+        if vr in LONG:
+            require(length == 0 and pos + 4 <= end, "reserved bytes or long VR header")
+            length, = struct.unpack_from("<I", raw, pos)
+            pos += 4
+        stop = pos + length
+        require(not length % 2 and stop <= end, f"value length {tag:08x}")
+        if vr == "SQ":
+            value = []
+            while pos < stop:
+                require(pos + 8 <= stop, "truncated SQ item")
+                g, e, size = struct.unpack_from("<HHI", raw, pos)
+                pos += 8
+                require((g, e) == (0xfffe, 0xe000) and not size % 2 and pos + size <= stop, "item boundary")
+                value.append(_dataset(raw, pos, pos + size, depth + 1))
+                pos += size
+        elif vr == "UL":
+            require(length == 4, "UL length")
+            value, = struct.unpack_from("<I", raw, pos)
+        elif vr == "OB":
+            value = raw[pos:stop]
+        elif vr == "UI":
+            value = raw[pos:stop].removesuffix(b"\0").decode("ascii")
+            require(length <= 64 and UID.fullmatch(value), "invalid UID or padding")
+        else:
+            value = raw[pos:stop].removesuffix(b" ").decode("utf-8")
+            require("\0" not in value and not value.endswith(" "), "text padding")
+            if vr == "DS":
+                require(length <= 16 and DECIMAL.fullmatch(value) and math.isfinite(float(value)), "DS")
+        fields[tag] = (vr, value)
+        pos = stop
+    return fields
+
+
+def _get(fields, tag, vr):
+    require(tag in fields and fields[tag][0] == vr, f"expected {tag:08x} {vr}")
+    return fields[tag][1]
+
+
+def _one(fields, tag):
+    items = _get(fields, tag, "SQ")
+    require(len(items) == 1, f"expected one item {tag:08x}")
+    return items[0]
+
+
+def _code(fields, tag=0x0040a043):
+    item = _one(fields, tag)
+    require(_get(item, 0x00080104, "LO"), "missing meaning")
+    return _get(item, 0x00080100, "SH"), _get(item, 0x00080102, "SH")
+
+
+def _template(fields, number):
+    template = _one(fields, 0x0040a504)
+    require(_get(template, 0x00080105, "CS") == "DCMR" and
+            _get(template, 0x0040db00, "CS") == number, "template")
+
+
+def _content(fields, code, kind, relation="CONTAINS"):
+    require(_code(fields) == code and _get(fields, 0x0040a040, "CS") == kind, f"content {code}")
+    if kind == "CONTAINER":
+        require(_get(fields, 0x0040a050, "CS") == "SEPARATE", "continuity")
+    if relation:
+        require(_get(fields, 0x0040a010, "CS") == relation, "relationship")
+
+
+def _values(values):
+    if values:
+        require(set(values) == set(METRICS), "incomplete measurements")
+        require(all(type(v) in (int, float) and math.isfinite(v) for v in values.values()), "invalid number")
+        require(values["lesion-area"] > 0 and values["lesion-diameter"] > 0 and
+                0 <= values["lesion-irregularity"] <= 1, "invalid measurement range")
+    return values
+
+
+def validate_sr(raw):
+    require(raw[:132] == bytes(128) + b"DICM" and len(raw) >= 144, "Part 10 preamble")
+    fields = _dataset(raw, 132, len(raw))
+    meta_end = 144 + _get(fields, 0x00020000, "UL")
+    require(meta_end + 4 <= len(raw) and raw[meta_end:meta_end+4] == b"\x08\0\x05\0", "meta length")
+    require(_get(fields, 0x00020001, "OB") == b"\0\1" and
+            _get(fields, 0x00020010, "UI") == TRANSFER, "file meta")
+    require(_get(fields, 0x00020002, "UI") == _get(fields, 0x00080016, "UI") == SOP, "SR SOP class")
+    instance = _get(fields, 0x00080018, "UI")
+    require(instance == _get(fields, 0x00020003, "UI") and
+            len({instance, _get(fields, 0x0020000d, "UI"), _get(fields, 0x0020000e, "UI")}) == 3, "UID links")
+    require(_get(fields, 0x00080060, "CS") == "SR" and _get(fields, 0x0040a491, "CS") == "PARTIAL" and
+            _get(fields, 0x0040a493, "CS") == "UNVERIFIED" and
+            _get(fields, 0x0040a496, "CS") == "PRELIMINARY", "SR status")
+    _content(fields, ("126000", "DCM"), "CONTAINER", None)
+    _template(fields, "1500")
+    children = _get(fields, 0x0040a730, "SQ")
+    require(len(children) in (5, 6), "root content")
+    lang, observer, device, procedure, *imaging, evaluation = children
+    _content(lang, ("121049", "DCM"), "CODE", "HAS CONCEPT MOD")
+    _content(observer, ("121005", "DCM"), "CODE", "HAS OBS CONTEXT")
+    _content(device, ("121012", "DCM"), "UIDREF", "HAS OBS CONTEXT")
+    _content(procedure, ("121058", "DCM"), "CODE", "HAS CONCEPT MOD")
+    require(_code(lang, 0x0040a168) == ("en", "RFC5646") and
+            _code(observer, 0x0040a168) == ("121007", "DCM") and _get(device, 0x0040a124, "UI") and
+            _code(procedure, 0x0040a168) == ("ENDOSCOPY", "99RT"), "observer or procedure")
+    _content(evaluation, ("C0034375", "UMLS"), "CONTAINER")
+    note = _one(evaluation, 0x0040a730)
+    _content(note, ("121106", "DCM"), "TEXT")
+    conclusion = _get(note, 0x0040a160, "UT")
+    missing = "No quantitative measurement available." in conclusion
+    require(missing == (not imaging), "missing data must omit measurements")
+    # 沿所有序列计数，拒绝把数值偷偷塞到缺测分支、额外序列或注释下。
+    def count(ds, tag):
+        return int(tag in ds) + sum(count(child, tag) for vr, seq in ds.values() if vr == "SQ" for child in seq)
+    for tag in (0x0040a300, 0x0040a30a, 0x004008ea):
+        require(count(fields, tag) == (0 if missing else 3), "unexpected numeric content")
+    values = {}
+    if imaging:
+        _content(imaging[0], ("126010", "DCM"), "CONTAINER")
+        group = _one(imaging[0], 0x0040a730)
+        _content(group, ("125007", "DCM"), "CONTAINER")
+        _template(group, "1501")
+        identifier, uid, *numbers = _get(group, 0x0040a730, "SQ")
+        _content(identifier, ("112039", "DCM"), "TEXT", "HAS OBS CONTEXT")
+        _content(uid, ("112040", "DCM"), "UIDREF", "HAS OBS CONTEXT")
+        require(_get(identifier, 0x0040a160, "UT") + "." in conclusion and _get(uid, 0x0040a124, "UI"),
+                "tracking reference")
+        for item, (key, (code, scheme, unit, _)) in zip(numbers, METRICS.items(), strict=True):
+            _content(item, (code, scheme), "NUM")
+            measurement = _one(item, 0x0040a300)
+            require(_code(measurement, 0x004008ea) == (unit, "UCUM"), "units")
+            values[key] = float(_get(measurement, 0x0040a30a, "DS"))
+    return _values(values)
+
+
+def validate_fhir(bundle):
+    require((bundle["resourceType"], bundle["type"]) == ("Bundle", "collection"), "R4 collection")
+    resources = {entry["fullUrl"]: entry["resource"] for entry in bundle["entry"]}
+    require(len(resources) == len(bundle["entry"]) == 5 and
+            all(u.startswith("urn:oid:") and UID.fullmatch(u[8:]) for u in resources), "fullUrl")
+    patient, = [url for url, r in resources.items() if r["resourceType"] == "Patient"]
+    report, = [r for r in resources.values() if r["resourceType"] == "DiagnosticReport"]
+    require(report["subject"]["reference"] == patient and report["status"] == "preliminary" and
+            report["code"]["text"], "DiagnosticReport")
+    refs = [ref["reference"] for ref in report["result"]]
+    require(len(set(refs)) == len(refs) == 3 and set(refs) ==
+            {u for u, r in resources.items() if r["resourceType"] == "Observation"}, "result references")
+    exts = {e["url"]: e for e in report["extension"]}
+    frame = exts["urn:rt:frame-index"]["valueInteger"]
+    require(type(frame) is int and frame >= 0 and f"Frame {frame}." in report["conclusion"] and
+            type(exts["urn:rt:clinical-interlock-active"]["valueBoolean"]) is bool and
+            exts["urn:rt:audit-chain-length"]["valueUnsignedInt"] >= 0, "frame context")
+    missing = "No quantitative measurement available." in report["conclusion"]
+    values = {}
+    require({resources[u]["id"] for u in refs} == set(METRICS), "Observation ids")
+    for url in refs:
+        obs = resources[url]
+        key = obs["id"]
+        code, scheme, unit, _ = METRICS[key]
+        coding, = obs["code"]["coding"]
+        system = "http://snomed.info/sct" if scheme == "SCT" else "urn:oid:2.25.302199375853876581044428656319861219044"
+        require(obs["subject"]["reference"] == patient and obs["status"] == "preliminary" and
+                coding["code"] == code and coding["system"] == system, "Observation")
+        require({k for k in obs if k.startswith("value")} == (set() if missing else {"valueQuantity"}) and
+                ("dataAbsentReason" in obs) == missing, "value[x] or absent reason")
+        if missing:
+            reason, = obs["dataAbsentReason"]["coding"]
+            require(reason["code"] == "unknown" and
+                    reason["system"] == "http://terminology.hl7.org/CodeSystem/data-absent-reason", "absent reason")
+        else:
+            q = obs["valueQuantity"]
+            require(q["system"] == "http://unitsofmeasure.org" and q["code"] == q["unit"] == unit, "UCUM")
+            values[key] = q["value"]
+    return _values(values)
+
+
+def compare_exports(sr, bundle, telemetry):
+    values = validate_sr(sr)
+    require(values == validate_fhir(bundle), "SR and FHIR disagree")
+    expected = {key: telemetry[field] for key, (*_, field) in METRICS.items()} if telemetry["lesion_area_mm2"] else {}
+    require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)
+                                                     for k, v in values.items()), "export differs from P30")
+    return values

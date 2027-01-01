@@ -945,6 +945,16 @@ void OsdCompositor::render_into(const cv::Mat& bgr, cv::Mat& image,
     render_aux(image, hud);
 }
 
+void OsdCompositor::draw_interlock(cv::Mat& image) {
+    if (image.empty()) return;
+    constexpr auto message = "AI LIMITED - USE ORIGINAL OPTICAL VIEW";
+    const double scale = std::min(0.72, image.cols / 760.0);
+    const int height = std::max(8, cvRound(40 * scale));
+    cv::rectangle(image, cv::Rect(0, 0, image.cols, height), cv::Scalar(24, 34, 146), cv::FILLED);
+    cv::putText(image, message, {4, height * 3 / 4}, cv::FONT_HERSHEY_SIMPLEX, scale,
+                cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+}
+
 void OsdCompositor::render_hud(cv::Mat& image, const RtTelemetryP10& telemetry,
                                std::span<const RtTrackInfo> tracks) {
     if (hud_style_ == classic) cache_layout(size_);

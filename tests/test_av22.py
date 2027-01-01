@@ -50,7 +50,7 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual([getattr(bridge.RtTelemetryP29, k).offset for k in bridge.AV22_FIELDS],
                          [2488, 2496, 2504, 2508, 2512, 2520])
         with TestClient(create_app()) as client:
-            self.assertEqual(client.get('/api/health').json()['schema_version'], 29)
+            self.assertEqual(client.get('/api/health').json()['schema_version'], 30)
             self.assertEqual(client.get('/api/trace/chrome').json(), {'traceEvents': []})
 
     def test_bypass_bytes_recovery_and_trace(self):
@@ -85,6 +85,7 @@ class SafetyTests(unittest.TestCase):
                     frame = core.poll_latest_view()
                     self.assertEqual(frame.frame_index, index)
                     stats = core.av22_telemetry()
+                    self.assertEqual(core.av23_telemetry()['clinical_interlock_active'], 4 <= index < 9)
                     self.assertEqual(stats['hotpath_alloc_count'], 0)
                     if 4 <= index < 9:
                         self.assertTrue(stats['bypass_active'])

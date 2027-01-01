@@ -29,6 +29,7 @@ struct OsdAuxDiagnostics {
 
 class OsdCompositor {
 public:
+    static void draw_interlock(cv::Mat& image);
     explicit OsdCompositor(bool simd_enabled = true) noexcept;
     void set_simd_enabled(bool enabled) noexcept;
     // Privacy: vignette, frosted, solid, off. HUD: precision, classic.

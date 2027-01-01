@@ -918,9 +918,9 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
+            json = health_json(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
-                                        config.hud_trail, config.hud_radar)), state);
+                                        config.hud_trail, config.hud_radar))), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1092,6 +1092,28 @@ struct EmbeddedWsServer::Impl {
             return send_http(socket, 200, "application/dicom", body,
                 "Content-Disposition: attachment; filename=\"endoscope_keyframe_sc.dcm\"\r\n");
         }
+        if (path == "/api/export/dicom-sr-dcm") {
+            if (!engine) return send_http(socket, 409, "text/plain", "DICOM SR export requires a frame\n");
+            std::uint32_t length = 0;
+            const auto* data = rt_engine_get_dicom_sr(engine, &length);
+            if (!data) return send_http(socket, 409, "text/plain", "DICOM SR export requires a frame\n");
+            const std::string_view body(reinterpret_cast<const char*>(data), length);
+            return send_http(socket, 200, "application/dicom", body,
+                "Content-Disposition: attachment; filename=\"endoscope_dicom_sr_tid1500.dcm\"\r\n");
+        }
+        if (path == "/api/export/fhir") {
+            if (!engine) return send_http(socket, 409, "application/json", R"({"detail":"FHIR export requires a frame"})");
+            const char* bundle = rt_engine_get_fhir_bundle_json(engine);
+            if (!bundle) return send_http(socket, 409, "application/json", R"({"detail":"FHIR export requires a frame"})");
+            return send_http(socket, 200, "application/fhir+json", bundle,
+                "Content-Disposition: attachment; filename=\"endoscope_fhir_r4_bundle.json\"\r\n");
+        }
+        if (path == "/api/audit/verify") {
+            if (!engine) return send_http(socket, 409, "application/json", R"({"detail":"Audit verification requires an active engine"})");
+            const char* result = rt_engine_get_audit_verify_json(engine);
+            if (!result) return send_http(socket, 503, "application/json", R"({"detail":"Audit verification unavailable"})");
+            return send_http(socket, 200, "application/json; charset=utf-8", result);
+        }
         if (path == "/api/trace/chrome") {
             const auto* trace = rt_engine_get_chrome_trace_json(engine);
             return send_http(socket, 200, "application/json; charset=utf-8", trace ? trace : R"({"traceEvents":[]})",
@@ -1215,6 +1237,9 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p7(engine, config.phi_mask.c_str(), config.mine_dir.c_str()) < 0 ||
             rt_engine_configure_stage2(engine, config.seg_model.c_str(), config.latency_target_ms) < 0 ||
             rt_engine_set_forceps_span_mm(engine, config.forceps_span_mm) < 0 ||
+            rt_engine_configure_camera_intrinsics(engine, config.camera_fx, config.camera_fy,
+                config.camera_cx, config.camera_cy, config.camera_dist_k1, config.camera_dist_k2,
+                config.working_dist_mm) < 0 ||
             rt_engine_set_optical_modality_mode(engine, mode.c_str()) < 0) {
             error = rt_engine_last_error(engine);
             destroy_engine();

@@ -473,7 +473,7 @@ void test_poll_canaries_and_restart() {
     rt::append_p28_json(std::back_inserter(sweep_fields), p28.value);
     require(metadata.find(sweep_fields) != std::string_view::npos && health.find(sweep_fields) != std::string_view::npos,
             "health, encoded packet and ABI poll must carry the same frame's sweep");
-    for (const auto field : {R"("schema_version":29)", R"("fused_frontend_active":true)",
+    for (const auto field : {R"("schema_version":30)", R"("fused_frontend_active":true)",
                              R"("hotpath_alloc_count":0)", R"("watchdog_trip_count":0)", R"("bypass_active":false)",
                              R"("kalman_cov_rx":)", R"("kalman_cov_ry":)", R"("kalman_cov_angle_rad":)",
                              R"("last_frame_infer_ms":)", R"("last_frame_track_ms":)", R"("frame_infer_skipped":false)",
@@ -588,7 +588,7 @@ void test_p28_packet_paths() {
         packet.pack(telemetry, {}, {}, "CPU", false, 0, {}, 7.12567, 0,
                     h264 ? "avc1.42c01e" : "", h264, {}, {}, &stats);
         const auto json = packet.metadata_json();
-        for (const auto* field : {R"("schema_version":29)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
+        for (const auto* field : {R"("schema_version":30)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
                                   R"("hotpath_alloc_count":3)", R"("peak_working_set_mb":155.25)",
                                   R"("watchdog_state":1)", R"("watchdog_trip_count":2)",
                                   R"("bypass_frames":8)", R"("bypass_active":true)",
@@ -597,7 +597,7 @@ void test_p28_packet_paths() {
                                   R"("kalman_cov_angle_rad":-0.5)", R"("last_frame_track_ms":6.12567)",
                                   R"("decode_ms":1.25,)", R"("quality_ms":2.25,)", R"("preprocess_ms":3.25,)",
                                   R"("postprocess_ms":5.25,)", R"("tracker_ms":6.12567,)", R"("stream_encode_ms":7.12567,)"})
-            require(json.find(field) != std::string_view::npos, "frame packet lost native P29 values or stage timings");
+            require(json.find(field) != std::string_view::npos, "frame packet lost native P30 values or stage timings");
         require(json.find(R"("stream_encode_ms":)") == json.rfind(R"("stream_encode_ms":)") &&
                 json.find(h264 ? R"("last_frame_infer_ms":0,)" : R"("last_frame_infer_ms":0.000125,)") != std::string_view::npos &&
                 json.find(h264 ? R"("infer_ms":0,)" : R"("infer_ms":0.000125,)") != std::string_view::npos &&

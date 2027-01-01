@@ -2373,6 +2373,79 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av23(archive_path):
+    """从一份已通过验收的 AV-23 快照更新 CSV 和两处文档。"""
+    from experiments.benchmark_av23 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    run, ledger, browser = data["replay"], data["ledger"], data["browser"]
+    stats = run["morphology"]
+    exports = run["exports"]
+    limits = "演示内参和名义工作距离，无测距传感器，仅作标定近似；未做临床验证或标准认证。"
+    row = dict(experiment="av23", phase="P30", scope="stepped", variant="nominal-plane",
+               video=data["video"], model=data["model"], source=source, limitations=limits,
+               schema_version=data["schema_version"], frames_captured=run["frames_captured"],
+               valid_morphology_frames=run["valid_frames"], missing_morphology_frames=run["missing_frames"],
+               clinical_interlock_frames=run["clinical_interlock_frames"], bypass_frames=run["bypass_frames"],
+               session_audit_entries=run["session_entries"], sr_measured_bytes=exports["measured"]["sr_bytes"],
+               sr_missing_bytes=exports["missing"]["sr_bytes"], fhir_resources=exports["measured"]["fhir_resources"],
+               browser=browser["product"], external_requests=browser["external_requests"],
+               local_http_requests=browser["local_http_requests"], console_errors=browser["console_errors"],
+               browser_audit_verified=browser["audit_verified"], browser_sr_bytes=browser["sr_bytes"],
+               browser_fhir_bytes=browser["fhir_bytes"], **{k.replace("-", "_"): v for k, v in data["camera"].items()},
+               **{f"audit_{k}": v for k, v in ledger.items()},
+               **{f"{key}_{stat}": v for key, values in stats.items() for stat, v in values.items()})
+    names = {"lesion_area_mm2": "投影面积 (mm²)", "lesion_diameter_mm": "等效直径 (mm)",
+             "lesion_irregularity_index": "不规则度 (0–1)"}
+    table = markdown_table(["有效帧统计", "最小值", "中位数", "均值", "最大值"], [
+        [label, *(f"{stats[key][s]:.4f}" for s in ("min", "median", "mean", "max"))]
+        for key, label in names.items()])
+    lost = exports.get("lost")
+    loss_check = (f"第 {lost['frame']} 帧在有效帧后转为缺测，两种导出均未沿用前一有效帧的数值。"
+                  if lost else "")
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 35. AV-23 / P30 物理量估算、结构化导出与安全联锁", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.28 AV-23 / P30 物理量估算、结构化导出与安全联锁", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 23, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[AV-23 逐帧实测记录]({link})。在 `102.mp4`（560 × 480）上用 `{data['model']}` 逐帧运行 Release DLL，CPU 预处理，ORT 2 线程，每帧请求检测，启用启发式轮廓，使用同步 MJPEG，关闭音频，看门狗超时 1000 ms。连续读取 {run['frames_captured']} 帧，有效 {run['valid_frames']} 帧，缺测 {run['missing_frames']} 帧。统计仅含有效帧，同一目标可出现多次，跟踪可能沿用历史轮廓。
+
+{table}
+
+**测量边界。** 未接入测距传感器，名义工作距离下的物理测量仅为标定近似值。此处采用演示参数 fx = fy = 500 px、主点 (280, 240) px、k1 = −0.08、k2 = 0.01、工作距离 30 mm，未使用实拍镜头标定或病灶尺寸真值。对轮廓做径向去畸变并投影到假设平面，面积为 A，周长为 L，等效直径为 2√(A/π)，不规则度为 1 − 4πA/L²。工作距离翻倍时直径翻倍、面积变为四倍。未指定内参时沿用有效的活检钳比例，缺测显示为 `--`。
+
+**互操作。** `/api/export/dicom-sr-dcm` 输出 Part 10 Comprehensive SR，使用 Explicit VR Little Endian，按 TID 1500 组织测量报告。首个有效帧 #{exports['measured']['frame']} 的 SR 为 {exports['measured']['sr_bytes']} B，含 3 个 NUM 和 UCUM 单位。缺测帧 #{exports['missing']['frame']} 的 SR 为 {exports['missing']['sr_bytes']} B，省略数值组并写明缺测。`/api/export/fhir` 输出 FHIR R4 collection Bundle，含 1 个 Patient、1 个 DiagnosticReport 和 3 个 Observation，缺测使用 `dataAbsentReason`。两种新导出读取当前发布帧。{loss_check}旧 `/api/export/dicom` 仍提供 Secondary Capture，前端原有 SR JSON 仍可用。校验范围为本项目的二进制结构、资源引用和数值一致性，未做外部标准符合性认证。
+
+**联锁与审计。** P30 为 2560 B，保留 P29 的 2528 B 前缀，健康接口与帧包使用 Schema 30。旁路、处理延迟超出目标或连续三帧严重光学伪影会触发 IEC 62304 相关研究提示，提醒查看原始光学图像。本次联锁 {run['clinical_interlock_frames']} 帧，旁路 {run['bypass_frames']} 帧。该功能未经医疗验证或 IEC 62304 认证。会话链共 {run['session_entries']} 条记录。`/api/audit/verify` 检查内存中 SHA-256 链。独立 Release 探针对 {ledger['entries']:,} 条、每条 {ledger['payload_bytes']} B 载荷测得追加 {ledger['append_per_s']:,.0f} 条/秒，整链验证 {ledger['verify_per_s']:,.0f} 条/秒。修改副本中间记录的摘要后检出篡改。未外部锚定链头，无法证明持久性或抵御整链重写。
+
+**本地浏览器。** {browser['product']} 单独播放同一视频，在出现读数后暂停，实际下载并解析 SR（{browser['sr_bytes']} B）与 FHIR（{browser['fhir_bytes']} B），页面审计校验通过。CDP 记录本机 HTTP 请求 {browser['local_http_requests']} 次，外部 HTTP(S) / WebSocket 请求 {browser['external_requests']} 次，控制台错误 {browser['console_errors']} 次。浏览器只做交互验证，帧数取自独立 DLL 回放。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av23.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av23-archive {source}
+```
+
+"""
+        documents.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements([row], archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) < len(prior) or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史实验记录发生变化")
+    if not any(all(r.get(k) == str(v) for k, v in row.items()) for r in saved):
+        raise ValueError("归档来源与 CSV 数据不一致")
+    for target, text in documents:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-23 归档完成，共 {count} 条记录")
+
+
 def refresh_av22(archive_path):
     """Append verified P29 runs by source without replacing preceding rows or sections."""
     from experiments.benchmark_av22 import STALL_FRAME, validate
@@ -2878,6 +2951,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av23-archive":
+        refresh_av23(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av22-archive":
         refresh_av22(Path(sys.argv[2]))
         return

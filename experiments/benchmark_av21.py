@@ -27,12 +27,12 @@ FINISHED = "document.querySelector('#statePill').textContent.includes('FINISHED'
 
 
 @contextmanager
-def cockpit(directory, fallback=False):
+def cockpit(directory, fallback=False, server_args=()):
     port, debug = free_port(), free_port()
     origin = f'http://127.0.0.1:{port}'
     server = [CLI, '--serve', '--port', port, '--web-dir', 'web', '--model', MODEL,
               '--ep', 'cpu', '--threads', '2', '--detect-interval', '2', '--clip-dir', directory / 'clips',
-              '--case-store', directory / 'cases.jsonl']
+              '--case-store', directory / 'cases.jsonl', *server_args]
     browser = [chrome_executable(), '--headless=new', '--no-first-run', '--disable-background-networking',
                '--disable-component-update', '--disable-sync', '--disable-extensions', '--disable-default-apps',
                '--no-default-browser-check', f'--remote-debugging-port={debug}',
@@ -41,9 +41,10 @@ def cockpit(directory, fallback=False):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if (health['schema_version'] != 29 or health['uncovered_quadrant_mask'] != 15
+        if (health['schema_version'] != 30 or health['uncovered_quadrant_mask'] != 15
+                or health['clinical_interlock_active'] or health['lesion_area_mm2'] != 0
                 or health['watchdog_state'] != 0 or health['bypass_frames'] != 0):
-            raise AssertionError('原生 P29 空闲状态或 P28 覆盖掩码不正确')
+            raise AssertionError('原生 P30 空闲状态或 P28 覆盖掩码不正确')
         pages = json.loads(wait_http(f'http://127.0.0.1:{debug}/json/list', process))
         cdp = CDP(next(p['webSocketDebuggerUrl'] for p in pages if p['type'] == 'page'))
         try:

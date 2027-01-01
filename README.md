@@ -831,6 +831,29 @@ The <0.5 ms **mean** target was **met**; 14/242 frames took ≥0.5 ms (max 1.303
 .venv/Scripts/python.exe experiments/run_ablation.py --av22-archive experiments/av22_20270101T043115751884Z.json
 ```
 
+### 2.28 AV-23 / P30 物理量估算、结构化导出与安全联锁
+
+[AV-23 逐帧实测记录](experiments/av23_20270101T091805113547Z.json)。在 `102.mp4`（560 × 480）上用 `polyp_best_int8_qdq.onnx` 逐帧运行 Release DLL，CPU 预处理，ORT 2 线程，每帧请求检测，启用启发式轮廓，使用同步 MJPEG，关闭音频，看门狗超时 1000 ms。连续读取 242 帧，有效 164 帧，缺测 78 帧。统计仅含有效帧，同一目标可出现多次，跟踪可能沿用历史轮廓。
+
+| 有效帧统计 | 最小值 | 中位数 | 均值 | 最大值 |
+| --- | --- | --- | --- | --- |
+| 投影面积 (mm²) | 0.2801 | 9.7305 | 14.0400 | 99.6985 |
+| 等效直径 (mm) | 0.5971 | 3.5198 | 3.8267 | 11.2668 |
+| 不规则度 (0–1) | 0.2415 | 0.5194 | 0.5372 | 0.8220 |
+
+**测量边界。** 未接入测距传感器，名义工作距离下的物理测量仅为标定近似值。此处采用演示参数 fx = fy = 500 px、主点 (280, 240) px、k1 = −0.08、k2 = 0.01、工作距离 30 mm，未使用实拍镜头标定或病灶尺寸真值。对轮廓做径向去畸变并投影到假设平面，面积为 A，周长为 L，等效直径为 2√(A/π)，不规则度为 1 − 4πA/L²。工作距离翻倍时直径翻倍、面积变为四倍。未指定内参时沿用有效的活检钳比例，缺测显示为 `--`。
+
+**互操作。** `/api/export/dicom-sr-dcm` 输出 Part 10 Comprehensive SR，使用 Explicit VR Little Endian，按 TID 1500 组织测量报告。首个有效帧 #12 的 SR 为 3390 B，含 3 个 NUM 和 UCUM 单位。缺测帧 #0 的 SR 为 2128 B，省略数值组并写明缺测。`/api/export/fhir` 输出 FHIR R4 collection Bundle，含 1 个 Patient、1 个 DiagnosticReport 和 3 个 Observation，缺测使用 `dataAbsentReason`。两种新导出读取当前发布帧。第 48 帧在有效帧后转为缺测，两种导出均未沿用前一有效帧的数值。旧 `/api/export/dicom` 仍提供 Secondary Capture，前端原有 SR JSON 仍可用。校验范围为本项目的二进制结构、资源引用和数值一致性，未做外部标准符合性认证。
+
+**联锁与审计。** P30 为 2560 B，保留 P29 的 2528 B 前缀，健康接口与帧包使用 Schema 30。旁路、处理延迟超出目标或连续三帧严重光学伪影会触发 IEC 62304 相关研究提示，提醒查看原始光学图像。本次联锁 32 帧，旁路 0 帧。该功能未经医疗验证或 IEC 62304 认证。会话链共 30 条记录。`/api/audit/verify` 检查内存中 SHA-256 链。独立 Release 探针对 50,000 条、每条 256 B 载荷测得追加 40,526 条/秒，整链验证 85,713 条/秒。修改副本中间记录的摘要后检出篡改。未外部锚定链头，无法证明持久性或抵御整链重写。
+
+**本地浏览器。** Chrome/159.0.8154.113 单独播放同一视频，在出现读数后暂停，实际下载并解析 SR（3392 B）与 FHIR（2269 B），页面审计校验通过。CDP 记录本机 HTTP 请求 17 次，外部 HTTP(S) / WebSocket 请求 0 次，控制台错误 0 次。浏览器只做交互验证，帧数取自独立 DLL 回放。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av23.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av23-archive experiments/av23_20270101T091805113547Z.json
+```
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

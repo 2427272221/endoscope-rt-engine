@@ -1,4 +1,5 @@
 #include "pipeline_engine.hpp"
+#include "clinical_interop.hpp"
 #include "mucosal_enhancer.hpp"
 #include "optical_modality.hpp"
 #include "clinical_audio.hpp"
@@ -251,6 +252,7 @@ struct FrameRow {
     int reid_recoveries = 0;
     RtRefinement refinement{};
     RtPhysicalSize physical{};
+    ClinicalStats clinical{};
     double stage2_dispatch_ms = 0;
     double window_ms = 0;
     double drop_rate = 0;
@@ -345,7 +347,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "extrapolation_aborted,ort_spinning_enabled,input_ready_ns,input_taken_ns,output_ready_ns,output_taken_ns,media_wait_ns,"
               "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio,"
               "gray_plane_reused,blur_suppressed,glare_suppressed,"
-              "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px\n";
+              "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px,"
+              "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -435,7 +438,10 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                << ',' << row.blur_suppressed << ',' << row.glare_suppressed
                << ',' << row.quality_index.sweep.sweep_depth_mm << ',' << row.quality_index.sweep.sweep_arc_length_px
                << ',' << row.quality_index.sweep.uncovered_quadrant_mask
-               << ',' << row.quality_index.sweep.sweep_dx_px << ',' << row.quality_index.sweep.sweep_dy_px << '\n';
+               << ',' << row.quality_index.sweep.sweep_dx_px << ',' << row.quality_index.sweep.sweep_dy_px
+               << ',' << row.clinical.clinical_interlock_active << ',' << row.clinical.audit_chain_length
+               << ',' << row.clinical.morphology.lesion_diameter_mm << ',' << row.clinical.morphology.lesion_area_mm2
+               << ',' << row.clinical.morphology.lesion_irregularity_index << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -590,6 +596,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     LoadGovernor governor(config.latency_target_ms);
     AsyncRoiRefiner refiner(config.seg_model, config.stage2, &profiler);
     ScaleCalibrator calibrator(config.forceps_span_mm);
+    const CameraIntrinsics camera{config.camera_fx, config.camera_fy, config.camera_cx, config.camera_cy,
+                                  config.camera_dist_k1, config.camera_dist_k2, config.working_dist_mm};
+    AuditLedger audit;
+    audit.append("session_started", "offline pipeline");
+    ClinicalInterlock interlock;
+    std::atomic<double> completed_latency_ms{0};
     // Optional frame-indexed sidecar keeps the P4 .rtrec bytes unchanged.
     std::map<int, float> references;
     if (!config.forceps_replay.empty()) {
@@ -738,6 +750,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const auto finish_frame = [&](std::uint64_t capture_ns) {
         const auto elapsed = steady_now_ns() - capture_ns;
         latency.add(6, static_cast<double>(elapsed) / 1e6);
+        completed_latency_ms.store(static_cast<double>(elapsed) / 1e6);
         watchdog.observe_pipeline(elapsed);
     };
     const bool stream_output = !config.rtp_dst.empty() || config.rtsp_port || !config.clip_dir.empty();
@@ -1582,9 +1595,15 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = bypass ? RtPhysicalSize{} : calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
+                    const auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
                     const auto result_ns = steady_now_ns();
                     row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
+                    const bool limited = interlock.observe(bypass,
+                        std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
+                        artifact.confidence_scale, audit);
+                    acceleration.clinical = {limited, audit.size(), morphology};
+                    row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
                     row.drop_rate = governor.drop_rate();
@@ -1770,6 +1789,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                 static_cast<double>(steady_now_ns() - compose_start) / 1e6;
                             if (!shm || config.burn_osd) latency.add(4, row.osd_compose_ms);
                         }
+                        if (limited && config.burn_osd) {
+                            if (bypass) rendered = bgr.clone();
+                            OsdCompositor::draw_interlock(rendered);
+                        }
                         fill_media_stats(row.health);
                         if (rtp || rtsp || clips || mp4_recorder || shm) {
                             // Worker jobs cannot borrow either the arena or reusable OSD output.
@@ -1857,6 +1880,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                                     const auto start = steady_now_ns();
                                     if (!bypass && !config.burn_osd)
                                         shm_osd.render_into(output, shm_frame, health.p11.p10, tracks, true, false, &*shm_spatial);
+                                    if (!bypass && !config.burn_osd && stats_snapshot.clinical.clinical_interlock_active)
+                                        OsdCompositor::draw_interlock(shm_frame);
                                     if (!bypass && !config.burn_osd) latency.add(4, health.p11.osd_compose_ms +
                                         static_cast<double>(steady_now_ns() - start) / 1e6);
                                     shm->publish(bypass || config.burn_osd ? output : shm_frame, pts_us,
@@ -2107,6 +2132,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av22_json = std::format(R"({{"schema_version":29,"blackbox_write_ns":{})", blackbox.overhead_ns());
     append_p29_json(std::back_inserter(summary.av22_json), safety);
     summary.av22_json += '}';
+    summary.av23_json = R"({"schema_version":30)";
+    append_p30_json(std::back_inserter(summary.av23_json), rows.back().clinical);
+    summary.av23_json += std::format(R"(,"audit_valid":{}}})", audit.verify());
     const auto add_control = [&](const auto& stats) {
         summary.srtcp_protected_packets += stats.srtcp_protected_packets;
         summary.srtcp_auth_failures += stats.srtcp_auth_failures;

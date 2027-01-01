@@ -1,0 +1,1071 @@
+{
+  "experiment": "av23",
+  "video": "102.mp4",
+  "model": "polyp_best_int8_qdq.onnx",
+  "schema_version": 30,
+  "camera": {
+    "camera-fx": 500,
+    "camera-fy": 500,
+    "camera-cx": 280,
+    "camera-cy": 240,
+    "camera-dist-k1": -0.08,
+    "camera-dist-k2": 0.01,
+    "working-dist-mm": 30
+  },
+  "replay": {
+    "frames_captured": 242,
+    "valid_frames": 164,
+    "missing_frames": 78,
+    "clinical_interlock_frames": 32,
+    "bypass_frames": 0,
+    "morphology": {
+      "lesion_area_mm2": {
+        "min": 0.28005352091702385,
+        "mean": 14.040047216096612,
+        "median": 9.730453042364877,
+        "max": 99.69853431104163
+      },
+      "lesion_diameter_mm": {
+        "min": 0.5971391943875991,
+        "mean": 3.826715777220309,
+        "median": 3.5198215077332646,
+        "max": 11.266770452838456
+      },
+      "lesion_irregularity_index": {
+        "min": 0.24153002287842262,
+        "mean": 0.5371529611959767,
+        "median": 0.5193920093231347,
+        "max": 0.8220328752462618
+      }
+    },
+    "samples": [
+      {
+        "frame": 12,
+        "lesion_area_mm2": 8.737746845374303,
+        "lesion_diameter_mm": 3.3354527152120568,
+        "lesion_irregularity_index": 0.5119997328767738
+      },
+      {
+        "frame": 13,
+        "lesion_area_mm2": 10.409834886615855,
+        "lesion_diameter_mm": 3.6406336580055654,
+        "lesion_irregularity_index": 0.5118943970870886
+      },
+      {
+        "frame": 14,
+        "lesion_area_mm2": 10.941076257881207,
+        "lesion_diameter_mm": 3.7323733673759603,
+        "lesion_irregularity_index": 0.5121030122828423
+      },
+      {
+        "frame": 15,
+        "lesion_area_mm2": 6.633413686322697,
+        "lesion_diameter_mm": 2.9061872998851106,
+        "lesion_irregularity_index": 0.47114292192440876
+      },
+      {
+        "frame": 16,
+        "lesion_area_mm2": 6.469642512514987,
+        "lesion_diameter_mm": 2.870087923258421,
+        "lesion_irregularity_index": 0.47157833043962327
+      },
+      {
+        "frame": 17,
+        "lesion_area_mm2": 7.767100226117762,
+        "lesion_diameter_mm": 3.1447383286713313,
+        "lesion_irregularity_index": 0.47281802563006436
+      },
+      {
+        "frame": 18,
+        "lesion_area_mm2": 2.124227879456093,
+        "lesion_diameter_mm": 1.6445822989903596,
+        "lesion_irregularity_index": 0.48162327140072436
+      },
+      {
+        "frame": 19,
+        "lesion_area_mm2": 2.087456150461797,
+        "lesion_diameter_mm": 1.6302857782206757,
+        "lesion_irregularity_index": 0.48206684141057
+      },
+      {
+        "frame": 20,
+        "lesion_area_mm2": 1.9535418545573506,
+        "lesion_diameter_mm": 1.5771261019708243,
+        "lesion_irregularity_index": 0.4834125304948296
+      },
+      {
+        "frame": 21,
+        "lesion_area_mm2": 12.351107488306459,
+        "lesion_diameter_mm": 3.965591819058837,
+        "lesion_irregularity_index": 0.77790162979397
+      },
+      {
+        "frame": 22,
+        "lesion_area_mm2": 14.193948558556142,
+        "lesion_diameter_mm": 4.251152385023424,
+        "lesion_irregularity_index": 0.7738730770798448
+      },
+      {
+        "frame": 23,
+        "lesion_area_mm2": 13.331102021411596,
+        "lesion_diameter_mm": 4.119913381196273,
+        "lesion_irregularity_index": 0.7747865679786446
+      },
+      {
+        "frame": 24,
+        "lesion_area_mm2": 13.53445539056055,
+        "lesion_diameter_mm": 4.151217149188378,
+        "lesion_irregularity_index": 0.5590657534732513
+      },
+      {
+        "frame": 25,
+        "lesion_area_mm2": 12.745071069800751,
+        "lesion_diameter_mm": 4.028340661678255,
+        "lesion_irregularity_index": 0.561946669181558
+      },
+      {
+        "frame": 26,
+        "lesion_area_mm2": 11.036806329425008,
+        "lesion_diameter_mm": 3.7486661982907012,
+        "lesion_irregularity_index": 0.5796267568633104
+      },
+      {
+        "frame": 27,
+        "lesion_area_mm2": 13.201492370747163,
+        "lesion_diameter_mm": 4.099836842601769,
+        "lesion_irregularity_index": 0.6941772175902601
+      },
+      {
+        "frame": 28,
+        "lesion_area_mm2": 11.445152623435163,
+        "lesion_diameter_mm": 3.817384040895943,
+        "lesion_irregularity_index": 0.6886998824513133
+      },
+      {
+        "frame": 29,
+        "lesion_area_mm2": 12.209942682313827,
+        "lesion_diameter_mm": 3.9428646771188696,
+        "lesion_irregularity_index": 0.6868651803632171
+      },
+      {
+        "frame": 30,
+        "lesion_area_mm2": 11.262327365412172,
+        "lesion_diameter_mm": 3.7867717870761317,
+        "lesion_irregularity_index": 0.734904301259795
+      },
+      {
+        "frame": 31,
+        "lesion_area_mm2": 10.899802391681312,
+        "lesion_diameter_mm": 3.7253267554521377,
+        "lesion_irregularity_index": 0.7400580418269198
+      },
+      {
+        "frame": 32,
+        "lesion_area_mm2": 11.437259224631825,
+        "lesion_diameter_mm": 3.816067442824912,
+        "lesion_irregularity_index": 0.7409458768962004
+      },
+      {
+        "frame": 33,
+        "lesion_area_mm2": 12.307202722514113,
+        "lesion_diameter_mm": 3.958537254009014,
+        "lesion_irregularity_index": 0.7235213116629866
+      },
+      {
+        "frame": 34,
+        "lesion_area_mm2": 13.183943366362987,
+        "lesion_diameter_mm": 4.09711093938182,
+        "lesion_irregularity_index": 0.721946030764947
+      },
+      {
+        "frame": 35,
+        "lesion_area_mm2": 12.452975474700146,
+        "lesion_diameter_mm": 3.9819117046973007,
+        "lesion_irregularity_index": 0.724904977090779
+      },
+      {
+        "frame": 36,
+        "lesion_area_mm2": 12.04422636604559,
+        "lesion_diameter_mm": 3.916016508518718,
+        "lesion_irregularity_index": 0.7396101668157047
+      },
+      {
+        "frame": 37,
+        "lesion_area_mm2": 12.910680660267428,
+        "lesion_diameter_mm": 4.054428340234906,
+        "lesion_irregularity_index": 0.7366984111824794
+      },
+      {
+        "frame": 38,
+        "lesion_area_mm2": 12.81635641350963,
+        "lesion_diameter_mm": 4.039590549189433,
+        "lesion_irregularity_index": 0.7361825633600555
+      },
+      {
+        "frame": 39,
+        "lesion_area_mm2": 11.242340456181973,
+        "lesion_diameter_mm": 3.783410160713062,
+        "lesion_irregularity_index": 0.5960597967579021
+      },
+      {
+        "frame": 40,
+        "lesion_area_mm2": 10.861721928489594,
+        "lesion_diameter_mm": 3.718813504771384,
+        "lesion_irregularity_index": 0.5967896259732393
+      },
+      {
+        "frame": 41,
+        "lesion_area_mm2": 9.677301298904569,
+        "lesion_diameter_mm": 3.5102026579789167,
+        "lesion_irregularity_index": 0.6063464880901019
+      },
+      {
+        "frame": 42,
+        "lesion_area_mm2": 10.914334080388642,
+        "lesion_diameter_mm": 3.727809243456739,
+        "lesion_irregularity_index": 0.7917457408158972
+      },
+      {
+        "frame": 43,
+        "lesion_area_mm2": 11.850939399894699,
+        "lesion_diameter_mm": 3.8844671045338934,
+        "lesion_irregularity_index": 0.7905749177278418
+      },
+      {
+        "frame": 44,
+        "lesion_area_mm2": 10.274298547260472,
+        "lesion_diameter_mm": 3.6168554304515776,
+        "lesion_irregularity_index": 0.792095045897818
+      },
+      {
+        "frame": 45,
+        "lesion_area_mm2": 7.777883019684229,
+        "lesion_diameter_mm": 3.1469204367104835,
+        "lesion_irregularity_index": 0.6089608126583009
+      },
+      {
+        "frame": 46,
+        "lesion_area_mm2": 6.990645283169383,
+        "lesion_diameter_mm": 2.983415160139064,
+        "lesion_irregularity_index": 0.6042958725583277
+      },
+      {
+        "frame": 47,
+        "lesion_area_mm2": 6.360074575285221,
+        "lesion_diameter_mm": 2.8456806666802654,
+        "lesion_irregularity_index": 0.600222440113007
+      },
+      {
+        "frame": 49,
+        "lesion_area_mm2": 4.4010666929707405,
+        "lesion_diameter_mm": 2.3671949967223136,
+        "lesion_irregularity_index": 0.6360900170624507
+      },
+      {
+        "frame": 50,
+        "lesion_area_mm2": 4.54947226051543,
+        "lesion_diameter_mm": 2.4067754340120553,
+        "lesion_irregularity_index": 0.6363707813424853
+      },
+      {
+        "frame": 51,
+        "lesion_area_mm2": 7.801615262700128,
+        "lesion_diameter_mm": 3.151717795945444,
+        "lesion_irregularity_index": 0.5686141690460917
+      },
+      {
+        "frame": 52,
+        "lesion_area_mm2": 8.769355759373886,
+        "lesion_diameter_mm": 3.341480290931832,
+        "lesion_irregularity_index": 0.5703013569309298
+      },
+      {
+        "frame": 53,
+        "lesion_area_mm2": 9.208018938592984,
+        "lesion_diameter_mm": 3.424034731320184,
+        "lesion_irregularity_index": 0.5649412897901245
+      },
+      {
+        "frame": 54,
+        "lesion_area_mm2": 9.849277882936233,
+        "lesion_diameter_mm": 3.5412554394790328,
+        "lesion_irregularity_index": 0.5102121486338551
+      },
+      {
+        "frame": 55,
+        "lesion_area_mm2": 9.649973107905996,
+        "lesion_diameter_mm": 3.5052428398923796,
+        "lesion_irregularity_index": 0.5128594770168616
+      },
+      {
+        "frame": 56,
+        "lesion_area_mm2": 9.844588393155416,
+        "lesion_diameter_mm": 3.540412298561605,
+        "lesion_irregularity_index": 0.5101946138466391
+      },
+      {
+        "frame": 57,
+        "lesion_area_mm2": 9.197216496348133,
+        "lesion_diameter_mm": 3.422025678547872,
+        "lesion_irregularity_index": 0.5235289621063317
+      },
+      {
+        "frame": 58,
+        "lesion_area_mm2": 8.473881826324527,
+        "lesion_diameter_mm": 3.2847041630394984,
+        "lesion_irregularity_index": 0.5234596891805052
+      },
+      {
+        "frame": 59,
+        "lesion_area_mm2": 8.315230520830985,
+        "lesion_diameter_mm": 3.2538101239486568,
+        "lesion_irregularity_index": 0.5236617635747594
+      },
+      {
+        "frame": 60,
+        "lesion_area_mm2": 8.028398965475178,
+        "lesion_diameter_mm": 3.1971979988348966,
+        "lesion_irregularity_index": 0.4451536647302585
+      },
+      {
+        "frame": 61,
+        "lesion_area_mm2": 7.660423367365874,
+        "lesion_diameter_mm": 3.1230680365217034,
+        "lesion_irregularity_index": 0.44413854990862334
+      },
+      {
+        "frame": 62,
+        "lesion_area_mm2": 7.500183383689063,
+        "lesion_diameter_mm": 3.0902313953615987,
+        "lesion_irregularity_index": 0.4481422840367355
+      },
+      {
+        "frame": 63,
+        "lesion_area_mm2": 6.71942356895471,
+        "lesion_diameter_mm": 2.9249676589354996,
+        "lesion_irregularity_index": 0.5477102807390212
+      },
+      {
+        "frame": 64,
+        "lesion_area_mm2": 6.274032975607491,
+        "lesion_diameter_mm": 2.8263663756696302,
+        "lesion_irregularity_index": 0.547282602855719
+      },
+      {
+        "frame": 65,
+        "lesion_area_mm2": 5.551690443003409,
+        "lesion_diameter_mm": 2.658689867615291,
+        "lesion_irregularity_index": 0.5460817820713977
+      },
+      {
+        "frame": 66,
+        "lesion_area_mm2": 4.919308185827102,
+        "lesion_diameter_mm": 2.5026900956639557,
+        "lesion_irregularity_index": 0.5594885248050256
+      },
+      {
+        "frame": 67,
+        "lesion_area_mm2": 5.189046619010762,
+        "lesion_diameter_mm": 2.5703889501005093,
+        "lesion_irregularity_index": 0.5593083431646382
+      },
+      {
+        "frame": 68,
+        "lesion_area_mm2": 5.146263902518194,
+        "lesion_diameter_mm": 2.559770831213073,
+        "lesion_irregularity_index": 0.5591204547220999
+      },
+      {
+        "frame": 69,
+        "lesion_area_mm2": 5.553732321378607,
+        "lesion_diameter_mm": 2.6591787477439452,
+        "lesion_irregularity_index": 0.5190758051403932
+      },
+      {
+        "frame": 70,
+        "lesion_area_mm2": 4.188930754894287,
+        "lesion_diameter_mm": 2.309439821101369,
+        "lesion_irregularity_index": 0.5195683846033692
+      },
+      {
+        "frame": 71,
+        "lesion_area_mm2": 3.6639453231424097,
+        "lesion_diameter_mm": 2.159879643677483,
+        "lesion_irregularity_index": 0.5192156340429002
+      },
+      {
+        "frame": 72,
+        "lesion_area_mm2": 2.414962281486646,
+        "lesion_diameter_mm": 1.753518028374002,
+        "lesion_irregularity_index": 0.5512527517407476
+      },
+      {
+        "frame": 73,
+        "lesion_area_mm2": 3.2176060387780967,
+        "lesion_diameter_mm": 2.0240511969688253,
+        "lesion_irregularity_index": 0.5455088668644852
+      },
+      {
+        "frame": 75,
+        "lesion_area_mm2": 3.8541522872500344,
+        "lesion_diameter_mm": 2.215233419655414,
+        "lesion_irregularity_index": 0.5430915644399734
+      },
+      {
+        "frame": 76,
+        "lesion_area_mm2": 1.86723652515394,
+        "lesion_diameter_mm": 1.5418947380414365,
+        "lesion_irregularity_index": 0.5342437582371984
+      },
+      {
+        "frame": 77,
+        "lesion_area_mm2": 1.6612612838552394,
+        "lesion_diameter_mm": 1.4543670653387324,
+        "lesion_irregularity_index": 0.5341636251654345
+      },
+      {
+        "frame": 78,
+        "lesion_area_mm2": 1.5737839390813901,
+        "lesion_diameter_mm": 1.4155578215345004,
+        "lesion_irregularity_index": 0.5324380795901524
+      },
+      {
+        "frame": 80,
+        "lesion_area_mm2": 5.154432039449296,
+        "lesion_diameter_mm": 2.5618014566466227,
+        "lesion_irregularity_index": 0.3946411816640121
+      },
+      {
+        "frame": 81,
+        "lesion_area_mm2": 6.048394668325909,
+        "lesion_diameter_mm": 2.7750775257419145,
+        "lesion_irregularity_index": 0.3880395273205476
+      },
+      {
+        "frame": 82,
+        "lesion_area_mm2": 6.542949005653006,
+        "lesion_diameter_mm": 2.8863023772957366,
+        "lesion_irregularity_index": 0.5826930652437828
+      },
+      {
+        "frame": 83,
+        "lesion_area_mm2": 6.8711386063640845,
+        "lesion_diameter_mm": 2.9578041502065697,
+        "lesion_irregularity_index": 0.5828893459803118
+      },
+      {
+        "frame": 84,
+        "lesion_area_mm2": 6.986179206999389,
+        "lesion_diameter_mm": 2.982462008636181,
+        "lesion_irregularity_index": 0.5824429460925507
+      },
+      {
+        "frame": 85,
+        "lesion_area_mm2": 7.345044897550055,
+        "lesion_diameter_mm": 3.0581042528690814,
+        "lesion_irregularity_index": 0.3815475023641709
+      },
+      {
+        "frame": 86,
+        "lesion_area_mm2": 7.036501349405922,
+        "lesion_diameter_mm": 2.9931842199647445,
+        "lesion_irregularity_index": 0.3842164521913649
+      },
+      {
+        "frame": 87,
+        "lesion_area_mm2": 7.689236467230933,
+        "lesion_diameter_mm": 3.128935911599681,
+        "lesion_irregularity_index": 0.3822506798281373
+      },
+      {
+        "frame": 88,
+        "lesion_area_mm2": 8.02065968865659,
+        "lesion_diameter_mm": 3.195656597705828,
+        "lesion_irregularity_index": 0.49010819283469
+      },
+      {
+        "frame": 89,
+        "lesion_area_mm2": 7.790096830496305,
+        "lesion_diameter_mm": 3.1493903127278378,
+        "lesion_irregularity_index": 0.4914487835352409
+      },
+      {
+        "frame": 90,
+        "lesion_area_mm2": 7.426866109757576,
+        "lesion_diameter_mm": 3.075090181506348,
+        "lesion_irregularity_index": 0.4908331370870932
+      },
+      {
+        "frame": 92,
+        "lesion_area_mm2": 8.622258970187648,
+        "lesion_diameter_mm": 3.313336850637193,
+        "lesion_irregularity_index": 0.409231127010512
+      },
+      {
+        "frame": 93,
+        "lesion_area_mm2": 8.868257130269358,
+        "lesion_diameter_mm": 3.360270178294971,
+        "lesion_irregularity_index": 0.40885937326400734
+      },
+      {
+        "frame": 94,
+        "lesion_area_mm2": 9.169768993748072,
+        "lesion_diameter_mm": 3.4169156411779333,
+        "lesion_irregularity_index": 0.4977179288718039
+      },
+      {
+        "frame": 95,
+        "lesion_area_mm2": 10.513755805221813,
+        "lesion_diameter_mm": 3.6587606719895325,
+        "lesion_irregularity_index": 0.4953282716173434
+      },
+      {
+        "frame": 96,
+        "lesion_area_mm2": 17.292886916472494,
+        "lesion_diameter_mm": 4.69233283822515,
+        "lesion_irregularity_index": 0.49102211547899455
+      },
+      {
+        "frame": 98,
+        "lesion_area_mm2": 27.58626301841495,
+        "lesion_diameter_mm": 5.926543762304561,
+        "lesion_irregularity_index": 0.5642430172047557
+      },
+      {
+        "frame": 99,
+        "lesion_area_mm2": 31.853674569337578,
+        "lesion_diameter_mm": 6.368465914708613,
+        "lesion_irregularity_index": 0.5638290284956393
+      },
+      {
+        "frame": 100,
+        "lesion_area_mm2": 50.594821976884184,
+        "lesion_diameter_mm": 8.026165217574619,
+        "lesion_irregularity_index": 0.6241249248614326
+      },
+      {
+        "frame": 101,
+        "lesion_area_mm2": 61.785484900462514,
+        "lesion_diameter_mm": 8.869482660556148,
+        "lesion_irregularity_index": 0.623944342702766
+      },
+      {
+        "frame": 102,
+        "lesion_area_mm2": 67.2761497525971,
+        "lesion_diameter_mm": 9.255196069372673,
+        "lesion_irregularity_index": 0.6231853955580273
+      },
+      {
+        "frame": 103,
+        "lesion_area_mm2": 99.69853431104163,
+        "lesion_diameter_mm": 11.266770452838456,
+        "lesion_irregularity_index": 0.3615832248175539
+      },
+      {
+        "frame": 104,
+        "lesion_area_mm2": 95.83360375633333,
+        "lesion_diameter_mm": 11.046227139482685,
+        "lesion_irregularity_index": 0.36312732735305586
+      },
+      {
+        "frame": 105,
+        "lesion_area_mm2": 94.77313100277335,
+        "lesion_diameter_mm": 10.984939607075548,
+        "lesion_irregularity_index": 0.3650099936380685
+      },
+      {
+        "frame": 106,
+        "lesion_area_mm2": 83.52626200375633,
+        "lesion_diameter_mm": 10.31256223288338,
+        "lesion_irregularity_index": 0.6096883834357744
+      },
+      {
+        "frame": 108,
+        "lesion_area_mm2": 95.74689852839361,
+        "lesion_diameter_mm": 11.041228984678096,
+        "lesion_irregularity_index": 0.6136170590887158
+      },
+      {
+        "frame": 155,
+        "lesion_area_mm2": 7.446753984631225,
+        "lesion_diameter_mm": 3.0792047111464704,
+        "lesion_irregularity_index": 0.29819087333582306
+      },
+      {
+        "frame": 156,
+        "lesion_area_mm2": 8.034776301149678,
+        "lesion_diameter_mm": 3.1984675892878283,
+        "lesion_irregularity_index": 0.3006463963001914
+      },
+      {
+        "frame": 157,
+        "lesion_area_mm2": 7.94807544384746,
+        "lesion_diameter_mm": 3.1811639315893587,
+        "lesion_irregularity_index": 0.2988256419429276
+      },
+      {
+        "frame": 158,
+        "lesion_area_mm2": 8.711497890838466,
+        "lesion_diameter_mm": 3.3304389513234587,
+        "lesion_irregularity_index": 0.24184802484771295
+      },
+      {
+        "frame": 160,
+        "lesion_area_mm2": 9.631806148211787,
+        "lesion_diameter_mm": 3.5019418149259014,
+        "lesion_irregularity_index": 0.24153002287842262
+      },
+      {
+        "frame": 166,
+        "lesion_area_mm2": 9.004265432128374,
+        "lesion_diameter_mm": 3.3859395770565213,
+        "lesion_irregularity_index": 0.43347939202037844
+      },
+      {
+        "frame": 171,
+        "lesion_area_mm2": 9.972210579668898,
+        "lesion_diameter_mm": 3.563286805529524,
+        "lesion_irregularity_index": 0.42591471483146404
+      },
+      {
+        "frame": 174,
+        "lesion_area_mm2": 11.77811903297157,
+        "lesion_diameter_mm": 3.872514288595625,
+        "lesion_irregularity_index": 0.33718276462740904
+      },
+      {
+        "frame": 175,
+        "lesion_area_mm2": 12.731844731688911,
+        "lesion_diameter_mm": 4.026249891625502,
+        "lesion_irregularity_index": 0.36336127764954795
+      },
+      {
+        "frame": 176,
+        "lesion_area_mm2": 13.185800769733493,
+        "lesion_diameter_mm": 4.09739953739247,
+        "lesion_irregularity_index": 0.36343425242990146
+      },
+      {
+        "frame": 177,
+        "lesion_area_mm2": 13.612002091201989,
+        "lesion_diameter_mm": 4.163092521856331,
+        "lesion_irregularity_index": 0.36337591168098915
+      },
+      {
+        "frame": 178,
+        "lesion_area_mm2": 13.745753052876623,
+        "lesion_diameter_mm": 4.183495710418096,
+        "lesion_irregularity_index": 0.36333476318343394
+      },
+      {
+        "frame": 179,
+        "lesion_area_mm2": 13.967288686404956,
+        "lesion_diameter_mm": 4.217072952684461,
+        "lesion_irregularity_index": 0.363621351612463
+      },
+      {
+        "frame": 180,
+        "lesion_area_mm2": 13.839986798118858,
+        "lesion_diameter_mm": 4.197811154634938,
+        "lesion_irregularity_index": 0.3634835469545793
+      },
+      {
+        "frame": 181,
+        "lesion_area_mm2": 16.61701685523133,
+        "lesion_diameter_mm": 4.5997220541692805,
+        "lesion_irregularity_index": 0.36747529832493087
+      },
+      {
+        "frame": 182,
+        "lesion_area_mm2": 17.21310406502593,
+        "lesion_diameter_mm": 4.681495998421081,
+        "lesion_irregularity_index": 0.37171042491274997
+      },
+      {
+        "frame": 183,
+        "lesion_area_mm2": 25.72158122850579,
+        "lesion_diameter_mm": 5.722738363165943,
+        "lesion_irregularity_index": 0.48144843289407835
+      },
+      {
+        "frame": 184,
+        "lesion_area_mm2": 25.02067436768348,
+        "lesion_diameter_mm": 5.644228205953057,
+        "lesion_irregularity_index": 0.4778013596335551
+      },
+      {
+        "frame": 185,
+        "lesion_area_mm2": 24.695656571236764,
+        "lesion_diameter_mm": 5.607449199921247,
+        "lesion_irregularity_index": 0.4757597101496094
+      },
+      {
+        "frame": 186,
+        "lesion_area_mm2": 24.60268816836457,
+        "lesion_diameter_mm": 5.596884444291277,
+        "lesion_irregularity_index": 0.4767717361568251
+      },
+      {
+        "frame": 187,
+        "lesion_area_mm2": 24.215299370360565,
+        "lesion_diameter_mm": 5.552645922976141,
+        "lesion_irregularity_index": 0.4823474464148406
+      },
+      {
+        "frame": 188,
+        "lesion_area_mm2": 24.01847427567141,
+        "lesion_diameter_mm": 5.530033566985745,
+        "lesion_irregularity_index": 0.4816036242838302
+      },
+      {
+        "frame": 190,
+        "lesion_area_mm2": 22.40151124919165,
+        "lesion_diameter_mm": 5.340645090651541,
+        "lesion_irregularity_index": 0.4863761345616755
+      },
+      {
+        "frame": 191,
+        "lesion_area_mm2": 21.139601307065718,
+        "lesion_diameter_mm": 5.188041667536143,
+        "lesion_irregularity_index": 0.7580313357702614
+      },
+      {
+        "frame": 192,
+        "lesion_area_mm2": 20.550973700401507,
+        "lesion_diameter_mm": 5.115301789549031,
+        "lesion_irregularity_index": 0.7567343224111864
+      },
+      {
+        "frame": 193,
+        "lesion_area_mm2": 18.595674373895896,
+        "lesion_diameter_mm": 4.865875869138314,
+        "lesion_irregularity_index": 0.7557855152275282
+      },
+      {
+        "frame": 194,
+        "lesion_area_mm2": 19.94289584275011,
+        "lesion_diameter_mm": 5.039055826593303,
+        "lesion_irregularity_index": 0.7558981842226984
+      },
+      {
+        "frame": 195,
+        "lesion_area_mm2": 9.074708971447317,
+        "lesion_diameter_mm": 3.3991584722412806,
+        "lesion_irregularity_index": 0.6209557886036087
+      },
+      {
+        "frame": 196,
+        "lesion_area_mm2": 9.771140589159849,
+        "lesion_diameter_mm": 3.5271805447531537,
+        "lesion_irregularity_index": 0.6209236004253122
+      },
+      {
+        "frame": 197,
+        "lesion_area_mm2": 10.707709662884334,
+        "lesion_diameter_mm": 3.6923541780721894,
+        "lesion_irregularity_index": 0.6208816573553868
+      },
+      {
+        "frame": 198,
+        "lesion_area_mm2": 7.123964526510537,
+        "lesion_diameter_mm": 3.0117292956777715,
+        "lesion_irregularity_index": 0.7030224802857961
+      },
+      {
+        "frame": 199,
+        "lesion_area_mm2": 6.3336611584018785,
+        "lesion_diameter_mm": 2.8397654568344888,
+        "lesion_irregularity_index": 0.7031602416997902
+      },
+      {
+        "frame": 200,
+        "lesion_area_mm2": 5.702604140141141,
+        "lesion_diameter_mm": 2.6945836597140866,
+        "lesion_irregularity_index": 0.7034781147240097
+      },
+      {
+        "frame": 201,
+        "lesion_area_mm2": 7.781643566149838,
+        "lesion_diameter_mm": 3.1476811006606003,
+        "lesion_irregularity_index": 0.3346043608882032
+      },
+      {
+        "frame": 202,
+        "lesion_area_mm2": 7.277480896111724,
+        "lesion_diameter_mm": 3.044006646343621,
+        "lesion_irregularity_index": 0.33420598637922605
+      },
+      {
+        "frame": 203,
+        "lesion_area_mm2": 6.957868762063256,
+        "lesion_diameter_mm": 2.976412883814413,
+        "lesion_irregularity_index": 0.333870210230921
+      },
+      {
+        "frame": 204,
+        "lesion_area_mm2": 7.6006740855534485,
+        "lesion_diameter_mm": 3.1108646406377796,
+        "lesion_irregularity_index": 0.5142923464296791
+      },
+      {
+        "frame": 205,
+        "lesion_area_mm2": 7.520333782995746,
+        "lesion_diameter_mm": 3.0943798024996814,
+        "lesion_irregularity_index": 0.5149814968490611
+      },
+      {
+        "frame": 206,
+        "lesion_area_mm2": 8.02679362443192,
+        "lesion_diameter_mm": 3.1968783305053705,
+        "lesion_irregularity_index": 0.512624105734311
+      },
+      {
+        "frame": 207,
+        "lesion_area_mm2": 13.210537252120048,
+        "lesion_diameter_mm": 4.10124108491518,
+        "lesion_irregularity_index": 0.8220328752462618
+      },
+      {
+        "frame": 208,
+        "lesion_area_mm2": 10.809663241606032,
+        "lesion_diameter_mm": 3.7098909289199984,
+        "lesion_irregularity_index": 0.821851142254394
+      },
+      {
+        "frame": 209,
+        "lesion_area_mm2": 10.417072471202218,
+        "lesion_diameter_mm": 3.6418990390600765,
+        "lesion_irregularity_index": 0.8217188989447375
+      },
+      {
+        "frame": 210,
+        "lesion_area_mm2": 0.2842220369020376,
+        "lesion_diameter_mm": 0.6015669014073589,
+        "lesion_irregularity_index": 0.3977996717613901
+      },
+      {
+        "frame": 211,
+        "lesion_area_mm2": 0.28005352091702385,
+        "lesion_diameter_mm": 0.5971391943875991,
+        "lesion_irregularity_index": 0.39443316423961605
+      },
+      {
+        "frame": 212,
+        "lesion_area_mm2": 0.2833470090701664,
+        "lesion_diameter_mm": 0.6006401725081072,
+        "lesion_irregularity_index": 0.39178937873276043
+      },
+      {
+        "frame": 213,
+        "lesion_area_mm2": 0.3401388847351545,
+        "lesion_diameter_mm": 0.6580868322242241,
+        "lesion_irregularity_index": 0.30446355344654796
+      },
+      {
+        "frame": 214,
+        "lesion_area_mm2": 0.34405116140886616,
+        "lesion_diameter_mm": 0.6618606682058005,
+        "lesion_irregularity_index": 0.3011753263705311
+      },
+      {
+        "frame": 215,
+        "lesion_area_mm2": 0.378384757253464,
+        "lesion_diameter_mm": 0.6940997306296305,
+        "lesion_irregularity_index": 0.2907888603224136
+      },
+      {
+        "frame": 216,
+        "lesion_area_mm2": 14.42199443701546,
+        "lesion_diameter_mm": 4.285166698176235,
+        "lesion_irregularity_index": 0.43937149822329424
+      },
+      {
+        "frame": 217,
+        "lesion_area_mm2": 14.774950948897791,
+        "lesion_diameter_mm": 4.337286227545858,
+        "lesion_irregularity_index": 0.4391224366210553
+      },
+      {
+        "frame": 218,
+        "lesion_area_mm2": 15.786745604003297,
+        "lesion_diameter_mm": 4.483336791463584,
+        "lesion_irregularity_index": 0.4399393345782536
+      },
+      {
+        "frame": 220,
+        "lesion_area_mm2": 13.073403797517171,
+        "lesion_diameter_mm": 4.079898858953456,
+        "lesion_irregularity_index": 0.7383023193763427
+      },
+      {
+        "frame": 221,
+        "lesion_area_mm2": 13.897407384059997,
+        "lesion_diameter_mm": 4.2065102698887635,
+        "lesion_irregularity_index": 0.7391383160951848
+      },
+      {
+        "frame": 222,
+        "lesion_area_mm2": 17.75785805742365,
+        "lesion_diameter_mm": 4.754998118664794,
+        "lesion_irregularity_index": 0.6147236289783222
+      },
+      {
+        "frame": 223,
+        "lesion_area_mm2": 18.277958007093495,
+        "lesion_diameter_mm": 4.824128826186148,
+        "lesion_irregularity_index": 0.6152044632672257
+      },
+      {
+        "frame": 224,
+        "lesion_area_mm2": 19.182903538039277,
+        "lesion_diameter_mm": 4.9421079882446595,
+        "lesion_irregularity_index": 0.6153652455574068
+      },
+      {
+        "frame": 225,
+        "lesion_area_mm2": 8.439688705779465,
+        "lesion_diameter_mm": 3.278070378355709,
+        "lesion_irregularity_index": 0.4104959507814939
+      },
+      {
+        "frame": 226,
+        "lesion_area_mm2": 9.689765495569905,
+        "lesion_diameter_mm": 3.512462470713376,
+        "lesion_irregularity_index": 0.4098446081443745
+      },
+      {
+        "frame": 227,
+        "lesion_area_mm2": 9.61538087035942,
+        "lesion_diameter_mm": 3.498954581275902,
+        "lesion_irregularity_index": 0.40988735190071024
+      },
+      {
+        "frame": 228,
+        "lesion_area_mm2": 15.800698258883793,
+        "lesion_diameter_mm": 4.485317587154658,
+        "lesion_irregularity_index": 0.7826193352720299
+      },
+      {
+        "frame": 229,
+        "lesion_area_mm2": 16.09306467860922,
+        "lesion_diameter_mm": 4.526624166504872,
+        "lesion_irregularity_index": 0.7843036624847162
+      },
+      {
+        "frame": 230,
+        "lesion_area_mm2": 16.25986008041235,
+        "lesion_diameter_mm": 4.550021631403708,
+        "lesion_irregularity_index": 0.785836376048715
+      },
+      {
+        "frame": 231,
+        "lesion_area_mm2": 12.00507099089398,
+        "lesion_diameter_mm": 3.9096459076186374,
+        "lesion_irregularity_index": 0.4922143903098991
+      },
+      {
+        "frame": 232,
+        "lesion_area_mm2": 12.493905579714852,
+        "lesion_diameter_mm": 3.9884501566749266,
+        "lesion_irregularity_index": 0.4921567780318318
+      },
+      {
+        "frame": 233,
+        "lesion_area_mm2": 12.948878463932877,
+        "lesion_diameter_mm": 4.060421667788809,
+        "lesion_irregularity_index": 0.4921519336637078
+      },
+      {
+        "frame": 234,
+        "lesion_area_mm2": 23.588639805794145,
+        "lesion_diameter_mm": 5.480327454381816,
+        "lesion_irregularity_index": 0.7280974768426738
+      },
+      {
+        "frame": 235,
+        "lesion_area_mm2": 22.67165089927508,
+        "lesion_diameter_mm": 5.372749991334749,
+        "lesion_irregularity_index": 0.7338396182680959
+      },
+      {
+        "frame": 236,
+        "lesion_area_mm2": 24.271966548589138,
+        "lesion_diameter_mm": 5.559139109444261,
+        "lesion_irregularity_index": 0.7303136154495184
+      },
+      {
+        "frame": 237,
+        "lesion_area_mm2": 8.379310144428713,
+        "lesion_diameter_mm": 3.2663234734923523,
+        "lesion_irregularity_index": 0.3444026753954962
+      },
+      {
+        "frame": 238,
+        "lesion_area_mm2": 8.496671419813666,
+        "lesion_diameter_mm": 3.2891181265390608,
+        "lesion_irregularity_index": 0.3453501876634454
+      },
+      {
+        "frame": 239,
+        "lesion_area_mm2": 8.614100285089538,
+        "lesion_diameter_mm": 3.3117688816236015,
+        "lesion_irregularity_index": 0.34638086501870313
+      },
+      {
+        "frame": 240,
+        "lesion_area_mm2": 7.9152128657712515,
+        "lesion_diameter_mm": 3.1745806062685653,
+        "lesion_irregularity_index": 0.41630608353609955
+      },
+      {
+        "frame": 241,
+        "lesion_area_mm2": 8.004508930801386,
+        "lesion_diameter_mm": 3.1924375180858435,
+        "lesion_irregularity_index": 0.4164059917444477
+      }
+    ],
+    "exports": {
+      "missing": {
+        "frame": 0,
+        "sr_bytes": 2128,
+        "fhir_resources": 5,
+        "measurements": {}
+      },
+      "measured": {
+        "frame": 12,
+        "sr_bytes": 3390,
+        "fhir_resources": 5,
+        "measurements": {
+          "lesion-area": 8.7377468,
+          "lesion-diameter": 3.3354527,
+          "lesion-irregularity": 0.51199973
+        }
+      },
+      "lost": {
+        "frame": 48,
+        "sr_bytes": 2130,
+        "fhir_resources": 5,
+        "measurements": {}
+      }
+    },
+    "session_entries": 30
+  },
+  "ledger": {
+    "entries": 50000,
+    "payload_bytes": 256,
+    "append_per_s": 40526,
+    "verify_per_s": 85713,
+    "valid": true,
+    "tamper_detected": true
+  },
+  "browser": {
+    "product": "Chrome/159.0.8154.113",
+    "local_http_requests": 17,
+    "sr_bytes": 3392,
+    "fhir_bytes": 2269,
+    "audit_verified": true,
+    "external_requests": 0,
+    "console_errors": 0,
+    "offline_requests": 0
+  }
+}

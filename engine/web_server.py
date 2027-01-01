@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 29
+HEALTH_SCHEMA_VERSION = 30
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS +
                              ("frames_processed",))
 
 
@@ -582,6 +582,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
         # An unopened session has no covered quadrants. Unsupported backends stay null.
         **(AV21_IDLE if state == "idle" and backend is None else {}),
+        **(dict.fromkeys(AV23_FIELDS, 0) | {"clinical_interlock_active": False}
+           if state == "idle" and backend is None else {}),
     }
 
 
@@ -624,6 +626,7 @@ class _RunContext:
         self.chrome_trace = '{"traceEvents":[]}'
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
         self.dicom_sc = None
+        self.clinical_exports = {}
         self.health_snapshot = None
 
 
@@ -682,6 +685,7 @@ class CompareEngine:
         hud_style="precision",
         hud_trail=True,
         hud_radar=True,
+        camera_intrinsics=None,
     ):
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
@@ -749,6 +753,7 @@ class CompareEngine:
         self.gpu_id = gpu_id
         self.io_binding = io_binding
         self.forceps_span_mm = forceps_span_mm
+        self.camera_intrinsics = camera_intrinsics
         self.video_dir = Path(video_dir)
         self.model_path = Path(model_path)
         self.models = {
@@ -1019,6 +1024,11 @@ class CompareEngine:
                 ctx.dicom_sc = ctx.native_engine.export_dicom_sc()
             except (CppCoreError, OSError):
                 pass  # A missing frame, unavailable exporter or unwritable path must not prevent teardown.
+            for name in ("export_dicom_sr", "export_fhir", "verify_audit"):
+                try:
+                    ctx.clinical_exports[name] = getattr(ctx.native_engine, name)()
+                except (CppCoreError, OSError, ValueError, AttributeError):
+                    pass
             try:
                 # EOF health must be captured before stop changes the core state.
                 self._health_locked(ctx)
@@ -1207,6 +1217,16 @@ class CompareEngine:
                 return ctx.native_engine.export_perfetto_trace()
             return ctx.perfetto_trace
 
+    def clinical_export(self, name):
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.native_engine is not None:
+                return getattr(ctx.native_engine, name)()
+            if name not in ctx.clinical_exports:
+                raise CppCoreStateError("No native clinical snapshot")
+            return ctx.clinical_exports[name]
+
     def export_dicom_sc(self):
         with self._lock:
             ctx = self._ctx
@@ -1267,7 +1287,7 @@ class CompareEngine:
                         privacy_mode=self.privacy_mode, hud_style=self.hud_style,
                         hud_trail=self.hud_trail, hud_radar=self.hud_radar,
                         ep=self.ep, gpu_id=self.gpu_id, io_binding=self.io_binding,
-                        forceps_span_mm=self.forceps_span_mm,
+                        forceps_span_mm=self.forceps_span_mm, camera_intrinsics=self.camera_intrinsics,
                         latency_target_ms=self.latency_target_ms,
                     )
                     with ctx.condition:
@@ -1802,6 +1822,7 @@ def create_app(
     hud_style="precision",
     hud_trail=True,
     hud_radar=True,
+    camera_intrinsics=None,
 ):
     _validate_av16_config(kalman_track, fec_group)
     _validate_fused_frontend(fused_frontend)
@@ -1831,7 +1852,7 @@ def create_app(
                 seg_model=seg_model,
                 latency_target_ms=latency_target_ms,
                 right_only=right_only,
-                forceps_span_mm=forceps_span_mm,
+                forceps_span_mm=forceps_span_mm, camera_intrinsics=camera_intrinsics,
                 phi_mask=phi_mask, mine_dir=mine_dir,
                 demuxer=demuxer, record_mp4_path=record_mp4_path,
                 stream_codec=stream_codec,
@@ -2131,6 +2152,34 @@ def create_app(
             "Cache-Control": "no-store",
         })
 
+    def clinical_response(name, media_type, filename=None):
+        engine = app.state.active_engine
+        headers = {"Cache-Control": "no-store"}
+        try:
+            if engine is None or not hasattr(engine, "clinical_export"):
+                raise CppCoreStateError("No native session")
+            value = engine.clinical_export(name)
+        except (CppCoreStateError, CppCoreUnsupportedError):
+            return JSONResponse({"detail": "Native snapshot unavailable"}, status_code=409, headers=headers)
+        except (CppCoreError, OSError, ValueError):
+            return JSONResponse({"detail": "Clinical export failed"}, status_code=500, headers=headers)
+        if filename:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response = Response if isinstance(value, bytes) else JSONResponse
+        return response(content=value, media_type=media_type, headers=headers)
+
+    @app.get("/api/export/dicom-sr-dcm")
+    def api_export_dicom_sr():
+        return clinical_response("export_dicom_sr", "application/dicom", "endoscope_dicom_sr_tid1500.dcm")
+
+    @app.get("/api/export/fhir")
+    def api_export_fhir():
+        return clinical_response("export_fhir", "application/fhir+json", "endoscope_fhir_r4_bundle.json")
+
+    @app.get("/api/audit/verify")
+    def api_verify_audit():
+        return clinical_response("verify_audit", "application/json")
+
     @app.get("/api/trace/chrome")
     def api_chrome_trace():
         engine = app.state.active_engine
@@ -2326,11 +2375,17 @@ if __name__ == "__main__":
     parser.add_argument("--ep", choices=("auto", "cpu", "dml", "openvino"), default="auto")
     parser.add_argument("--gpu-id", type=int, default=0, help="DirectML adapter index")
     parser.add_argument("--no-io-binding", action="store_true")
+    camera_options = ("camera-fx", "camera-fy", "camera-cx", "camera-cy",
+                      "camera-dist-k1", "camera-dist-k2", "working-dist-mm")
+    for option in camera_options:
+        parser.add_argument("--" + option, type=float, default=0)
     parser.add_argument("--forceps-span-mm", type=float, default=7.0)
     parser.add_argument("--latency-target-ms", type=float, default=120.0)
     parser.add_argument("--right-only", action="store_true", help="Forward C++ RTAV/RTFR without the FIFO baseline")
     args = parser.parse_args()
-    app = create_app(seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
+    camera = tuple(getattr(args, name.replace("-", "_")) for name in camera_options)
+    app = create_app(camera_intrinsics=camera if any(camera) else None,
+                     seg_model=args.seg_model, latency_target_ms=args.latency_target_ms,
                      right_only=args.right_only, forceps_span_mm=args.forceps_span_mm,
                      depth_model=args.depth_model, ep=args.ep, gpu_id=args.gpu_id,
                      phi_mask=args.phi_mask, mine_dir=args.mine_dir, io_binding=not args.no_io_binding,

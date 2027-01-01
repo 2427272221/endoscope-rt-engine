@@ -731,6 +731,16 @@
     traceExportBtn: document.getElementById("traceExportBtn"),
     chromeTraceBtn: document.getElementById("chromeTraceBtn"),
     watchdogBadge: document.getElementById("watchdogBadge"),
+    interlockAlert: document.getElementById("interlockAlert"),
+    interlockState: document.getElementById("interlockState"),
+    lesionDiameter: document.getElementById("lesionDiameter"),
+    lesionArea: document.getElementById("lesionArea"),
+    lesionIrregularity: document.getElementById("lesionIrregularity"),
+    auditLength: document.getElementById("auditLength"),
+    auditResult: document.getElementById("auditResult"),
+    auditVerifyBtn: document.getElementById("auditVerifyBtn"),
+    dicomBinaryBtn: document.getElementById("dicomBinaryBtn"),
+    fhirBtn: document.getElementById("fhirBtn"),
     hotpathAllocCount: document.getElementById("hotpathAllocCount"),
     peakWorkingSet: document.getElementById("peakWorkingSet"),
     watchdogTrips: document.getElementById("watchdogTrips"),
@@ -1009,6 +1019,80 @@
   }
 
   const sweepPath = [];
+  const clinicalPending = new Set();
+  function clinicalSnapshot(frame) {
+    const diameter = frame?.lesion_diameter_mm, area = frame?.lesion_area_mm2;
+    const index = frame?.lesion_irregularity_index;
+    const measured = Number.isFinite(diameter) && diameter > 0 && Number.isFinite(area) && area > 0;
+    return {
+      clinical_interlock_active: nativeFlag(frame?.clinical_interlock_active),
+      audit_chain_length: nativeCount(frame?.audit_chain_length),
+      lesion_diameter_mm: measured ? diameter : null,
+      lesion_area_mm2: measured ? area : null,
+      lesion_irregularity_index: measured && Number.isFinite(index) && index >= 0 && index <= 1 ? index : null,
+    };
+  }
+
+  function updateClinical(frame) {
+    const s = clinicalSnapshot(frame), limited = s.clinical_interlock_active;
+    dom.interlockAlert.hidden = limited !== true;
+    dom.interlockState.dataset.limited = String(limited);
+    dom.interlockState.textContent = limited === null ? "等待遥测" : limited ? "AI 受限" : "未触发";
+    dom.lesionDiameter.textContent = s.lesion_diameter_mm === null ? "--" : s.lesion_diameter_mm.toFixed(2) + " mm";
+    dom.lesionArea.textContent = s.lesion_area_mm2 === null ? "--" : s.lesion_area_mm2.toFixed(2) + " mm²";
+    dom.lesionIrregularity.textContent = s.lesion_irregularity_index?.toFixed(3) ?? "--";
+    dom.auditLength.textContent = s.audit_chain_length ?? "--";
+    for (const btn of [dom.dicomBinaryBtn, dom.fhirBtn, dom.auditVerifyBtn])
+      btn.disabled = !(s.audit_chain_length > 0) || clinicalPending.has(btn);
+  }
+
+  async function clinicalRequest(btn, path, mime, filename) {
+    if (btn.disabled || clinicalPending.has(btn)) return;
+    const revision = av8HealthRevision;
+    clinicalPending.add(btn);
+    btn.disabled = true;
+    try {
+      const response = await fetch(API_ORIGIN + path, { cache: "no-store" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== mime)
+        throw new Error("响应格式异常");
+      if (!filename) {
+        const data = await response.json();
+        if (revision !== av8HealthRevision) return;
+        if (typeof data.valid !== "boolean" || nativeCount(data.chain_length) === null ||
+            !/^[0-9a-f]{64}$/.test(data.head_hash)) throw new Error("审计响应无效");
+        dom.auditResult.dataset.valid = String(data.valid);
+        dom.auditResult.textContent = "SHA-256 · " + (data.valid ? "校验通过" : "校验失败") +
+          " · " + data.chain_length + " 条 · " + data.head_hash.slice(0, 12);
+        dom.auditResult.title = data.head_hash;
+        return;
+      }
+      const blob = await response.blob();
+      if (revision !== av8HealthRevision) return;
+      if (!blob.size) throw new Error("导出为空");
+      const anchor = document.createElement("a");
+      const url = URL.createObjectURL(blob);
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setNotice("已下载研究快照，分享前请检查可识别信息。", "info");
+    } catch (error) {
+      if (revision !== av8HealthRevision) return;
+      if (!filename) {
+        dom.auditResult.dataset.valid = "false";
+        dom.auditResult.textContent = "SHA-256 · 无法校验";
+        dom.auditResult.title = "";
+      }
+      setNotice("无法读取研究快照 · " + error.message, "error");
+    } finally {
+      clinicalPending.delete(btn);
+      updateClinical(latest.right);
+    }
+  }
+
   function safetySnapshot(frame) {
     const state = nativeCount(frame?.watchdog_state);
     return {
@@ -3037,6 +3121,8 @@
         }
         if (health.watchdog_state != null && (latest.right.watchdog_state == null ||
             health.frame_index === latest.right.frame_index)) Object.assign(latest.right, safetySnapshot(health));
+        if (health.clinical_interlock_active != null && health.frame_index === latest.right.frame_index)
+          Object.assign(latest.right, clinicalSnapshot(health));
         // P25 output modes and P26 layers may arrive on different transports.
         const { hud_trail_active, hud_radar_active, active_track_trail_len, ...modes } = av18Snapshot(health);
         const right = latest.right;
@@ -3258,6 +3344,7 @@
     for (const [key, value] of Object.entries(av15Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av16Readout(right))) dom[key].textContent = value;
     const safety = safetyReadout(right);
+    updateClinical(right);
     dom.watchdogBadge.textContent = safety.label;
     dom.watchdogBadge.dataset.level = safety.level;
     dom.hotpathAllocCount.textContent = safety.allocations;
@@ -3468,6 +3555,10 @@
     lesionGroups.clear();
     lastClipCount = null;
     dom.dicomSrBtn.disabled = true;
+    updateClinical(null);
+    dom.auditResult.textContent = "SHA-256 · 尚未校验";
+    dom.auditResult.title = "";
+    dom.auditResult.dataset.valid = "";
     latencyUpdate = 0;
     lastObservedId = null;
     lastDegraded = null;
@@ -5550,6 +5641,12 @@
       exportDicomSr();
     });
     dom.dicomExportBtn.addEventListener("click", exportDicom);
+    dom.dicomBinaryBtn.addEventListener("click", () => clinicalRequest(dom.dicomBinaryBtn,
+      "/api/export/dicom-sr-dcm", "application/dicom", "endoscope_dicom_sr_tid1500.dcm"));
+    dom.fhirBtn.addEventListener("click", () => clinicalRequest(dom.fhirBtn,
+      "/api/export/fhir", "application/fhir+json", "endoscope_fhir_r4_bundle.json"));
+    dom.auditVerifyBtn.addEventListener("click", () => clinicalRequest(dom.auditVerifyBtn,
+      "/api/audit/verify", "application/json"));
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
     dom.chromeTraceBtn.addEventListener("click", exportPerfettoTrace);

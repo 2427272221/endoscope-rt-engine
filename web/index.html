@@ -124,6 +124,7 @@
               </div>
             </header>
             <div class="viewport" id="rightViewport">
+          <div id="interlockAlert" class="interlock-alert" role="alert" hidden>AI 受限，请查看原始光学图像</div>
               <canvas id="rightFrameCanvas" aria-label="Optimized video feed"></canvas>
               <canvas id="opticalFilterCanvas" aria-hidden="true" hidden></canvas>
               <canvas id="opticalOverlayCanvas" aria-hidden="true"></canvas>
@@ -326,6 +327,22 @@
               </div>
               <button id="chromeTraceBtn" type="button" class="btn btn-quiet" disabled>Export Perfetto Trace</button>
             </div>
+          <section class="safety-strip clinical-panel" aria-label="P30 research measurements">
+            <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
+            <div class="qc-readout stream-readout resource-readout mono">
+              <div>等效直径 <strong id="lesionDiameter">--</strong></div>
+              <div>投影面积 <strong id="lesionArea">--</strong></div>
+              <div>不规则度 <strong id="lesionIrregularity">--</strong></div>
+              <div>审计记录 <strong id="auditLength">--</strong></div>
+            </div>
+            <p class="research-note">仅供研究。未接入测距传感器，名义工作距离下的数值为标定近似值。缺测显示为 --。</p>
+            <div class="clinical-actions">
+              <button id="dicomBinaryBtn" class="btn btn-quiet" type="button" disabled>DICOM SR · TID 1500</button>
+              <button id="fhirBtn" class="btn btn-quiet" type="button" disabled>FHIR R4</button>
+              <button id="auditVerifyBtn" class="btn btn-quiet" type="button" disabled>校验审计链</button>
+            </div>
+            <p class="research-note" id="auditResult" role="status">SHA-256 · 尚未校验</p>
+          </section>
           <div class="qc-readout stream-readout resource-readout">
             <div>Privacy Mask <strong id="privacyMaskMode">--</strong></div>
             <div>HUD Style <strong id="hudStyleMode">--</strong></div>

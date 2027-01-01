@@ -618,7 +618,27 @@ class RtTelemetryP29(RtTelemetryP28):
 
 
 AV22_FIELDS = tuple(name for name, _ in RtTelemetryP29._fields_)
-_EXTENDED_POLLS = (("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+
+
+class RtTelemetryP30(RtTelemetryP29):
+    _fields_ = [
+        ("clinical_interlock_active", c_int32), ("audit_chain_length", c_uint32),
+        ("lesion_area_mm2", c_double), ("lesion_irregularity_index", c_double),
+        ("lesion_diameter_mm", c_double),
+    ]
+
+    def av23_dict(self):
+        return {
+            "clinical_interlock_active": bool(self.clinical_interlock_active),
+            "audit_chain_length": int(self.audit_chain_length),
+            "lesion_diameter_mm": float(self.lesion_diameter_mm),
+            "lesion_area_mm2": float(self.lesion_area_mm2),
+            "lesion_irregularity_index": float(self.lesion_irregularity_index),
+        }
+
+
+AV23_FIELDS = tuple(name for name, _ in RtTelemetryP30._fields_)
+_EXTENDED_POLLS = (("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1009,6 +1029,16 @@ class _CoreLibrary:
         if hasattr(lib, "rt_engine_configure_p12"):
             lib.rt_engine_configure_p12.argtypes = [c_void_p, c_int32, c_char_p, c_char_p]
             lib.rt_engine_configure_p12.restype = c_int32
+        for name, args, result in (
+            ("rt_engine_export_dicom_sr", [c_void_p, c_char_p], c_int32),
+            ("rt_engine_get_dicom_sr", [c_void_p, POINTER(c_uint32)], POINTER(c_uint8)),
+            ("rt_engine_get_fhir_bundle_json", [c_void_p], c_char_p),
+            ("rt_engine_get_audit_verify_json", [c_void_p], c_char_p),
+            ("rt_engine_configure_camera_intrinsics", [c_void_p] + [c_double] * 7, c_int32),
+        ):
+            function = getattr(lib, name, None)
+            if function is not None:
+                function.argtypes, function.restype = args, result
         if hasattr(lib, "rt_engine_get_health_json"):
             lib.rt_engine_get_health_json.argtypes = [c_void_p]
             lib.rt_engine_get_health_json.restype = c_char_p
@@ -1220,6 +1250,7 @@ class CppCoreEngine:
         hud_style="precision",
         hud_trail=True,
         hud_radar=True,
+        camera_intrinsics=None,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1361,6 +1392,8 @@ class CppCoreEngine:
                 self.set_jpeg_quality(jpeg_quality)
             if seg_model is not None or latency_target_ms != 120.0:
                 self.configure_stage2(seg_model, latency_target_ms)
+            if camera_intrinsics is not None:
+                self.configure_camera_intrinsics(*camera_intrinsics)
             if forceps_span_mm != 7.0:
                 if not isinstance(self._telemetry, RtTelemetryP5):
                     raise CppCoreError("Forceps calibration requires the P5 DLL")
@@ -1426,6 +1459,7 @@ class CppCoreEngine:
         hud_style="precision",
         hud_trail=True,
         hud_radar=True,
+        camera_intrinsics=None,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1435,7 +1469,7 @@ class CppCoreEngine:
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
-                   privacy_mode, hud_style, hud_trail, hud_radar)
+                   privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics)
 
     def _reset_sweep(self):
         # The borrowed view persists across starts, before the next frame is polled.
@@ -1446,6 +1480,16 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP29):
             for key in AV22_FIELDS:
                 setattr(self._telemetry, key, 0)
+
+        if isinstance(self._telemetry, RtTelemetryP30):
+            for key in AV23_FIELDS:
+                setattr(self._telemetry, key, 0)
+
+    def av23_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP30):
+                raise CppCoreUnsupportedError("AV23 telemetry requires the P30 DLL")
+            return self._telemetry.av23_dict()
 
     def av22_telemetry(self):
         with self._lock:
@@ -1800,6 +1844,41 @@ class CppCoreEngine:
             return self._check(self._lib.rt_engine_configure_p11(
                 self._require_handle(), clock_domain.encode("ascii"), int(burn_osd), int(live_loop),
                 io_timeout_ms), "rt_engine_configure_p11")
+
+    def _clinical_function(self, name):
+        function = getattr(self._lib, name, None)
+        if function is None:
+            raise CppCoreUnsupportedError(f"{name} requires the P30 DLL")
+        return function
+
+    def configure_camera_intrinsics(self, fx, fy, cx, cy, k1, k2, working_dist_mm):
+        values = (fx, fy, cx, cy, k1, k2, working_dist_mm)
+        if not all(math.isfinite(v) for v in values) or (any(values) and min(fx, fy, working_dist_mm) <= 0):
+            raise ValueError("Camera requires finite intrinsics and positive focal lengths and distance")
+        with self._lock:
+            name = "rt_engine_configure_camera_intrinsics"
+            self._check(self._clinical_function(name)(self._require_handle(), *values), name)
+
+    def export_dicom_sr(self):
+        with self._lock:
+            size = c_uint32()
+            data = self._clinical_function("rt_engine_get_dicom_sr")(self._require_handle(), byref(size))
+            if not data or not size.value:
+                raise CppCoreStateError("DICOM SR export requires a frame")
+            return ctypes.string_at(data, size.value)
+
+    def _clinical_json(self, name):
+        with self._lock:
+            raw = self._clinical_function(name)(self._require_handle())
+            if not raw:
+                raise CppCoreStateError("Clinical snapshot unavailable")
+            return json.loads(raw)
+
+    def export_fhir(self):
+        return self._clinical_json("rt_engine_get_fhir_bundle_json")
+
+    def verify_audit(self):
+        return self._clinical_json("rt_engine_get_audit_verify_json")
 
     def export_dicom_sc(self):
         """Return the cached, OSD-composited research Secondary Capture dataset."""

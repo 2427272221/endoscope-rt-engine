@@ -1847,6 +1847,10 @@ void test_av19_hud();
 void test_av22_arena();
 void test_av22_watchdog();
 void test_av22_blackbox();
+void test_av23_sha256();
+void test_av23_audit();
+void test_av23_camera();
+void test_av23_interlock();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1908,6 +1912,10 @@ int main(int argc, char** argv) {
         {"av22_arena", test_av22_arena},
         {"av22_watchdog", test_av22_watchdog},
         {"av22_blackbox", test_av22_blackbox},
+        {"av23_sha256", test_av23_sha256},
+        {"av23_audit", test_av23_audit},
+        {"av23_camera", test_av23_camera},
+        {"av23_interlock", test_av23_interlock},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

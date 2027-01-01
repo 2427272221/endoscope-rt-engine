@@ -356,6 +356,13 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine);
 
 /* Snapshot export is safe concurrently with frame publication. Requires a frame. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_dicom_sc(void* engine, const char* path);
+/* Binary DICOM SR TID 1500 export, requires a published frame. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_export_dicom_sr(void* engine, const char* path);
+/* Borrowed Part 10 bytes, valid until the next SR call on this thread. */
+RT_CORE_API const uint8_t* RT_CORE_CALL rt_engine_get_dicom_sr(void* engine, uint32_t* length);
+/* Borrowed UTF-8 JSON, valid until the next call on the same thread. */
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_fhir_bundle_json(void* engine);
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_audit_verify_json(void* engine);
 
 /* Stopped only; auto falls back to synthetic, explicit wasapi reports failure. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_audio(
@@ -388,6 +395,9 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_ep_device_label(void* engine);
 
 /* Configure before start. Inject one measured tip distance before a paused step. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_set_forceps_span_mm(void* engine, float span_mm);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_camera_intrinsics(
+    void* engine, double fx, double fy, double cx, double cy, double k1, double k2,
+    double nominal_working_distance_mm);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_inject_forceps_span_px(void* engine, float span_px);
 
 /* Configure before start or replace while paused. Empty path selects the built-in segmenter. */
@@ -765,6 +775,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p29(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_watchdog(void* engine, int32_t timeout_ms, int32_t stall_frames);
+
+/* P30, 2560 bytes. Clinical safety and morphology are append-only P30 fields. */
+typedef struct RtTelemetryP30 {
+    RtTelemetryP29 p29;
+    int32_t clinical_interlock_active;
+    uint32_t audit_chain_length;
+    double lesion_area_mm2;
+    double lesion_irregularity_index;
+    double lesion_diameter_mm;
+} RtTelemetryP30;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p30(
+    void* engine, RtTelemetryP30* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_chrome_trace_json(void* engine);
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(

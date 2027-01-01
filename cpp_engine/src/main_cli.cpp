@@ -56,6 +56,8 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
+                << "  [--camera-fx N] [--camera-fy N] [--camera-cx N] [--camera-cy N]\n"
+                << "  [--camera-dist-k1 N] [--camera-dist-k2 N] [--working-dist-mm N]\n"
                 << "  [--watchdog-timeout-ms 150] [--watchdog-test-stall-frames N]\n"
         << "  [--chrome-trace path] [--no-frame-arena]\n"
         << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
@@ -269,6 +271,20 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             if (!std::isfinite(config.forceps_span_mm) || config.forceps_span_mm <= 0) {
                 throw std::invalid_argument("--forceps-span-mm must be positive");
             }
+        } else if (flag == "--camera-fx") {
+            config.camera_fx = to_double(value, "--camera-fx");
+        } else if (flag == "--camera-fy") {
+            config.camera_fy = to_double(value, "--camera-fy");
+        } else if (flag == "--camera-cx") {
+            config.camera_cx = to_double(value, "--camera-cx");
+        } else if (flag == "--camera-cy") {
+            config.camera_cy = to_double(value, "--camera-cy");
+        } else if (flag == "--camera-dist-k1") {
+            config.camera_dist_k1 = to_double(value, "--camera-dist-k1");
+        } else if (flag == "--camera-dist-k2") {
+            config.camera_dist_k2 = to_double(value, "--camera-dist-k2");
+        } else if (flag == "--working-dist-mm") {
+            config.working_dist_mm = to_double(value, "--working-dist-mm");
         } else if (flag == "--forceps-replay") {
             config.forceps_replay = value;
         } else if (flag == "--latency-target-ms") {
@@ -342,6 +358,16 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
     }
     if (config.threads < 0) {
         throw std::invalid_argument("--threads must be non-negative");
+    }
+    if (!std::isfinite(config.camera_fx) || !std::isfinite(config.camera_fy) ||
+        !std::isfinite(config.camera_cx) || !std::isfinite(config.camera_cy) ||
+        !std::isfinite(config.camera_dist_k1) || !std::isfinite(config.camera_dist_k2) ||
+        !std::isfinite(config.working_dist_mm) || config.camera_fx < 0 || config.camera_fy < 0 ||
+        config.working_dist_mm < 0 ||
+        ((config.camera_fx == 0 || config.camera_fy == 0 || config.working_dist_mm == 0) &&
+             (config.camera_fx != 0 || config.camera_fy != 0 || config.camera_cx != 0 || config.camera_cy != 0 ||
+              config.camera_dist_k1 != 0 || config.camera_dist_k2 != 0 || config.working_dist_mm != 0))) {
+        throw std::invalid_argument("camera intrinsics require positive fx, fy and working distance");
     }
     if (config.serve && !config.forceps_replay.empty()) {
         throw std::invalid_argument("--forceps-replay is an offline option");
@@ -428,6 +454,13 @@ int main_impl(int argc, char** argv) {
             server_config.fused_frontend = config.fused_frontend;
             server_config.fec_group = config.fec_group;
             server_config.forceps_span_mm = config.forceps_span_mm;
+            server_config.camera_fx = config.camera_fx;
+            server_config.camera_fy = config.camera_fy;
+            server_config.camera_cx = config.camera_cx;
+            server_config.camera_cy = config.camera_cy;
+            server_config.camera_dist_k1 = config.camera_dist_k1;
+            server_config.camera_dist_k2 = config.camera_dist_k2;
+            server_config.working_dist_mm = config.working_dist_mm;
             server_config.watchdog_timeout_ms = config.watchdog_timeout_ms;
             server_config.watchdog_test_stall_frames = config.watchdog_test_stall_frames;
             server_config.latency_target_ms = config.latency_target_ms;
@@ -554,6 +587,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV18 " << summary.av18_json << '\n';
         std::cout << "AV19 " << summary.av19_json << '\n';
         std::cout << "AV22 " << summary.av22_json << '\n';
+        std::cout << "AV23 " << summary.av23_json << '\n';
         std::cout << "AV21 " << summary.av21_json << '\n';
         return 0;
     } catch (const std::exception& error) {

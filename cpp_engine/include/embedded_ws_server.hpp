@@ -72,6 +72,13 @@ struct EmbeddedWsServerConfig {
     bool kalman_track = true;
     int fec_group = 0;
     float forceps_span_mm = 7.0f;
+    double camera_fx = 0;
+    double camera_fy = 0;
+    double camera_cx = 0;
+    double camera_cy = 0;
+    double camera_dist_k1 = 0;
+    double camera_dist_k2 = 0;
+    double working_dist_mm = 0;
     int watchdog_timeout_ms = 150;
     int watchdog_test_stall_frames = 0;
     double latency_target_ms = 120.0;

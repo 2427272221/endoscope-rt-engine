@@ -2,6 +2,7 @@
 
 #include "quality_scorer.hpp"
 #include "clinical_watchdog.hpp"
+#include "clinical_interop.hpp"
 #include "rt_c_api.h"
 #include <algorithm>
 #include <cstdint>
@@ -284,6 +285,7 @@ struct AccelerationStats {
     FramePredictionStats frame_prediction{};
     SweepStats sweep{};
     SafetyStats safety{};
+    ClinicalStats clinical{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -477,6 +479,32 @@ inline std::string health_json(const RtTelemetryP29& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":28"), 19, "\"schema_version\":29");
     json.pop_back();
     append_p29_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+template<class Output>
+inline void append_p30_json(Output out, const ClinicalStats& stats) {
+    const auto& m = stats.morphology;
+    std::format_to(out, R"(,"clinical_interlock_active":{},"audit_chain_length":{},)"
+                   R"("lesion_area_mm2":{},"lesion_irregularity_index":{},"lesion_diameter_mm":{})",
+                   stats.clinical_interlock_active, stats.audit_chain_length,
+                   m.lesion_area_mm2, m.lesion_irregularity_index, m.lesion_diameter_mm);
+}
+
+inline RtTelemetryP30 with_clinical(const RtTelemetryP29& p29, const ClinicalStats& stats = {}) {
+    const auto& m = stats.morphology;
+    return {p29, stats.clinical_interlock_active ? 1 : 0,
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(stats.audit_chain_length, UINT32_MAX)),
+            m.lesion_area_mm2, m.lesion_irregularity_index, m.lesion_diameter_mm};
+}
+
+inline std::string health_json(const RtTelemetryP30& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p29, state, processed);
+    json.replace(json.find("\"schema_version\":29"), 19, "\"schema_version\":30");
+    json.pop_back();
+    append_p30_json(std::back_inserter(json), {p.clinical_interlock_active != 0, p.audit_chain_length,
+        {p.lesion_diameter_mm, p.lesion_area_mm2, p.lesion_irregularity_index, p.lesion_area_mm2 > 0}});
     json += '}';
     return json;
 }

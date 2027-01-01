@@ -100,6 +100,7 @@ endforeach()
 add_library(rt_media STATIC src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
     src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
+    src/clinical_interop.cpp src/audit_ledger.cpp
     src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp
     src/rtsp_server.cpp src/shm_video_sink.cpp src/runtime_diag.cpp src/simd_color.cpp src/simd_color_avx2.cpp
     src/aux_video_source.cpp src/rtp_aac_packetizer.cpp src/event_clip_recorder.cpp
@@ -184,6 +185,13 @@ target_compile_definitions(rt_engine_cli PRIVATE RT_CORE_BUILD)
 target_link_libraries(rt_engine_cli PRIVATE ${OpenCV_LIBS} "${ONNXRUNTIME_LIBRARY}" ${FFmpeg_LIBRARIES})
 target_include_directories(rt_engine_cli SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 
+add_executable(av23_audit_probe tests/av23_audit_probe.cpp src/audit_ledger.cpp)
+target_include_directories(av23_audit_probe PRIVATE include)
+target_compile_features(av23_audit_probe PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(av23_audit_probe PRIVATE /W4 /permissive-)
+endif()
+
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
     tests/test_av3_audio.cpp
@@ -229,6 +237,8 @@ add_executable(test_cpp_core
     tests/test_av18_osd.cpp
     tests/test_av19_hud.cpp
     tests/test_av22.cpp
+    tests/test_av23.cpp
+    src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp

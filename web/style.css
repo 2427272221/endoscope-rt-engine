@@ -474,6 +474,15 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #watchdogBadge[data-level="good"] { color:var(--teal-bright); }
 #watchdogBadge[data-level="warn"] { color:#ffcb75; }
 #watchdogBadge[data-level="bypass"] { color:#ff978f; background:#361f27; }
+.clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
+.clinical-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.clinical-actions .btn { flex:1 0 auto; font-size:12px; }
+#interlockState[data-limited="true"], #auditResult[data-valid="false"] { color:#ff978f; }
+#interlockState[data-limited="false"], #auditResult[data-valid="true"] { color:var(--teal-bright); }
+.interlock-alert { position:absolute; z-index:10; bottom:8%; left:50%; transform:translateX(-50%);
+  width:max-content; max-width:92%; pointer-events:none; padding:6px 12px; border:1px solid #ff978f;
+  border-radius:6px; background:#48151df2; color:#fff; font-weight:700; text-align:center; }
+.interlock-alert[hidden] { display:none; }
 #chromeTraceBtn { width:100%; margin-top:10px; font-size:12px; }
 .research-tag { border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; color: var(--muted); font: 9px var(--font-mono); letter-spacing: .08em; }
 .eqi-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 0 8px; }
