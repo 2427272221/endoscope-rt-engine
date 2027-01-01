@@ -16,6 +16,26 @@
     uniform vec4 region;
     uniform float phase;
     out vec4 color;
+
+    // Local display only. The native VDI uses the source frame and the lesion contour.
+    float darkRidge(vec2 st, float sigma) {
+      vec2 stepPx = sigma / vec2(textureSize(image, 0));
+      vec3 h = vec3(0.0);
+      // Sample the Gaussian derivatives on a 5x5 grid at scale sigma.
+      for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+          vec2 p = vec2(float(x), float(y));
+          float g = exp(-0.5 * dot(p,p)) / 6.168924;
+          float v = texture(image, st + p * stepPx).g * 255.0;
+          h += g * v * vec3(p.x*p.x - .924312, p.x*p.y, p.y*p.y - .924312);
+        }
+      }
+      float t = .5 * (h.x + h.z);
+      if (t <= 0.0) return 0.0;
+      float r = length(vec2(.5 * (h.x - h.z), h.y));
+      float ratio = (t-r) / max(t+r, .00001);
+      return exp(-2.0 * ratio * ratio) * (1.0 - exp(-(t*t + r*r) / 64.0));
+    }
     void main() {
       vec2 p = uv - 0.5;
       if (lens) {
@@ -29,6 +49,8 @@
         color = vec4(dot(gb,vec2(.74,.26)) * .62,
           gb.x * 1.42 - .42 * 64.0 / 255.0,
           dot(gb,vec2(.38,.62)) * 1.34 - .34 * 58.0 / 255.0,1.0);
+        float ridge = max(darkRidge(st, 1.0), max(darkRidge(st, 2.0), darkRidge(st, 3.0)));
+        color.rgb *= 1.0 - .5 * ridge;
       } else {
         vec2 q = mat2(region.x,-region.y,region.y,region.x) * p;
         float r = length(q * region.zw);

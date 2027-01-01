@@ -1851,6 +1851,10 @@ void test_av23_sha256();
 void test_av23_audit();
 void test_av23_camera();
 void test_av23_interlock();
+void test_av24_tubes();
+void test_av24_simd();
+void test_av24_roi();
+void test_av24_export();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1916,6 +1920,10 @@ int main(int argc, char** argv) {
         {"av23_audit", test_av23_audit},
         {"av23_camera", test_av23_camera},
         {"av23_interlock", test_av23_interlock},
+        {"av24_tubes", test_av24_tubes},
+        {"av24_simd", test_av24_simd},
+        {"av24_roi", test_av24_roi},
+        {"av24_export", test_av24_export},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

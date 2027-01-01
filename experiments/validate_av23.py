@@ -14,6 +14,8 @@ METRICS = {
     "lesion-diameter": ("81827009", "SCT", "mm", "lesion_diameter_mm"),
     "lesion-irregularity": ("IRREGULARITY", "99RT", "1", "lesion_irregularity_index"),
 }
+VDI = "vascular-density-index"
+EXPORT_METRICS = {**METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index")}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -102,12 +104,19 @@ def _content(fields, code, kind, relation="CONTAINS"):
         require(_get(fields, 0x0040a010, "CS") == relation, "relationship")
 
 
+def _expected(conclusion):
+    absent = "No quantitative measurement available." in conclusion
+    physical = not absent and "Physical scale unavailable." not in conclusion
+    vessels = "VDI unavailable." not in conclusion
+    require(absent == (not physical and not vessels), "inconsistent missing measurements")
+    return [*(METRICS if physical else ()), *([VDI] if vessels else [])]
+
+
 def _values(values):
-    if values:
-        require(set(values) == set(METRICS), "incomplete measurements")
-        require(all(type(v) in (int, float) and math.isfinite(v) for v in values.values()), "invalid number")
-        require(values["lesion-area"] > 0 and values["lesion-diameter"] > 0 and
-                0 <= values["lesion-irregularity"] <= 1, "invalid measurement range")
+    for key, value in values.items():
+        require(type(value) in (int, float) and math.isfinite(value), "invalid number")
+        ratio = EXPORT_METRICS[key][2] == "1"
+        require(0 <= value <= 1 if ratio else value > 0, "invalid measurement range")
     return values
 
 
@@ -141,13 +150,13 @@ def validate_sr(raw):
     note = _one(evaluation, 0x0040a730)
     _content(note, ("121106", "DCM"), "TEXT")
     conclusion = _get(note, 0x0040a160, "UT")
-    missing = "No quantitative measurement available." in conclusion
-    require(missing == (not imaging), "missing data must omit measurements")
+    expected = _expected(conclusion)
+    require(bool(expected) == bool(imaging), "missing data must omit measurements")
     # 沿所有序列计数，拒绝把数值偷偷塞到缺测分支、额外序列或注释下。
     def count(ds, tag):
         return int(tag in ds) + sum(count(child, tag) for vr, seq in ds.values() if vr == "SQ" for child in seq)
     for tag in (0x0040a300, 0x0040a30a, 0x004008ea):
-        require(count(fields, tag) == (0 if missing else 3), "unexpected numeric content")
+        require(count(fields, tag) == len(expected), "unexpected numeric content")
     values = {}
     if imaging:
         _content(imaging[0], ("126010", "DCM"), "CONTAINER")
@@ -159,7 +168,8 @@ def validate_sr(raw):
         _content(uid, ("112040", "DCM"), "UIDREF", "HAS OBS CONTEXT")
         require(_get(identifier, 0x0040a160, "UT") + "." in conclusion and _get(uid, 0x0040a124, "UI"),
                 "tracking reference")
-        for item, (key, (code, scheme, unit, _)) in zip(numbers, METRICS.items(), strict=True):
+        for item, key in zip(numbers, expected, strict=True):
+            code, scheme, unit, _ = EXPORT_METRICS[key]
             _content(item, (code, scheme), "NUM")
             measurement = _one(item, 0x0040a300)
             require(_code(measurement, 0x004008ea) == (unit, "UCUM"), "units")
@@ -170,27 +180,28 @@ def validate_sr(raw):
 def validate_fhir(bundle):
     require((bundle["resourceType"], bundle["type"]) == ("Bundle", "collection"), "R4 collection")
     resources = {entry["fullUrl"]: entry["resource"] for entry in bundle["entry"]}
-    require(len(resources) == len(bundle["entry"]) == 5 and
+    require(len(resources) == len(bundle["entry"]) == 6 and
             all(u.startswith("urn:oid:") and UID.fullmatch(u[8:]) for u in resources), "fullUrl")
     patient, = [url for url, r in resources.items() if r["resourceType"] == "Patient"]
     report, = [r for r in resources.values() if r["resourceType"] == "DiagnosticReport"]
     require(report["subject"]["reference"] == patient and report["status"] == "preliminary" and
             report["code"]["text"], "DiagnosticReport")
     refs = [ref["reference"] for ref in report["result"]]
-    require(len(set(refs)) == len(refs) == 3 and set(refs) ==
+    require(len(set(refs)) == len(refs) == 4 and set(refs) ==
             {u for u, r in resources.items() if r["resourceType"] == "Observation"}, "result references")
     exts = {e["url"]: e for e in report["extension"]}
     frame = exts["urn:rt:frame-index"]["valueInteger"]
     require(type(frame) is int and frame >= 0 and f"Frame {frame}." in report["conclusion"] and
             type(exts["urn:rt:clinical-interlock-active"]["valueBoolean"]) is bool and
             exts["urn:rt:audit-chain-length"]["valueUnsignedInt"] >= 0, "frame context")
-    missing = "No quantitative measurement available." in report["conclusion"]
+    expected = _expected(report["conclusion"])
     values = {}
-    require({resources[u]["id"] for u in refs} == set(METRICS), "Observation ids")
+    require({resources[u]["id"] for u in refs} == set(EXPORT_METRICS), "Observation ids")
     for url in refs:
         obs = resources[url]
         key = obs["id"]
-        code, scheme, unit, _ = METRICS[key]
+        missing = key not in expected
+        code, scheme, unit, _ = EXPORT_METRICS[key]
         coding, = obs["code"]["coding"]
         system = "http://snomed.info/sct" if scheme == "SCT" else "urn:oid:2.25.302199375853876581044428656319861219044"
         require(obs["subject"]["reference"] == patient and obs["status"] == "preliminary" and
@@ -212,6 +223,8 @@ def compare_exports(sr, bundle, telemetry):
     values = validate_sr(sr)
     require(values == validate_fhir(bundle), "SR and FHIR disagree")
     expected = {key: telemetry[field] for key, (*_, field) in METRICS.items()} if telemetry["lesion_area_mm2"] else {}
+    if telemetry["vascular_density_index"] is not None:
+        expected[VDI] = telemetry["vascular_density_index"]
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)
-                                                     for k, v in values.items()), "export differs from P30")
+                                                     for k, v in values.items()), "export differs from P31")
     return values

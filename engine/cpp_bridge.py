@@ -638,7 +638,19 @@ class RtTelemetryP30(RtTelemetryP29):
 
 
 AV23_FIELDS = tuple(name for name, _ in RtTelemetryP30._fields_)
-_EXTENDED_POLLS = (("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+
+
+class RtTelemetryP31(RtTelemetryP30):
+    _fields_ = [("vascular_density_index", c_double), ("frangi_roi_ms", c_double)]
+
+    def av24_dict(self):
+        if not 0 <= self.vascular_density_index <= 1 or not 0 < self.frangi_roi_ms < math.inf:
+            return dict.fromkeys(AV24_FIELDS)
+        return {key: float(getattr(self, key)) for key in AV24_FIELDS}
+
+
+AV24_FIELDS = tuple(name for name, _ in RtTelemetryP31._fields_)
+_EXTENDED_POLLS = (("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1484,6 +1496,16 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP30):
             for key in AV23_FIELDS:
                 setattr(self._telemetry, key, 0)
+
+        if isinstance(self._telemetry, RtTelemetryP31):
+            self._telemetry.vascular_density_index = -1
+            self._telemetry.frangi_roi_ms = 0
+
+    def av24_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP31):
+                raise CppCoreUnsupportedError("AV24 telemetry requires the P31 DLL")
+            return self._telemetry.av24_dict()
 
     def av23_telemetry(self):
         with self._lock:

@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 30
+HEALTH_SCHEMA_VERSION = 31
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS +
                              ("frames_processed",))
 
 

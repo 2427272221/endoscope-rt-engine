@@ -22,6 +22,7 @@ class NativeStreamTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         server = subprocess.Popen([CLI, "--serve", "--port", str(port), "--web-dir", "web",
+                                   "--watchdog-timeout-ms", "1000",
                                    "--stream-codec", "mjpeg", "--hud-trail", "off", "--hud-radar", "on"], cwd=ROOT)
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
@@ -41,7 +42,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 30)
+            self.assertEqual(data["schema_version"], 31)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):
@@ -110,6 +111,7 @@ class NativeStreamTests(unittest.TestCase):
             self.assertEqual(status["model_precision"], "fp32")
             stepped = receive("packet")
             self.assertGreater(stepped["frame_index"], frame["frame_index"])
+            self.assertFalse(stepped["bypass_active"])
             self.assertEqual(stepped["telemetry"]["optical_modality"], 1)
             check_hud(stepped, 0, 1)
             self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (0, 0))

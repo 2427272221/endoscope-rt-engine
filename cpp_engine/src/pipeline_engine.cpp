@@ -348,7 +348,7 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio,"
               "gray_plane_reused,blur_suppressed,glare_suppressed,"
               "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px,"
-              "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index\n";
+              "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index,vascular_density_index,frangi_roi_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -441,7 +441,13 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
                << ',' << row.quality_index.sweep.sweep_dx_px << ',' << row.quality_index.sweep.sweep_dy_px
                << ',' << row.clinical.clinical_interlock_active << ',' << row.clinical.audit_chain_length
                << ',' << row.clinical.morphology.lesion_diameter_mm << ',' << row.clinical.morphology.lesion_area_mm2
-               << ',' << row.clinical.morphology.lesion_irregularity_index << '\n';
+               << ',' << row.clinical.morphology.lesion_irregularity_index << ',';
+        if (row.clinical.vessels.valid()) {
+            output << row.clinical.vessels.vascular_density_index << ',' << row.clinical.vessels.frangi_roi_ms;
+        } else {
+            output << ',';
+        }
+        output << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -601,6 +607,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     AuditLedger audit;
     audit.append("session_started", "offline pipeline");
     ClinicalInterlock interlock;
+    VesselnessAnalyzer vesselness;
     std::atomic<double> completed_latency_ms{0};
     // Optional frame-indexed sidecar keeps the P4 .rtrec bytes unchanged.
     std::map<int, float> references;
@@ -1596,13 +1603,14 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.physical = bypass ? RtPhysicalSize{} : calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
                     const auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
+                    const auto vessels = bypass ? VesselnessStats{} : vesselness.analyze(bgr, mask);
                     const auto result_ns = steady_now_ns();
                     row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
                     const bool limited = interlock.observe(bypass,
                         std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
                         artifact.confidence_scale, audit);
-                    acceleration.clinical = {limited, audit.size(), morphology};
+                    acceleration.clinical = {limited, audit.size(), morphology, vessels};
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -2132,6 +2140,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av22_json = std::format(R"({{"schema_version":29,"blackbox_write_ns":{})", blackbox.overhead_ns());
     append_p29_json(std::back_inserter(summary.av22_json), safety);
     summary.av22_json += '}';
+    summary.av24_json = R"({"schema_version":31)";
+    append_p31_json(std::back_inserter(summary.av24_json), rows.back().clinical.vessels);
+    summary.av24_json += '}';
     summary.av23_json = R"({"schema_version":30)";
     append_p30_json(std::back_inserter(summary.av23_json), rows.back().clinical);
     summary.av23_json += std::format(R"(,"audit_valid":{}}})", audit.verify());

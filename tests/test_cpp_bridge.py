@@ -132,6 +132,8 @@ class TrackingTelemetryTests(unittest.TestCase):
             finally:
                 writer.release()
             with bridge.CppCoreEngine(model, 320, 240, render_annotations=False, stream_codec="mjpeg") as core:
+                # 扫查速度验证需要每帧经过跟踪器，旁路测试单独注入延迟。
+                core.configure_watchdog(1000)
                 core.start(path)
                 last_pts_us = -1
                 for i in range(16):
@@ -160,6 +162,7 @@ class TrackingTelemetryTests(unittest.TestCase):
                     self.assertEqual(data.blind_spot_mask, radar["blind_spot_mask"])
                     self.assertTrue(0.849 <= data.cam_scale <= 1.181)
                     self.assertEqual(data.reid_recoveries, 0)
+                self.assertEqual(data.bypass_frames, 0)
                 self.assertEqual(data.withdrawal_status, 2)
                 self.assertGreater(data.blind_spot_mask, 0)
                 self.assertEqual(data.blind_spot_mask, sum(

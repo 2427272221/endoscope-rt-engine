@@ -193,7 +193,7 @@ void test_av10_http() {
     send_request(slow.value, "GET /api/clips/large.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     reply = fetch_http(config.port, "/api/health");
     require_http(reply.status == 200, "slow clip download blocked the server event loop");
-    require_http(reply.body.find(R"("schema_version":30)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":31)") != std::string::npos &&
                  reply.body.find(R"("clinical_interlock_active":false)") != std::string::npos &&
                  reply.body.find(R"("audit_chain_length":0)") != std::string::npos &&
                  reply.body.find(R"("lesion_diameter_mm":0)") != std::string::npos &&

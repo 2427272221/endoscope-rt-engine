@@ -475,6 +475,8 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #watchdogBadge[data-level="warn"] { color:#ffcb75; }
 #watchdogBadge[data-level="bypass"] { color:#ff978f; background:#361f27; }
 .clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
+.clinical-panel .resource-readout strong, .loupe-stats { font-variant-numeric:tabular-nums; }
+.loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; white-space:nowrap; }
 .clinical-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .clinical-actions .btn { flex:1 0 auto; font-size:12px; }
 #interlockState[data-limited="true"], #auditResult[data-valid="false"] { color:#ff978f; }

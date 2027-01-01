@@ -185,6 +185,7 @@ struct PipelineSummary {
     std::string av21_json;
     std::string av22_json;
     std::string av23_json;
+    std::string av24_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

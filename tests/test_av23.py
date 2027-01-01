@@ -32,7 +32,7 @@ class P30Tests(unittest.TestCase):
     def test_idle_has_no_export(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 30)
+            self.assertEqual(health["schema_version"], 31)
             self.assertEqual({k: health[k] for k in bridge.AV23_FIELDS}, bridge.RtTelemetryP30().av23_dict())
             for path in ("export/dicom-sr-dcm", "export/fhir", "audit/verify"):
                 r = client.get("/api/" + path)
@@ -69,7 +69,7 @@ class ClinicalExports(unittest.TestCase):
         cls.samples = {}
         with bridge.CppCoreEngine.create(MODEL, 560, 480, ep="cpu", threads=2, gpu_preprocess="cpu",
                 render_annotations=False, async_media=False, audio_source="off", stream_codec="mjpeg",
-                detect_interval=1, case_store=store) as core, TestClient(create_app(case_store=store)) as client:
+                detect_interval=1, latency_target_ms=1000, case_store=store) as core, TestClient(create_app(case_store=store)) as client:
             gateway._ctx.native_engine = core
             gateway._ctx.active_engine, gateway._ctx.state = "cpp", "paused"
             client.app.state.active_engine = gateway
@@ -82,10 +82,10 @@ class ClinicalExports(unittest.TestCase):
             core.configure_camera_intrinsics(500, 500, 280, 240, -.08, .01, 30)
             core.configure_watchdog(1000, 0)
             core.start(VIDEO)
-            for index in range(80):
+            for index in range(242):
                 if core.step() != bridge.RT_RC_OK or core.poll_latest_view().frame_index != index:
                     raise AssertionError(f"missing source frame {index}")
-                telemetry = core.av23_telemetry()
+                telemetry = core.av23_telemetry() | core.av24_telemetry()
                 measured = telemetry["lesion_area_mm2"] > 0
                 if measured in cls.samples:
                     continue
@@ -110,9 +110,12 @@ class ClinicalExports(unittest.TestCase):
             self.assertIn(".dcm", sr.headers["content-disposition"])
             self.assertIn(".json", fhir.headers["content-disposition"])
             for source in (packet, health):
-                self.assertEqual(source["schema_version"], 30)
+                self.assertEqual(source["schema_version"], 31)
                 for key, value in telemetry.items():
-                    self.assertAlmostEqual(source[key], value, places=5, msg=key)
+                    if value is None:
+                        self.assertIsNone(source[key])
+                    else:
+                        self.assertAlmostEqual(source[key], value, places=5, msg=key)
             result = audit.json()
             self.assertIs(result["valid"], True)
             self.assertEqual(result["chain_length"], telemetry["audit_chain_length"] + 2)
@@ -121,7 +124,8 @@ class ClinicalExports(unittest.TestCase):
     def test_tid1500_and_fhir_match_p30(self):
         for measured, (telemetry, sr, fhir, *_) in self.samples.items():
             values = compare_exports(sr.content, fhir.json(), telemetry)
-            self.assertEqual(len(values), 3 if measured else 0)
+            self.assertEqual(len(values), 4 if measured else 0)
+            self.assertEqual("vascular-density-index" in values, measured)
 
     def test_strict_binary_rejection(self):
         for measured, (_, sr, *_) in self.samples.items():

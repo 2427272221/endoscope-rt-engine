@@ -2373,6 +2373,91 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av24(archive_path):
+    """逐帧复核后按序列、阈值及汇总行归档。"""
+    from experiments.benchmark_av24 import DEFAULT, THRESHOLDS, validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    results = data["results"]
+    rows = []
+    for row in results:
+        pooled = row["video"] == "all_4"
+        rows.append(dict(row, experiment="av24", phase="P31", variant=f"conf-{row['threshold']:.2f}",
+                         scope="aggregate" if pooled else "video", source=source, model=data["model"],
+                         schema_version=31, detect_interval=1, active_ep="cpu", iou_threshold=data["iou"],
+                         lock_frames=data["lock_frames"], limitations="稀疏标注，未锁定记缺测，VDI 为暗线纹理代理。"))
+
+    def fmt(value, digits=4):
+        return "缺测" if value is None else f"{value:.{digits}f}"
+
+    def point(row):
+        return [row["video"], f"{row['threshold']:.2f}", f"{row['matched_frames']}/{row['positive_frames']}",
+                fmt(row["sensitivity"]), f"{row['false_positives']}/{row['labeled_frames']}",
+                fmt(row["fp_per_frame"]), row["ttfd_videos"], fmt(row["ttfd_ms"], 1)]
+
+    header = ["序列", "置信度", "TP/阳性帧", "Sensitivity", "FP/标注帧", "FP/frame", "锁定序列数", "TTFD (ms)"]
+    aggregate = markdown_table(header, [point(r) for r in results if r["video"] == "all_4"])
+    clips = markdown_table(header, [point(r) for r in results if r["video"] != "all_4"])
+    base = [r for r in results if r["threshold"] == DEFAULT]
+    roi = markdown_table(["序列", "VDI 有效/总帧", "缺测帧", "VDI 均值", "Frangi 均值 (ms)", "P95 (ms)",
+                          "首阳性帧", "锁定帧", "TTFD (ms)"], [
+        [r["video"], f"{r['valid_vdi_frames']}/{r['frames_captured']}", r["missing_vdi_frames"],
+         fmt(r["vascular_density_index_mean"], 6), fmt(r["frangi_roi_ms_mean"]), fmt(r["frangi_roi_ms_p95"]),
+         r.get("onset_frame", "—"), "—" if "lock_frame" not in r else (r["lock_frame"] if r["lock_frame"] is not None else "未锁定"),
+         fmt(r["ttfd_ms"], 1)] for r in base])
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 36. AV-24 / P31 多尺度 Frangi 与四序列 FROC、TTFD", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.29 AV-24 / P31 多尺度 Frangi 与四序列 FROC、TTFD", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 24, marker)
+        report = target == REPORT_PATH
+        links = (path.name, "../docs/IEC_62304_TRACEABILITY.md") if report else (source, "docs/IEC_62304_TRACEABILITY.md")
+        details = (f"\n逐序列工作点如下，未锁定时 TTFD 为空。\n\n{clips}\n" if report else
+                   "\n[逐序列工作点](experiments/ablation_report.md)及 [CSV](experiments/ablation_summary.csv) 保留各阈值结果。\n")
+        section = f"""{heading}
+
+[逐帧实测数据]({links[0]}) · [风险与回归双向追溯]({links[1]})。本项目为公开数据研究原型，未经临床验证或 IEC 62304 认证。VDI 是图像纹理代理，不能用于诊断或推断真实微血管密度。
+
+**回放与 FROC。** LDPolypVideo 四段视频共 614 帧，560×480，25 FPS。`{data['model']}`，CPU 两线程，逐帧检测。离线评测把看门狗及负载调节目标均设为 1000 ms，逐帧检查无旁路、跳检或降级。每个置信度阈值独立启动原生引擎。只评估 68 个阳性标注帧和 11 个显式阴性帧，另外 535 帧没有标注。每个阳性帧最多匹配一个实测框（IoU ≥ 0.5），所有其他实测框计 FP，排除纯预测框。以下为按帧合并的 FROC 工作点，灵敏度按阳性帧计算，FP/frame 的分母为 79。四段验证视频不能用于估计人群或病灶级灵敏度。
+
+{aggregate}
+
+**首次稳定检出。** 起点为首个阳性标注帧，终点为同一 ID 连续至少 3 个源帧均有确认观测后，首次在阳性标注帧满足 IoU 条件的时刻。已知阴性、标注不匹配或中断会重置连续计数。未标注帧只提供连续性证据。源帧编号从 0 开始，帧差乘 40 ms。标注间隔 8 帧（320 ms），无法还原精确入镜时间或端到端处理延迟。汇总 TTFD 仅对已锁定序列取均值，未锁定不补零。
+{details}
+**默认阈值 {DEFAULT:.2f} 的逐帧定量。** VDI 和算子耗时使用全部有效轮廓帧，独立于稀疏真值。各帧等权，P95 按最近秩计算，耗时包括掩膜生成及 ROI 滤波。异步轮廓更新与系统负载会使复测结果变化。
+
+{roi}
+
+**算法及接口。** 原始绿通道上计算尺度归一化高斯 Hessian（σ 为 1、2、3 px），以绝对值较大的特征值为正筛选暗脊。Frangi 取 β=0.5、c=8，逐像素取多尺度最大响应。VDI 为轮廓内响应 ≥ 0.20 的像素占比（0–1），参数是固定研究设置。AVX2 并行求特征值与响应指数，尾部走标量路径。放大镜在 WebGL2 中对局部解码图近似增强，Canvas 回退保留模拟光谱对比度，悬停位置不会改变病灶读数。无物理标定仍可计算 VDI，皱襞、阴影或压缩伪影也可能产生响应。
+
+`RtTelemetryP31` 大小 2576 B，保留 P30 前缀 2560 B，追加 `vascular_density_index` 和 `frangi_roi_ms`。缺测时 ABI 为 −1 和 0，Schema 31 的健康接口与帧包均为 null。驾驶舱与离线 HTML 显示 --。二进制 SR 在 TID 1500 的测量组中使用本地代码 `99RT/VDI` 和 UCUM `1`，缺测时省略 NUM 并明确说明。FHIR R4 的 `vascular-density-index` 观测项缺测时只写 `dataAbsentReason`，有效零值保留。两种导出均为项目子集，仅作互操作实验。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av24.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av24-archive {source}
+```
+
+"""
+        documents.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) < len(prior) or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史实验记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av24" and r["source"] == source]
+    if len(published) != len(THRESHOLDS) * 5 or any(
+            not any(all(record[k] == ("" if v is None else str(v)) for k, v in row.items())
+                    for record in published) for row in rows):
+        raise ValueError("AV-24 归档与 CSV 数据不一致")
+    for target, text in documents:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-24 归档完成，共 {count} 条记录")
+
+
 def refresh_av23(archive_path):
     """从一份已通过验收的 AV-23 快照更新 CSV 和两处文档。"""
     from experiments.benchmark_av23 import validate
@@ -2951,6 +3036,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av24-archive":
+        refresh_av24(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av23-archive":
         refresh_av23(Path(sys.argv[2]))
         return
@@ -3021,7 +3109,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..19)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..24)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

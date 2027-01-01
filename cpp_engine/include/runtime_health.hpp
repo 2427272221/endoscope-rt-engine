@@ -509,4 +509,27 @@ inline std::string health_json(const RtTelemetryP30& p, std::string_view state, 
     return json;
 }
 
+template<class Output>
+inline void append_p31_json(Output out, const VesselnessStats& v) {
+    if (v.valid()) {
+        std::format_to(out, R"(,"vascular_density_index":{},"frangi_roi_ms":{})",
+                       v.vascular_density_index, v.frangi_roi_ms);
+    } else {
+        std::format_to(out, R"(,"vascular_density_index":null,"frangi_roi_ms":null)");
+    }
+}
+
+inline RtTelemetryP31 with_vessels(const RtTelemetryP30& p30, const VesselnessStats& v = {}) {
+    return {p30, v.vascular_density_index, v.frangi_roi_ms};
+}
+
+inline std::string health_json(const RtTelemetryP31& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p30, state, processed);
+    json.replace(json.find("\"schema_version\":30"), 19, "\"schema_version\":31");
+    json.pop_back();
+    append_p31_json(std::back_inserter(json), {p.vascular_density_index, p.frangi_roi_ms});
+    json += '}';
+    return json;
+}
+
 } // namespace rt

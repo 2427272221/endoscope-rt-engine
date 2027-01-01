@@ -2,6 +2,7 @@
 
 #include "rt_c_api.h"
 #include "audit_ledger.hpp"
+#include "vesselness_analyzer.hpp"
 
 #include <cstdint>
 #include <string>
@@ -34,6 +35,7 @@ struct ClinicalStats {
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;
     PhysicalMorphology morphology{};
+    VesselnessStats vessels{};
 };
 
 class ClinicalInterlock {
@@ -54,6 +56,7 @@ struct ClinicalReport {
     RtPhysicalSize physical{};
     RtRefinement refinement{};
     PhysicalMorphology morphology{};
+    VesselnessStats vessels{};
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;
 };

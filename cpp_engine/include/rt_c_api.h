@@ -790,6 +790,18 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p30(
     void* engine, RtTelemetryP30* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P31, 2576 bytes. VDI is a fraction in [0,1]. Missing ROI: -1 and 0 ms. */
+typedef struct RtTelemetryP31 {
+    RtTelemetryP30 p30;
+    double vascular_density_index;
+    double frangi_roi_ms;
+} RtTelemetryP31;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p31(
+    void* engine, RtTelemetryP31* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_chrome_trace_json(void* engine);
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(

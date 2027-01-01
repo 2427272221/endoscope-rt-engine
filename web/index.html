@@ -145,6 +145,7 @@
           <label class="check-control kalman-layer"><input id="kalmanToggle" type="checkbox"><span>Kalman</span></label>
           <label class="check-control contour-layer"><input id="contourToggle" type="checkbox" checked><span>Polyp Contour</span></label>
           <label class="check-control optical-layer" title="Simulated spectral contrast, not native NBI"><input id="nbiLoupeToggle" type="checkbox" checked><span>2.5× NBI Loupe</span></label>
+          <span class="loupe-stats optical-layer" id="loupeVessels" title="当前病灶 ROI 测量，独立于鼠标位置">ROI VDI -- · Frangi --</span>
           <label class="check-control kalman-layer" title="95% prediction ellipse when native covariance is available"><input id="confidenceEllipseToggle" type="checkbox" checked><span>Confidence Ellipse</span></label>
           <label class="check-control optical-layer" title="Research attention proxy and optical flow, not tissue classification"><input id="spatialHeatmapToggle" type="checkbox"><span>Spatial Contours</span></label>
           <label class="stream-codec-control visual-control">Privacy Mask
@@ -327,15 +328,17 @@
               </div>
               <button id="chromeTraceBtn" type="button" class="btn btn-quiet" disabled>Export Perfetto Trace</button>
             </div>
-          <section class="safety-strip clinical-panel" aria-label="P30 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P31 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
               <div>投影面积 <strong id="lesionArea">--</strong></div>
               <div>不规则度 <strong id="lesionIrregularity">--</strong></div>
+              <div>血管密度 VDI <strong id="vascularDensityIndex">--</strong></div>
+              <div>Frangi ROI <strong id="frangiRoiMs">--</strong></div>
               <div>审计记录 <strong id="auditLength">--</strong></div>
             </div>
-            <p class="research-note">仅供研究。未接入测距传感器，名义工作距离下的数值为标定近似值。缺测显示为 --。</p>
+            <p class="research-note">仅供研究。未接入测距传感器，名义工作距离下的数值为标定近似值。VDI 为病灶轮廓内暗线响应面积占比，仅反映图像纹理。缺测显示为 --。</p>
             <div class="clinical-actions">
               <button id="dicomBinaryBtn" class="btn btn-quiet" type="button" disabled>DICOM SR · TID 1500</button>
               <button id="fhirBtn" class="btn btn-quiet" type="button" disabled>FHIR R4</button>

@@ -736,6 +736,9 @@
     lesionDiameter: document.getElementById("lesionDiameter"),
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
+    vascularDensityIndex: document.getElementById("vascularDensityIndex"),
+    frangiRoiMs: document.getElementById("frangiRoiMs"),
+    loupeVessels: document.getElementById("loupeVessels"),
     auditLength: document.getElementById("auditLength"),
     auditResult: document.getElementById("auditResult"),
     auditVerifyBtn: document.getElementById("auditVerifyBtn"),
@@ -1023,14 +1026,34 @@
   function clinicalSnapshot(frame) {
     const diameter = frame?.lesion_diameter_mm, area = frame?.lesion_area_mm2;
     const index = frame?.lesion_irregularity_index;
+    const vdi = frame?.vascular_density_index, ms = frame?.frangi_roi_ms;
+    const vessels = Number.isFinite(vdi) && vdi >= 0 && vdi <= 1 && Number.isFinite(ms) && ms > 0;
     const measured = Number.isFinite(diameter) && diameter > 0 && Number.isFinite(area) && area > 0;
     return {
       clinical_interlock_active: nativeFlag(frame?.clinical_interlock_active),
       audit_chain_length: nativeCount(frame?.audit_chain_length),
       lesion_diameter_mm: measured ? diameter : null,
       lesion_area_mm2: measured ? area : null,
+      vascular_density_index: vessels ? vdi : null,
+      frangi_roi_ms: vessels ? ms : null,
       lesion_irregularity_index: measured && Number.isFinite(index) && index >= 0 && index <= 1 ? index : null,
     };
+  }
+
+  function vesselReadout(snapshot) {
+    const vdi = snapshot.vascular_density_index, ms = snapshot.frangi_roi_ms;
+    return {
+      density: vdi === null ? "--" : (vdi * 100).toFixed(2) + "%",
+      timing: ms === null ? "--" : ms.toFixed(3) + " ms",
+    };
+  }
+
+  function vesselReport(frame) {
+    const v = vesselReadout(clinicalSnapshot(frame));
+    return `<section class="report-card" id="vesselReport"><h2>Frangi vesselness</h2>
+      <p>Latest lesion ROI · VDI <strong>${v.density}</strong> · Frangi <strong>${v.timing}</strong></p>
+      <p>VDI measures the fraction of dark ridge responses above threshold inside the contour.
+      Missing measurements appear as --. This texture proxy has no validated clinical interpretation.</p></section>`;
   }
 
   function updateClinical(frame) {
@@ -1041,6 +1064,10 @@
     dom.lesionDiameter.textContent = s.lesion_diameter_mm === null ? "--" : s.lesion_diameter_mm.toFixed(2) + " mm";
     dom.lesionArea.textContent = s.lesion_area_mm2 === null ? "--" : s.lesion_area_mm2.toFixed(2) + " mm²";
     dom.lesionIrregularity.textContent = s.lesion_irregularity_index?.toFixed(3) ?? "--";
+    const v = vesselReadout(s);
+    dom.vascularDensityIndex.textContent = v.density;
+    dom.frangiRoiMs.textContent = v.timing;
+    dom.loupeVessels.textContent = "ROI VDI " + v.density + " · Frangi " + v.timing;
     dom.auditLength.textContent = s.audit_chain_length ?? "--";
     for (const btn of [dom.dicomBinaryBtn, dom.fhirBtn, dom.auditVerifyBtn])
       btn.disabled = !(s.audit_chain_length > 0) || clinicalPending.has(btn);
@@ -5400,6 +5427,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${safetyReport(qc)}
+      ${vesselReport(qc)}
       ${sweepReport(qc)}
       ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}
       ${buildAv13Report(qc, scheduling)}

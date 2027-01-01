@@ -398,7 +398,9 @@ void test_poll_canaries_and_restart() {
             rt_engine_configure_gpu_preprocess(engine.get(), nullptr) == RT_RC_ERR_ARGUMENT &&
             rt_engine_configure_gpu_preprocess(engine.get(), "cpu") == RT_RC_OK,
             "GPU mode must validate stopped-only configuration");
-    require(rt_engine_set_stream_codec(engine.get(), "mjpeg") == RT_RC_OK &&
+    // ABI 夹具必须完成两次推理。超时旁路另由 test_av22_watchdog 注入验证。
+    require(rt_engine_configure_watchdog(engine.get(), 1000, 0) == RT_RC_OK &&
+            rt_engine_set_stream_codec(engine.get(), "mjpeg") == RT_RC_OK &&
             rt_engine_configure_audio(engine.get(), "off", 1) == RT_RC_OK &&
             rt_engine_start(engine.get(), "data/test_videos/102.mp4") == RT_RC_OK,
             "P19 engine fixture must start");
@@ -473,7 +475,7 @@ void test_poll_canaries_and_restart() {
     rt::append_p28_json(std::back_inserter(sweep_fields), p28.value);
     require(metadata.find(sweep_fields) != std::string_view::npos && health.find(sweep_fields) != std::string_view::npos,
             "health, encoded packet and ABI poll must carry the same frame's sweep");
-    for (const auto field : {R"("schema_version":30)", R"("fused_frontend_active":true)",
+    for (const auto field : {R"("schema_version":31)", R"("fused_frontend_active":true)",
                              R"("hotpath_alloc_count":0)", R"("watchdog_trip_count":0)", R"("bypass_active":false)",
                              R"("kalman_cov_rx":)", R"("kalman_cov_ry":)", R"("kalman_cov_angle_rad":)",
                              R"("last_frame_infer_ms":)", R"("last_frame_track_ms":)", R"("frame_infer_skipped":false)",
@@ -588,7 +590,7 @@ void test_p28_packet_paths() {
         packet.pack(telemetry, {}, {}, "CPU", false, 0, {}, 7.12567, 0,
                     h264 ? "avc1.42c01e" : "", h264, {}, {}, &stats);
         const auto json = packet.metadata_json();
-        for (const auto* field : {R"("schema_version":30)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
+        for (const auto* field : {R"("schema_version":31)", R"("kalman_cov_rx":8.5)", R"("kalman_cov_ry":4.25)",
                                   R"("hotpath_alloc_count":3)", R"("peak_working_set_mb":155.25)",
                                   R"("watchdog_state":1)", R"("watchdog_trip_count":2)",
                                   R"("bypass_frames":8)", R"("bypass_active":true)",

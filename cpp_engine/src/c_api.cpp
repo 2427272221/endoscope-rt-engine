@@ -189,6 +189,9 @@ static_assert(sizeof(RtTelemetryP30) == 2560 && offsetof(RtTelemetryP30, p29) ==
               offsetof(RtTelemetryP30, lesion_area_mm2) == 2536 &&
               offsetof(RtTelemetryP30, lesion_irregularity_index) == 2544 &&
               offsetof(RtTelemetryP30, lesion_diameter_mm) == 2552);
+static_assert(sizeof(RtTelemetryP31) == 2576 && offsetof(RtTelemetryP31, p30) == 0 &&
+              offsetof(RtTelemetryP31, vascular_density_index) == sizeof(RtTelemetryP30) &&
+              offsetof(RtTelemetryP31, frangi_roi_ms) == 2568);
 
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
@@ -389,7 +392,7 @@ public:
         camera_intrinsics_ = {config_.camera_fx, config_.camera_fy, config_.camera_cx, config_.camera_cy,
                               config_.camera_dist_k1, config_.camera_dist_k2, config_.working_dist_mm};
         cases_ = rt::CaseSessionStore::open(config_.case_store);
-        audit_.append("engine_created", "AV23");
+        audit_.append("engine_created", "AV24");
     }
 
     ~Engine() { stop_worker(); }
@@ -1035,6 +1038,10 @@ public:
         return rt::with_clinical(p29, clinical);
     }
 
+    RtTelemetryP31 p31_snapshot(const RtTelemetryP13& p13, bool current = false) const {
+        return rt::with_vessels(p30_snapshot(p13, current), acceleration_.clinical.vessels);
+    }
+
     std::optional<rt::ClinicalReport> clinical_report_snapshot() {
         std::lock_guard lock(publish_mutex_);
         if (export_frame_.empty() || cases_->active_id() != export_case_) return std::nullopt;
@@ -1049,6 +1056,7 @@ public:
         report.physical = latest_p10_.p9.p8.p7.p6.p5.physical;
         report.refinement = latest_p10_.p9.p8.p7.p6.p5.p4.p2.refinement;
         report.morphology = acceleration_.clinical.morphology;
+        report.vessels = acceleration_.clinical.vessels;
         report.clinical_interlock_active = acceleration_.clinical.clinical_interlock_active;
         report.audit_chain_length = audit_.size();
         return report;
@@ -1219,7 +1227,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p30_snapshot(p13, true), state, publish_version_);
+        result = rt::health_json(p31_snapshot(p13, true), state, publish_version_);
         return result.c_str();
     }
 
@@ -1548,7 +1556,7 @@ public:
                         RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
                         RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr,
                         RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr, RtTelemetryP29* p29 = nullptr,
-                        RtTelemetryP30* p30 = nullptr) {
+                        RtTelemetryP30* p30 = nullptr, RtTelemetryP31* p31 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1562,7 +1570,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p30) *p30 = p30_snapshot(latest_p13_);
+            if (p31) *p31 = p31_snapshot(latest_p13_);
+            else if (p30) *p30 = p30_snapshot(latest_p13_);
             else if (p29) *p29 = rt::with_safety(p28_snapshot(latest_p13_), acceleration_.safety);
             else if (p28) *p28 = p28_snapshot(latest_p13_);
             else if (p27) *p27 = p27_snapshot(latest_p13_);
@@ -1586,7 +1595,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1597,7 +1606,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p30) *p30 = p30_snapshot(latest_p13_);
+        if (p31) *p31 = p31_snapshot(latest_p13_);
+        else if (p30) *p30 = p30_snapshot(latest_p13_);
         else if (p29) *p29 = rt::with_safety(p28_snapshot(latest_p13_), acceleration_.safety);
         else if (p28) *p28 = p28_snapshot(latest_p13_);
         else if (p27) *p27 = p27_snapshot(latest_p13_);
@@ -2542,6 +2552,7 @@ private:
             refiner_->backend(), refinement.pixels, injected_span_px_);
         const auto morphology = bypass ? rt::PhysicalMorphology{} : rt::quantify_morphology(
             physical, refinement, width_, height_, camera_intrinsics_);
+        const auto vessels = bypass ? rt::VesselnessStats{} : vesselness_.analyze(frame, refinement, simd_enabled_);
         injected_span_px_ = 0;
         const auto quality_score = quality_scorer_.observe_frame(
             tracked, refinement, optical_modality, source_pts_us, fps_, quality.artifact_flagged);
@@ -2766,7 +2777,7 @@ private:
             auto& p9 = p10.p9;
             latest_p13_ = p13;
             latest_quality_ = quality_score;
-            acceleration_.clinical = {interlock, audit_.size(), morphology};
+            acceleration_.clinical = {interlock, audit_.size(), morphology, vessels};
             acceleration_.robustness.glare_ratio = quality.glare_ratio;
             acceleration_.robustness.artifact_suppressed_frames += suppressed;
             acceleration_.frontend.gray_plane_reused_frames += tracked.gray_plane_reused;
@@ -2853,6 +2864,7 @@ private:
     rt::AuditLedger audit_;
     rt::CameraIntrinsics camera_intrinsics_;
     rt::ClinicalInterlock interlock_;
+    rt::VesselnessAnalyzer vesselness_;
     std::atomic<double> completed_latency_ms_{0};
     rt::ClinicalStats export_clinical_{};
     bool export_nominal_ = false;
@@ -3516,12 +3528,12 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::with_clinical(
-            rt::with_safety(rt::idle_p28(store->active_id(), store->count()))), "idle");
+        json = rt::health_json(rt::with_vessels(rt::with_clinical(
+            rt::with_safety(rt::idle_p28(store->active_id(), store->count())))), "idle");
         return json.c_str();
     } catch (...) {
-        return R"({"schema_version":30,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
-               R"("uncovered_quadrant_mask":15,"sweep_dx_px":0,"sweep_dy_px":0,"clinical_interlock_active":false,"audit_chain_length":0,"lesion_diameter_mm":0,"lesion_area_mm2":0,"lesion_irregularity_index":0})";
+        return R"({"schema_version":31,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
+               R"("uncovered_quadrant_mask":15,"sweep_dx_px":0,"sweep_dy_px":0,"clinical_interlock_active":false,"audit_chain_length":0,"lesion_diameter_mm":0,"lesion_area_mm2":0,"lesion_irregularity_index":0,"vascular_density_index":null,"frangi_roi_ms":null})";
     }
 }
 
@@ -3853,6 +3865,22 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p30(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p31(
+    void* engine, RtTelemetryP31* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p30.p29.p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

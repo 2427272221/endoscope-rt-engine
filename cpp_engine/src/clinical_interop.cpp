@@ -162,14 +162,18 @@ struct Measurement {
     Concept name;
     std::string_view id, unit, unit_name;
     double value;
+    bool present;
 };
 
-std::array<Measurement, 3> measurements(const PhysicalMorphology& m) {
+std::array<Measurement, 4> measurements(const ClinicalReport& report) {
+    const auto& m = report.morphology;
     return {{
-        {{"42798000", "SCT", "Area"}, "lesion-area", "mm2", "square millimeter", m.lesion_area_mm2},
-        {{"81827009", "SCT", "Diameter"}, "lesion-diameter", "mm", "millimeter", m.lesion_diameter_mm},
+        {{"42798000", "SCT", "Area"}, "lesion-area", "mm2", "square millimeter", m.lesion_area_mm2, m.calibrated},
+        {{"81827009", "SCT", "Diameter"}, "lesion-diameter", "mm", "millimeter", m.lesion_diameter_mm, m.calibrated},
         {{"IRREGULARITY", "99RT", "Boundary irregularity index"}, "lesion-irregularity",
-         "1", "ratio", m.lesion_irregularity_index}
+         "1", "ratio", m.lesion_irregularity_index, m.calibrated},
+        {{"VDI", "99RT", "Vascular density index"}, "vascular-density-index",
+         "1", "ratio", report.vessels.vascular_density_index, report.vessels.valid()}
     }};
 }
 
@@ -184,7 +188,10 @@ Bytes numeric_content(const Measurement& m) {
 std::string conclusion(const ClinicalReport& report) {
     std::string message = "Research only. Frame " + std::to_string(report.frame_index) + ". ";
     if (report.clinical_interlock_active) message += "AI limited. Use original optical image. ";
-    if (!report.morphology.calibrated) return message + "No quantitative measurement available.";
+    if (!report.vessels.valid()) message += "VDI unavailable. ";
+    if (!report.morphology.calibrated) {
+        return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative measurement available.");
+    }
     return message + (report.nominal_distance ? "Nominal working distance estimate." : "Forceps scale estimate.");
 }
 
@@ -269,7 +276,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
     text(meta, 0x0002, 0x0003, "UI", instance);
     text(meta, 0x0002, 0x0010, "UI", kExplicitLe);
     text(meta, 0x0002, 0x0012, "UI", kImplementationUid);
-    text(meta, 0x0002, 0x0013, "SH", "RT_RESEARCH_P30");
+    text(meta, 0x0002, 0x0013, "SH", "RT_RESEARCH_P31");
     header(out, 0x0002, 0x0000, "UL", 4);
     u32(out, static_cast<std::uint32_t>(meta.size()));
     out.insert(out.end(), meta.begin(), meta.end());
@@ -321,14 +328,16 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.morphology.calibrated) {
+    if (report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));
         std::vector<Bytes> values{
             context({"112039", "DCM", "Tracking Identifier"}, "Frame " + std::to_string(report.frame_index)),
             context({"112040", "DCM", "Tracking Unique Identifier"}, unique_uid(), true)};
-        for (const auto& m : measurements(report.morphology)) values.push_back(numeric_content(m));
+        for (const auto& m : measurements(report)) {
+            if (m.present) values.push_back(numeric_content(m));
+        }
         append(group, sequence(0x0040, 0xa730, values));
         append(imaging, sequence(0x0040, 0xa730, {item(group)}));
         children.push_back(item(imaging));
@@ -347,7 +356,7 @@ std::string encode_fhir_bundle(const ClinicalReport& report) {
     const auto patient = "urn:oid:" + unique_uid();
     const auto subject = R"("subject":{"reference":")" + patient + R"("})";
     std::string references, observations;
-    for (const auto& m : measurements(report.morphology)) {
+    for (const auto& m : measurements(report)) {
         const auto url = "urn:oid:" + unique_uid();
         if (!references.empty()) references += ',';
         references += R"({"reference":")" + url + R"("})";
@@ -360,7 +369,7 @@ std::string encode_fhir_bundle(const ClinicalReport& report) {
         observations += R"(","display":")";
         observations += m.name.meaning;
         observations += R"("}]},)" + subject;
-        if (report.morphology.calibrated) {
+        if (m.present) {
             observations += R"(,"valueQuantity":{"value":)" + decimal(m.value) + R"(,"unit":")";
             observations += m.unit;
             observations += R"(","system":"http://unitsofmeasure.org","code":")";
