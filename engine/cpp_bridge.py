@@ -603,7 +603,22 @@ class RtTelemetryP28(RtTelemetryP27):
 AV21_FIELDS = tuple(name for name, _ in RtTelemetryP28._fields_)
 AV21_IDLE = {"sweep_depth_mm": 0.0, "sweep_arc_length_px": 0.0, "uncovered_quadrant_mask": 15,
              "sweep_dx_px": 0.0, "sweep_dy_px": 0.0}
-_EXTENDED_POLLS = (("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+
+
+class RtTelemetryP29(RtTelemetryP28):
+    _fields_ = [
+        ("hotpath_alloc_count", c_uint64), ("peak_working_set_mb", c_double),
+        ("watchdog_state", c_int32), ("bypass_active", c_int32),
+        ("watchdog_trip_count", c_uint64), ("bypass_frames", c_uint64),
+    ]
+
+    def av22_dict(self):
+        return {key: bool(self.bypass_active) if key == "bypass_active" else getattr(self, key)
+                for key in AV22_FIELDS}
+
+
+AV22_FIELDS = tuple(name for name, _ in RtTelemetryP29._fields_)
+_EXTENDED_POLLS = (("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1082,6 +1097,12 @@ class _CoreLibrary:
         if hasattr(lib, "rt_engine_set_optical_modality_mode"):
             lib.rt_engine_set_optical_modality_mode.argtypes = [c_void_p, c_char_p]
             lib.rt_engine_set_optical_modality_mode.restype = c_int32
+        if hasattr(lib, "rt_engine_get_chrome_trace_json"):
+            lib.rt_engine_get_chrome_trace_json.argtypes = [c_void_p]
+            lib.rt_engine_get_chrome_trace_json.restype = c_char_p
+        if hasattr(lib, "rt_engine_configure_watchdog"):
+            lib.rt_engine_configure_watchdog.argtypes = [c_void_p, c_int32, c_int32]
+            lib.rt_engine_configure_watchdog.restype = c_int32
         if hasattr(lib, "rt_engine_export_perfetto_trace"):
             lib.rt_engine_export_perfetto_trace.argtypes = [c_void_p, c_char_p]
             lib.rt_engine_export_perfetto_trace.restype = c_int32
@@ -1421,6 +1442,16 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP28):
             for key, value in AV21_IDLE.items():
                 setattr(self._telemetry, key, value)
+
+        if isinstance(self._telemetry, RtTelemetryP29):
+            for key in AV22_FIELDS:
+                setattr(self._telemetry, key, 0)
+
+    def av22_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP29):
+                raise CppCoreUnsupportedError("AV22 telemetry requires the P29 DLL")
+            return self._telemetry.av22_dict()
 
     def av21_telemetry(self):
         """Read the last polled sweep estimate without advancing either cursor."""
@@ -1950,6 +1981,26 @@ class CppCoreEngine:
                 function(self._require_handle(), os.fsencode(mode)),
                 "rt_engine_set_optical_modality_mode",
             )
+
+    def configure_watchdog(self, timeout_ms=150, stall_frames=0):
+        if (type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000 or
+                type(stall_frames) is not int or not 0 <= stall_frames <= 2**31 - 1):
+            raise ValueError("invalid watchdog timeout or stall window")
+        with self._lock:
+            configure = getattr(self._lib, "rt_engine_configure_watchdog", None)
+            if configure is None:
+                raise CppCoreUnsupportedError("watchdog requires the P29 DLL")
+            self._check(configure(self._require_handle(), timeout_ms, stall_frames), "rt_engine_configure_watchdog")
+
+    def export_chrome_trace(self):
+        with self._lock:
+            function = getattr(self._lib, "rt_engine_get_chrome_trace_json", None)
+            if function is None:
+                return '{"traceEvents":[]}'
+            trace = function(self._require_handle())
+            if not trace:
+                raise CppCoreError("Chrome trace export failed")
+            return trace.decode("utf-8")
 
     def export_perfetto_trace(self, path=None):
         """Return the current Chrome Trace JSON, or export it to a local path."""

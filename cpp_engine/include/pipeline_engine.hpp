@@ -56,6 +56,8 @@ struct PipelineConfig {
     std::string mode = "ring";
     std::string metrics_path;
     std::string trace_path;
+    std::string chrome_path;
+    bool frame_arena = true;
     int threads = 0;
     bool ort_spin = false;
     bool kalman_track = true;
@@ -85,6 +87,8 @@ struct PipelineConfig {
     std::string seg_model;
     float forceps_span_mm = 7.0f;
     std::string forceps_replay;
+    int watchdog_timeout_ms = 150;
+    int watchdog_test_stall_frames = 0;
     double latency_target_ms = 120.0;
     int inject_infer_ms = 0;
     std::string record_path;
@@ -172,6 +176,7 @@ struct PipelineSummary {
     std::string av18_json;
     std::string av19_json;
     std::string av21_json;
+    std::string av22_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

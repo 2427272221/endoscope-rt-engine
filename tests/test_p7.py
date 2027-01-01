@@ -162,7 +162,7 @@ class P7Contracts(unittest.TestCase):
     def test_sr_download_and_missing_measurements(self):
         js = (ROOT/'web/app.js').read_text('utf8')
         names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|av14Snapshot|av15Snapshot|hasAv16Telemetry|av16Snapshot|av17Snapshot|av18Snapshot|nativeCount|nativeFlag|latencyValue|eqiDecomposition|buildDicomSr|exportDicomSr'
-        names += '|sweepSnapshot|sweepProjection'
+        names += '|safetySnapshot|sweepSnapshot|sweepProjection'
         source = '\n'.join(re.findall(r'  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS|PRIVACY_MODES|HUD_STYLES) = .*?;', js)) + '\n'
         source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(',js))
@@ -216,7 +216,7 @@ blob.text().then(text=>console.log(JSON.stringify([clicked,link.download,JSON.pa
     def test_measurement_and_unknown_value_boundaries(self):
         js = (ROOT/'web/app.js').read_text('utf8')
         names = 'isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|av14Snapshot|av15Snapshot|hasAv16Telemetry|av16Snapshot|av17Snapshot|av18Snapshot|nativeCount|nativeFlag|latencyValue|eqiDecomposition|buildDicomSr'
-        names += '|sweepSnapshot'
+        names += '|safetySnapshot|sweepSnapshot'
         source = '\n'.join(re.findall(r'  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS|PRIVACY_MODES|HUD_STYLES) = .*?;', js)) + '\n'
         source += '\n'.join(js[m.start():js.index('\n  }', m.start())+4] for m in
                            re.finditer(r'  function (?:' + names + r')\(', js))

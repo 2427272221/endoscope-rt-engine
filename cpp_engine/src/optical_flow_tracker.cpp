@@ -1,4 +1,6 @@
 #include "optical_flow_tracker.hpp"
+#include "frame_arena.hpp"
+#include <span>
 #include "relative_depth.hpp"
 #include "tracker.hpp"
 
@@ -461,7 +463,7 @@ std::vector<Assignment> solve_assignment(
     return result;
 }
 
-float median_of(std::vector<float>& values) {
+float median_of(std::span<float> values) {
     if (values.empty()) return 0.0f;
     const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
     std::nth_element(values.begin(), middle, values.end());
@@ -534,6 +536,20 @@ struct OpticalFlowTracker::Impl {
             throw std::invalid_argument("flow scale must be in (0, 1]");
         }
         options_.hsv_stride = std::clamp(options_.hsv_stride, 1, 48);
+        const cv::Size size(cvRound(width * static_cast<double>(options_.flow_scale)),
+                            cvRound(height * static_cast<double>(options_.flow_scale)));
+        const auto pixels = static_cast<std::size_t>(size.width) * size.height;
+        flow_storage_ = std::make_unique<FrameArenaAllocator>(pixels * 2 + 128);
+        if (pixels) {
+            mask_ = cv::Mat(size, CV_8UC1, flow_storage_->take<uchar>(pixels));
+            history_ = cv::Mat(size, CV_8UC1, flow_storage_->take<uchar>(pixels));
+        }
+        cached_points_.reserve(80);
+        points_.reserve(80);
+        next_points_.reserve(80);
+        back_points_.reserve(80);
+        status_.reserve(80);
+        errors_.reserve(80);
         options_.ema_alpha = std::clamp(options_.ema_alpha, 0.0f, 1.0f);
     }
 
@@ -670,7 +686,7 @@ struct OpticalFlowTracker::Impl {
         return result;
     }
 
-    FlowResult fit_motion() const {
+    FlowResult fit_motion() {
         FlowResult result;
         result.vectors.reserve(points_.size());
         const auto vector_at = [&](std::size_t i) {
@@ -702,29 +718,29 @@ struct OpticalFlowTracker::Impl {
             }
         }
 
-        std::vector<float> dx, dy;
-        dx.reserve(points_.size());
-        dy.reserve(points_.size());
-        for (std::size_t i = 0; i < points_.size(); ++i) {
+        median_scratch_.reset();
+        const auto n = points_.size();
+        std::span<float> dx(median_scratch_.take<float>(n), n);
+        std::span<float> dy(median_scratch_.take<float>(n), n);
+        for (std::size_t i = 0; i < n; ++i) {
             const auto v = vector_at(i);
-            dx.push_back(v.dx);
-            dy.push_back(v.dy);
+            dx[i] = v.dx;
+            dy[i] = v.dy;
         }
         const float mx = median_of(dx), my = median_of(dy);
         const auto residual = [&](const FlowVector& v) { return std::hypot(v.dx - mx, v.dy - my); };
-        for (std::size_t i = 0; i < points_.size(); ++i) dx[i] = residual(vector_at(i));
+        for (std::size_t i = 0; i < n; ++i) dx[i] = residual(vector_at(i));
         const float limit = std::max(1.5f, median_of(dx) * 3.0f);
-        dx.clear();
-        dy.clear();
-        for (std::size_t i = 0; i < points_.size(); ++i) {
+        std::size_t accepted = 0;
+        for (std::size_t i = 0; i < n; ++i) {
             const auto v = vector_at(i);
             if (residual(v) > limit) continue;
-            dx.push_back(v.dx);
-            dy.push_back(v.dy);
+            dx[accepted] = v.dx;
+            dy[accepted++] = v.dy;
             result.vectors.push_back(v);
         }
-        result.dx = median_of(dx);
-        result.dy = median_of(dy);
+        result.dx = median_of(dx.first(accepted));
+        result.dy = median_of(dy.first(accepted));
         return result;
     }
 
@@ -1280,7 +1296,7 @@ struct OpticalFlowTracker::Impl {
         const double s = options_.flow_scale;
         const cv::Size scaled(cvRound(gray.cols * s), cvRound(gray.rows * s));
         if (options_.max_flow_points && scaled.width > 0 && scaled.height > 0) {
-            borrowed_half_ = s == 0.5 && gray_half && gray_half->u &&
+            borrowed_half_ = s == 0.5 && gray_half && (gray_half->u || options_.arena_half) &&
                 gray_half->type() == CV_8UC1 && gray_half->size() == scaled;
             if (borrowed_half_) current_gray_ = *gray_half;
             else if (s == 1.0) gray.copyTo(current_gray_);
@@ -1585,7 +1601,12 @@ struct OpticalFlowTracker::Impl {
         frame.gray_plane_reused = borrowed_half_;
         if (borrowed_half_) {
             // Retain this plane for LK and return the old allocation to its producer.
-            std::swap(previous_gray_, *gray_half);
+            if (gray_half->u) std::swap(previous_gray_, *gray_half);
+            else {
+                // A frame slot is recyclable immediately after publication.
+                gray_half->copyTo(history_);
+                previous_gray_ = history_;
+            }
             current_gray_.release();
             borrowed_half_ = false;
         } else {
@@ -1605,7 +1626,9 @@ struct OpticalFlowTracker::Impl {
     float fov_area_ = 0.0f;
     float fov_diagonal_ = 0.0f;
     bool fov_ready_ = false;
-    cv::Mat previous_gray_, current_gray_, mask_;
+    std::unique_ptr<FrameArenaAllocator> flow_storage_;
+    FrameArenaAllocator median_scratch_{2 * 80 * sizeof(float) + 64};
+    cv::Mat previous_gray_, current_gray_, mask_, history_;
     std::vector<cv::Rect> exclusions_;
     std::vector<cv::Point2f> cached_points_, points_, next_points_, back_points_;
     std::vector<uchar> status_;
@@ -1643,6 +1666,10 @@ OpticalFlowTracker::OpticalFlowTracker(int width, int height,
 OpticalFlowTracker::~OpticalFlowTracker() = default;
 OpticalFlowTracker::OpticalFlowTracker(OpticalFlowTracker&&) noexcept = default;
 OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept = default;
+
+std::uint64_t OpticalFlowTracker::scratch_allocations() const noexcept {
+    return impl_->flow_storage_->allocations() + impl_->median_scratch_.allocations();
+}
 
 void OpticalFlowTracker::set_flow_limit(int points) {
     const int limit = std::clamp(points, 0, 80);

@@ -213,7 +213,7 @@ assert.ok(!buildAudioReport(unsafe,[]).includes('PRIVATE'));
 ''')
         source = JS.read_text(encoding="utf-8")
         names = "isFiniteNumber|radarCoverage|pairedMask|validContour|lesionMeasurement|safeDeviceLabel|av6Snapshot|av7Snapshot|av8Snapshot|av9Snapshot|av10Snapshot|av11Snapshot|av12Snapshot|av13Snapshot|av14Snapshot|av15Snapshot|hasAv16Telemetry|av16Snapshot|av17Snapshot|av18Snapshot|nativeCount|nativeFlag|latencyValue|eqiDecomposition|buildDicomSr"
-        names += "|sweepSnapshot"
+        names += "|sweepSnapshot|safetySnapshot"
         helpers = "\n".join(re.findall(r"  const (?:LATENCY_STAGES|LATENCY_PERCENTILES|EQI_COMPONENTS|PRIVACY_MODES|HUD_STYLES) = .*?;", source)) + "\n"
         helpers += "\n".join(source[match.start():source.index("\n  }", match.start()) + 4]
                             for match in re.finditer(r"  function (?:" + names + r")\(", source))

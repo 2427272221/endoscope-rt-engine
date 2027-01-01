@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 28
+HEALTH_SCHEMA_VERSION = 29
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS +
                              ("frames_processed",))
 
 
@@ -621,6 +621,7 @@ class _RunContext:
         self.optical_modality_mode = "auto"
         self.stream_codec = "h264"
         self.audio_muted = False
+        self.chrome_trace = '{"traceEvents":[]}'
         self.perfetto_trace = '{"traceEvents":[],"displayTimeUnit":"ms"}'
         self.dicom_sc = None
         self.health_snapshot = None
@@ -1011,6 +1012,7 @@ class CompareEngine:
         if ctx.native_engine is not None:
             try:
                 ctx.perfetto_trace = ctx.native_engine.export_perfetto_trace()
+                ctx.chrome_trace = ctx.native_engine.export_chrome_trace()
             except Exception:
                 pass
             try:
@@ -1188,6 +1190,14 @@ class CompareEngine:
                 if ctx.native_engine is None or ctx.stop_requested or ctx.state not in {"running", "paused"}:
                     raise CppCoreStateError("Event clips require an active native session")
                 return ctx.native_engine.trigger_event_clip()
+
+    def export_chrome_trace(self):
+        with self._lock:
+            ctx = self._ctx
+            with ctx.condition:
+                if ctx.native_engine is not None:
+                    return ctx.native_engine.export_chrome_trace()
+                return ctx.chrome_trace
 
     def export_perfetto_trace(self):
         with self._lock:
@@ -1857,6 +1867,7 @@ def create_app(
     app.state.video_dir = resolved_video_dir
     app.state.model_path = resolved_model_path
     app.state.active_engine = None
+    app.state.chrome_trace = '{"traceEvents":[]}'
     app.state.health_snapshot = None
 
     @app.get("/api/health")
@@ -2120,6 +2131,13 @@ def create_app(
             "Cache-Control": "no-store",
         })
 
+    @app.get("/api/trace/chrome")
+    def api_chrome_trace():
+        engine = app.state.active_engine
+        trace = engine.export_chrome_trace() if engine is not None else app.state.chrome_trace
+        return Response(content=trace, media_type="application/json", headers={
+            "Content-Disposition": 'attachment; filename="trace_event.json"', "Cache-Control": "no-store"})
+
     @app.get("/api/trace/perfetto")
     def api_perfetto_trace():
         engine = app.state.active_engine
@@ -2137,6 +2155,7 @@ def create_app(
         await websocket.accept()
         engine = engine_factory()
         app.state.active_engine = engine
+        app.state.chrome_trace = '{"traceEvents":[]}'
         app.state.health_snapshot = None
         receiver = asyncio.create_task(websocket.receive_json())
         last_version = -1
@@ -2242,6 +2261,8 @@ def create_app(
             if app.state.active_engine is engine:
                 health = getattr(engine, "health", None)
                 app.state.health_snapshot = health() if health is not None else None
+                if hasattr(engine, "export_chrome_trace"):
+                    app.state.chrome_trace = engine.export_chrome_trace()
                 app.state.active_engine = None
 
     if resolved_web_dir.is_dir():

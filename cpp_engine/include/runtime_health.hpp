@@ -1,6 +1,7 @@
 #pragma once
 
 #include "quality_scorer.hpp"
+#include "clinical_watchdog.hpp"
 #include "rt_c_api.h"
 #include <algorithm>
 #include <cstdint>
@@ -21,11 +22,11 @@
 #endif
 
 namespace rt {
-inline double process_working_set_mb() noexcept {
+inline double process_working_set_mb(bool peak = false) noexcept {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
-        return counters.WorkingSetSize / (1024.0 * 1024.0);
+        return (peak ? counters.PeakWorkingSetSize : counters.WorkingSetSize) / (1024.0 * 1024.0);
 #endif
     return -1; // Unavailable, never a fabricated zero working set.
 }
@@ -282,6 +283,7 @@ struct AccelerationStats {
     bool clip_triggered = false;
     FramePredictionStats frame_prediction{};
     SweepStats sweep{};
+    SafetyStats safety{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -453,6 +455,28 @@ inline std::string health_json(const RtTelemetryP28& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":27"), 19, "\"schema_version\":28");
     json.pop_back();
     append_p28_json(std::back_inserter(json), p);
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP29 with_safety(const RtTelemetryP28& p28, const SafetyStats& stats = {}) {
+    return {p28, stats.hotpath_alloc_count, process_working_set_mb(true), stats.watchdog_state,
+            stats.bypass_active ? 1 : 0, stats.watchdog_trip_count, stats.bypass_frames};
+}
+
+template<class Output, class Stats>
+inline void append_p29_json(Output out, const Stats& stats) {
+    std::format_to(out, R"(,"hotpath_alloc_count":{},"peak_working_set_mb":{},"watchdog_state":{},)"
+                        R"("watchdog_trip_count":{},"bypass_frames":{},"bypass_active":{})",
+                   stats.hotpath_alloc_count, stats.peak_working_set_mb, stats.watchdog_state,
+                   stats.watchdog_trip_count, stats.bypass_frames, stats.bypass_active != 0);
+}
+
+inline std::string health_json(const RtTelemetryP29& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p28, state, processed);
+    json.replace(json.find("\"schema_version\":28"), 19, "\"schema_version\":29");
+    json.pop_back();
+    append_p29_json(std::back_inserter(json), p);
     json += '}';
     return json;
 }

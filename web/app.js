@@ -729,6 +729,12 @@
     hardCasesMined: document.getElementById("hardCasesMined"),
     exportBtn: document.getElementById("exportBtn"),
     traceExportBtn: document.getElementById("traceExportBtn"),
+    chromeTraceBtn: document.getElementById("chromeTraceBtn"),
+    watchdogBadge: document.getElementById("watchdogBadge"),
+    hotpathAllocCount: document.getElementById("hotpathAllocCount"),
+    peakWorkingSet: document.getElementById("peakWorkingSet"),
+    watchdogTrips: document.getElementById("watchdogTrips"),
+    watchdogBypass: document.getElementById("watchdogBypass"),
     eventCount: document.getElementById("eventCount"),
     leftFpsVal: document.getElementById("leftFpsVal"),
     rightFpsVal: document.getElementById("rightFpsVal"),
@@ -1003,6 +1009,37 @@
   }
 
   const sweepPath = [];
+  function safetySnapshot(frame) {
+    const state = nativeCount(frame?.watchdog_state);
+    return {
+      watchdog_state: state !== null && state <= 2 ? state : null,
+      watchdog_trip_count: nativeCount(frame?.watchdog_trip_count),
+      bypass_active: nativeFlag(frame?.bypass_active),
+      bypass_frames: nativeCount(frame?.bypass_frames),
+      hotpath_alloc_count: nativeCount(frame?.hotpath_alloc_count),
+      peak_working_set_mb: latencyValue(frame?.peak_working_set_mb),
+    };
+  }
+
+  function safetyReadout(frame) {
+    const s = safetySnapshot(frame);
+    const bypass = s.watchdog_state === 1 || s.bypass_active === true;
+    const label = bypass ? "安全直通旁路" : ["正常闭环", "安全直通旁路", "半开探测"][s.watchdog_state];
+    return {
+      label: label ?? "等待遥测",
+      level: bypass ? "bypass" : s.watchdog_state === 2 ? "warn" : s.watchdog_state === 0 ? "good" : "info",
+      peak: s.peak_working_set_mb === null ? "--" : `${s.peak_working_set_mb.toFixed(1)} MB`,
+      allocations: s.hotpath_alloc_count ?? "--", trips: s.watchdog_trip_count ?? "--", frames: s.bypass_frames ?? "--",
+    };
+  }
+
+  function safetyReport(frame) {
+    const v = safetyReadout(frame);
+    return `<section class="report-card"><h2>AI 看门狗 · ${v.label}</h2>
+      <p>热路径堆回退 ${v.allocations} 次 · 峰值工作集 ${v.peak} · 熔断 ${v.trips} 次 · 直通 ${v.frames} 帧</p>
+      <p>仅统计受管工作区的堆回退，不代表进程全局分配。旁路帧不含 AI 检测结论。</p></section>`;
+  }
+
   function sweepSnapshot(frame) {
     const mask = nativeCount(frame?.uncovered_quadrant_mask);
     return {
@@ -2030,6 +2067,7 @@
     dom.resetBtn.disabled = !connected || commandPending || appState === "starting";
     dom.exportBtn.disabled = exportInProgress || sessionTelemetry.length === 0;
     dom.traceExportBtn.disabled = !connected;
+    dom.chromeTraceBtn.disabled = !connected && !latest.right;
     dom.dicomExportBtn.disabled = dicomExportInProgress || !connected || !latest.right;
     // Mute must remain immediate even while a native command is in flight.
     dom.audioMuteBtn.disabled = false;
@@ -2997,6 +3035,8 @@
           latest.nativeFrontend = av17Snapshot(health);
           Object.assign(latest.right, latest.nativeFrontend);
         }
+        if (health.watchdog_state != null && (latest.right.watchdog_state == null ||
+            health.frame_index === latest.right.frame_index)) Object.assign(latest.right, safetySnapshot(health));
         // P25 output modes and P26 layers may arrive on different transports.
         const { hud_trail_active, hud_radar_active, active_track_trail_len, ...modes } = av18Snapshot(health);
         const right = latest.right;
@@ -3217,6 +3257,13 @@
     for (const [key, value] of Object.entries(av14Readout(acceleration))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av15Readout(right))) dom[key].textContent = value;
     for (const [key, value] of Object.entries(av16Readout(right))) dom[key].textContent = value;
+    const safety = safetyReadout(right);
+    dom.watchdogBadge.textContent = safety.label;
+    dom.watchdogBadge.dataset.level = safety.level;
+    dom.hotpathAllocCount.textContent = safety.allocations;
+    dom.peakWorkingSet.textContent = safety.peak;
+    dom.watchdogTrips.textContent = safety.trips;
+    dom.watchdogBypass.textContent = safety.frames;
     const frontend = av17Snapshot(right);
     for (const [key, value] of Object.entries(av17Readout(frontend))) dom[key].textContent = value;
     dom.fusedFrontendActive.dataset.level = frontend.fused_frontend_active ? "good" : "info";
@@ -4605,16 +4652,17 @@
     }
   }
 
-  async function exportPerfettoTrace() {
-    if (!socketConnected) return;
+  async function exportPerfettoTrace(event) {
+    const chrome = event?.currentTarget === dom.chromeTraceBtn;
+    if (!socketConnected && !chrome) return;
     try {
-      const response = await fetch(`${API_ORIGIN}/api/trace/perfetto`, { cache: "no-store" });
+      const response = await fetch(chrome ? `${API_ORIGIN}/api/trace/chrome` : `${API_ORIGIN}/api/trace/perfetto`, { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = "endoscope_perfetto_trace.json";
+      anchor.download = chrome ? "trace_event.json" : "endoscope_perfetto_trace.json";
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -4718,6 +4766,7 @@
     const frontend = av17Snapshot(r);
     const visuals = av18Snapshot(r);
     const spatial = sweepSnapshot(r);
+    const safety = safetySnapshot(r);
     const lesions = measurements.map(m => group("Measurement Group", [
       num("Session track", m.track, "1"), num("Display frame", m.frame, "1"),
       num("Mask source frame", m.source, "1"), num("Calibrated scale", m.scale, "mm/px"),
@@ -4763,6 +4812,7 @@
       ...frontend,
       ...visuals,
       ...spatial,
+      ...safety,
       sweep_projection_svg: spatial.sweep_depth_mm === null ? null : projection,
       ...quality,
       EQI: eqiDecomposition(quality),
@@ -4786,6 +4836,13 @@
             num("Rapid events", count(r.rapid_events), "1")]),
           group("Mucosal coverage", ["Superior", "Inferior", "Left", "Right"].map((name, i) =>
             num(name, coverage?.[i], "%"))),
+          group("AI 看门狗与内存", [
+            num("熔断状态码", safety.watchdog_state, "1"),
+            num("累计熔断", safety.watchdog_trip_count, "1"),
+            num("旁路帧数", safety.bypass_frames, "1"),
+            num("热路径堆回退", safety.hotpath_alloc_count, "1"),
+            num("峰值工作集", safety.peak_working_set_mb, "MB"),
+          ]),
           group("Sweep geometry proxy", [
             num("Estimated sweep depth", spatial.sweep_depth_mm, "mm"),
             num("Sweep arc length", spatial.sweep_arc_length_px, "px"),
@@ -5251,6 +5308,7 @@
     </style></head><body><main class="report-shell">
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
+      ${safetyReport(qc)}
       ${sweepReport(qc)}
       ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}
       ${buildAv13Report(qc, scheduling)}
@@ -5494,6 +5552,7 @@
     dom.dicomExportBtn.addEventListener("click", exportDicom);
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
+    dom.chromeTraceBtn.addEventListener("click", exportPerfettoTrace);
     dom.modalitySelect.addEventListener("change", () => {
       const requested = dom.modalitySelect.value;
       if (sendControl({ type: "modality", optical_modality: requested })) {

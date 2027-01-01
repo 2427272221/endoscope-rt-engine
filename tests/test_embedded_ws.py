@@ -41,7 +41,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 28)
+            self.assertEqual(data["schema_version"], 29)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):
@@ -96,6 +96,11 @@ class NativeStreamTests(unittest.TestCase):
             self.assertIn(b"updateMucosalRadar", fetch("/app.js"))
             self.assertIn(b"#mucosalRadar", fetch("/style.css"))
             self.assertTrue(json.loads(fetch("/api/trace/perfetto"))["traceEvents"])
+            events = json.loads(fetch("/api/trace/chrome"))["traceEvents"]
+            self.assertTrue({"Decode", "Infer", "Encode"} <= {e["name"] for e in events})
+            self.assertTrue(all(e["pid"] > 0 and e["tid"] > 0 and e["ts"] > 0 for e in events))
+            self.assertEqual(frame["hotpath_alloc_count"], 0)
+            self.assertGreater(frame["peak_working_set_mb"], 0)
             self.assertTrue(ws.ping().wait(5))
             for action in ("pause", "config", "modality", "step"):
                 ws.send(json.dumps({"type": action, "model_precision": "fp32", "optical_modality": "nbi"}))

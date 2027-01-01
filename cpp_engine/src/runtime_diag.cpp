@@ -1,4 +1,5 @@
 #include "runtime_diag.hpp"
+#include "flight_blackbox.hpp"
 #include "cache_line_atomic.hpp"
 #include "utf8_path.hpp"
 
@@ -91,6 +92,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* exception) noexcept {
     const auto stamp = GetTickCount64();
     const int length = _snwprintf_s(path, _countof(path), _TRUNCATE,
         L"%s\\rt-crash-%lu-%llu.dmp", crash_directory.data(), GetCurrentProcessId(), stamp);
+    if (length > 0) FlightBlackbox::crash_snapshot(path);
     // A competing diagnostic dump must not deadlock the failing process.
     if (length > 0 && dump_mutex.try_lock()) {
         dump_file(path, exception);

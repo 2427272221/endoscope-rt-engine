@@ -316,6 +316,16 @@
         </section>
         <section class="native-health-card panel" aria-label="GPU preprocessing and secure control health">
           <header class="chart-head"><h2>Native Health</h2><span class="research-tag">LOCAL ENGINE</span></header>
+            <div class="safety-strip">
+              <div class="safety-line"><span>AI 看门狗</span><strong id="watchdogBadge" role="status">等待遥测</strong></div>
+              <div class="qc-readout stream-readout resource-readout mono">
+                <div>热路径回退 <strong id="hotpathAllocCount">--</strong></div>
+                <div>峰值工作集 <strong id="peakWorkingSet">--</strong></div>
+                <div>累计熔断 <strong id="watchdogTrips">--</strong></div>
+                <div>直通帧数 <strong id="watchdogBypass">--</strong></div>
+              </div>
+              <button id="chromeTraceBtn" type="button" class="btn btn-quiet" disabled>Export Perfetto Trace</button>
+            </div>
           <div class="qc-readout stream-readout resource-readout">
             <div>Privacy Mask <strong id="privacyMaskMode">--</strong></div>
             <div>HUD Style <strong id="hudStyleMode">--</strong></div>

@@ -468,6 +468,13 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .native-health-card { order: -1; border-top: 2px solid var(--teal); background: linear-gradient(120deg, var(--bg-surface), var(--bg-inset)); }
 .native-health-card .qc-readout strong::before { display: none; }
 .native-health-card .chart-head { gap: 8px; flex-wrap: wrap; }
+.safety-strip { margin:10px 0 14px; padding:10px; background:var(--bg-inset); border:1px solid #25464b; border-radius:8px; }
+.safety-line { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; }
+#watchdogBadge { padding:4px 9px; border:1px solid currentColor; border-radius:14px; font-size:11px; }
+#watchdogBadge[data-level="good"] { color:var(--teal-bright); }
+#watchdogBadge[data-level="warn"] { color:#ffcb75; }
+#watchdogBadge[data-level="bypass"] { color:#ff978f; background:#361f27; }
+#chromeTraceBtn { width:100%; margin-top:10px; font-size:12px; }
 .research-tag { border: 1px solid var(--line); border-radius: 4px; padding: 3px 6px; color: var(--muted); font: 9px var(--font-mono); letter-spacing: .08em; }
 .eqi-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 0 8px; }
 .eqi-heading .readout-label { display: block; margin-bottom: 5px; }

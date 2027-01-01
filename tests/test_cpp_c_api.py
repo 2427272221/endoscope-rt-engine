@@ -1,4 +1,5 @@
 import ctypes
+import json
 import math
 import os
 import time
@@ -156,6 +157,10 @@ class CppCApiTests(unittest.TestCase):
         cls.lib.rt_engine_destroy.restype = None
         cls.lib.rt_engine_last_error.argtypes = [c_void_p]
         cls.lib.rt_engine_last_error.restype = c_char_p
+        cls.lib.rt_engine_configure_watchdog.argtypes = [c_void_p, c_int32, c_int32]
+        cls.lib.rt_engine_configure_watchdog.restype = c_int32
+        cls.lib.rt_engine_get_health_json.argtypes = [c_void_p]
+        cls.lib.rt_engine_get_health_json.restype = c_char_p
         cls.lib.rt_engine_start.argtypes = [c_void_p, c_char_p]
         cls.lib.rt_engine_start.restype = c_int32
         cls.lib.rt_engine_pause.argtypes = [c_void_p]
@@ -207,6 +212,15 @@ class CppCApiTests(unittest.TestCase):
                 self.assertIsNone(handle)
                 self.assertIn("0 or 1", self.last_error(None))
 
+    def configure_full_inference(self, engine):
+        # FP32 逐帧验证要求完整推理；默认 150 ms 的故障旁路由 AV-22 单独覆盖。
+        self.assertEqual(self.lib.rt_engine_configure_watchdog(engine, 1000, 0), RT_RC_OK)
+
+    def assert_no_bypass(self, engine):
+        health = json.loads(self.lib.rt_engine_get_health_json(engine))
+        self.assertEqual(health['bypass_frames'], 0)
+        self.assertEqual(health['watchdog_trip_count'], 0)
+
     def test_borrowed_frame_during_playback_and_restart(self):
         lib = self.lib
         for render in (0, 1):
@@ -214,6 +228,7 @@ class CppCApiTests(unittest.TestCase):
                 engine = lib.rt_engine_create(bytes(MODEL_PATH), 560, 480, 4, render)
                 self.assertTrue(engine, self.last_error(None))
                 try:
+                    self.configure_full_inference(engine)
                     self.assertEqual(
                         lib.rt_engine_start(engine, bytes(VIDEO_PATH)), RT_RC_OK
                     )
@@ -304,6 +319,7 @@ class CppCApiTests(unittest.TestCase):
                         (nt.value, nf.value),
                         (telemetry.track_count, telemetry.flow_count),
                     )
+                    self.assert_no_bypass(engine)
                     self.assertGreater(nf.value, 0)
                     self.assertEqual(lib.rt_engine_stop(engine), RT_RC_OK)
                     self.assertEqual(
@@ -322,6 +338,7 @@ class CppCApiTests(unittest.TestCase):
                         lib.rt_engine_poll_latest(*args, buf, len(buf)), RT_RC_NEW_FRAME
                     )
                     self.assertEqual(telemetry.frame_index, 0)
+                    self.assert_no_bypass(engine)
                     self.assertEqual(
                         bytes(buf), first, "borrowed and copied BGR differ"
                     )
@@ -355,6 +372,7 @@ class CppCApiTests(unittest.TestCase):
 
         stopped = False
         try:
+            self.configure_full_inference(engine)
             start_rc = self.lib.rt_engine_start(engine, str(VIDEO_PATH).encode("utf-8"))
             self.assertEqual(start_rc, RT_RC_OK, self.last_error(engine))
 
@@ -475,6 +493,7 @@ class CppCApiTests(unittest.TestCase):
                 self.assertEqual(len(raw), frame_bytes)
                 self.assertNotEqual(raw, b"\x00" * len(raw))
 
+            self.assert_no_bypass(engine)
             self.assertTrue(saw_flow, "expected LK flow vectors after first frame")
             self.assertTrue(
                 saw_confirmed, "expected a confirmed track within 20 frames"

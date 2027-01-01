@@ -14,6 +14,7 @@
 #include "runtime_diag.hpp"
 #include "aux_video_source.hpp"
 #include "runtime_health.hpp"
+#include "frame_arena.hpp"
 #include "native_fault_guard.hpp"
 #include "dicom_writer.hpp"
 #include "phi_masker.hpp"
@@ -175,6 +176,12 @@ static_assert(sizeof(RtTelemetryP28) == 2488 && offsetof(RtTelemetryP28, p27) ==
               offsetof(RtTelemetryP28, uncovered_quadrant_mask) == 2472 &&
               offsetof(RtTelemetryP28, sweep_dx_px) == 2476 && offsetof(RtTelemetryP28, sweep_dy_px) == 2480);
 
+static_assert(sizeof(RtTelemetryP29) == 2528 && offsetof(RtTelemetryP29, p28) == 0 &&
+              offsetof(RtTelemetryP29, hotpath_alloc_count) == sizeof(RtTelemetryP28) &&
+              offsetof(RtTelemetryP29, peak_working_set_mb) == 2496 &&
+              offsetof(RtTelemetryP29, watchdog_state) == 2504 && offsetof(RtTelemetryP29, bypass_active) == 2508 &&
+              offsetof(RtTelemetryP29, watchdog_trip_count) == 2512 && offsetof(RtTelemetryP29, bypass_frames) == 2520);
+
 constexpr int kModelSize = 416;
 constexpr std::size_t kTensorElements =
     static_cast<std::size_t>(3) * kModelSize * kModelSize;
@@ -292,7 +299,8 @@ void draw_annotations(cv::Mat& canvas, const rt::TrackerFrame& frame,
 
 struct Model {
     rt::SessionBundle runtime;
-    std::vector<float> tensor;
+    rt::FrameArenaAllocator input_arena{sizeof(float) * kTensorElements};
+    std::span<float> tensor;
     std::vector<float> output;
     rt::DetectionShape shape;
     std::string input_name;
@@ -302,7 +310,7 @@ struct Model {
     std::unique_ptr<Ort::IoBinding> binding;
 
     Model(Ort::Env& env, const std::string& path, const rt::PipelineConfig& config)
-        : tensor(kTensorElements) {
+        : tensor(input_arena.take<float>(kTensorElements), kTensorElements) {
         if (!std::filesystem::is_regular_file(path)) {
             throw std::invalid_argument("model file not found: " + path);
         }
@@ -366,7 +374,9 @@ public:
             throw std::invalid_argument("ring capacity must be in [1, 256]");
         }
         model_ = std::make_unique<Model>(env_, config_.model, config_);
-        gray_.resize(static_cast<std::size_t>(width_) * height_);
+        const auto pixels = static_cast<std::size_t>(width_) * height_;
+        scratch_ = std::make_unique<rt::FrameArenaAllocator>(pixels * 5 + 192);
+        discard_tensor_.resize(kTensorElements);
         gpu_preprocess_mode_ = config_.gpu_preprocess;
         cases_ = rt::CaseSessionStore::open(config_.case_store);
     }
@@ -523,8 +533,21 @@ public:
         { std::lock_guard codec_lock(codec_mutex_); observed_codec_.clear(); }
         keyframe_requested_.store(true, std::memory_order_release);
         profiler_.reset();
+        blackbox_.reset();
+        watchdog_ = std::make_unique<rt::ClinicalWatchdog>(blackbox_, watchdog_timeout_ms_,
+            watchdog_test_stall_frames_, [this](void*, bool direct) {
+                if (!direct) return model_->run();
+                try { dml_->run(); }
+                catch (const Ort::Exception&) {
+                    // The decoded frame may already have been released. Rebuild
+                    // from the next probe's input, not this timed-out frame.
+                    dml_.reset();
+                    throw;
+                }
+            });
         modality_detector_.reset();
         rt::TrackerOptions tracker_options;
+        tracker_options.arena_half = true;
         tracker_options.fps = static_cast<float>(fps_);
         tracker_options.depth_model = config_.depth_model;
         tracker_options.kalman_track = kalman_track_;
@@ -1151,7 +1174,7 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::health_json(p28_snapshot(p13, true), state, publish_version_);
+        result = rt::health_json(rt::with_safety(p28_snapshot(p13, true), acceleration_.safety), state, publish_version_);
         return result.c_str();
     }
 
@@ -1290,6 +1313,7 @@ public:
             return fail(RT_RC_ERR_STATE, "pause before switching models");
         }
         try {
+            if (watchdog_) watchdog_->drain();
             auto replacement = std::make_unique<Model>(env_, path, config_);
             // IoBinding borrows this model's session and output. Release it
             // before replacing either; a failed model load keeps both intact.
@@ -1363,6 +1387,21 @@ public:
         }
     }
 
+    int32_t configure_watchdog(int timeout_ms, int stall_frames) {
+        std::lock_guard lock(control_mutex_);
+        if (started_) return RT_RC_ERR_STATE;
+        if (timeout_ms < 1 || timeout_ms > 60000 || stall_frames < 0) return RT_RC_ERR_ARGUMENT;
+        watchdog_timeout_ms_ = timeout_ms;
+        watchdog_test_stall_frames_ = stall_frames;
+        return RT_RC_OK;
+    }
+
+    const char* chrome_trace_json() const {
+        thread_local std::string json;
+        json = blackbox_.chrome_json();
+        return json.c_str();
+    }
+
     const char* perfetto_trace_json() const {
         thread_local std::string json;
         json = profiler_.export_chrome_trace_json();
@@ -1403,7 +1442,7 @@ public:
                         RtTelemetryP21* p21 = nullptr, RtTelemetryP22* p22 = nullptr,
                         RtTelemetryP23* p23 = nullptr, RtTelemetryP24* p24 = nullptr,
                         RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr,
-                        RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr) {
+                        RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr, RtTelemetryP29* p29 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1417,7 +1456,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p28) *p28 = p28_snapshot(latest_p13_);
+            if (p29) *p29 = rt::with_safety(p28_snapshot(latest_p13_), acceleration_.safety);
+            else if (p28) *p28 = p28_snapshot(latest_p13_);
             else if (p27) *p27 = p27_snapshot(latest_p13_);
             else if (p26) *p26 = p26_snapshot(latest_p13_);
             else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
@@ -1439,7 +1479,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1450,7 +1490,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p28) *p28 = p28_snapshot(latest_p13_);
+        if (p29) *p29 = rt::with_safety(p28_snapshot(latest_p13_), acceleration_.safety);
+        else if (p28) *p28 = p28_snapshot(latest_p13_);
         else if (p27) *p27 = p27_snapshot(latest_p13_);
         else if (p26) *p26 = p26_snapshot(latest_p13_);
         else if (p25) *p25 = p26_snapshot(latest_p13_).p25;
@@ -1683,10 +1724,12 @@ private:
         if (to_join.joinable()) {
             to_join.join();
         }
+        if (watchdog_) watchdog_->drain();
         if (miner_) miner_->finish();
         refiner_.reset();
         const bool media_ok = finish_media();
         std::lock_guard<std::mutex> lock(control_mutex_);
+        watchdog_.reset();
         if (!media_ok) errored_ = true;
         started_ = false;
         ended_ = !errored_;
@@ -1900,12 +1943,12 @@ private:
             }
         }
         if (shm_sink_) {
-            if (!job.runtime.burn_osd) {
+            if (!job.acceleration.safety.bypass_active && !job.runtime.burn_osd) {
                 shm_osd_.set_visual_modes(RT_PRIVACY_OFF, job.acceleration.visuals.hud_style_mode);
                 shm_osd_.render_into(output_frame, shm_frame_, p10, track_snapshot, true, false,
                                      job.shm_spatial ? &*job.shm_spatial : nullptr);
             }
-            shm_sink_->publish(job.runtime.burn_osd ? output_frame : shm_frame_, p9.p8.pts_us,
+            shm_sink_->publish(job.acceleration.safety.bypass_active || job.runtime.burn_osd ? output_frame : shm_frame_, p9.p8.pts_us,
                                p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index);
         }
         p9.stream_bitrate_kbps = stream_bitrate_kbps_;
@@ -2085,7 +2128,11 @@ private:
             const auto error = mp4_recorder_->error();
             if (!error.empty()) throw std::runtime_error("MP4 recorder: " + error);
         }
-        p13.async_encode_ms = ms_between(stream_start, steady_now_ns());
+        const auto encoded_ns = steady_now_ns();
+        blackbox_.record(static_cast<std::uint64_t>(p9.p8.p7.p6.p5.p4.p2.qc.base.frame_index),
+                         rt::Stage::Encode, stream_start, encoded_ns);
+        watchdog_->observe_pipeline(encoded_ns - total_start_ns);
+        p13.async_encode_ms = ms_between(stream_start, encoded_ns);
         latency_.add(5, codec_ms);
         latency_.add(6, ms_between(total_start_ns, steady_now_ns()));
         if (media_output_) {
@@ -2175,7 +2222,7 @@ private:
         auto& media = prepared.media;
         bool prefetched = false;
         const auto discard = [&] {
-            if (prepared.submitted) gpu_preprocessor_->receive(model_->tensor.data());
+            if (prepared.submitted) gpu_preprocessor_->receive(discard_tensor_.data());
             prepared = {};
             prefetched = false;
         };
@@ -2254,6 +2301,7 @@ private:
             break;
         }
         decode_trace.end();
+        blackbox_.record(frame_index_, rt::Stage::Decode, decode_start_ns, steady_now_ns());
         if (frame.cols != width_ || frame.rows != height_) {
             throw std::runtime_error("decoded frame size does not match engine");
         }
@@ -2278,14 +2326,22 @@ private:
         const int masked = prefetched ? prepared.masked : rt::mask_phi(frame, phi_mode_);
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
         const auto quality_start_ns = steady_now_ns();
-        cv::Mat* const gray_half = fused_frontend_ ? &gray_half_ : nullptr;
+        scratch_->reset();
+        const auto pixels = static_cast<std::size_t>(width_) * height_;
+        std::span<std::uint8_t> gray_(scratch_->take<std::uint8_t>(pixels), pixels);
+        const cv::Size half_size(cvRound(width_ * 0.5), cvRound(height_ * 0.5));
+        cv::Mat half_plane(half_size, CV_8UC1, scratch_->allocate(static_cast<std::size_t>(half_size.area())));
+        cv::Mat* const gray_half = fused_frontend_ ? &half_plane : nullptr;
+        bool bypass = !watchdog_->begin(frame_index_, total_start_ns);
         const auto quality = gray_half ? rt::FrameFrontEndFuser::analyze(frame, gray_.data(), *gray_half)
                                        : rt::ArtifactDetector::analyze(frame, gray_.data());
         const auto quality_done_ns = steady_now_ns();
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const int interval = detect_interval_.load();
         tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
-        const bool skipped = schedule_.skip(interval, *tracker_, gray_view, static_cast<int>(frame_index_), gray_half);
+        const bool probing = watchdog_->stats().watchdog_state == static_cast<int>(rt::WatchdogState::HALF_OPEN);
+        bool skipped = bypass || (!probing && schedule_.skip(interval, *tracker_, gray_view,
+                                                             static_cast<int>(frame_index_), gray_half));
         const auto flow_done_ns = steady_now_ns();
         const auto preprocess_start_ns = steady_now_ns();
         ScopedTraceEvent preprocess_trace(&profiler_, "tensor_preprocess", "pipeline", frame_index_);
@@ -2303,7 +2359,7 @@ private:
         }
         if (skipped) {
             // A hot switch can leave one pre-submitted ticket from interval 1.
-            if (prepared.submitted) gpu.receive(tensor);
+            if (prepared.submitted) gpu.receive(discard_tensor_.data());
         } else if (yuv_direct) {
             simd = rt::preprocess_yuv420p(media.yuv, kModelSize, tensor, yuv_simd_);
         } else if (!direct) {
@@ -2318,22 +2374,17 @@ private:
         }
         const auto preprocess_done_ns = steady_now_ns();
         preprocess_trace.end();
+        if (!skipped) blackbox_.record(frame_index_, rt::Stage::Preprocess, preprocess_start_ns, preprocess_done_ns);
         bool gpu_active = !host_bgr && gpu.active();
         const bool used_async = planar && gpu_async_ && !direct;
-        if (interval == 1 && gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
+        if (!bypass && interval == 1 && gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
 
         const std::uint64_t infer_start_ns = steady_now_ns();
         ScopedTraceEvent infer_trace(&profiler_, "ort_infer", "pipeline", frame_index_);
-        if (direct) {
-            try { dml_->run(); }
-            catch (const Ort::Exception&) {
-                dml_.reset();
-                direct = false;
-                gpu.process_yuv(media.yuv, kModelSize, tensor);
-                gpu_active = gpu.active();
-            }
+        if (!skipped && !watchdog_->infer(nullptr, direct)) {
+            bypass = true;
+            skipped = true;
         }
-        if (!skipped && !direct) model_->run();
         const std::uint64_t infer_done_ns = steady_now_ns();
         infer_trace.end();
 
@@ -2360,31 +2411,34 @@ private:
         postprocess_trace.end();
 
         const std::uint64_t tracker_start_ns = steady_now_ns();
-        const rt::TrackerFrame tracked = tracker_->update(
+        rt::TrackerFrame tracked;
+        if (bypass) tracked.frame_index = static_cast<int>(frame_index_);
+        else tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.sharpness_score, quality.glare_ratio,
             static_cast<double>(frame_index_) / fps_, {}, frame, skipped, gray_half);
         const std::uint64_t tracker_done_ns = steady_now_ns();
+        if (!bypass) blackbox_.record(frame_index_, rt::Stage::Track, tracker_start_ns, tracker_done_ns);
 
         const int requested_modality = modality_mode_.load(std::memory_order_acquire);
         const auto requested_mode = static_cast<rt::OpticalModalityMode>(requested_modality);
         if (modality_detector_.mode() != requested_mode) {
             modality_detector_.set_mode(requested_mode);
         }
-        const int optical_modality = modality_detector_.update(frame, tracked.fov_rect);
-        const auto refinement = refiner_->update(
+        const int optical_modality = bypass ? 0 : modality_detector_.update(frame, tracked.fov_rect);
+        const auto refinement = bypass ? rt::RefinedMask{} : refiner_->update(
             frame, tracked, governor_.level(), optical_modality);
-        const auto physical = calibrator_.update(frame, tracked, detection_scratch.forceps,
+        const auto physical = bypass ? RtPhysicalSize{} : calibrator_.update(frame, tracked, detection_scratch.forceps,
             refiner_->backend(), refinement.pixels, injected_span_px_);
         injected_span_px_ = 0;
         const auto quality_score = quality_scorer_.observe_frame(
             tracked, refinement, optical_modality, source_pts_us, fps_, quality.artifact_flagged);
-        miner_->observe(frame, tracked, masked);
+        if (!bypass) miner_->observe(frame, tracked, masked);
         // Inference, quality, tracker, Stage2 and mining have all finished with
         // the source. Annotation is confined to a separate output image below.
         const cv::Mat clean_frame = frame;
-        const bool enhanced = rt::vascular_enhancement_active(enhance_mode, optical_modality);
-        const cv::Mat display_frame = mucosal_enhancer_.apply(clean_frame, optical_modality, enhance_mode);
+        const bool enhanced = !bypass && rt::vascular_enhancement_active(enhance_mode, optical_modality);
+        const cv::Mat display_frame = bypass ? clean_frame : mucosal_enhancer_.apply(clean_frame, optical_modality, enhance_mode);
         const std::uint64_t render_done_ns = steady_now_ns();
 
         audio_.process(tracked, media.pts_us);
@@ -2483,7 +2537,7 @@ private:
         snapshot.axial_motion_score = tracked.axial_motion_score;
         snapshot.depth_model_active = !config_.depth_model.empty();
         snapshot.ep_fallback = runtime.fallback;
-        snapshot.io_binding_fallback = config_.io_binding && !model_->binding && !direct;
+        snapshot.io_binding_fallback = !bypass && config_.io_binding && !model_->binding && !direct;
         RtTelemetryP8 p8{};
         p8.p7 = p7;
         const char* decoder = demuxer_ == "opencv" ? "OpenCV" :
@@ -2510,7 +2564,7 @@ private:
         auto& p11 = p12.p11;
         auto& p10 = p11.p10;
         p12.working_set_mb = rt::process_working_set_mb();
-        p12.pip_enabled = pip;
+        p12.pip_enabled = !bypass && pip;
         fill_audio_health(p12, audio_.stats());
         {
             std::lock_guard lock(control_mutex_);
@@ -2521,7 +2575,7 @@ private:
         audio_.fill(p10);
         p10.p9.p8 = p8;
         p11.clock_domain = audio_.domain() == rt::ClockDomain::LIVE_MASTER ? 1 : 0;
-        p11.osd_enabled = burn_osd;
+        p11.osd_enabled = !bypass && burn_osd;
         cv::Mat export_candidate;
         if (tracked.primary_track_id > 0 || !export_has_lesion_) {
             export_candidate = clean_frame.clone();
@@ -2533,18 +2587,20 @@ private:
         osd_.set_aux_frame(aux_frame);
         aux_stream_active_.store(!aux_frame.empty());
         cv::Mat output_frame = display_frame;
-        const bool compose = burn_osd || pip || !aux_frame.empty() || visuals.privacy_mask_mode != RT_PRIVACY_OFF;
+        const bool compose = !bypass && (burn_osd || pip || !aux_frame.empty() || visuals.privacy_mask_mode != RT_PRIVACY_OFF);
         if (compose) {
             const auto osd_start = steady_now_ns();
             osd_.set_visual_modes(visuals.privacy_mask_mode, visuals.hud_style_mode);
+            cv::Mat osd_output_(height_, width_, CV_8UC3, scratch_->allocate(pixels * 3));
             osd_.render_into(display_frame, osd_output_, p10, track_snapshot, burn_osd, pip, &spatial_);
             visuals.privacy_masked_ratio = osd_.privacy_masked_ratio();
             output_frame = osd_output_;
+            blackbox_.record(frame_index_, rt::Stage::OSD, osd_start, steady_now_ns());
             p11.osd_compose_ms = ms_between(osd_start, steady_now_ns());
-        } else if (render_annotations_) {
+        } else if (!bypass && render_annotations_) {
             output_frame = display_frame.clone();
         }
-        if (render_annotations_) {
+        if (!bypass && render_annotations_) {
             if (!burn_osd) spatial_.draw(output_frame);
             draw_annotations(output_frame, tracked, width_, height_);
         }
@@ -2567,7 +2623,7 @@ private:
         media_job.cues.assign(audio_.cue_pcm().begin(), audio_.cue_pcm().end());
         if (mp4_recorder_) media_job.pcm.assign(audio_.pcm().begin(), audio_.pcm().end());
         media_job.active_ep = runtime.active_ep;
-        media_job.io_binding = direct || model_->binding != nullptr;
+        media_job.io_binding = !bypass && (direct || model_->binding != nullptr);
         media_job.case_id = case_id;
         media_job.dropped = dropped_;
         media_job.capture_ns = total_start_ns;
@@ -2585,7 +2641,7 @@ private:
             std::lock_guard<std::mutex> lock(publish_mutex_);
             // Legacy annotation views remain opt-in; burn-osd affects encoded
             // output only, never the raw BGR view used by inference consumers.
-            if (render_annotations_) frame = output_frame.clone();
+            if (!bypass && render_annotations_) frame = output_frame.clone();
             copy_media_fields(p13, latest_p13_);
             auto& p9 = p10.p9;
             latest_p13_ = p13;
@@ -2605,6 +2661,10 @@ private:
             const auto& covariance = tracked.primary_prediction_covariance;
             acceleration_.frame_prediction = {covariance.rx, covariance.ry, covariance.angle_rad, skipped};
             acceleration_.sweep = quality_score.sweep;
+            acceleration_.safety = watchdog_->stats();
+            acceleration_.safety.hotpath_alloc_count = scratch_->allocations() + model_->input_arena.allocations() +
+                tracker_->scratch_allocations();
+            acceleration_.safety.peak_working_set_mb = rt::process_working_set_mb(true);
             media_job.acceleration = acceleration_;
             media_job.acceleration.clip_triggered = first_lock;
             latest_gpu_active_ = media_job.gpu_active;
@@ -2642,10 +2702,14 @@ private:
     int capacity_ = 4;
     bool render_annotations_ = false;
     const rt::PipelineConfig config_;
+    int watchdog_timeout_ms_ = config_.watchdog_timeout_ms;
+    int watchdog_test_stall_frames_ = config_.watchdog_test_stall_frames;
     Ort::Env env_;
     std::unique_ptr<Model> model_;
-    std::vector<std::uint8_t> gray_;
-    cv::Mat gray_half_;
+    std::unique_ptr<rt::FrameArenaAllocator> scratch_;
+    std::vector<float> discard_tensor_;
+    rt::FlightBlackbox blackbox_;
+    std::unique_ptr<rt::ClinicalWatchdog> watchdog_;
     bool fused_frontend_ = true;
     std::unique_ptr<rt::D3d11Preprocessor> gpu_preprocessor_;
     rt::D3d11Preprocessor cpu_preprocessor_{"cpu"};
@@ -2683,7 +2747,6 @@ private:
     rt::SpatialHud spatial_, export_spatial_;
     rt::OsdCompositor shm_osd_;
     cv::Mat shm_frame_;
-    cv::Mat osd_output_;
     rt::MucosalEnhancer mucosal_enhancer_;
     std::atomic<int> vascular_mode_{static_cast<int>(rt::VascularEnhancementMode::Auto)};
     std::atomic<bool> vascular_enhance_active_{false};
@@ -3284,7 +3347,7 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
         if (engine) return static_cast<Engine*>(engine)->health();
         const auto store = rt::CaseSessionStore::open("data/cases_catalog.jsonl");
         thread_local std::string json;
-        json = rt::health_json(rt::idle_p28(store->active_id(), store->count()), "idle");
+        json = rt::health_json(rt::with_safety(rt::idle_p28(store->active_id(), store->count())), "idle");
         return json.c_str();
     } catch (...) {
         return R"({"schema_version":28,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
@@ -3583,6 +3646,33 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p28(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p29(
+    void* engine, RtTelemetryP29* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_watchdog(void* engine, int32_t timeout_ms, int32_t stall_frames) {
+    if (!engine) return RT_RC_ERR_ARGUMENT;
+    try { return static_cast<Engine*>(engine)->configure_watchdog(timeout_ms, stall_frames); }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_chrome_trace_json(void* engine) {
+    try { return engine ? static_cast<Engine*>(engine)->chrome_trace_json() : nullptr; }
+    catch (...) { return nullptr; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_p25(void* engine, int32_t privacy, int32_t hud) {

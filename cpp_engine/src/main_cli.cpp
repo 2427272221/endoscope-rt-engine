@@ -56,7 +56,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--pin-cores] [--no-io-binding] [--metrics path] [--trace path] [--no-flow]\n"
                 << "  [--no-stage2] [--seg-model path] [--no-governor] [--latency-target-ms N]\n"
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
-                << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
+                << "  [--watchdog-timeout-ms 150] [--watchdog-test-stall-frames N]\n"
+        << "  [--chrome-trace path] [--no-frame-arena]\n"
+        << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
                 << "  [--record path.rtrec] [--replay path.rtrec] [--replay-speed 0.25|1.0]\n"
                 << "  [--demuxer ffmpeg|opencv] [--record-mp4 out.mp4] [--stream-codec h264|mjpeg]\n"
                 << "  [--audio-source auto|wasapi|synthetic|off] [--audio-mute]\n"
@@ -129,6 +131,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
         }
         if (flag == "--no-stage2") {
             config.stage2 = false;
+            continue;
+        }
+        if (flag == "--no-frame-arena") {
+            config.frame_arena = false;
             continue;
         }
         if (flag == "--no-flow") {
@@ -267,6 +273,15 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.forceps_replay = value;
         } else if (flag == "--latency-target-ms") {
             config.latency_target_ms = to_int(value, "--latency-target-ms");
+        } else if (flag == "--watchdog-timeout-ms") {
+            config.watchdog_timeout_ms = to_int(value, "--watchdog-timeout-ms");
+            if (config.watchdog_timeout_ms < 1 || config.watchdog_timeout_ms > 60000)
+                throw std::invalid_argument("watchdog timeout must be in [1,60000]");
+        } else if (flag == "--watchdog-test-stall-frames") {
+            config.watchdog_test_stall_frames = to_int(value, "--watchdog-test-stall-frames");
+            if (config.watchdog_test_stall_frames < 0) throw std::invalid_argument("negative stall window");
+        } else if (flag == "--chrome-trace") {
+            config.chrome_path = value;
         } else if (flag == "--inject-infer-ms") {
             config.inject_infer_ms = to_int(value, "--inject-infer-ms");
             if (config.inject_infer_ms < 0) throw std::invalid_argument("negative inference delay");
@@ -413,6 +428,8 @@ int main_impl(int argc, char** argv) {
             server_config.fused_frontend = config.fused_frontend;
             server_config.fec_group = config.fec_group;
             server_config.forceps_span_mm = config.forceps_span_mm;
+            server_config.watchdog_timeout_ms = config.watchdog_timeout_ms;
+            server_config.watchdog_test_stall_frames = config.watchdog_test_stall_frames;
             server_config.latency_target_ms = config.latency_target_ms;
             rt::EmbeddedWsServer server(server_config);
             std::string error;
@@ -536,6 +553,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV17 " << summary.av17_json << '\n';
         std::cout << "AV18 " << summary.av18_json << '\n';
         std::cout << "AV19 " << summary.av19_json << '\n';
+        std::cout << "AV22 " << summary.av22_json << '\n';
         std::cout << "AV21 " << summary.av21_json << '\n';
         return 0;
     } catch (const std::exception& error) {

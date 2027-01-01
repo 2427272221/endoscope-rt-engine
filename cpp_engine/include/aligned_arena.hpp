@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_arena.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -51,18 +52,16 @@ std::unique_ptr<T, AlignedDeleter> make_aligned_buffer(std::size_t elements) {
 
 struct FrameSlot {
     int id = 0;
-    std::atomic<bool> in_use{false};
-
-    std::unique_ptr<std::uint8_t, AlignedDeleter> bgr_memory;
-    std::unique_ptr<std::uint8_t, AlignedDeleter> gray_memory;
-    std::unique_ptr<std::uint8_t, AlignedDeleter> resized_memory;
-    std::unique_ptr<float, AlignedDeleter> tensor_memory;
-    std::unique_ptr<float, AlignedDeleter> output_memory;
+    std::atomic<unsigned> owners{0};
+    FrameArenaAllocator storage;
+    FrameArenaAllocator scratch;
 
     std::uint8_t* bgr = nullptr;
     std::uint8_t* gray = nullptr;
     std::uint8_t* resized = nullptr;
     float* tensor = nullptr;
+    std::unique_ptr<float, AlignedDeleter> output_memory;
+    std::uint8_t* half = nullptr;
     float* output = nullptr;
 
     std::size_t output_elements = 0;
@@ -88,18 +87,19 @@ struct FrameSlot {
     double quality_ms = 0.0;
     std::size_t detections = 0;
 
-    explicit FrameSlot(std::size_t output_capacity)
-        : bgr_memory(make_aligned_buffer<std::uint8_t>(kRgbBytes)),
-          gray_memory(make_aligned_buffer<std::uint8_t>(kGrayBytes)),
-          resized_memory(make_aligned_buffer<std::uint8_t>(kResizedRgbBytes)),
-          tensor_memory(make_aligned_buffer<float>(kTensorElements)),
+    explicit FrameSlot(std::size_t output_capacity, bool pool = true)
+        : storage(kRgbBytes + sizeof(float) * kTensorElements + 64),
+          scratch(pool ? kGrayBytes * 5 / 4 + kResizedRgbBytes + 192 : 0),
+          bgr(storage.take<std::uint8_t>(kRgbBytes)),
+          tensor(storage.take<float>(kTensorElements)),
           output_memory(make_aligned_buffer<float>(output_capacity)),
-          bgr(bgr_memory.get()),
-          gray(gray_memory.get()),
-          resized(resized_memory.get()),
-          tensor(tensor_memory.get()),
-          output(output_memory.get()),
-          output_elements(output_capacity) {}
+          output(output_memory.get()), output_elements(output_capacity) {}
+
+    void prepare() {
+        gray = scratch.take<std::uint8_t>(kGrayBytes);
+        half = scratch.take<std::uint8_t>(kGrayBytes / 4);
+        resized = scratch.take<std::uint8_t>(kResizedRgbBytes);
+    }
 
     FrameSlot(const FrameSlot&) = delete;
     FrameSlot& operator=(const FrameSlot&) = delete;
@@ -108,14 +108,14 @@ struct FrameSlot {
 class AlignedArena {
 public:
     explicit AlignedArena(std::size_t slot_count = kDefaultArenaSlots,
-                          std::size_t output_capacity = kOutputElements)
+                          std::size_t output_capacity = kOutputElements, bool pool = true)
         : slot_count_(slot_count) {
         if (slot_count == 0) {
             throw std::invalid_argument("arena slot count must be positive");
         }
         slots_.reserve(slot_count_);
         for (std::size_t i = 0; i < slot_count_; ++i) {
-            slots_.push_back(std::make_unique<FrameSlot>(output_capacity));
+            slots_.push_back(std::make_unique<FrameSlot>(output_capacity, pool));
             slots_.back()->id = static_cast<int>(i);
             slots_.back()->output_elements = output_capacity;
         }
@@ -124,20 +124,27 @@ public:
     AlignedArena(const AlignedArena&) = delete;
     AlignedArena& operator=(const AlignedArena&) = delete;
 
-    FrameSlot* try_acquire() noexcept {
+    FrameSlot* try_acquire() {
         for (auto& entry : slots_) {
             FrameSlot* slot = entry.get();
-            bool expected = false;
-            if (slot->in_use.compare_exchange_strong(
-                    expected, true,
+            unsigned expected = 0;
+            if (slot->owners.compare_exchange_strong(
+                    expected, 1,
                     std::memory_order_acq_rel, std::memory_order_acquire)) {
+                try {
+                    slot->scratch.reset();
+                    slot->prepare();
+                } catch (...) {
+                    release(slot);
+                    throw;
+                }
                 return slot;
             }
         }
         return nullptr;
     }
 
-    FrameSlot* acquire() noexcept {
+    FrameSlot* acquire() {
         for (;;) {
             FrameSlot* slot = try_acquire();
             if (slot != nullptr) {
@@ -149,8 +156,14 @@ public:
 
     void release(FrameSlot* slot) noexcept {
         if (slot != nullptr) {
-            slot->in_use.store(false, std::memory_order_release);
+            slot->owners.fetch_sub(1, std::memory_order_acq_rel);
         }
+    }
+
+    std::uint64_t allocations() const noexcept {
+        std::uint64_t count = 0;
+        for (const auto& slot : slots_) count += slot->scratch.allocations() + slot->storage.allocations();
+        return count;
     }
 
     std::size_t slot_count() const noexcept {

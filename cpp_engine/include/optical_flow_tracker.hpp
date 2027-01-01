@@ -44,6 +44,7 @@ struct TrackerOptions {
     float flow_scale = 0.5f;
     bool reuse_features = true;
     int hsv_stride = 2;
+    bool arena_half = false;
     bool kalman_track = true;  // False selects the AV-15 eight-state tracker.
 };
 
@@ -163,6 +164,7 @@ public:
     OpticalFlowTracker(const OpticalFlowTracker&) = delete;
     OpticalFlowTracker& operator=(const OpticalFlowTracker&) = delete;
 
+    std::uint64_t scratch_allocations() const noexcept;
     void set_flow_limit(int points);
     void set_profiler(ExecutionProfiler* profiler) noexcept;
     // Optional pre-inference gate. Pass the same buffers to the matching update.

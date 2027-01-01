@@ -749,6 +749,24 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p28(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+/* P29, 2528 bytes. watchdog_state: 0 closed, 1 bypass, 2 half-open. */
+typedef struct RtTelemetryP29 {
+    RtTelemetryP28 p28;
+    uint64_t hotpath_alloc_count;
+    double peak_working_set_mb;
+    int32_t watchdog_state;
+    int32_t bypass_active;
+    uint64_t watchdog_trip_count;
+    uint64_t bypass_frames;
+} RtTelemetryP29;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p29(
+    void* engine, RtTelemetryP29* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_watchdog(void* engine, int32_t timeout_ms, int32_t stall_frames);
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_chrome_trace_json(void* engine);
+
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(
     void* engine, RtTelemetryP20* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,

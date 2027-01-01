@@ -19,15 +19,15 @@ from test_av12_p19 import P19Library
 
 
 class P25BridgeTests(unittest.TestCase):
-    def test_p8_to_p28_native_layout_and_prefix(self):
+    def test_p8_to_p29_native_layout_and_prefix(self):
         sizes = (768, 832, 936, 952, 1080, 1136, 1176, 1720, 1768,
-                 1800, 1824, 2032, 2272, 2296, 2328, 2360, 2384, 2400, 2416, 2456, 2488)
+                 1800, 1824, 2032, 2272, 2296, 2328, 2360, 2384, 2400, 2416, 2456, 2488, 2528)
         first_fields = ("demuxer_backend", "stream_codec_label", "audio_backend_label", "clock_domain",
                         "working_set_mb", "osd_simd_active", "rtsp_active_sessions", "rtsp_tcp_sessions",
                         "avc_codec_string", "hls_active_segments", "srtp_active", "srtcp_protected_packets",
                         "latency_ms", "infer_skipped_frames", "queue_wait_p50_ms", "glare_ratio",
                         "fused_frontend_active", "privacy_mask_mode", "hud_trail_active", "kalman_cov_rx",
-                        "sweep_depth_mm")
+                        "sweep_depth_mm", "hotpath_alloc_count")
         previous = 648
         for version, (size, first) in enumerate(zip(sizes, first_fields, strict=True), 8):
             view = getattr(bridge, f"RtTelemetryP{version}")

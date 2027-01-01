@@ -41,8 +41,9 @@ def cockpit(directory, fallback=False):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if health['schema_version'] != 28 or health['uncovered_quadrant_mask'] != 15:
-            raise AssertionError('Expected idle native P28')
+        if (health['schema_version'] != 29 or health['uncovered_quadrant_mask'] != 15
+                or health['watchdog_state'] != 0 or health['bypass_frames'] != 0):
+            raise AssertionError('原生 P29 空闲状态或 P28 覆盖掩码不正确')
         pages = json.loads(wait_http(f'http://127.0.0.1:{debug}/json/list', process))
         cdp = CDP(next(p['webSocketDebuggerUrl'] for p in pages if p['type'] == 'page'))
         try:

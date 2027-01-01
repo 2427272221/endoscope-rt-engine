@@ -2373,6 +2373,80 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av22(archive_path):
+    """Append verified P29 runs by source without replacing preceding rows or sections."""
+    from experiments.benchmark_av22 import STALL_FRAME, validate
+
+    path = archive_path.resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding='utf-8'))
+    validate(data)
+    reuse = data['reuse_probe']
+    http = data['http_trace']
+    rows = [dict(row, experiment='av22', phase='P29', scope='fifo', video=data['video'], source=source,
+                 model=data['model'], reuse_probe_commit=reuse['commit'], reuse_probe_slots=reuse['slots'],
+                 reuse_probe_acquisitions=reuse['acquisitions'],
+                 reuse_probe_startup=reuse['startup_allocations'], reuse_probe_steady=reuse['steady_allocations'],
+                 http_trace_events=http['events'], http_trace_stages=len(http['stages']),
+                 http_trace_stage_names='|'.join(http['stages']),
+                 limitations='只计受管工作区回退；强制堆回退不是旧版。原版复用探针独立测量，不含视频回放。')
+            for row in data['runs']]
+    table = markdown_table(
+        ['条件', '源帧 / 编码帧', '推理调用', '旁路帧', '受管堆回退', '峰值工作集 MiB', '记录 μs/帧', '事件', '线程', '跨线程重叠对'],
+        [[r['variant'], f"{r['frames_captured']} / {r['encoded_frames']}", r['inference_calls'],
+          r['bypass_frames'], r['hotpath_alloc_count'], f"{r['peak_working_set_mb']:.2f}",
+          f"{r['blackbox_us_per_frame']:.3f}", r['trace_events'], r['thread_count'], r['overlap_pairs']]
+         for r in rows])
+    stall = rows[2]
+    peak_delta = rows[1]['peak_working_set_mb'] - rows[0]['peak_working_set_mb']
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, '## 34. AV-22 / P29 帧工作区、熔断与跨线程追踪', '## Engineering Limits'),
+            (PROJECT_ROOT / 'README.md', '### 2.27 AV-22 / P29 帧工作区、熔断与跨线程追踪', '## 3. 消融实验与传输实测')):
+        text = target.read_text(encoding='utf-8')
+        start, end = _av_section(text, 22, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f'''{heading}
+
+[AV-22 实测记录]({link})。三组均使用 LDPolypVideo `{data['video']}`（25 帧/秒）和 `{data['model']}`，每组独立进程。FIFO 容量 1，CPU INT8 QDQ，ORT 2 线程，预热 3 次，逐帧请求检测，关闭二阶段与负载调节，启用 OSD 与 H.264，提交媒体后等待编码。
+
+稳态对照要求零旁路、零熔断。预试时 1000 ms 仍出现超时，旁路跳过 OSD 会少计回退，因此两组正式对照统一使用 {rows[0]['timeout_ms']} ms。故障组保留默认 {stall['timeout_ms']} ms，不能用稳态组推断默认时限下的可靠性。
+
+{table}
+
+**P28 独立复用探针。** 用 MSVC `/W4 /WX` 单独编译提交 `{reuse['commit'][:12]}` 的原始帧槽头文件。{reuse['slots']} 个槽在初始化时调用 `_aligned_malloc` {reuse['startup_allocations']} 次；轮换获取 {reuse['acquisitions']} 次，张量地址稳定，新增调用 {reuse['steady_allocations']} 次。该探针不解码视频，不代表旧版整条流水线的分配数。复跑需要本地 Git 历史和 VS C++ 工具链。
+
+**P29 分配与内存。** `heap-control` 是同版 `--no-frame-arena` 强制回退，不是 P28。全灰度、半灰度、缩放与 OSD 工作区每帧各回退一次。`hotpath_alloc_count` 只累计受管工作区回退，不含跟踪结果容器、媒体副本、OpenCV、ORT、编解码器或驱动内部堆分配。常规 Arena 的受管回退为零，但本次进程峰值工作集相对强制回退为 {peak_delta:+.2f} MiB（Windows PeakWorkingSetSize / 2^20）。预触页不等于锁页。
+
+黑匣子记录耗时是写入函数内计时合计除以源帧数，不含导出和网络。重叠对按不同线程的正时长事件区间相交计数，不表示两核同时运行。
+
+**注入窗口。** 从零基帧号 {STALL_FRAME} 的推理开始计时：在途 {stall['stall_duration_ms']:.3f} ms，首次旁路 {stall['first_bypass_ms']:.3f} ms，首次熔断（OPEN_BYPASS）{stall['trip_latency_ms']:.3f} ms。帧 {STALL_FRAME}–{stall['probe_frame'] - 1} 共 {stall['injected_bypass_frames']} 帧直通，其中 {stall['encoded_during_stall']} 帧在阻塞推理返回前已完成编码。开路至 HALF_OPEN {stall['open_window_ms']:.3f} ms，帧 {stall['probe_frame']} 探测至 CLOSED {stall['probe_ms']:.3f} ms。**阻塞推理返回至首次恢复闭环 {stall['recovery_ms']:.3f} ms**，不是从阻塞开始算起，也不是最坏时延保证。
+
+**故障组全片。** 首次恢复后另有 {stall['additional_trips']} 次熔断、{stall['additional_bypass_frames']} 帧旁路，未计入上述注入窗口。全片累计 {stall['watchdog_trip_count']} 次熔断、{stall['direct_encoded']} 帧旁路编码，结束时为 CLOSED。时限还受采集后排队与编码耗时影响，不能把全片旁路都归因于注入，也不能把编码帧数视为有效 AI 结果数。
+
+**接口和限制。** P29 为 2528 B，完整保留 P28 的 2488 B 前缀，健康探针 Schema 29。`--watchdog-timeout-ms` 默认 150；首次等待超时立即放行已按 PHI 策略处理的帧，连续三帧超限或推理仍忙时熔断，异常直接开路。冷却 500 ms 且在途任务结束后放行一次探测。旁路不绘制 HUD 或视觉遮罩；PHI 处理仍取决于配置。独立工作线程不能恢复解码器、输出设备或整个进程阻塞；退出仍需等待底层推理返回。仅教学演示，未经医疗验证。
+
+**独立 HTTP 快照。** 本机原生服务（1000 ms）在空闲时通过 `GET /api/trace/chrome` 返回 `{{"traceEvents":[]}}`。收到首个二进制帧包后导出 {http['events']} 个事件，覆盖 {len(http['stages'])} 个阶段（{'、'.join(http['stages'])}）。这是一次流式快照，不是表中的全片事件数。驾驶舱可导出最近 512 个源帧编号范围内的 `trace_event.json`，时间单位 μs；旧追踪端点不变。CLI 的 Windows 崩溃过滤器尽力在转储旁写入不含图像的 `.av22` 快照。HTML 摘要与研究用 DICOM-SR JSON 包含相同指标，非医疗诊断报告。
+
+以下命令分别用于重新实测和重发本次归档。若要发布新实测，请用第一条命令输出的相对路径替换第二条中的归档路径。
+
+```bash
+.venv/Scripts/python.exe experiments/benchmark_av22.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av22-archive {source}
+```
+
+'''
+        documents.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) < len(prior) or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError('历史实验记录发生变化')
+    for target, text in documents:
+        target.write_text(text, encoding='utf-8')
+    print(f'AV-22 归档完成，共 {count} 条记录')
+
+
 def refresh_av21(archive_path):
     """Append one row per browser condition without rewriting earlier observations."""
     from experiments.benchmark_av21 import validate
@@ -2804,6 +2878,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av22-archive":
+        refresh_av22(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av21-archive":
         refresh_av21(Path(sys.argv[2]))
         return

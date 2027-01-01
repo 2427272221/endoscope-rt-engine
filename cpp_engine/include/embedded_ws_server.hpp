@@ -72,6 +72,8 @@ struct EmbeddedWsServerConfig {
     bool kalman_track = true;
     int fec_group = 0;
     float forceps_span_mm = 7.0f;
+    int watchdog_timeout_ms = 150;
+    int watchdog_test_stall_frames = 0;
     double latency_target_ms = 120.0;
     std::string case_store = "data/cases_catalog.jsonl";
     bool gpu_async = true;

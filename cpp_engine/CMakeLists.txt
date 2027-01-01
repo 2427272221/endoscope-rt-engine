@@ -13,6 +13,18 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# A localized /showIncludes mismatch can leave existing Ninja objects with zero
+# dependencies. Never link callers and callees with different by-value layouts.
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
+    set_property(SOURCE src/embedded_ws_server.cpp src/main_cli.cpp tests/test_cpp_core.cpp
+        tests/test_av5_health.cpp tests/test_av10_http.cpp tests/test_av11_http.cpp
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/embedded_ws_server.hpp")
+    set_property(SOURCE src/optical_flow_tracker.cpp src/c_api.cpp src/pipeline_engine.cpp
+        src/tracker_replay.cpp tests/test_cpp_core.cpp tests/test_av14_flow.cpp
+        tests/test_av16_motion.cpp tests/test_av16_vision.cpp
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/optical_flow_tracker.hpp")
+endif()
+
 set(THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
 set(OpenCV_DIR "${THIRD_PARTY_DIR}/opencv/build" CACHE PATH "OpenCV config directory")
 set(ONNXRUNTIME_ROOT "${THIRD_PARTY_DIR}/onnxruntime" CACHE PATH "ONNX Runtime root")
@@ -85,7 +97,8 @@ foreach(dll IN LISTS RUNTIME_DLLS)
     endif()
 endforeach()
 
-add_library(rt_media STATIC src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
+add_library(rt_media STATIC src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
+    src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
     src/rtp_udp_streamer.cpp src/media_output_worker.cpp src/osd_avx2.cpp
     src/rtsp_server.cpp src/shm_video_sink.cpp src/runtime_diag.cpp src/simd_color.cpp src/simd_color_avx2.cpp
@@ -215,6 +228,7 @@ add_executable(test_cpp_core
     tests/test_av16_network.cpp
     tests/test_av18_osd.cpp
     tests/test_av19_hud.cpp
+    tests/test_av22.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
     src/flight_recorder.cpp
