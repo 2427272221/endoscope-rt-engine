@@ -11,6 +11,40 @@ double percent(double value) {
 }
 }
 
+Cleanliness QualityScorer::cleanliness(const cv::Mat& bgr) noexcept {
+    if (bgr.type() != CV_8UC3 || bgr.cols < 3 || bgr.rows < 3) return {};
+    // 固定椭圆采样，排除镜头黑角。视野内暗区、反光、灰雾和黄绿色遮挡计入分母。
+    int total = 0, visible = 0, obscured = 0;
+    double clarity = 0;
+    for (int y = 1; y < bgr.rows - 1; y += 3) {
+        const double dy = (2.0 * y + 1) / bgr.rows - 1;
+        const auto* row = bgr.ptr<cv::Vec3b>(y);
+        const auto* next = bgr.ptr<cv::Vec3b>(y + 1);
+        for (int x = 1; x < bgr.cols - 1; x += 3) {
+            const double dx = (2.0 * x + 1) / bgr.cols - 1;
+            if (dx * dx + dy * dy > 1) continue;
+            ++total;
+            const int b = row[x][0], g = row[x][1], r = row[x][2];
+            if (r + 2 * g + b < 120 || std::min({b, g, r}) > 218 ||
+                (g > b + 32 && r - g < g - b) || (r <= g + 5 && r <= b + 12)) {
+                ++obscured;
+                continue;
+            }
+            if (r > g + 8 && r > b + 6 && g >= 22) {
+                ++visible;
+                const int gradient = std::abs(g - row[x + 1][1]) + std::abs(g - next[x][1]);
+                clarity += std::min(1.0, gradient / 12.0);
+            }
+        }
+    }
+    if (!total) return {};
+    const double mucosa = static_cast<double>(visible) / total;
+    const double occlusion = static_cast<double>(obscured) / total;
+    // 颜色、未遮挡比例与局部清晰度，研究用单帧代理，未作临床分段评分。
+    return {std::clamp(3 * (0.55 * mucosa + 0.25 * (1 - occlusion) + 0.20 * clarity / total), 0.0, 3.0),
+            mucosa, occlusion};
+}
+
 void QualityScorer::reset() {
     *this = QualityScorer{};
 }

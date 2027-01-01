@@ -328,7 +328,17 @@
               </div>
               <button id="chromeTraceBtn" type="button" class="btn btn-quiet" disabled>Export Perfetto Trace</button>
             </div>
-          <section class="safety-strip clinical-panel" aria-label="P31 research measurements">
+          <section class="safety-strip event-panel" aria-label="事件级统计">
+            <div class="safety-line"><span>事件级统计</span><span class="mono">Polyp Memory</span></div>
+            <div class="event-stats">
+              <div>Unique Lesions<strong id="uniqueLesionCount">--</strong></div>
+              <div>Re-ID Recalls<strong id="reidRecallCount">--</strong></div>
+              <div>BBPS Proxy<strong id="bbpsScore">--</strong></div>
+            </div>
+            <p id="cleanlinessAlert" role="status" hidden>图像清洁度偏低，注意遮挡区域。</p>
+            <p class="research-note">虚线框为离场位置。BBPS 为单帧图像代理，仅供研究。</p>
+          </section>
+          <section class="safety-strip clinical-panel" aria-label="P32 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>

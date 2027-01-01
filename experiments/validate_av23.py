@@ -15,7 +15,12 @@ METRICS = {
     "lesion-irregularity": ("IRREGULARITY", "99RT", "1", "lesion_irregularity_index"),
 }
 VDI = "vascular-density-index"
-EXPORT_METRICS = {**METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index")}
+EVENT_METRICS = {
+    "unique-lesion-count": ("UNIQUE", "99RT", "1", "unique_lesion_count"),
+    "reid-recall-count": ("REID", "99RT", "1", "reid_recall_count"),
+    "bbps-score": ("BBPS-PROXY", "99RT", "1", "bbps_score"),
+}
+EXPORT_METRICS = {**METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -105,16 +110,23 @@ def _content(fields, code, kind, relation="CONTAINS"):
 
 
 def _expected(conclusion):
-    absent = "No quantitative measurement available." in conclusion
+    absent = "No quantitative lesion measurement available." in conclusion
     physical = not absent and "Physical scale unavailable." not in conclusion
     vessels = "VDI unavailable." not in conclusion
     require(absent == (not physical and not vessels), "inconsistent missing measurements")
-    return [*(METRICS if physical else ()), *([VDI] if vessels else [])]
+    require("Session events." in conclusion and
+            (("BBPS unavailable." in conclusion) != ("BBPS proxy." in conclusion)), "event context")
+    return [*(METRICS if physical else ()), *([VDI] if vessels else []),
+            *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion)]
 
 
 def _values(values):
     for key, value in values.items():
         require(type(value) in (int, float) and math.isfinite(value), "invalid number")
+        if key in EVENT_METRICS:
+            require(0 <= value <= 3 if key == "bbps-score" else 0 <= value < 2**32 and int(value) == value,
+                    "invalid event metric")
+            continue
         ratio = EXPORT_METRICS[key][2] == "1"
         require(0 <= value <= 1 if ratio else value > 0, "invalid measurement range")
     return values
@@ -180,14 +192,14 @@ def validate_sr(raw):
 def validate_fhir(bundle):
     require((bundle["resourceType"], bundle["type"]) == ("Bundle", "collection"), "R4 collection")
     resources = {entry["fullUrl"]: entry["resource"] for entry in bundle["entry"]}
-    require(len(resources) == len(bundle["entry"]) == 6 and
+    require(len(resources) == len(bundle["entry"]) == 2 + len(EXPORT_METRICS) and
             all(u.startswith("urn:oid:") and UID.fullmatch(u[8:]) for u in resources), "fullUrl")
     patient, = [url for url, r in resources.items() if r["resourceType"] == "Patient"]
     report, = [r for r in resources.values() if r["resourceType"] == "DiagnosticReport"]
     require(report["subject"]["reference"] == patient and report["status"] == "preliminary" and
             report["code"]["text"], "DiagnosticReport")
     refs = [ref["reference"] for ref in report["result"]]
-    require(len(set(refs)) == len(refs) == 4 and set(refs) ==
+    require(len(set(refs)) == len(refs) == len(EXPORT_METRICS) and set(refs) ==
             {u for u, r in resources.items() if r["resourceType"] == "Observation"}, "result references")
     exts = {e["url"]: e for e in report["extension"]}
     frame = exts["urn:rt:frame-index"]["valueInteger"]
@@ -225,6 +237,8 @@ def compare_exports(sr, bundle, telemetry):
     expected = {key: telemetry[field] for key, (*_, field) in METRICS.items()} if telemetry["lesion_area_mm2"] else {}
     if telemetry["vascular_density_index"] is not None:
         expected[VDI] = telemetry["vascular_density_index"]
+    expected.update({key: telemetry[field] for key, (*_, field) in EVENT_METRICS.items()
+                     if telemetry[field] is not None})
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)
-                                                     for k, v in values.items()), "export differs from P31")
+                                                     for k, v in values.items()), "export differs from P32")
     return values

@@ -802,6 +802,44 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p31(
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
 
+/* P32, 4032 bytes. Source pixels, px/s and source seconds since last observation.
+ * IDs are local to the current case. Missing diameter = 0, VDI and BBPS = -1. */
+#define RT_MAX_GHOSTS 16
+typedef struct RtGhostAnchor {
+    uint32_t unique_lesion_id;
+    int32_t track_id;
+    float x1, y1, x2, y2, vx, vy;
+    double seconds_away, diameter_mm, vascular_density_index;
+} RtGhostAnchor;
+
+typedef struct RtLesionLink {
+    int32_t track_id;
+    uint32_t unique_lesion_id;
+} RtLesionLink;
+
+typedef struct RtLesionMemory {
+    uint32_t ghost_count, link_count;
+    RtGhostAnchor ghosts[RT_MAX_GHOSTS];
+    RtLesionLink links[RT_MAX_TRACKS];
+} RtLesionMemory;
+
+typedef struct RtTelemetryP32 {
+    RtTelemetryP31 p31;
+    uint32_t unique_lesion_count, reid_recall_count;
+    double bbps_score;
+    uint32_t unique_lesion_id, low_cleanliness;
+    double mucosa_visible_ratio, obscured_ratio;
+    RtLesionMemory memory;
+} RtTelemetryP32;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p32(
+    void* engine, RtTelemetryP32* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Stopped only. Disabling recall preserves the same lock episode boundaries. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_polyp_memory(
+    void* engine, int32_t enabled, int32_t lost_frames);
+
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_chrome_trace_json(void* engine);
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p20(

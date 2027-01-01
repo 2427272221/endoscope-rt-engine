@@ -348,7 +348,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "artifact_ms,sharpness_score,artifact_flagged,confidence_scale,artifact_suppressed,top_polyp_score,clear_frame_ratio,"
               "gray_plane_reused,blur_suppressed,glare_suppressed,"
               "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px,"
-              "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index,vascular_density_index,frangi_roi_ms\n";
+              "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index,vascular_density_index,frangi_roi_ms,"
+              "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -446,6 +447,16 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
             output << row.clinical.vessels.vascular_density_index << ',' << row.clinical.vessels.frangi_roi_ms;
         } else {
             output << ',';
+        }
+        const auto& events = row.clinical.events;
+        output << ',' << events.unique_lesion_id << ',' << events.unique_lesion_count
+               << ',' << events.reid_recall_count << ',';
+        const auto& clean = events.cleanliness;
+        if (clean.bbps_score >= 0) {
+            output << clean.bbps_score << ',' << clean.low() << ','
+                   << clean.mucosa_visible_ratio << ',' << clean.obscured_ratio;
+        } else {
+            output << ",,,";
         }
         output << '\n';
     }
@@ -1431,6 +1442,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
         try {
             trace.register_thread(2, "T2_Postprocess");
             QualityScorer scorer;
+            PolypMemoryTracker polyp_memory(config.polyp_memory, config.memory_lost_frames);
             DetectionScratch scratch;
             int caution_frames = 0, rapid_frames = 0, rapid_events = 0, previous_withdrawal = 0;
             if (config.pin_cores) {
@@ -1604,13 +1616,17 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         mask.pixels, ref == references.end() ? 0 : ref->second);
                     const auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
                     const auto vessels = bypass ? VesselnessStats{} : vesselness.analyze(bgr, mask);
+                    auto events = polyp_memory.update(tracked, bgr, slot->source_pts_us,
+                        morphology.lesion_diameter_mm, vessels.vascular_density_index);
+                    if (!bypass) events.cleanliness = QualityScorer::cleanliness(bgr);
+                    acceleration.memory = polyp_memory.memory();
                     const auto result_ns = steady_now_ns();
                     row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
                     const bool limited = interlock.observe(bypass,
                         std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
                         artifact.confidence_scale, audit);
-                    acceleration.clinical = {limited, audit.size(), morphology, vessels};
+                    acceleration.clinical = {limited, audit.size(), morphology, vessels, events};
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -2140,6 +2156,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av22_json = std::format(R"({{"schema_version":29,"blackbox_write_ns":{})", blackbox.overhead_ns());
     append_p29_json(std::back_inserter(summary.av22_json), safety);
     summary.av22_json += '}';
+    summary.av25_json = R"({"schema_version":32)";
+    append_p32_json(std::back_inserter(summary.av25_json), rows.back().clinical.events, acceleration.memory);
+    summary.av25_json += '}';
     summary.av24_json = R"({"schema_version":31)";
     append_p31_json(std::back_inserter(summary.av24_json), rows.back().clinical.vessels);
     summary.av24_json += '}';

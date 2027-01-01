@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 31
+HEALTH_SCHEMA_VERSION = 32
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS +
                              ("frames_processed",))
 
 
@@ -581,6 +581,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         "vascular_enhance_active": None, "cold_start_first_frame_ms": None,
         **dict.fromkeys(OPTIONAL_TELEMETRY_FIELDS),
         # An unopened session has no covered quadrants. Unsupported backends stay null.
+        **(dict(unique_lesion_count=0, reid_recall_count=0, unique_lesion_id=0,
+                ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
         **(AV21_IDLE if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV23_FIELDS, 0) | {"clinical_interlock_active": False}
            if state == "idle" and backend is None else {}),

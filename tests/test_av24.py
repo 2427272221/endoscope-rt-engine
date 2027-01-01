@@ -32,7 +32,7 @@ class P31Tests(unittest.TestCase):
     def test_idle_and_measured_zero(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 31)
+            self.assertEqual(health["schema_version"], 32)
             self.assertEqual({k: health[k] for k in bridge.AV24_FIELDS}, dict.fromkeys(bridge.AV24_FIELDS))
         value = bridge.RtTelemetryP31(vascular_density_index=0, frangi_roi_ms=.125)
         self.assertEqual(value.av24_dict(), dict(vascular_density_index=0, frangi_roi_ms=.125))
@@ -52,7 +52,7 @@ class P31Tests(unittest.TestCase):
                 self.assertEqual(core.step(), bridge.RT_RC_OK)
                 self.assertEqual(core.poll_latest_view().frame_index, index)
                 self.assertFalse(core.telemetry().bypass_active)
-                t = core.av23_telemetry() | core.av24_telemetry()
+                t = core.av23_telemetry() | core.av24_telemetry() | core.av25_telemetry()
                 valid = t["vascular_density_index"] is not None
                 if states and states[-1] == valid:
                     continue
@@ -60,7 +60,8 @@ class P31Tests(unittest.TestCase):
                 self.assertEqual(t["lesion_area_mm2"], 0)
                 sr, fhir = core.export_dicom_sr(), core.export_fhir()
                 values = compare_exports(sr, fhir, t)
-                self.assertEqual(set(values), {VDI} if valid else set())
+                self.assertEqual(set(values) - {"unique-lesion-count", "reid-recall-count", "bbps-score"},
+                                 {VDI} if valid else set())
                 obs = next(e["resource"] for e in fhir["entry"] if e["resource"]["id"] == VDI)
                 self.assertEqual("dataAbsentReason" in obs, not valid)
                 if valid:

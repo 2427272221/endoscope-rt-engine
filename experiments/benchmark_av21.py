@@ -1,10 +1,11 @@
 """AV-21 paired cockpit measurements on a single local Chromium instance."""
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -41,11 +42,13 @@ def cockpit(directory, fallback=False, server_args=()):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if (health['schema_version'] != 31 or health['vascular_density_index'] is not None
+        if (health['schema_version'] != 32 or health['unique_lesion_count'] or health['reid_recall_count']
+                or health['bbps_score'] is not None or health['ghost_anchors'] or health['lesion_links']
+                or health['vascular_density_index'] is not None
                 or health['frangi_roi_ms'] is not None or health['uncovered_quadrant_mask'] != 15
                 or health['clinical_interlock_active'] or health['lesion_area_mm2'] != 0
                 or health['watchdog_state'] != 0 or health['bypass_frames'] != 0):
-            raise AssertionError('原生 P31 空闲状态或 P28 覆盖掩码不正确')
+            raise AssertionError('原生 P32 空闲状态或 P28 覆盖掩码不正确')
         pages = json.loads(wait_http(f'http://127.0.0.1:{debug}/json/list', process))
         cdp = CDP(next(p['webSocketDebuggerUrl'] for p in pages if p['type'] == 'page'))
         try:
@@ -55,7 +58,12 @@ def cockpit(directory, fallback=False, server_args=()):
                                                             'deviceScaleFactor': 1, 'mobile': False})
             yield cdp, origin
         finally:
+            # 先让 Chromium 释放缓存文件。超时后仍由 child 回收整个进程树。
+            with suppress(OSError, RuntimeError, ConnectionError):
+                cdp.call('Browser.close')
             cdp.close()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
 
 
 def audit(cdp, offline=None):

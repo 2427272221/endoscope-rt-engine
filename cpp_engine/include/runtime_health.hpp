@@ -286,6 +286,7 @@ struct AccelerationStats {
     SweepStats sweep{};
     SafetyStats safety{};
     ClinicalStats clinical{};
+    RtLesionMemory memory{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -528,6 +529,51 @@ inline std::string health_json(const RtTelemetryP31& p, std::string_view state, 
     json.replace(json.find("\"schema_version\":30"), 19, "\"schema_version\":31");
     json.pop_back();
     append_p31_json(std::back_inserter(json), {p.vascular_density_index, p.frangi_roi_ms});
+    json += '}';
+    return json;
+}
+
+inline RtTelemetryP32 with_memory(const RtTelemetryP31& p31, const EventMetrics& e = {},
+                                  const RtLesionMemory& memory = {}) {
+    const auto& c = e.cleanliness;
+    return {p31, e.unique_lesion_count, e.reid_recall_count, c.bbps_score, e.unique_lesion_id,
+            c.low() ? 1u : 0u, c.mucosa_visible_ratio, c.obscured_ratio, memory};
+}
+
+template<class Output>
+inline void append_p32_json(Output out, const EventMetrics& e, const RtLesionMemory& memory) {
+    std::format_to(out, R"(,"unique_lesion_count":{},"reid_recall_count":{},"unique_lesion_id":{},)",
+                   e.unique_lesion_count, e.reid_recall_count, e.unique_lesion_id);
+    const auto& c = e.cleanliness;
+    if (c.bbps_score >= 0 && c.bbps_score <= 3) {
+        std::format_to(out, R"("bbps_score":{},"low_cleanliness":{},"mucosa_visible_ratio":{},"obscured_ratio":{})",
+                       c.bbps_score, c.low(), c.mucosa_visible_ratio, c.obscured_ratio);
+    } else {
+        std::format_to(out, R"("bbps_score":null,"low_cleanliness":null,"mucosa_visible_ratio":null,"obscured_ratio":null)");
+    }
+    std::format_to(out, R"(,"lesion_links":[)");
+    for (std::uint32_t i = 0; i < memory.link_count && i < RT_MAX_TRACKS; ++i) {
+        const auto& link = memory.links[i];
+        std::format_to(out, R"({}{{"track_id":{},"unique_lesion_id":{}}})",
+                       i ? "," : "", link.track_id, link.unique_lesion_id);
+    }
+    std::format_to(out, R"(],"ghost_anchors":[)");
+    for (std::uint32_t i = 0; i < memory.ghost_count && i < RT_MAX_GHOSTS; ++i) {
+        const auto& g = memory.ghosts[i];
+        std::format_to(out, R"({}{{"state":"GHOST_MEMORY","unique_lesion_id":{},"track_id":{},"box":[{},{},{},{}],)"
+                       R"("velocity":[{},{}],"seconds_away":{},"diameter_mm":{},"vascular_density_index":{}}})",
+                       i ? "," : "", g.unique_lesion_id, g.track_id, g.x1, g.y1, g.x2, g.y2, g.vx, g.vy,
+                       g.seconds_away, g.diameter_mm, g.vascular_density_index);
+    }
+    std::format_to(out, "]");
+}
+
+inline std::string health_json(const RtTelemetryP32& p, std::string_view state, std::uint64_t processed = 0) {
+    auto json = health_json(p.p31, state, processed);
+    json.replace(json.find("\"schema_version\":31"), 19, "\"schema_version\":32");
+    json.pop_back();
+    append_p32_json(std::back_inserter(json), {p.unique_lesion_count, p.reid_recall_count, p.unique_lesion_id,
+                    {p.bbps_score, p.mucosa_visible_ratio, p.obscured_ratio}}, p.memory);
     json += '}';
     return json;
 }

@@ -79,6 +79,8 @@ struct EmbeddedWsServerConfig {
     double camera_dist_k1 = 0;
     double camera_dist_k2 = 0;
     double working_dist_mm = 0;
+    bool polyp_memory = true;
+    int memory_lost_frames = 8;
     int watchdog_timeout_ms = 150;
     int watchdog_test_stall_frames = 0;
     double latency_target_ms = 120.0;

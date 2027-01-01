@@ -42,7 +42,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 31)
+            self.assertEqual(data["schema_version"], 32)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):

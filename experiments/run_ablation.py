@@ -2373,6 +2373,76 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av25(archive_path):
+    """逐帧复算，按来源、模式和序列保留每次实测。"""
+    from experiments.benchmark_av25 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    rows = [dict(row, experiment="av25", phase="P32", source=source, model=data["model"],
+                 scope="aggregate" if row["video"] == "all_4" else "video",
+                 schema_version=32, detect_interval=1, active_ep="cpu", threshold=data["threshold"],
+                 iou_threshold=data["iou"], lost_frames=data["lost_frames"],
+                 limitations="稀疏标注，无病灶身份真值，BBPS 为单帧图像代理。")
+            for row in data["results"]]
+    by_mode = {(r["video"], r["variant"]): r for r in rows}
+    cells = []
+    for name in (*TEST_FRAMES, "all_4"):
+        off, on = (by_mode[name, mode] for mode in ("off", "on"))
+
+        def pair(key, fmt=""):
+            return " / ".join(format(r[key], fmt) for r in (off, on))
+        cells.append([name, off["frames_captured"], off["raw_track_ids"], pair("unique_lesion_count"),
+                      pair("reid_recall_count"), pair("bbps_score_mean", ".3f"), pair("false_positive_events"),
+                      pair("unknown_events"), pair("event_fp_per_min", ".2f")])
+
+    table = markdown_table(["序列", "帧", "原轨迹 ID 数", "独立事件", "召回", "平均 BBPS 代理",
+                            "FP 事件", "未知", "FP/min"], cells)
+    off, on = (by_mode["all_4", mode] for mode in ("off", "on"))
+    documents = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 37. AV-25 / P32 折皱遮挡记忆与清洁度代理", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.30 AV-25 / P32 折皱遮挡记忆与清洁度代理", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 25, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧实测归档]({link})。每格按关闭 / 开启记忆排列。两组均使用 CPU、2 线程、逐帧推理、置信度阈值 {data['threshold']}、25 fps。同一序列的实测框与清洁度逐帧一致。合计 {off['frames_captured']} 帧，独立事件由 {off['unique_lesion_count']} 个变为 {on['unique_lesion_count']} 个，召回 {on['reid_recall_count']} 次。
+
+{table}
+
+仅为已确认且实际观测到的轨迹分配会话内编号。连续缺失 {data['lost_frames']} 帧后，关闭组把下一次锁定计为新事件，开启组进入 GHOST_MEMORY。原轨迹 ID 可能在滑行后复用，表中另列去重后的原始 ID 数。每段独立重置，最多保留最近 16 个锚点，按源时间在离场 15 秒后过期。默认缺失阈值 8 帧是工程设定。回归位置、ROI 归一化色彩直方图与尺寸共同匹配，仅在主轨迹取得配对测量时更新直径和 VDI，缺测时保留该编号上次有效值。VDI 可用时参与比较。两次都有标定才比较等效毫米直径，本次未提供标定，采用像素尺寸。虚线框标记历史位置，计时从最后一次实测开始。
+
+每 8 帧有一份标注，包含显式阴性。每个阳性帧只允许最高 IoU 且达到 0.5 的一个实测框命中。按持久编号汇总，覆盖标注帧且从未命中的事件计一次 FP，完全未覆盖标注的事件计为未知。FP/min 为 FP 事件数除以完整视频分钟数，汇总按总时长计算。数据没有跨遮挡身份或折皱真值，召回次数表示算法合并次数，无法验证真实去重准确率。短片与稀疏标注限制了该估计的可靠性。
+
+BBPS Proxy 是基于色彩与清晰度统计的单帧图像清洁度代理。椭圆视野内按可见黏膜比例、未遮挡比例和局部对比度加权到 0–3，低于 1.5 显示提示。均值按帧加权。未进行临床分段评分或临床验证，色调和光照变化会影响结果。
+
+`RtTelemetryP32` 为 4032 B，P31 前缀保持 2576 B。Schema 32 同步输出事件总数、召回次数、BBPS 代理、轨迹编号映射和幽灵锚点。二进制 SR 和 FHIR R4 使用本地代码 `99RT/UNIQUE`、`REID`、`BBPS-PROXY`，报告采用会话计数和当前帧分数。缺测分数在 ABI 中为 −1，在 JSON 中为 null。命令行可用 `--polyp-memory on|off` 和 `--memory-lost-frames 8` 设置。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av25.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av25-archive {source}
+```
+
+"""
+        documents.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) < len(prior) or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av25" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            not any(all(record[k] == str(v) for k, v in row.items()) for record in published) for row in rows):
+        raise ValueError("AV-25 归档与 CSV 不一致")
+    for target, text in documents:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-25 归档完成，共 {count} 条记录")
+
+
 def refresh_av24(archive_path):
     """逐帧复核后按序列、阈值及汇总行归档。"""
     from experiments.benchmark_av24 import DEFAULT, THRESHOLDS, validate
@@ -3036,6 +3106,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av25-archive":
+        refresh_av25(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av24-archive":
         refresh_av24(Path(sys.argv[2]))
         return

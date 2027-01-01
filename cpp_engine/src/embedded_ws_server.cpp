@@ -918,9 +918,9 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(with_vessels(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
+            json = health_json(with_memory(with_vessels(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
-                                        config.hud_trail, config.hud_radar)))), state);
+                                        config.hud_trail, config.hud_radar))))), state);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1222,6 +1222,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p24(engine, config.fused_frontend) < 0 ||
             rt_engine_configure_p25(engine, config.privacy_mode, config.hud_style) < 0 ||
+            rt_engine_configure_polyp_memory(engine, config.polyp_memory, config.memory_lost_frames) < 0 ||
             rt_engine_configure_watchdog(engine, config.watchdog_timeout_ms, config.watchdog_test_stall_frames) < 0 ||
             rt_engine_configure_p26(engine, config.hud_trail, config.hud_radar) < 0 ||
             rt_engine_configure_p14(engine, config.rtsp_port, config.yuv_simd,

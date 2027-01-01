@@ -474,6 +474,13 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #watchdogBadge[data-level="good"] { color:var(--teal-bright); }
 #watchdogBadge[data-level="warn"] { color:#ffcb75; }
 #watchdogBadge[data-level="bypass"] { color:#ff978f; background:#361f27; }
+.event-stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin:10px 0; }
+.event-stats div { color:var(--muted); font-size:11px; }
+.event-stats strong { display:block; width:fit-content; margin-top:4px; padding:3px 6px; border-radius:4px;
+  color:var(--teal-bright); background:#153537; font:600 14px/1.4 ui-monospace,monospace; }
+#bbpsScore[data-low="true"] { color:#ffd897; background:#493318; }
+#cleanlinessAlert { margin:8px 0; color:#ffd897; font-size:12px; }
+.event-panel .research-note { margin:0; line-height:1.5; }
 .clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
 .clinical-panel .resource-readout strong, .loupe-stats { font-variant-numeric:tabular-nums; }
 .loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; white-space:nowrap; }

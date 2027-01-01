@@ -736,6 +736,10 @@
     lesionDiameter: document.getElementById("lesionDiameter"),
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
+    uniqueLesionCount: document.getElementById("uniqueLesionCount"),
+    reidRecallCount: document.getElementById("reidRecallCount"),
+    bbpsScore: document.getElementById("bbpsScore"),
+    cleanlinessAlert: document.getElementById("cleanlinessAlert"),
     vascularDensityIndex: document.getElementById("vascularDensityIndex"),
     frangiRoiMs: document.getElementById("frangiRoiMs"),
     loupeVessels: document.getElementById("loupeVessels"),
@@ -1056,7 +1060,63 @@
       Missing measurements appear as --. This texture proxy has no validated clinical interpretation.</p></section>`;
   }
 
+  function eventReadout(frame) {
+    const bbps = frame?.bbps_score;
+    const valid = Number.isFinite(bbps) && bbps >= 0 && bbps <= 3;
+    return {
+      unique: nativeCount(frame?.unique_lesion_count) ?? "--",
+      recalls: nativeCount(frame?.reid_recall_count) ?? "--",
+      score: valid ? bbps.toFixed(2) + " / 3" : "--",
+      low: valid && bbps < 1.5,
+    };
+  }
+
+  function eventReport(frame) {
+    const e = eventReadout(frame);
+    return `<section class="report-card" id="eventReport"><h2>Polyp Memory</h2>
+      <p>Unique Lesions <strong>${e.unique}</strong> · Re-ID Recalls <strong>${e.recalls}</strong>
+      · BBPS Proxy <strong>${e.score}</strong>${e.low ? " · Low cleanliness" : ""}</p>
+      <p>Session counts and latest frame cleanliness. The proxy uses color and local contrast.
+      Research only. Ghosts mark past observations and do not indicate current detections.</p></section>`;
+  }
+
+  function drawGhosts(ctx, anchors, point, imageWidth, imageHeight) {
+    if (!Array.isArray(anchors) || !anchors.length) return;
+    ctx.save();
+    ctx.font = "600 12px ui-monospace, monospace";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.strokeStyle = "#c7bcff";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    const [left, top] = point(0, 0), [right, bottom] = point(imageWidth, imageHeight);
+    for (const g of anchors.slice(0, 16)) {
+      if (g?.state !== "GHOST_MEMORY" || !nativeCount(g.unique_lesion_id) ||
+          !Number.isFinite(g.seconds_away) || g.seconds_away < 0 || g.seconds_away > 15 ||
+          !Array.isArray(g.box) || g.box.length !== 4 || !g.box.every(Number.isFinite)) continue;
+      const [x1, y1, x2, y2] = g.box;
+      if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > imageWidth || y2 > imageHeight) continue;
+      const [x, y] = point(x1, y1), [r, b] = point(x2, y2);
+      ctx.strokeRect(x, y, r - x, b - y);
+      const label = `#${g.unique_lesion_id} GHOST · ${g.seconds_away.toFixed(1)} s`;
+      const width = Math.min(right - left, ctx.measureText(label).width + 10);
+      const lx = Math.max(left, Math.min(x, right - width));
+      const ly = Math.max(top, Math.min(bottom - 19, y >= top + 19 ? y - 19 : y));
+      ctx.fillStyle = "rgba(31, 22, 57, .92)";
+      ctx.fillRect(lx, ly, width, 19);
+      ctx.fillStyle = "#e1daff";
+      ctx.fillText(label, lx + 5, ly + 10, Math.max(1, width - 10));
+    }
+    ctx.restore();
+  }
+
   function updateClinical(frame) {
+    const events = eventReadout(frame);
+    dom.uniqueLesionCount.textContent = String(events.unique);
+    dom.reidRecallCount.textContent = String(events.recalls);
+    dom.bbpsScore.textContent = events.score;
+    dom.bbpsScore.dataset.low = String(events.low);
+    dom.cleanlinessAlert.hidden = !events.low;
     const s = clinicalSnapshot(frame), limited = s.clinical_interlock_active;
     dom.interlockAlert.hidden = limited !== true;
     dom.interlockState.dataset.limited = String(limited);
@@ -1782,6 +1842,10 @@
       };
 
       for (const track of overlay.tracks) {
+        if (!track.observed && Array.isArray(overlay.ghost_anchors) &&
+            overlay.ghost_anchors.some(g => g?.track_id === track.id)) continue;
+        const link = Array.isArray(overlay.lesion_links) && overlay.lesion_links.find(t => t?.track_id === track.id);
+        const displayId = nativeCount(link?.unique_lesion_id) || track.id;
         const box = track.state === 2 ? track.predicted_bbox : track.box;
         if (!Array.isArray(box) || box.length !== 4 || !box.every(isFiniteNumber)) continue;
         const [x1, y1, x2, y2] = box;
@@ -1822,8 +1886,8 @@
           const nice = primary && [1, 2].includes(overlay.nice_type) ? ` NICE ${overlay.nice_type}` : "";
           const diameter = primary && hasPhysicalScale(overlay) && overlay.physical_diameter_mm > 0
             ? overlay.physical_diameter_mm : null;
-          label = `${formatTrackId(track.id)} POLYP${nice} ${formatFixed(diameter, 1)} mm`;
-        } else label = `#${String(Math.round(track.id)).padStart(2, "0")}`;
+          label = `${formatTrackId(displayId)} POLYP${nice} ${formatFixed(diameter, 1)} mm`;
+        } else label = `#${String(Math.round(displayId)).padStart(2, "0")}`;
         if (overlay.hud_style_mode === 1) {
           ctx.strokeStyle = color;
           ctx.lineWidth = 2;
@@ -2000,6 +2064,7 @@
           this.drawQuadrantRadar(ctx, overlay, offsetX + width, offsetY + height, Math.min(39, width / 6, height / 5));
         }
       }
+      if (!nativeFlag(overlay.bypass_active)) drawGhosts(ctx, overlay.ghost_anchors, point, imageWidth, imageHeight);
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
         ctx.save();
@@ -5427,6 +5492,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${safetyReport(qc)}
+      ${eventReport(qc)}
       ${vesselReport(qc)}
       ${sweepReport(qc)}
       ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}

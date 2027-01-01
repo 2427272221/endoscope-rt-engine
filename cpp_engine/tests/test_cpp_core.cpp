@@ -1855,6 +1855,11 @@ void test_av24_tubes();
 void test_av24_simd();
 void test_av24_roi();
 void test_av24_export();
+void test_av25_recall();
+void test_av25_rejection();
+void test_av25_capacity();
+void test_av25_cleanliness();
+void test_av25_exports();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1924,6 +1929,11 @@ int main(int argc, char** argv) {
         {"av24_simd", test_av24_simd},
         {"av24_roi", test_av24_roi},
         {"av24_export", test_av24_export},
+        {"av25_recall", test_av25_recall},
+        {"av25_rejection", test_av25_rejection},
+        {"av25_capacity", test_av25_capacity},
+        {"av25_cleanliness", test_av25_cleanliness},
+        {"av25_exports", test_av25_exports},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

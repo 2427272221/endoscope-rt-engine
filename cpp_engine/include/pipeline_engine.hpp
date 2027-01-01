@@ -66,6 +66,8 @@ struct PipelineConfig {
     int hud_style = RT_HUD_PRECISION;
     bool hud_trail = true;
     bool hud_radar = true;
+    bool polyp_memory = true;
+    int memory_lost_frames = 8;
     int fec_group = 0;
     int warmup = 3;
     int capacity = 4;
@@ -186,6 +188,7 @@ struct PipelineSummary {
     std::string av22_json;
     std::string av23_json;
     std::string av24_json;
+    std::string av25_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

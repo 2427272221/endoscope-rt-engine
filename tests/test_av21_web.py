@@ -50,6 +50,9 @@ assert.ok(sweepPath.length<=512);assert.equal(sweepPath[0].x,1);assert.equal(swe
                 with cockpit(Path(temp), fallback) as (cdp, origin):
                     start(cdp, origin, True)
                     cdp.until(f'{STATS}.lumenPaints && {STATS}.loupeSamples && {STATS}.contourPaints', timeout=35)
+                    cdp.until("document.querySelector('#bbpsScore').textContent.includes(' / 3')")
+                    for selector in ("#uniqueLesionCount", "#reidRecallCount"):
+                        self.assertRegex(cdp.evaluate(f"document.querySelector('{selector}').textContent"), r"^\d+$")
                     stats = cdp.evaluate(STATS)
                     self.assertEqual(stats['lumenBackend'], 'canvas2d' if fallback else 'webgl2')
                     self.assertEqual(stats['gpuLoupePaints'] > 0, not fallback)

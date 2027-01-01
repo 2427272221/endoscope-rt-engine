@@ -165,15 +165,23 @@ struct Measurement {
     bool present;
 };
 
-std::array<Measurement, 4> measurements(const ClinicalReport& report) {
+std::array<Measurement, 7> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
+    const auto events = report.events.value_or(EventMetrics{});
+    const double bbps = events.cleanliness.bbps_score;
     return {{
         {{"42798000", "SCT", "Area"}, "lesion-area", "mm2", "square millimeter", m.lesion_area_mm2, m.calibrated},
         {{"81827009", "SCT", "Diameter"}, "lesion-diameter", "mm", "millimeter", m.lesion_diameter_mm, m.calibrated},
         {{"IRREGULARITY", "99RT", "Boundary irregularity index"}, "lesion-irregularity",
          "1", "ratio", m.lesion_irregularity_index, m.calibrated},
         {{"VDI", "99RT", "Vascular density index"}, "vascular-density-index",
-         "1", "ratio", report.vessels.vascular_density_index, report.vessels.valid()}
+         "1", "ratio", report.vessels.vascular_density_index, report.vessels.valid()},
+        {{"UNIQUE", "99RT", "Unique lesions"}, "unique-lesion-count", "1", "count",
+         static_cast<double>(events.unique_lesion_count), report.events.has_value()},
+        {{"REID", "99RT", "Re-identification recalls"}, "reid-recall-count", "1", "count",
+         static_cast<double>(events.reid_recall_count), report.events.has_value()},
+        {{"BBPS-PROXY", "99RT", "Image cleanliness proxy"}, "bbps-score", "1", "score",
+         bbps, bbps >= 0 && bbps <= 3}
     }};
 }
 
@@ -188,9 +196,14 @@ Bytes numeric_content(const Measurement& m) {
 std::string conclusion(const ClinicalReport& report) {
     std::string message = "Research only. Frame " + std::to_string(report.frame_index) + ". ";
     if (report.clinical_interlock_active) message += "AI limited. Use original optical image. ";
+    if (report.events) {
+        message += "Session events. ";
+        message += report.events->cleanliness.bbps_score >= 0 ? "BBPS proxy. " : "BBPS unavailable. ";
+        if (report.events->cleanliness.low()) message += "Low cleanliness. ";
+    }
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
-        return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative measurement available.");
+        return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative lesion measurement available.");
     }
     return message + (report.nominal_distance ? "Nominal working distance estimate." : "Forceps scale estimate.");
 }
@@ -276,7 +289,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
     text(meta, 0x0002, 0x0003, "UI", instance);
     text(meta, 0x0002, 0x0010, "UI", kExplicitLe);
     text(meta, 0x0002, 0x0012, "UI", kImplementationUid);
-    text(meta, 0x0002, 0x0013, "SH", "RT_RESEARCH_P31");
+    text(meta, 0x0002, 0x0013, "SH", "RT_RESEARCH_P32");
     header(out, 0x0002, 0x0000, "UL", 4);
     u32(out, static_cast<std::uint32_t>(meta.size()));
     out.insert(out.end(), meta.begin(), meta.end());
@@ -328,7 +341,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.morphology.calibrated || report.vessels.valid()) {
+    if (report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));

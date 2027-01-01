@@ -650,7 +650,52 @@ class RtTelemetryP31(RtTelemetryP30):
 
 
 AV24_FIELDS = tuple(name for name, _ in RtTelemetryP31._fields_)
-_EXTENDED_POLLS = (("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+
+
+RT_MAX_GHOSTS = 16
+
+
+class RtGhostAnchor(Structure):
+    _fields_ = [("unique_lesion_id", c_uint32), ("track_id", c_int32),
+                *[(k, c_float) for k in ("x1", "y1", "x2", "y2", "vx", "vy")],
+                ("seconds_away", c_double), ("diameter_mm", c_double), ("vascular_density_index", c_double)]
+
+    def as_dict(self):
+        return dict(state="GHOST_MEMORY", unique_lesion_id=self.unique_lesion_id, track_id=self.track_id,
+                    box=[self.x1, self.y1, self.x2, self.y2], velocity=[self.vx, self.vy],
+                    seconds_away=self.seconds_away, diameter_mm=self.diameter_mm,
+                    vascular_density_index=self.vascular_density_index)
+
+
+class RtLesionLink(Structure):
+    _fields_ = [("track_id", c_int32), ("unique_lesion_id", c_uint32)]
+
+
+class RtLesionMemory(Structure):
+    _fields_ = [("ghost_count", c_uint32), ("link_count", c_uint32),
+                ("ghosts", RtGhostAnchor * RT_MAX_GHOSTS), ("links", RtLesionLink * RT_MAX_TRACKS)]
+
+
+class RtTelemetryP32(RtTelemetryP31):
+    _fields_ = [("unique_lesion_count", c_uint32), ("reid_recall_count", c_uint32),
+                ("bbps_score", c_double), ("unique_lesion_id", c_uint32), ("low_cleanliness", c_uint32),
+                ("mucosa_visible_ratio", c_double), ("obscured_ratio", c_double), ("memory", RtLesionMemory)]
+
+    def av25_dict(self):
+        valid = 0 <= self.bbps_score <= 3
+        m = self.memory
+        return dict(unique_lesion_count=self.unique_lesion_count, reid_recall_count=self.reid_recall_count,
+                    unique_lesion_id=self.unique_lesion_id, bbps_score=self.bbps_score if valid else None,
+                    low_cleanliness=self.bbps_score < 1.5 if valid else None,
+                    mucosa_visible_ratio=self.mucosa_visible_ratio if valid else None,
+                    obscured_ratio=self.obscured_ratio if valid else None,
+                    ghost_anchors=[g.as_dict() for g in m.ghosts[:m.ghost_count]],
+                    lesion_links=[dict(track_id=t.track_id, unique_lesion_id=t.unique_lesion_id)
+                                  for t in m.links[:m.link_count]])
+
+
+AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
+_EXTENDED_POLLS = (("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1142,6 +1187,9 @@ class _CoreLibrary:
         if hasattr(lib, "rt_engine_get_chrome_trace_json"):
             lib.rt_engine_get_chrome_trace_json.argtypes = [c_void_p]
             lib.rt_engine_get_chrome_trace_json.restype = c_char_p
+        if hasattr(lib, "rt_engine_configure_polyp_memory"):
+            lib.rt_engine_configure_polyp_memory.argtypes = [c_void_p, c_int32, c_int32]
+            lib.rt_engine_configure_polyp_memory.restype = c_int32
         if hasattr(lib, "rt_engine_configure_watchdog"):
             lib.rt_engine_configure_watchdog.argtypes = [c_void_p, c_int32, c_int32]
             lib.rt_engine_configure_watchdog.restype = c_int32
@@ -1500,6 +1548,18 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP31):
             self._telemetry.vascular_density_index = -1
             self._telemetry.frangi_roi_ms = 0
+
+        if isinstance(self._telemetry, RtTelemetryP32):
+            for key, _ in RtTelemetryP32._fields_[:-1]:
+                setattr(self._telemetry, key, 0)
+            self._telemetry.bbps_score = -1
+            self._telemetry.memory = RtLesionMemory()
+
+    def av25_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP32):
+                raise CppCoreUnsupportedError("AV25 telemetry requires the P32 DLL")
+            return self._telemetry.av25_dict()
 
     def av24_telemetry(self):
         with self._lock:
@@ -2082,6 +2142,16 @@ class CppCoreEngine:
                 function(self._require_handle(), os.fsencode(mode)),
                 "rt_engine_set_optical_modality_mode",
             )
+
+    def configure_polyp_memory(self, enabled=True, lost_frames=8):
+        if type(enabled) is not bool or type(lost_frames) is not int or not 1 <= lost_frames < 2**31:
+            raise ValueError("expected a boolean and a positive int32 loss threshold")
+        with self._lock:
+            name = "rt_engine_configure_polyp_memory"
+            configure = getattr(self._lib, name, None)
+            if configure is None:
+                raise CppCoreUnsupportedError("polyp memory requires the P32 DLL")
+            self._check(configure(self._require_handle(), int(enabled), lost_frames), name)
 
     def configure_watchdog(self, timeout_ms=150, stall_frames=0):
         if (type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000 or

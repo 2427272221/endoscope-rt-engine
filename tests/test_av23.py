@@ -32,7 +32,7 @@ class P30Tests(unittest.TestCase):
     def test_idle_has_no_export(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 31)
+            self.assertEqual(health["schema_version"], 32)
             self.assertEqual({k: health[k] for k in bridge.AV23_FIELDS}, bridge.RtTelemetryP30().av23_dict())
             for path in ("export/dicom-sr-dcm", "export/fhir", "audit/verify"):
                 r = client.get("/api/" + path)
@@ -85,7 +85,7 @@ class ClinicalExports(unittest.TestCase):
             for index in range(242):
                 if core.step() != bridge.RT_RC_OK or core.poll_latest_view().frame_index != index:
                     raise AssertionError(f"missing source frame {index}")
-                telemetry = core.av23_telemetry() | core.av24_telemetry()
+                telemetry = core.av23_telemetry() | core.av24_telemetry() | core.av25_telemetry()
                 measured = telemetry["lesion_area_mm2"] > 0
                 if measured in cls.samples:
                     continue
@@ -110,9 +110,11 @@ class ClinicalExports(unittest.TestCase):
             self.assertIn(".dcm", sr.headers["content-disposition"])
             self.assertIn(".json", fhir.headers["content-disposition"])
             for source in (packet, health):
-                self.assertEqual(source["schema_version"], 31)
+                self.assertEqual(source["schema_version"], 32)
                 for key, value in telemetry.items():
-                    if value is None:
+                    if isinstance(value, list):
+                        self.assertEqual(source[key], value)
+                    elif value is None:
                         self.assertIsNone(source[key])
                     else:
                         self.assertAlmostEqual(source[key], value, places=5, msg=key)
@@ -121,10 +123,10 @@ class ClinicalExports(unittest.TestCase):
             self.assertEqual(result["chain_length"], telemetry["audit_chain_length"] + 2)
             self.assertRegex(result["head_hash"], "^[a-f0-9]{64}$")
 
-    def test_tid1500_and_fhir_match_p30(self):
+    def test_tid1500_and_fhir_match_p32(self):
         for measured, (telemetry, sr, fhir, *_) in self.samples.items():
             values = compare_exports(sr.content, fhir.json(), telemetry)
-            self.assertEqual(len(values), 4 if measured else 0)
+            self.assertEqual(len(values), 7 if measured else 3)
             self.assertEqual("vascular-density-index" in values, measured)
 
     def test_strict_binary_rejection(self):

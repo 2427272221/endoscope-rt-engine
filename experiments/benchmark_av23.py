@@ -71,7 +71,7 @@ def replay(directory):
                 kind = "lost" if samples else "missing"
             if kind not in exports:
                 sr, fhir = core.export_dicom_sr(), core.export_fhir()
-                values = compare_exports(sr, fhir, t | core.av24_telemetry())
+                values = compare_exports(sr, fhir, t | core.av24_telemetry() | core.av25_telemetry())
                 values = {key: v for key, v in values.items() if key in METRICS}
                 report = fhir["entry"][0]["resource"]
                 require(f"Frame {index}." in report["conclusion"], "stale structured report")
@@ -145,7 +145,7 @@ def validate(data):
             run["session_entries"] >= 2 + 2 * len(run["exports"]), "snapshot coverage")
     for kind, export in run["exports"].items():
         measured = kind == "measured"
-        require(export["sr_bytes"] > 132 and export["fhir_resources"] in (5, 6) and
+        require(export["sr_bytes"] > 132 and export["fhir_resources"] in (5, 6, 9) and
                 0 <= export["frame"] < FRAMES and (export["frame"] in frames) == measured and
                 set(export["measurements"]) == (set(METRICS) if measured else set()), "exports")
         if measured:

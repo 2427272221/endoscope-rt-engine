@@ -3,6 +3,8 @@
 #include "rt_c_api.h"
 #include "audit_ledger.hpp"
 #include "vesselness_analyzer.hpp"
+#include "polyp_memory_tracker.hpp"
+#include <optional>
 
 #include <cstdint>
 #include <string>
@@ -36,6 +38,7 @@ struct ClinicalStats {
     std::uint64_t audit_chain_length = 0;
     PhysicalMorphology morphology{};
     VesselnessStats vessels{};
+    EventMetrics events{};
 };
 
 class ClinicalInterlock {
@@ -57,6 +60,7 @@ struct ClinicalReport {
     RtRefinement refinement{};
     PhysicalMorphology morphology{};
     VesselnessStats vessels{};
+    std::optional<EventMetrics> events;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;
 };

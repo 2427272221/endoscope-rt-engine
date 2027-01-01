@@ -58,6 +58,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--forceps-span-mm 7.0] [--forceps-replay frame_index_span_px.csv]\n"
                 << "  [--camera-fx N] [--camera-fy N] [--camera-cx N] [--camera-cy N]\n"
                 << "  [--camera-dist-k1 N] [--camera-dist-k2 N] [--working-dist-mm N]\n"
+                << "  [--polyp-memory on|off] [--memory-lost-frames 8]\n"
                 << "  [--watchdog-timeout-ms 150] [--watchdog-test-stall-frames N]\n"
         << "  [--chrome-trace path] [--no-frame-arena]\n"
         << "  [--inject-infer-ms N]  Add delay to inference calls 4 through 8.\n"
@@ -219,11 +220,12 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 throw std::invalid_argument("--yuv-simd must be on or off");
             config.yuv_simd = value == "on";
         } else if (flag == "--osd-simd" || flag == "--async-media" || flag == "--gpu-async" ||
-                   flag == "--hud-trail" || flag == "--hud-radar") {
+                   flag == "--hud-trail" || flag == "--hud-radar" || flag == "--polyp-memory") {
             if (value != "on" && value != "off")
                 throw std::invalid_argument(flag + " must be on or off");
             if (flag == "--osd-simd") config.osd_simd = value == "on";
             else if (flag == "--hud-trail") config.hud_trail = value == "on";
+            else if (flag == "--polyp-memory") config.polyp_memory = value == "on";
             else if (flag == "--hud-radar") config.hud_radar = value == "on";
             else if (flag == "--gpu-async") config.gpu_async = value == "on";
             else config.async_media = value == "on";
@@ -289,6 +291,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.forceps_replay = value;
         } else if (flag == "--latency-target-ms") {
             config.latency_target_ms = to_int(value, "--latency-target-ms");
+        } else if (flag == "--memory-lost-frames") {
+            config.memory_lost_frames = to_int(value, "--memory-lost-frames");
+            if (config.memory_lost_frames < 1) throw std::invalid_argument("--memory-lost-frames must be positive");
         } else if (flag == "--watchdog-timeout-ms") {
             config.watchdog_timeout_ms = to_int(value, "--watchdog-timeout-ms");
             if (config.watchdog_timeout_ms < 1 || config.watchdog_timeout_ms > 60000)
@@ -461,6 +466,8 @@ int main_impl(int argc, char** argv) {
             server_config.camera_dist_k1 = config.camera_dist_k1;
             server_config.camera_dist_k2 = config.camera_dist_k2;
             server_config.working_dist_mm = config.working_dist_mm;
+            server_config.polyp_memory = config.polyp_memory;
+            server_config.memory_lost_frames = config.memory_lost_frames;
             server_config.watchdog_timeout_ms = config.watchdog_timeout_ms;
             server_config.watchdog_test_stall_frames = config.watchdog_test_stall_frames;
             server_config.latency_target_ms = config.latency_target_ms;
@@ -587,6 +594,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV18 " << summary.av18_json << '\n';
         std::cout << "AV19 " << summary.av19_json << '\n';
         std::cout << "AV22 " << summary.av22_json << '\n';
+        std::cout << "AV25 " << summary.av25_json << '\n';
         std::cout << "AV24 " << summary.av24_json << '\n';
         std::cout << "AV23 " << summary.av23_json << '\n';
         std::cout << "AV21 " << summary.av21_json << '\n';

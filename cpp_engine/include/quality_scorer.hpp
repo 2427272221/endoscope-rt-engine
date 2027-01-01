@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rt_c_api.h"
+#include <opencv2/core/mat.hpp>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -41,6 +42,13 @@ struct SweepStats {
     float sweep_dx_px = 0, sweep_dy_px = 0; // Accepted step in source image coordinates.
 };
 
+struct Cleanliness {
+    double bbps_score = -1;
+    double mucosa_visible_ratio = -1;
+    double obscured_ratio = -1;
+    bool low() const noexcept { return bbps_score >= 0 && bbps_score < 1.5; }
+};
+
 struct QualityScore {
     double score = 0;
     double stability_score = 0;
@@ -66,6 +74,7 @@ struct QualityScore {
 // Duration saturates at 360 effective seconds; modality at 5 s WLI + 2 s NBI.
 class QualityScorer {
 public:
+    static Cleanliness cleanliness(const cv::Mat& bgr) noexcept;
     void reset();
     const QualityScore& observe(const QualityObservation& observation);
     const QualityScore& observe_frame(const TrackerFrame& tracked, const RtRefinement& mask,
