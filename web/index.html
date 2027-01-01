@@ -338,7 +338,7 @@
             <p id="cleanlinessAlert" role="status" hidden>图像清洁度偏低，注意遮挡区域。</p>
             <p class="research-note">虚线框为离场位置。BBPS 为单帧图像代理，仅供研究。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P32 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P33 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
@@ -349,6 +349,11 @@
               <div>审计记录 <strong id="auditLength">--</strong></div>
             </div>
             <p class="research-note">仅供研究。未接入测距传感器，名义工作距离下的数值为标定近似值。VDI 为病灶轮廓内暗线响应面积占比，仅反映图像纹理。缺测显示为 --。</p>
+            <div class="igtl-readout">
+              <div class="safety-line"><span>OpenIGTLink v3</span><strong id="igtlState" role="status">等待遥测</strong></div>
+              <div id="igtlDetail" class="mono">端口 -- · 客户端 -- · 报文 --</div>
+              <p class="research-note">光流与名义退镜深度估算位姿，仅供研究演示。</p>
+            </div>
             <div class="clinical-actions">
               <button id="dicomBinaryBtn" class="btn btn-quiet" type="button" disabled>DICOM SR · TID 1500</button>
               <button id="fhirBtn" class="btn btn-quiet" type="button" disabled>FHIR R4</button>
@@ -478,6 +483,8 @@
             <div title="Cumulative receiver reports this session; does not establish current connectivity">RTCP feedback <strong id="rtcpLink" role="status">UNAVAILABLE</strong></div>
             <div>RTCP jitter <strong id="rtcpJitter">-- ms</strong></div>
             <div>Receiver reports <strong id="rtcpReports">--</strong></div>
+            <div>OpenIGTLink v3 <strong id="igtlEndpoint">--</strong></div>
+            <div>IGTL packets / bytes <strong id="igtlSent">-- / --</strong></div>
             <div>Native RTSP <strong id="rtspState" role="status">UNAVAILABLE</strong></div>
             <div>RTSP active sessions <strong id="rtspSessions">--</strong></div>
             <div>RTSP sessions reaped <strong id="rtspSessionsReaped">--</strong></div>

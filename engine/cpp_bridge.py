@@ -694,8 +694,22 @@ class RtTelemetryP32(RtTelemetryP31):
                                   for t in m.links[:m.link_count]])
 
 
+class RtTelemetryP33(RtTelemetryP32):
+    _fields_ = [("igtl_connected_clients", c_uint32), ("igtl_port", c_uint32),
+                ("igtl_packets_sent", c_uint64), ("igtl_bytes_sent", c_uint64)]
+
+    def av26_dict(self):
+        return {key: getattr(self, key) for key in AV26_FIELDS}
+
+
+def _validate_igtl_port(port):
+    if type(port) is not int or not -1 <= port <= 65535:
+        raise ValueError("igtl_port must be -1 (auto) or an integer in 0..65535")
+
+
+AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1187,6 +1201,9 @@ class _CoreLibrary:
         if hasattr(lib, "rt_engine_get_chrome_trace_json"):
             lib.rt_engine_get_chrome_trace_json.argtypes = [c_void_p]
             lib.rt_engine_get_chrome_trace_json.restype = c_char_p
+        if hasattr(lib, "rt_engine_configure_igtl"):
+            lib.rt_engine_configure_igtl.argtypes = [c_void_p, c_int32]
+            lib.rt_engine_configure_igtl.restype = c_int32
         if hasattr(lib, "rt_engine_configure_polyp_memory"):
             lib.rt_engine_configure_polyp_memory.argtypes = [c_void_p, c_int32, c_int32]
             lib.rt_engine_configure_polyp_memory.restype = c_int32
@@ -1311,6 +1328,7 @@ class CppCoreEngine:
         hud_trail=True,
         hud_radar=True,
         camera_intrinsics=None,
+        igtl_port=0,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1320,6 +1338,7 @@ class CppCoreEngine:
         _validate_av5_config(pip_zoom, rtp_dst, sdp_out)
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
+        _validate_igtl_port(igtl_port)
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
         _validate_enhance_vascular(enhance_vascular)
@@ -1406,6 +1425,8 @@ class CppCoreEngine:
                 self.configure_av8(rtsp_auth, clip_dir)
             elif rtsp_auth or clip_dir:
                 raise CppCoreUnsupportedError("AV8 configuration requires the P15 DLL")
+            if igtl_port:
+                self.configure_igtl(igtl_port)
             if isinstance(self._telemetry, RtTelemetryP14):
                 self.configure_p14(rtsp_port, yuv_simd, aux_video, log_file)
             elif rtsp_port or not yuv_simd or aux_video or log_file:
@@ -1520,6 +1541,7 @@ class CppCoreEngine:
         hud_trail=True,
         hud_radar=True,
         camera_intrinsics=None,
+        igtl_port=0,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1529,7 +1551,7 @@ class CppCoreEngine:
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
-                   privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics)
+                   privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics, igtl_port)
 
     def _reset_sweep(self):
         # The borrowed view persists across starts, before the next frame is polled.
@@ -1554,6 +1576,24 @@ class CppCoreEngine:
                 setattr(self._telemetry, key, 0)
             self._telemetry.bbps_score = -1
             self._telemetry.memory = RtLesionMemory()
+
+        if isinstance(self._telemetry, RtTelemetryP33):
+            for key in AV26_FIELDS:
+                setattr(self._telemetry, key, 0)
+
+    def av26_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP33):
+                raise CppCoreUnsupportedError("OpenIGTLink telemetry requires the P33 DLL")
+            return self._telemetry.av26_dict()
+
+    def configure_igtl(self, port=18944):
+        _validate_igtl_port(port)
+        with self._lock:
+            configure = getattr(self._lib, "rt_engine_configure_igtl", None)
+            if configure is None:
+                raise CppCoreUnsupportedError("OpenIGTLink requires the P33 DLL")
+            self._check(configure(self._require_handle(), port), "rt_engine_configure_igtl")
 
     def av25_telemetry(self):
         with self._lock:

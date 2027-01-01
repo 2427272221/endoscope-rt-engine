@@ -836,6 +836,19 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p32(
     void* engine, RtTelemetryP32* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P33, 4056 bytes. Live loopback listener and per-session TCP totals. */
+typedef struct RtTelemetryP33 {
+    RtTelemetryP32 p32;
+    uint32_t igtl_connected_clients, igtl_port;
+    uint64_t igtl_packets_sent, igtl_bytes_sent;
+} RtTelemetryP33;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p33(
+    void* engine, RtTelemetryP33* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Before start. Library default 0 (off), -1 for an ephemeral port. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_igtl(void* engine, int32_t port);
 /* Stopped only. Disabling recall preserves the same lock episode boundaries. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_polyp_memory(
     void* engine, int32_t enabled, int32_t lost_frames);

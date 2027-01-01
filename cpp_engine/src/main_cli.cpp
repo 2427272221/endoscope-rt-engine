@@ -68,7 +68,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--clock-domain auto|file|live] [--live] [--live-loop] [--io-timeout-ms 2000]\n"
                 << "  [--burn-osd [on|off]] [--pip-zoom [on|off]] [--osd-simd on|off]\n"
                 << "  [--async-media on|off] [--rtp-dst host:port] [--sdp-out path.sdp] [--rtcp-port N]\n"
-                << "  [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
+                << "  [--igtl-port N|auto] [--rtsp-port N] [--yuv-simd on|off] [--aux-video path|url] [--log-file path]\n"
                 << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
                 << "  [--srtp-key hex_or_base64_master_key_and_salt]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
@@ -211,6 +211,10 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.rtsp_timeout_sec = to_int(value, "--rtsp-timeout-sec");
             if (config.rtsp_timeout_sec < 1 || config.rtsp_timeout_sec > 86400)
                 throw std::invalid_argument("--rtsp-timeout-sec must be in [1, 86400]");
+        } else if (flag == "--igtl-port") {
+            config.igtl_port = value == "auto" ? -1 : to_int(value, "--igtl-port");
+            if ((config.igtl_port < 0 && value != "auto") || config.igtl_port > 65535)
+                throw std::invalid_argument("--igtl-port must be in [0, 65535] or auto");
         } else if (flag == "--rtsp-port") {
             config.rtsp_port = to_int(value, "--rtsp-port");
             if (config.rtsp_port < 0 || config.rtsp_port > 65535)
@@ -437,6 +441,7 @@ int main_impl(int argc, char** argv) {
             server_config.async_media = config.async_media;
             server_config.rtcp_port = config.rtcp_port;
             server_config.rtsp_port = config.rtsp_port;
+            server_config.igtl_port = config.igtl_port;
             server_config.rtsp_timeout_sec = config.rtsp_timeout_sec;
             server_config.shm_sink = config.shm_sink;
             server_config.rtsp_auth = config.rtsp_auth;
@@ -594,6 +599,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV18 " << summary.av18_json << '\n';
         std::cout << "AV19 " << summary.av19_json << '\n';
         std::cout << "AV22 " << summary.av22_json << '\n';
+        std::cout << "AV26 " << summary.av26_json << '\n';
         std::cout << "AV25 " << summary.av25_json << '\n';
         std::cout << "AV24 " << summary.av24_json << '\n';
         std::cout << "AV23 " << summary.av23_json << '\n';

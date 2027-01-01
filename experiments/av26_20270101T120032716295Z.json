@@ -1,0 +1,60 @@
+{
+  "schema_version": 33,
+  "video": "102.mp4",
+  "model": "polyp_best_int8_qdq.onnx",
+  "threshold": 0.15,
+  "runs": [
+    {
+      "variant": "idle",
+      "elapsed_ns": 45491352600,
+      "serialization_ns": 0,
+      "packets": 0,
+      "bytes": 0,
+      "received": 0,
+      "crc_passed": 0,
+      "locks": 0,
+      "ghosts": 0,
+      "frames": 242
+    },
+    {
+      "variant": "subscriber",
+      "elapsed_ns": 38519190200,
+      "serialization_ns": 823820700,
+      "packets": 726,
+      "bytes": 195271592,
+      "received": 195271592,
+      "crc_passed": 726,
+      "locks": 179,
+      "ghosts": 126,
+      "frames": 242
+    }
+  ],
+  "results": [
+    {
+      "variant": "idle",
+      "video": "102.mp4",
+      "frames_captured": 242,
+      "effective_fps": 5.3197,
+      "igtl_serialization_us_per_frame": 0.0,
+      "igtl_crc_passed": 0,
+      "igtl_packets_sent": 0,
+      "igtl_bytes_sent": 0,
+      "igtl_rx_mbps": 0.0,
+      "igtl_lock_points": 0,
+      "igtl_ghost_points": 0
+    },
+    {
+      "variant": "subscriber",
+      "video": "102.mp4",
+      "frames_captured": 242,
+      "effective_fps": 6.2826,
+      "igtl_serialization_us_per_frame": 3404.2178,
+      "igtl_crc_passed": 726,
+      "igtl_packets_sent": 726,
+      "igtl_bytes_sent": 195271592,
+      "igtl_rx_mbps": 40.5557,
+      "igtl_lock_points": 179,
+      "igtl_ghost_points": 126
+    }
+  ]
+}

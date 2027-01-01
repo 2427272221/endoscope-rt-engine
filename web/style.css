@@ -484,6 +484,12 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
 .clinical-panel .resource-readout strong, .loupe-stats { font-variant-numeric:tabular-nums; }
 .loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; white-space:nowrap; }
+.igtl-readout { margin-top:10px; padding:10px 0 2px; border-top:1px solid #284051; }
+#igtlState { padding:3px 8px; border:1px solid currentColor; border-radius:5px; color:#93a9ba; font-size:12px; }
+#igtlState[data-state="listening"] { color:#9bc9fa; background:#162c42; }
+#igtlState[data-state="connected"] { color:#63e2cb; background:#113630; }
+#igtlDetail { margin-top:6px; color:#cadce7; font-size:12px; line-height:1.6; }
+#igtlDetail, #igtlEndpoint, #igtlSent { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .clinical-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .clinical-actions .btn { flex:1 0 auto; font-size:12px; }
 #interlockState[data-limited="true"], #auditResult[data-valid="false"] { color:#ff978f; }

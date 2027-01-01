@@ -736,6 +736,10 @@
     lesionDiameter: document.getElementById("lesionDiameter"),
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
+    igtlState: document.getElementById("igtlState"),
+    igtlDetail: document.getElementById("igtlDetail"),
+    igtlEndpoint: document.getElementById("igtlEndpoint"),
+    igtlSent: document.getElementById("igtlSent"),
     uniqueLesionCount: document.getElementById("uniqueLesionCount"),
     reidRecallCount: document.getElementById("reidRecallCount"),
     bbpsScore: document.getElementById("bbpsScore"),
@@ -1071,6 +1075,43 @@
     };
   }
 
+  function navigationSnapshot(frame) {
+    const port = nativeCount(frame?.igtl_port);
+    return {
+      igtl_port: port > 65535 ? null : port,
+      igtl_connected_clients: nativeCount(frame?.igtl_connected_clients),
+      igtl_packets_sent: nativeCount(frame?.igtl_packets_sent),
+      igtl_bytes_sent: nativeCount(frame?.igtl_bytes_sent),
+    };
+  }
+
+  function navigationReadout(frame) {
+    const { igtl_port: port, igtl_connected_clients: clients,
+      igtl_packets_sent: packets, igtl_bytes_sent: bytes } = navigationSnapshot(frame);
+    const state = port == null || clients == null ? "unavailable" : !port ? "off"
+      : clients > 0 ? "connected" : "listening";
+    return { state, port: port ?? "--", clients: clients ?? "--", packets: packets ?? "--", bytes: bytes ?? "--" };
+  }
+
+  function updateNavigation(frame) {
+    const n = navigationReadout(frame);
+    dom.igtlState.dataset.state = n.state;
+    dom.igtlState.textContent = { unavailable: "等待遥测", off: "已关闭", listening: "监听中", connected: "已连接" }[n.state];
+    dom.igtlDetail.textContent = `端口 ${n.port} · 客户端 ${n.clients} · 报文 ${n.packets}`;
+    dom.igtlEndpoint.textContent = n.state === "unavailable" ? "--" : n.state === "off" ? "OFF"
+      : `:${n.port} · ${n.clients} clients`;
+    dom.igtlSent.textContent = `${n.packets} / ${n.bytes}`;
+  }
+
+  function navigationReport(frame) {
+    const n = navigationReadout(frame);
+    return `<section class="report-card"><h2>OpenIGTLink v3</h2>
+      <p>Last snapshot <strong>${n.state}</strong> · Port ${n.port} · Clients ${n.clients}
+      · Packets ${n.packets} · Bytes ${n.bytes}</p>
+      <p>IMAGE, TRANSFORM and POINT. Probe pose uses visual flow and nominal withdrawal depth.
+      Ghosts retain the last observed position. Research approximation only.</p></section>`;
+  }
+
   function eventReport(frame) {
     const e = eventReadout(frame);
     return `<section class="report-card" id="eventReport"><h2>Polyp Memory</h2>
@@ -1111,6 +1152,7 @@
   }
 
   function updateClinical(frame) {
+    updateNavigation(frame);
     const events = eventReadout(frame);
     dom.uniqueLesionCount.textContent = String(events.unique);
     dom.reidRecallCount.textContent = String(events.recalls);
@@ -3180,6 +3222,10 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
+        if (health.igtl_port != null) {
+          Object.assign(latest.right, navigationSnapshot(health));
+          updateNavigation(latest.right);
+        }
         const data = av8Snapshot(health);
         const quality = av12Snapshot(health);
         // A delayed poll must not put another frame's EQI on the displayed radar.
@@ -5492,6 +5538,7 @@
       <header class="report-header"><div class="eyebrow">Clinical Edge Cockpit · Offline Report · Research demo</div><h1>Endoscope RT Engine Summary</h1><p>Active engine: <code>${actualEngine === "cpp" ? "C++20" : actualEngine === "python" ? "Python Ring" : "--"}</code>. Source filenames and free-text events are omitted for privacy.</p></header>
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${safetyReport(qc)}
+      ${navigationReport(qc)}
       ${eventReport(qc)}
       ${vesselReport(qc)}
       ${sweepReport(qc)}

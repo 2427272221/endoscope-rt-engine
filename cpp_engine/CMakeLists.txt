@@ -240,6 +240,7 @@ add_executable(test_cpp_core
     tests/test_av23.cpp
     tests/test_av24.cpp
     tests/test_av25.cpp
+    tests/test_av26.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
@@ -287,7 +288,7 @@ endforeach()
 foreach(target IN ITEMS rt_engine_cli test_cpp_core rt_core)
     target_sources(${target} PRIVATE src/phi_masker.cpp src/hard_example_miner.cpp src/d3d11_preprocessor.cpp)
 endforeach()
-target_sources(rt_media PRIVATE src/quality_scorer.cpp src/polyp_memory_tracker.cpp src/case_session_store.cpp
+target_sources(rt_media PRIVATE src/openigtl_server.cpp src/quality_scorer.cpp src/polyp_memory_tracker.cpp src/case_session_store.cpp
     src/artifact_detector.cpp src/rtp_fec.cpp)
 foreach(target IN ITEMS rt_engine_cli rt_core)
     target_sources(${target} PRIVATE src/cases_api.cpp src/dml_binding.cpp)

@@ -1860,6 +1860,9 @@ void test_av25_rejection();
 void test_av25_capacity();
 void test_av25_cleanliness();
 void test_av25_exports();
+void test_av26_crc();
+void test_av26_wire();
+void test_av26_lifecycle();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1934,6 +1937,9 @@ int main(int argc, char** argv) {
         {"av25_capacity", test_av25_capacity},
         {"av25_cleanliness", test_av25_cleanliness},
         {"av25_exports", test_av25_exports},
+        {"av26_crc", test_av26_crc},
+        {"av26_wire", test_av26_wire},
+        {"av26_lifecycle", test_av26_lifecycle},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

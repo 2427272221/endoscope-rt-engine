@@ -7,6 +7,7 @@
 #include "spatial_hud.hpp"
 #include "rtp_udp_streamer.hpp"
 #include "rtsp_server.hpp"
+#include "navigation_stream.hpp"
 #include "runtime_diag.hpp"
 #include "aux_video_source.hpp"
 #include "runtime_health.hpp"
@@ -757,6 +758,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     const auto cases = CaseSessionStore::open(config.case_store);
     const auto case_id = cases->active_id();
     LatencyMatrix latency;
+    OpenIgtlServer igtl;
+    NavigationStream navigation;
+    igtl.start(config.igtl_port);
+    if (config.igtl_port) std::cout << "igtl_port=" << igtl.stats().port << std::endl;
     AccelerationStats acceleration;
     acceleration.frontend.fused_frontend_active = config.fused_frontend;
     acceleration.interval = config.detect_interval;
@@ -1683,7 +1688,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     row.clock_domain = clock_domain == ClockDomain::LIVE_MASTER ? 1 : 0;
                     row.osd_enabled = !bypass && config.burn_osd;
                     if (logger) logger->log("info", "frame_published");
-                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || shm || !config.aux_video.empty()) {
+                    const bool navigation_view = igtl.stats().clients != 0;
+                    if (config.igtl_port && !navigation_view)
+                        navigation.publish(igtl, bgr, tracked, acceleration.sweep, row.physical,
+                                           acceleration.memory, slot->source_pts_us, bypass, false);
+                    if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || shm ||
+                        navigation_view || !config.aux_video.empty()) {
                         auto& p12 = row.health.p12;
                         auto& p11 = p12.p11;
                         p12.working_set_mb = process_working_set_mb();
@@ -1817,6 +1827,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             if (bypass) rendered = bgr.clone();
                             OsdCompositor::draw_interlock(rendered);
                         }
+                        if (navigation_view) navigation.publish(igtl, rendered.empty() ? display : rendered,
+                            tracked, acceleration.sweep, row.physical, acceleration.memory, slot->source_pts_us, bypass);
+                        acceleration.igtl = igtl.stats();
                         fill_media_stats(row.health);
                         if (rtp || rtsp || clips || mp4_recorder || shm) {
                             // Worker jobs cannot borrow either the arena or reusable OSD output.
@@ -2156,6 +2169,13 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av22_json = std::format(R"({{"schema_version":29,"blackbox_write_ns":{})", blackbox.overhead_ns());
     append_p29_json(std::back_inserter(summary.av22_json), safety);
     summary.av22_json += '}';
+    const auto listener = igtl.stats().port;
+    igtl.close();
+    auto navigation_stats = igtl.stats();
+    navigation_stats.port = listener;
+    summary.av26_json = R"({"schema_version":33)";
+    append_p33_json(std::back_inserter(summary.av26_json), navigation_stats);
+    summary.av26_json += '}';
     summary.av25_json = R"({"schema_version":32)";
     append_p32_json(std::back_inserter(summary.av25_json), rows.back().clinical.events, acceleration.memory);
     summary.av25_json += '}';

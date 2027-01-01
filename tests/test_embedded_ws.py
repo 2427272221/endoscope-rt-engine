@@ -22,7 +22,7 @@ class NativeStreamTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         server = subprocess.Popen([CLI, "--serve", "--port", str(port), "--web-dir", "web",
-                                   "--watchdog-timeout-ms", "1000",
+                                   "--watchdog-timeout-ms", "1000", "--igtl-port", "auto",
                                    "--stream-codec", "mjpeg", "--hud-trail", "off", "--hud-radar", "on"], cwd=ROOT)
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
@@ -42,7 +42,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 32)
+            self.assertEqual(data["schema_version"], 33)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):
@@ -124,6 +124,9 @@ class NativeStreamTests(unittest.TestCase):
                 fetch("/api/config", patch, 422)
             health = json.loads(fetch("/api/health"))
             check_hud(health, 0, 1)
+            self.assertGreater(health["igtl_port"], 0)
+            self.assertEqual(health["igtl_port"], stepped["igtl_port"])
+            self.assertEqual(health["igtl_connected_clients"], 0)
             self.assertEqual(health["privacy_mask_mode"], 0)
             updates = (({"hud_radar": False}, 0, 0, 0, 0),
                        ({"privacy_mode": "frosted", "hud_style": "classic", "hud_trail": True, "hud_radar": "on"}, 1, 1, 1, 1),

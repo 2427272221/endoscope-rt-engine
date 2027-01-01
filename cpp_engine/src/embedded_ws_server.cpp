@@ -21,6 +21,7 @@
 #include "ffmpeg_media_io.hpp"
 #include "av_sync_controller.hpp"
 #include "runtime_health.hpp"
+#include <iostream>
 #include "runtime_config.hpp"
 #include "native_fault_guard.hpp"
 #include <opencv2/videoio.hpp>
@@ -918,7 +919,7 @@ struct EmbeddedWsServer::Impl {
             json = rt_engine_get_health_json(engine);
         } else {
             const auto store = CaseSessionStore::open(config.case_store);
-            json = health_json(with_memory(with_vessels(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
+            json = navigation_health(with_memory(with_vessels(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
                                         config.hud_trail, config.hud_radar))))), state);
         }
@@ -1222,6 +1223,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p24(engine, config.fused_frontend) < 0 ||
             rt_engine_configure_p25(engine, config.privacy_mode, config.hud_style) < 0 ||
+            rt_engine_configure_igtl(engine, config.igtl_port) < 0 ||
             rt_engine_configure_polyp_memory(engine, config.polyp_memory, config.memory_lost_frames) < 0 ||
             rt_engine_configure_watchdog(engine, config.watchdog_timeout_ms, config.watchdog_test_stall_frames) < 0 ||
             rt_engine_configure_p26(engine, config.hud_trail, config.hud_radar) < 0 ||
@@ -1250,6 +1252,12 @@ struct EmbeddedWsServer::Impl {
             error = rt_engine_last_error(engine);
             destroy_engine();
             return false;
+        }
+        if (config.igtl_port) {
+            RtTelemetryP33 status;  // Fully populated by the P33 poll before use.
+            RtFrameView view{};
+            if (rt_engine_poll_latest_view_p33(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

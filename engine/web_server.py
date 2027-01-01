@@ -49,7 +49,7 @@ from engine.cpp_bridge import (
     _validate_gpu_preprocess, _validate_av13_config, _validate_enhance_vascular, _normalize_detect_interval,
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
-    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS,
+    AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS, AV26_FIELDS, _validate_igtl_port,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +62,10 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 32
+HEALTH_SCHEMA_VERSION = 33
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS +
+                             ("igtl_frames_serialized", "igtl_serialization_ns") +
                              ("frames_processed",))
 
 
@@ -583,6 +584,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
         # An unopened session has no covered quadrants. Unsupported backends stay null.
         **(dict(unique_lesion_count=0, reid_recall_count=0, unique_lesion_id=0,
                 ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
+        **(dict.fromkeys(AV26_FIELDS + ("igtl_frames_serialized", "igtl_serialization_ns"), 0)
+           if state == "idle" and backend is None else {}),
         **(AV21_IDLE if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV23_FIELDS, 0) | {"clinical_interlock_active": False}
            if state == "idle" and backend is None else {}),
@@ -688,7 +691,10 @@ class CompareEngine:
         hud_trail=True,
         hud_radar=True,
         camera_intrinsics=None,
+        igtl_port=0,
     ):
+        _validate_igtl_port(igtl_port)
+        self.igtl_port = igtl_port
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
         _visual_mode_codes(privacy_mode, hud_style)
@@ -1275,7 +1281,7 @@ class CompareEngine:
                         live_loop=self.live_loop, io_timeout_ms=self.io_timeout_ms,
                         pip_zoom=self.pip_zoom, rtp_dst=self.rtp_dst, sdp_out=self.sdp_out,
                         simd_enabled=self.simd_enabled, async_media=self.async_media, rtcp_port=self.rtcp_port,
-                        rtsp_port=self.rtsp_port, yuv_simd=self.yuv_simd,
+                        rtsp_port=self.rtsp_port, igtl_port=self.igtl_port, yuv_simd=self.yuv_simd,
                         aux_video=self.aux_video, log_file=self.log_file,
                         rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
@@ -1825,7 +1831,9 @@ def create_app(
     hud_trail=True,
     hud_radar=True,
     camera_intrinsics=None,
+    igtl_port=0,
 ):
+    _validate_igtl_port(igtl_port)
     _validate_av16_config(kalman_track, fec_group)
     _validate_fused_frontend(fused_frontend)
     _visual_mode_codes(privacy_mode, hud_style)
@@ -1863,7 +1871,7 @@ def create_app(
                 live_loop=live_loop, io_timeout_ms=io_timeout_ms,
                 pip_zoom=pip_zoom, rtp_dst=rtp_dst, sdp_out=sdp_out,
                 simd_enabled=simd_enabled, async_media=async_media, rtcp_port=rtcp_port,
-                rtsp_port=rtsp_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
+                rtsp_port=rtsp_port, igtl_port=igtl_port, yuv_simd=yuv_simd, aux_video=aux_video, log_file=log_file,
                 rtsp_auth=rtsp_auth, clip_dir=clip_dir,
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 enhance_vascular=enhance_vascular,
@@ -2352,6 +2360,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-simd", action="store_true", help="Use scalar native OSD composition")
     parser.add_argument("--async-media", choices=("on", "off"), default="on")
     parser.add_argument("--rtcp-port", type=int, default=0, help="Native RTCP receiver port; 0 disables feedback")
+    parser.add_argument("--igtl-port", default=18944, type=lambda s: -1 if s == "auto" else int(s),
+                        help="Native OpenIGTLink loopback port, auto for ephemeral, 0 to disable")
     parser.add_argument("--rtsp-port", type=int, default=0, help="Native RTSP server port; 0 disables RTSP")
     parser.add_argument("--rtsp-timeout-sec", type=int, default=15, help="Native session inactivity timeout, 1..86400 s")
     parser.add_argument("--shm-sink", default="", help="Optional Windows named BGR24 shared-memory mapping")
@@ -2399,7 +2409,7 @@ if __name__ == "__main__":
                      pip_zoom=None if args.pip_zoom is None else args.pip_zoom == "on",
                      rtp_dst=args.rtp_dst, sdp_out=args.sdp_out or "",
                      simd_enabled=not args.no_simd, async_media=args.async_media == "on",
-                     rtcp_port=args.rtcp_port, rtsp_port=args.rtsp_port,
+                     rtcp_port=args.rtcp_port, rtsp_port=args.rtsp_port, igtl_port=args.igtl_port,
                      yuv_simd=args.yuv_simd == "on", aux_video=args.aux_video or "",
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,

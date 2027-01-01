@@ -1,4 +1,5 @@
 #pragma once
+#include "openigtl_server.hpp"
 
 #include "quality_scorer.hpp"
 #include "clinical_watchdog.hpp"
@@ -287,6 +288,7 @@ struct AccelerationStats {
     SafetyStats safety{};
     ClinicalStats clinical{};
     RtLesionMemory memory{};
+    IgtlStats igtl{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -574,6 +576,23 @@ inline std::string health_json(const RtTelemetryP32& p, std::string_view state, 
     json.pop_back();
     append_p32_json(std::back_inserter(json), {p.unique_lesion_count, p.reid_recall_count, p.unique_lesion_id,
                     {p.bbps_score, p.mucosa_visible_ratio, p.obscured_ratio}}, p.memory);
+    json += '}';
+    return json;
+}
+
+template<class Output>
+inline void append_p33_json(Output out, const IgtlStats& s) {
+    std::format_to(out, R"(,"igtl_port":{},"igtl_connected_clients":{},"igtl_packets_sent":{},)"
+                   R"("igtl_bytes_sent":{},"igtl_frames_serialized":{},"igtl_serialization_ns":{})",
+                   s.port, s.clients, s.packets, s.bytes, s.frames, s.serialization_ns);
+}
+
+inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
+                                     const IgtlStats& stats = {}, std::uint64_t processed = 0) {
+    auto json = health_json(p, state, processed);
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":33");
+    json.pop_back();
+    append_p33_json(std::back_inserter(json), stats);
     json += '}';
     return json;
 }

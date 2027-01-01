@@ -32,7 +32,7 @@ class P30Tests(unittest.TestCase):
     def test_idle_has_no_export(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 32)
+            self.assertEqual(health["schema_version"], 33)
             self.assertEqual({k: health[k] for k in bridge.AV23_FIELDS}, bridge.RtTelemetryP30().av23_dict())
             for path in ("export/dicom-sr-dcm", "export/fhir", "audit/verify"):
                 r = client.get("/api/" + path)
@@ -110,7 +110,7 @@ class ClinicalExports(unittest.TestCase):
             self.assertIn(".dcm", sr.headers["content-disposition"])
             self.assertIn(".json", fhir.headers["content-disposition"])
             for source in (packet, health):
-                self.assertEqual(source["schema_version"], 32)
+                self.assertEqual(source["schema_version"], 33)
                 for key, value in telemetry.items():
                     if isinstance(value, list):
                         self.assertEqual(source[key], value)

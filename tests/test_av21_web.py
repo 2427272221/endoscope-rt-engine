@@ -51,6 +51,9 @@ assert.ok(sweepPath.length<=512);assert.equal(sweepPath[0].x,1);assert.equal(swe
                     start(cdp, origin, True)
                     cdp.until(f'{STATS}.lumenPaints && {STATS}.loupeSamples && {STATS}.contourPaints', timeout=35)
                     cdp.until("document.querySelector('#bbpsScore').textContent.includes(' / 3')")
+                    cdp.until("document.querySelector('#igtlState').dataset.state === 'listening'")
+                    self.assertRegex(cdp.evaluate("document.querySelector('#igtlEndpoint').textContent"),
+                                     r"^:[1-9]\d* · 0 clients$")
                     for selector in ("#uniqueLesionCount", "#reidRecallCount"):
                         self.assertRegex(cdp.evaluate(f"document.querySelector('{selector}').textContent"), r"^\d+$")
                     stats = cdp.evaluate(STATS)

@@ -918,6 +918,33 @@ BBPS Proxy 是基于色彩与清晰度统计的单帧图像清洁度代理。椭
 .venv/Scripts/python.exe experiments/run_ablation.py --av25-archive experiments/av25_20270101T110303839389Z.json
 ```
 
+### 2.31 AV-26 / P33 OpenIGTLink v3 导航推流
+
+原生 CLI 与 Python Web CLI 默认在播放期间监听本机 `127.0.0.1:18944`。`--igtl-port 0` 关闭推流，`--igtl-port auto` 请求系统分配端口，实际值见 `/api/health` 的 `igtl_port`。直接使用 DLL 或库接口时默认关闭，启动前可用 `rt_engine_configure_igtl` 或 `CppCoreEngine.create(..., igtl_port=-1)` 请求动态端口。仅限本机可信环境，TCP 未加密、无认证，勿用于可识别患者的影像。
+
+```powershell
+cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --web-dir web --igtl-port 18944
+```
+
+在驾驶舱启动视频后可暂停，在同机 3D Slicer 的 OpenIGTLinkIF 中新建 Client，填写上述地址和端口，连接后恢复播放。查看 `EndoscopeRGB`、`ProbeToRAS` 和 `PolypMemory` 三种设备。可将演示探头模型挂到变换节点下。实测使用独立 Python 客户端，未验证具体 Slicer 版本的渲染与节点导入行为。
+
+- [OpenIGTLink 头结构](https://github.com/openigtlink/OpenIGTLink/blob/master/Source/igtlutil/igtl_header.h)与[消息封装](https://github.com/openigtlink/OpenIGTLink/blob/master/Source/igtlMessageBase.cxx)使用 58 B 通用头（版本 2）、12 B 扩展头和末尾 2 B 空元数据索引。大端编码，CRC-64/ECMA-182 覆盖整个消息体。每帧三包共享消息 ID 和 Unix 32.32 时间戳。
+- IMAGE 为单层 RGB8，单位方向，优先采用校准间距，缺测时用名义 50 mm 视场对角线估算。TRANSFORM 的 12 个列序浮点数表示 4×4 齐次矩阵的前三行。平移累加 P28 平滑光流步长（−dx、+dy），绕 Z 轴累加背景旋转，Z 取 `sweep_depth_mm`。该位姿基于视觉光流与名义退镜深度近似映射，未经电磁或光学空间定位仪实测，不提供解剖配准。
+- POINT 将实测锁定框中心投影到上述局部坐标系，单位 mm。休眠点沿用最后一次观测的位置，不随当前探头移动。无点时仍发送空列表。参考 [PlusLib 服务端](https://github.com/PlusToolkit/PlusLib/blob/master/src/PlusServer/vtkPlusOpenIGTLinkServer.cxx)，采用独立连接状态。最多 8 个订阅端共享一份编码，每个慢端只保留正在发送及最新候发的一组，积压时可跳帧。
+- `RtTelemetryP33` 为 4056 B，保留 P32 全部 4032 B 前缀。`rt_engine_poll_latest_view_p33`、Schema 33、驾驶舱和离线 HTML 展示监听端口、连接数、完整报文数和 TCP 已写字节。报文数按客户端累计，字节数包含短写。离线报告展示最后快照。
+
+| 订阅 | 帧数 | 序列化 µs/帧 | CRC 通过/接收 | 接收字节 | Mbit/s | FPS | 锁定点/休眠点 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 无客户端 | 242 | 0.00 | 0/0 | 0 | 0.00 | 5.320 | 0/0 |
+| 1 个客户端 | 242 | 3404.22 | 726/726 | 195271592 | 40.56 | 6.283 | 179/126 |
+
+[本轮原始计时与计数](experiments/av26_20270101T120032716295Z.json)。在 `102.mp4` 上按无订阅、单订阅顺序各回放 242 帧，CPU 双线程、INT8 QDQ、逐帧推理、同步 MJPEG、音频关闭。序列化计时含 BGR 转 RGB、封包与 CRC，不含推理、姿态计算和 socket 写入。端到端从首个 step 前计至末帧处理和 TCP 接收均完成，按十进制 Mbit/s 计，独立客户端随后逐包校验。无订阅时未生成报文。单次配对 FPS 变化为 **+18.10%**，受顺序与系统负载影响。点数按逐帧记录累计，同一目标可多次出现。此结果只覆盖本机回放。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av26.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av26-archive experiments/av26_20270101T120032716295Z.json
+```
+
 ## 3. 消融实验与传输实测
 
 调度和追踪数据来自 `101.mp4`、`102.mp4`、`103.mp4`、`117.mp4`，共 614 个源帧。3.3 为 P1 串行复测，3.5 为 P3 打包对照，3.6 为 P2 消融，3.7 为 P4 实际服务对照，3.8 为 P5 分割、合成标定与异步计时，3.9 为 P6 后端探测与相对深度测速，其余表格保留 P0 实测。量化数据来自 CPU 基准，Web 传输单独使用 `102.mp4` 配对测试。详见[实验报告](experiments/ablation_report.md)和[逐视频数据](experiments/ablation_summary.csv)。

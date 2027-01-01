@@ -31,7 +31,7 @@ FINISHED = "document.querySelector('#statePill').textContent.includes('FINISHED'
 def cockpit(directory, fallback=False, server_args=()):
     port, debug = free_port(), free_port()
     origin = f'http://127.0.0.1:{port}'
-    server = [CLI, '--serve', '--port', port, '--web-dir', 'web', '--model', MODEL,
+    server = [CLI, '--serve', '--port', port, '--web-dir', 'web', '--model', MODEL, '--igtl-port', 'auto',
               '--ep', 'cpu', '--threads', '2', '--detect-interval', '2', '--clip-dir', directory / 'clips',
               '--case-store', directory / 'cases.jsonl', *server_args]
     browser = [chrome_executable(), '--headless=new', '--no-first-run', '--disable-background-networking',
@@ -42,13 +42,15 @@ def cockpit(directory, fallback=False, server_args=()):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if (health['schema_version'] != 32 or health['unique_lesion_count'] or health['reid_recall_count']
+        if (health['schema_version'] != 33 or health['unique_lesion_count'] or health['reid_recall_count']
+                or any(health[key] != 0 for key in ('igtl_port', 'igtl_connected_clients',
+                                                    'igtl_packets_sent', 'igtl_bytes_sent'))
                 or health['bbps_score'] is not None or health['ghost_anchors'] or health['lesion_links']
                 or health['vascular_density_index'] is not None
                 or health['frangi_roi_ms'] is not None or health['uncovered_quadrant_mask'] != 15
                 or health['clinical_interlock_active'] or health['lesion_area_mm2'] != 0
                 or health['watchdog_state'] != 0 or health['bypass_frames'] != 0):
-            raise AssertionError('原生 P32 空闲状态或 P28 覆盖掩码不正确')
+            raise AssertionError('原生 P33 空闲状态或 P28 覆盖掩码不正确')
         pages = json.loads(wait_http(f'http://127.0.0.1:{debug}/json/list', process))
         cdp = CDP(next(p['webSocketDebuggerUrl'] for p in pages if p['type'] == 'page'))
         try:
