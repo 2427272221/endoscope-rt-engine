@@ -40,6 +40,8 @@ struct PipelineConfig {
     int pip_zoom = -1;
     int rtcp_port = 0;
     int rtsp_port = 0;
+    bool optics_enabled = false;
+    float optics_strength = 0.7f;
     int igtl_port = 18944;
     int rtsp_timeout_sec = 15;
     std::string shm_sink;
@@ -190,7 +192,7 @@ struct PipelineSummary {
     std::string av23_json;
     std::string av24_json;
     std::string av25_json;
-    std::string av26_json;
+    std::string av26_json, av27_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

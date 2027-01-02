@@ -1324,6 +1324,28 @@ cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --web-dir web --igtl-port
 .venv/Scripts/python.exe experiments/run_ablation.py --av26-archive experiments/av26_20270101T120032716295Z.json
 ```
 
+## 39. AV-27 / P34 径向照度与肠腔中心
+
+[逐帧实测归档](av27_20270102T024122637210Z.json)。LDPolypVideo `102.mp4`，560×480，`polyp_best_int8_qdq.onnx`，CPU 双线程，阈值 0.15，逐帧推理，同步 MJPEG，关闭音频和导航服务。每组 4 轮 × 242 帧，交替模式并平衡开关先后顺序。先各预热 12 帧，正式轮次各建独立会话，保留每轮首帧。
+
+| 模式 | 光学 | 帧数 | 平均 FPS | P50 ms | P95 ms | P99 ms | P99.9 ms | 准时率 | 光学 ms/帧 | 工作集 Δ MiB | 高置信帧 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 30 FPS | 关 | 968 | 20.42 | 1802.631 | 7595.672 | 9113.847 | 9457.165 | 1.76% | 0.000 | +21.71 | 0 |
+| 30 FPS | 开 | 968 | 20.84 | 1624.454 | 5746.077 | 6850.132 | 7209.228 | 0.52% | 2.295 | +21.26 | 76 |
+| AFAP | 关 | 968 | 24.29 | 37.377 | 70.646 | 93.439 | 127.401 | — | 0.000 | +18.63 | 0 |
+| AFAP | 开 | 968 | 22.22 | 40.483 | 97.260 | 131.566 | 164.059 | — | 2.152 | +19.92 | 76 |
+
+- 30 FPS 由独立生产线程按单调时钟的绝对时刻投递文件帧序号，保持 FIFO 顺序。关闭与开启时平均输入分别为 30.000 和 30.000 FPS，投递偏迟 P99 分别为 39.716 和 23.532 ms。延迟从计划采集时刻算到同帧 P34 轮询返回，包含迟发与积压。下一节拍前返回计为准时，不跳帧、不重置落后时钟。关闭和开启时消费端启动偏迟的 P99 分别为 9039.239 和 6757.102 ms。回放只覆盖本机文件读取、推理与遥测，不含物理采集、网络和浏览器显示。单独从 step 到轮询返回的 P99 分别为 131.820 和 125.535 ms，持续低于输入速率时，排队使端到端延迟随片长增长。
+- AFAP 无休眠，延迟从调用 `step` 到取回 P34。FPS 为每轮帧数除以实耗时间后取算术平均，关闭范围 18.46–29.89，开启范围 13.05–28.35。工作集为每轮进程 RSS 结束减开始的均值，包含缓存和分配器波动，不能据此判断长期泄漏。分位数合并各组帧后线性插值，每组 968 帧，P99.9 接近最大值，受极少数样本影响。开关差异还包含 BGR 预处理路径变化和系统负载，不宜全部归因于 LUT。
+- 默认关闭。原生 CLI 或 Python Web CLI 可加 `--optics on --optics-strength 0.7`，也可在驾驶舱切换或 POST `/api/config` 发送 `{"optics_enabled":true,"optics_strength":0.7}`。强度范围 0–1，开启且强度为 0 时只定位。径向增益按归一化半径平方预计算，中心保留亮度余量，边缘增益限幅，已截断的高光无法恢复。校正在光流、推理和地形采样之前执行。`optics_comp_ms` 包含定位与必要的建表。
+- 暗连通域重心与邻域梯度法线交点融合，左上角为原点，坐标归一化。置信度达到 0.45 时跟踪，否则平滑回到 (0.5, 0.5)。青色与灰色准星分别表示跟踪与回退。P28 按动态锚点分区，保留会话累计覆盖语义。高置信帧数包含重复回放，不代表定位准确率。肠腔中心与径向照度补偿均为基于图像亮度梯度的二维光学代理，未经内窥镜双目或深度标定板实测，不提供解剖定位或定量深度。
+- `RtTelemetryP34` 为 4072 B，完整保留 P33 的 4056 B 前缀。`rt_engine_poll_latest_view_p34`、Schema 34、RTFR 和离线 HTML 同步四项读数。二进制 TID 1500 SR 与 FHIR R4 采用本地 99RT 代码，关闭时不把回退坐标当作测量值。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av27.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av27-archive experiments/av27_20270102T024122637210Z.json
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

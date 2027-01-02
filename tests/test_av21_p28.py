@@ -40,7 +40,7 @@ class P28BridgeTests(unittest.TestCase):
     def test_idle_probe_is_distinct_from_an_unsupported_backend(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 33)
+            self.assertEqual(health["schema_version"], 34)
             self.assertEqual({key: health[key] for key in IDLE}, IDLE)
             for key in IDLE:
                 self.assertEqual(client.post("/api/config", json={key: 1}).status_code, 422)
@@ -79,7 +79,7 @@ class P28BridgeTests(unittest.TestCase):
             gateway = CompareEngine()
             gateway._ctx.native_engine = core
             health = gateway.health()
-            self.assertEqual(health["schema_version"], 33)
+            self.assertEqual(health["schema_version"], 34)
             self.assertEqual(health["last_frame_track_ms"], 1.25)
             self.assertEqual({key: health[key] for key in IDLE}, dict.fromkeys(IDLE))
 
@@ -139,7 +139,7 @@ class P28NativeTests(unittest.TestCase):
                     packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
                     self.assertEqual(packet["frame_index"], index)
                     for snapshot in (packet, core.health(), client.get("/api/health").json()):
-                        self.assertEqual(snapshot["schema_version"], 33)
+                        self.assertEqual(snapshot["schema_version"], 34)
                         self.assertIs(type(snapshot["uncovered_quadrant_mask"]), int)
                         for key, value in sweep.items():
                             self.assertAlmostEqual(snapshot[key], value, delta=1e-5, msg=key)

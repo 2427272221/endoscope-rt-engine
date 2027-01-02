@@ -736,6 +736,12 @@
     lesionDiameter: document.getElementById("lesionDiameter"),
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
+    opticsToggle: document.getElementById("opticsToggle"),
+    opticsCost: document.getElementById("opticsCost"),
+    opticsStrength: document.getElementById("opticsStrength"),
+    opticsValue: document.getElementById("opticsValue"),
+    lumenPosition: document.getElementById("lumenPosition"),
+    lumenConfidence: document.getElementById("lumenConfidence"),
     igtlState: document.getElementById("igtlState"),
     igtlDetail: document.getElementById("igtlDetail"),
     igtlEndpoint: document.getElementById("igtlEndpoint"),
@@ -1075,6 +1081,60 @@
     };
   }
 
+  function lumenSnapshot(frame) {
+    const u = frame?.lumen_center_x, v = frame?.lumen_center_y;
+    const confidence = frame?.lumen_confidence, ms = frame?.optics_comp_ms;
+    const strength = frame?.optics_strength;
+    if (typeof frame?.optics_enabled !== "boolean" || !isFiniteNumber(ms) || ms < 0 ||
+        ![u, v, confidence, strength].every(t => isFiniteNumber(t) && t >= 0 && t <= 1)) return null;
+    return { u, v, confidence, ms, strength, enabled: frame.optics_enabled, tracking: confidence >= .45 };
+  }
+
+  function opticalPosition(s) {
+    return s?.enabled ? [s.u, s.v].map(v => v.toFixed(3)).join(" / ") : "--";
+  }
+
+  function syncOpticsControls(s) {
+    dom.opticsToggle.checked = Boolean(s?.enabled);
+    dom.opticsStrength.value = String(s?.strength ?? .7);
+    dom.opticsValue.textContent = Math.round((s?.strength ?? .7) * 100) + "%";
+  }
+
+  function updateLumen(frame) {
+    const s = lumenSnapshot(frame);
+    dom.opticsCost.textContent = s ? s.ms.toFixed(3) + " ms" : "-- ms";
+    dom.lumenPosition.textContent = opticalPosition(s);
+    dom.lumenConfidence.dataset.tracking = String(Boolean(s?.enabled && s.tracking));
+    dom.lumenConfidence.textContent = !s ? "等待遥测" : !s.enabled ? "已关闭" :
+      (s.tracking ? "跟踪" : "回退至中心") + " · 置信度 " + (s.confidence * 100).toFixed(1) + "%";
+    if (!opticsPending && document.activeElement !== dom.opticsStrength) syncOpticsControls(s);
+  }
+
+  function lumenReport(frame) {
+    const s = lumenSnapshot(frame);
+    if (!s) return "";
+    const mode = !s.enabled ? "OFF" : s.tracking ? "ON · tracking" : "ON · center fallback";
+    return '<section class="report-card"><h2>Lumen · 2D optical proxy</h2>' +
+      `<p>Point-light compensation: ${mode} · Strength ${Math.round(s.strength * 100)}% · ${s.ms.toFixed(3)} ms</p>` +
+      `<p>Normalized X / Y: ${opticalPosition(s)} · Confidence: ${s.enabled ? s.confidence.toFixed(3) : "--"}</p>` +
+      '<p>Image gradients only. No stereo or depth calibration.</p></section>';
+  }
+
+  function drawLumenCross(ctx, point, x, y, width, height) {
+    if (!point?.enabled) return;
+    const cx = x + point.u * width, cy = y + point.v * height;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+    for (const d of [-1, 1]) {
+      ctx.moveTo(cx + d * 4, cy); ctx.lineTo(cx + d * 15, cy);
+      ctx.moveTo(cx, cy + d * 4); ctx.lineTo(cx, cy + d * 15);
+    }
+    ctx.lineWidth = 3.5; ctx.strokeStyle = "#00151dcc"; ctx.stroke();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = point.tracking ? "#72ffed" : "#a6b5c0"; ctx.stroke();
+    ctx.restore();
+  }
+
   function navigationSnapshot(frame) {
     const port = nativeCount(frame?.igtl_port);
     return {
@@ -1153,6 +1213,7 @@
 
   function updateClinical(frame) {
     updateNavigation(frame);
+    updateLumen(frame);
     const events = eventReadout(frame);
     dom.uniqueLesionCount.textContent = String(events.unique);
     dom.reidRecallCount.textContent = String(events.recalls);
@@ -1447,7 +1508,7 @@
         if (this.panel.dataset.rim !== rim) this.panel.dataset.rim = rim;
         if (this.status.textContent !== label) this.status.textContent = label;
       }
-      this.source = { image: view.image, frame, x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
+      this.source = { image: view.image, frame, lumen: lumenSnapshot(frame), x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
       if (!this.effects.checked) return;
       this.lumenDirty = true;
       const events = this.pendingEvents.get(frame.frame_index);
@@ -1504,6 +1565,7 @@
           observedPerformance.ellipsePaints += 1;
         }
       }
+      drawLumenCross(ctx, source.lumen, x, y, width * scale, height * scale);
       if (this.loupeToggle.checked) {
         const px = this.pointer && (this.pointer[0] - x) / scale;
         const py = this.pointer && (this.pointer[1] - y) / scale;
@@ -2294,6 +2356,8 @@
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
+    dom.opticsToggle.disabled = dom.opticsStrength.disabled =
+      !liveNative || opticsPending || !lumenSnapshot(latest.right);
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending ||
       av10Snapshot(latest.right).vascular_enhance_active === null;
     updateIntervalControl(av14Snapshot(latest.right).detect_interval);
@@ -2608,6 +2672,7 @@
   }
   let vascularMode = "auto";
   let vascularPending = false;
+  let opticsPending = false;
 
   function nativeCount(value) {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -3047,6 +3112,28 @@
     dom.clipReviewVideo.removeAttribute("src");
     dom.clipReviewVideo.load();
     dom.clipReviewMetadata.textContent = "Select a clip to view its saved SEI lesion metadata.";
+  }
+
+  async function updateOptics() {
+    if (opticsPending) return;
+    const revision = av8HealthRevision;
+    const patch = { optics_enabled: dom.opticsToggle.checked, optics_strength: Number(dom.opticsStrength.value) };
+    opticsPending = true;
+    updateButtons();
+    try {
+      const result = await postNativeControl("/api/config", patch);
+      if (revision !== av8HealthRevision) return;
+      if (result.status !== "applied") throw new Error("Native update was not applied");
+      runtimeNotice("Optical settings apply on the next frame.", "good");
+    } catch (error) {
+      if (revision === av8HealthRevision) {
+        syncOpticsControls(lumenSnapshot(latest.right));
+        runtimeNotice("Optical settings failed: " + error.message, "error");
+      }
+    } finally {
+      opticsPending = false;
+      updateButtons();
+    }
   }
 
   async function updateVascularEnhancement() {
@@ -3501,6 +3588,8 @@
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
+    dom.opticsToggle.disabled = dom.opticsStrength.disabled =
+      !liveNative || opticsPending || !lumenSnapshot(latest.right);
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending || av10Snapshot(right).vascular_enhance_active === null;
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
@@ -5539,6 +5628,7 @@
       <section class="report-stats"><div class="report-stat"><span>Samples</span><strong>${valid.length}</strong></div><div class="report-stat"><span>Average E2E</span><strong>${escapeHtml(formatMs(average))}</strong></div><div class="report-stat"><span>P95 E2E</span><strong>${escapeHtml(formatMs(p95))}</strong></div><div class="report-stat"><span>Right model</span><strong>${["int8_qdq", "fp32"].includes(modelPrecision) ? modelPrecision : "--"}</strong></div></section>
       ${safetyReport(qc)}
       ${navigationReport(qc)}
+      ${lumenReport(qc)}
       ${eventReport(qc)}
       ${vesselReport(qc)}
       ${sweepReport(qc)}
@@ -5743,6 +5833,11 @@
       dom.clipReviewVideo.addEventListener(event, () => { stopReviewAnimation(); drawReviewOverlay(); });
     }
     window.addEventListener("resize", drawReviewOverlay);
+    dom.opticsToggle.addEventListener("change", updateOptics);
+    dom.opticsStrength.addEventListener("input", () => {
+      dom.opticsValue.textContent = Math.round(Number(dom.opticsStrength.value) * 100) + "%";
+    });
+    dom.opticsStrength.addEventListener("change", updateOptics);
     dom.vascularEnhanceSelect.addEventListener("change", updateVascularEnhancement);
     for (const control of visualControls) control.select.addEventListener("change", () => updateVisualMode(control));
     dom.audioMuteBtn.addEventListener("click", async () => {

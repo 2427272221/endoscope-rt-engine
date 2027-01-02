@@ -289,6 +289,7 @@ struct AccelerationStats {
     ClinicalStats clinical{};
     RtLesionMemory memory{};
     IgtlStats igtl{};
+    LumenOptics optics{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -587,12 +588,22 @@ inline void append_p33_json(Output out, const IgtlStats& s) {
                    s.port, s.clients, s.packets, s.bytes, s.frames, s.serialization_ns);
 }
 
+template<class Output>
+inline void append_p34_json(Output out, const LumenOptics& s) {
+    std::format_to(out, R"(,"lumen_center_x":{},"lumen_center_y":{},"lumen_confidence":{},)"
+                   R"("optics_comp_ms":{},"optics_enabled":{},"optics_strength":{})",
+                   s.lumen_center_x, s.lumen_center_y, s.lumen_confidence,
+                   s.optics_comp_ms, s.enabled, s.strength);
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
-                                     const IgtlStats& stats = {}, std::uint64_t processed = 0) {
+                                     const IgtlStats& stats = {}, std::uint64_t processed = 0,
+                                     const LumenOptics& optics = {}) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":33");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":34");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
+    append_p34_json(std::back_inserter(json), optics);
     json += '}';
     return json;
 }

@@ -1,10 +1,9 @@
 """AV-21 packet, export and real browser checks including disabled WebGL."""
-from pathlib import Path
-import tempfile
 import unittest
 
 import test_av4_web
 from test_av20_web import CockpitMarkup, WEB
+from experiments.benchmark_av1 import browser_directory
 from experiments.benchmark_av21 import STATS, audit, cockpit, exercise_view, start
 
 
@@ -45,9 +44,12 @@ assert.ok(sweepPath.length<=512);assert.equal(sweepPath[0].x,1);assert.equal(swe
 ''')
 
     def test_real_chromium_gpu_and_isometric_surfaces(self):
+        # Software WebGL shares the CPU with inference. Keep real tracks available
+        # for the contour checks without changing the production watchdog.
+        server_args = ('--optics', 'on', '--watchdog-timeout-ms', '2000')
         for fallback in (False, True):
-            with self.subTest(fallback=fallback), tempfile.TemporaryDirectory(prefix='p28-') as temp:
-                with cockpit(Path(temp), fallback) as (cdp, origin):
+            with self.subTest(fallback=fallback), browser_directory('p28-') as directory:
+                with cockpit(directory, fallback, server_args) as (cdp, origin):
                     start(cdp, origin, True)
                     cdp.until(f'{STATS}.lumenPaints && {STATS}.loupeSamples && {STATS}.contourPaints', timeout=35)
                     cdp.until("document.querySelector('#bbpsScore').textContent.includes(' / 3')")
@@ -56,6 +58,10 @@ assert.ok(sweepPath.length<=512);assert.equal(sweepPath[0].x,1);assert.equal(swe
                                      r"^:[1-9]\d* · 0 clients$")
                     for selector in ("#uniqueLesionCount", "#reidRecallCount"):
                         self.assertRegex(cdp.evaluate(f"document.querySelector('{selector}').textContent"), r"^\d+$")
+                    cdp.until("document.querySelector('#opticsToggle').checked && "
+                              "parseFloat(document.querySelector('#opticsCost').textContent) > 0")
+                    self.assertRegex(cdp.evaluate("document.querySelector('#lumenPosition').textContent"),
+                                     r"0\.\d{3} / 0\.\d{3}")
                     stats = cdp.evaluate(STATS)
                     self.assertEqual(stats['lumenBackend'], 'canvas2d' if fallback else 'webgl2')
                     self.assertEqual(stats['gpuLoupePaints'] > 0, not fallback)
@@ -78,4 +84,22 @@ assert.ok(sweepPath.length<=512);assert.equal(sweepPath[0].x,1);assert.equal(swe
                     for value, expected in zip(rgb, [71, 151, 115, 255], strict=True):
                         self.assertAlmostEqual(value, expected, delta=2)
                     self.assertTrue(exercise_view(cdp))
+                    # The final frame can lack a measured ROI. Exercise the wider
+                    # readouts independently of which frames the browser received.
+                    for width in (320, 390, 1024):
+                        cdp.call('Emulation.setDeviceMetricsOverride', {
+                            'width': width, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+                        overflow = cdp.evaluate('''(() => {
+                          const values = {loupeVessels:'ROI VDI 100.00% · Frangi 123.456 ms',
+                            opticsCost:'123.456 ms', opticsValue:'100%', radarHudVal:'TRACKING'};
+                          const saved = Object.keys(values).map(id => document.getElementById(id).textContent);
+                          for (const [id, text] of Object.entries(values)) document.getElementById(id).textContent = text;
+                          const nodes = [document.documentElement, document.querySelector('.optics-readout'),
+                            document.getElementById('loupeVessels'), document.getElementById('opticsValue')];
+                          const bad = nodes.filter(el => el.scrollWidth > el.clientWidth)
+                            .map(el => [el.id || el.className || el.tagName, el.scrollWidth, el.clientWidth]);
+                          Object.keys(values).forEach((id, i) => document.getElementById(id).textContent = saved[i]);
+                          return bad;
+                        })()''')
+                        self.assertEqual(overflow, [], (width, overflow))
                     audit(cdp)

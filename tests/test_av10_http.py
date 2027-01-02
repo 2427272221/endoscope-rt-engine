@@ -126,7 +126,18 @@ class ClipHttpTests(unittest.TestCase):
         try:
             (self.clips / "linked.mp4").symlink_to(self.root / "outside.mp4")
         except OSError as exc:
-            self.skipTest(f"symlink creation unavailable: {exc.__class__.__name__}")
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            # An unprivileged Windows worker can still exercise the real
+            # reparse-point check by replacing the clip root with a junction.
+            import _winapi
+            outside = self.root / "outside"
+            outside.mkdir()
+            (outside / "linked.mp4").write_bytes(b"outside configured root")
+            self.clips.rename(self.root / "original")
+            _winapi.CreateJunction(str(outside), str(self.clips))
+            self.assertTrue(self.clips.is_junction())
+            self.assertEqual((self.clips / "linked.mp4").read_bytes(), b"outside configured root")
         self.assertEqual(self.client.get("/api/clips/linked.mp4").status_code, 404)
         self.assertNotIn("linked.mp4", self.client.get("/api/clips").text)
 

@@ -198,6 +198,11 @@ static_assert(sizeof(RtTelemetryP33) == 4056 && offsetof(RtTelemetryP33, p32) ==
               offsetof(RtTelemetryP33, igtl_port) == 4036 &&
               offsetof(RtTelemetryP33, igtl_packets_sent) == 4040 &&
               offsetof(RtTelemetryP33, igtl_bytes_sent) == 4048);
+static_assert(sizeof(RtTelemetryP34) == 4072 && offsetof(RtTelemetryP34, p33) == 0 &&
+              offsetof(RtTelemetryP34, lumen_center_x) == sizeof(RtTelemetryP33) &&
+              offsetof(RtTelemetryP34, lumen_center_y) == 4060 &&
+              offsetof(RtTelemetryP34, lumen_confidence) == 4064 &&
+              offsetof(RtTelemetryP34, optics_comp_ms) == 4068);
 static_assert(sizeof(RtGhostAnchor) == 56 && sizeof(RtLesionMemory) == 1416);
 static_assert(sizeof(RtTelemetryP32) == 4032 && offsetof(RtTelemetryP32, p31) == 0 &&
               offsetof(RtTelemetryP32, unique_lesion_count) == sizeof(RtTelemetryP31) &&
@@ -548,6 +553,7 @@ public:
         media_finished_ = false;
         last_pts_us_ = -1;
         quality_scorer_.reset();
+        optics_.reset();
         polyp_memory_.reset();
         navigation_.reset();
         interlock_ = {};
@@ -1058,6 +1064,11 @@ public:
         return rt::with_vessels(p30_snapshot(p13, current), acceleration_.clinical.vessels);
     }
 
+    RtTelemetryP34 p34_snapshot(const RtTelemetryP13& p13) const {
+        const auto& s = acceleration_.optics;
+        return {p33_snapshot(p13), s.lumen_center_x, s.lumen_center_y, s.lumen_confidence, s.optics_comp_ms};
+    }
+
     RtTelemetryP33 p33_snapshot(const RtTelemetryP13& p13) const {
         const auto s = igtl_.stats();
         return {p32_snapshot(p13), s.clients, s.port, s.packets, s.bytes};
@@ -1083,6 +1094,7 @@ public:
         report.morphology = acceleration_.clinical.morphology;
         report.vessels = acceleration_.clinical.vessels;
         report.events = acceleration_.clinical.events;
+        report.optics = acceleration_.optics;
         report.clinical_interlock_active = acceleration_.clinical.clinical_interlock_active;
         report.audit_chain_length = audit_.size();
         return report;
@@ -1253,7 +1265,11 @@ public:
         fill_audio_health(snapshot, a);
         const char* state = errored_ ? "error" : !started_ ? (stop_requested_ ? "stopped" : "idle") :
             ended_ ? "ended" : running_ ? "running" : "paused";
-        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_);
+        auto optics = acceleration_.optics;
+        const auto requested = optics_config_.load();
+        optics.enabled = requested.enabled;
+        optics.strength = requested.strength;
+        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics);
         return result.c_str();
     }
 
@@ -1526,6 +1542,13 @@ public:
         }
     }
 
+    int32_t configure_optics(int enabled, float strength) {
+        if ((enabled != 0 && enabled != 1) || !(strength >= 0 && strength <= 1))
+            return RT_RC_ERR_ARGUMENT;
+        optics_config_.store({enabled != 0, strength});
+        return RT_RC_OK;
+    }
+
     int32_t configure_igtl(int port) {
         std::lock_guard lock(control_mutex_);
         if (started_) return RT_RC_ERR_STATE;
@@ -1599,7 +1622,8 @@ public:
                         RtTelemetryP25* p25 = nullptr, RtTelemetryP26* p26 = nullptr,
                         RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr, RtTelemetryP29* p29 = nullptr,
                         RtTelemetryP30* p30 = nullptr, RtTelemetryP31* p31 = nullptr,
-                        RtTelemetryP32* p32 = nullptr, RtTelemetryP33* p33 = nullptr) {
+                        RtTelemetryP32* p32 = nullptr, RtTelemetryP33* p33 = nullptr,
+                        RtTelemetryP34* p34 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1613,7 +1637,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p33) *p33 = p33_snapshot(latest_p13_);
+            if (p34) *p34 = p34_snapshot(latest_p13_);
+            else if (p33) *p33 = p33_snapshot(latest_p13_);
             else if (p32) *p32 = p32_snapshot(latest_p13_);
             else if (p31) *p31 = p31_snapshot(latest_p13_);
             else if (p30) *p30 = p30_snapshot(latest_p13_);
@@ -1640,7 +1665,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1651,7 +1676,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p33) *p33 = p33_snapshot(latest_p13_);
+        if (p34) *p34 = p34_snapshot(latest_p13_);
+        else if (p33) *p33 = p33_snapshot(latest_p13_);
         else if (p32) *p32 = p32_snapshot(latest_p13_);
         else if (p31) *p31 = p31_snapshot(latest_p13_);
         else if (p30) *p30 = p30_snapshot(latest_p13_);
@@ -2485,6 +2511,7 @@ private:
             finish_case();
             quality_case_ = case_id;
             quality_scorer_.reset();
+            optics_.reset();
             polyp_memory_.reset();
             navigation_.reset();
             spatial_ = {};
@@ -2495,6 +2522,16 @@ private:
         const auto phi_start = steady_now_ns();
         const int masked = prefetched ? prepared.masked : rt::mask_phi(frame, phi_mode_);
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
+        const auto config = optics_config_.load();
+        if (looped) optics_.reset();
+        const auto optics = optics_.process(frame, config.enabled, config.strength);
+        if (optics.enabled && optics.strength > 0) {
+            // Drain an upload made before a live toggle. Only corrected BGR is valid now.
+            if (prepared.submitted) gpu_preprocessor_->receive(discard_tensor_.data());
+            prepared.submitted = false;
+            media.yuv = {};
+        }
+        tracker_->set_lumen_center(optics.enabled, optics.lumen_center_x, optics.lumen_center_y);
         const auto quality_start_ns = steady_now_ns();
         scratch_->reset();
         const auto pixels = static_cast<std::size_t>(width_) * height_;
@@ -2547,7 +2584,7 @@ private:
         if (!skipped) blackbox_.record(frame_index_, rt::Stage::Preprocess, preprocess_start_ns, preprocess_done_ns);
         bool gpu_active = !host_bgr && gpu.active();
         const bool used_async = planar && gpu_async_ && !direct;
-        if (!bypass && interval == 1 && gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
+        if (!optics.enabled && !bypass && interval == 1 && gpu_async_ && gpu.active() && !dml_ && demuxer_ == "ffmpeg") prefetch_yuv();
 
         const std::uint64_t infer_start_ns = steady_now_ns();
         ScopedTraceEvent infer_trace(&profiler_, "ort_infer", "pipeline", frame_index_);
@@ -2835,6 +2872,7 @@ private:
             acceleration_.clinical = {interlock, audit_.size(), morphology, vessels, events};
             acceleration_.memory = polyp_memory_.memory();
             acceleration_.igtl = igtl_.stats();
+            acceleration_.optics = optics;
             acceleration_.robustness.glare_ratio = quality.glare_ratio;
             acceleration_.robustness.artifact_suppressed_frames += suppressed;
             acceleration_.frontend.gray_plane_reused_frames += tracked.gray_plane_reused;
@@ -2919,6 +2957,8 @@ private:
     std::string confirmed_case_, manual_case_;
     rt::QualityScorer quality_scorer_;
     rt::PolypMemoryTracker polyp_memory_;
+    std::atomic<rt::OpticsConfig> optics_config_{rt::OpticsConfig{}};
+    rt::LumenOpticsEstimator optics_;
     rt::AuditLedger audit_;
     rt::CameraIntrinsics camera_intrinsics_;
     rt::ClinicalInterlock interlock_;
@@ -3593,7 +3633,8 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
             rt::with_safety(rt::idle_p28(store->active_id(), store->count()))))), "idle");
         return json.c_str();
     } catch (...) {
-        return R"({"schema_version":33,"igtl_connected_clients":0,"igtl_port":0,"igtl_packets_sent":0,"igtl_bytes_sent":0,"igtl_frames_serialized":0,"igtl_serialization_ns":0,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
+        return R"({"schema_version":34,"lumen_center_x":0.5,"lumen_center_y":0.5,"lumen_confidence":0,)"
+               R"("optics_comp_ms":0,"optics_enabled":false,"optics_strength":0.7,"igtl_connected_clients":0,"igtl_port":0,"igtl_packets_sent":0,"igtl_bytes_sent":0,"igtl_frames_serialized":0,"igtl_serialization_ns":0,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
                R"("uncovered_quadrant_mask":15,"sweep_dx_px":0,"sweep_dy_px":0,"clinical_interlock_active":false,"audit_chain_length":0,"lesion_diameter_mm":0,"lesion_area_mm2":0,"lesion_irregularity_index":0,"vascular_density_index":null,"frangi_roi_ms":null,)"
                R"("unique_lesion_count":0,"reid_recall_count":0,"unique_lesion_id":0,"bbps_score":null,"low_cleanliness":null,)"
                R"("mucosa_visible_ratio":null,"obscured_ratio":null,"lesion_links":[],"ghost_anchors":[]})";
@@ -3977,6 +4018,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p33(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p34(
+    void* engine, RtTelemetryP34* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p33.p32.p31.p30.p29.p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_optics(void* engine, int32_t enabled, float strength) {
+    if (!engine) return RT_RC_ERR_ARGUMENT;
+    return static_cast<Engine*>(engine)->configure_optics(enabled, strength);
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_igtl(void* engine, int32_t port) {

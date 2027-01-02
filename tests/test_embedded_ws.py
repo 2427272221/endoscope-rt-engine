@@ -42,7 +42,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 33)
+            self.assertEqual(data["schema_version"], 34)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):
@@ -122,6 +122,11 @@ class NativeStreamTests(unittest.TestCase):
             for patch in (b'{"hud_trail":true,"hud_trail":"off"}', b'{"hud_radar":"on","hud_radar":false}',
                           {"hud_trail": True, "hud_radar": 1}, {"hud_radar_active": False}):
                 fetch("/api/config", patch, 422)
+            for invalid in ({"optics_enabled": "on"}, {"optics_strength": -1}, {"optics_strength": 1.01}):
+                fetch("/api/config", invalid, 422)
+            applied = json.loads(fetch("/api/config", {"optics_enabled": True, "optics_strength": 0.6}))
+            self.assertIs(applied["health"]["optics_enabled"], True)
+            self.assertEqual(applied["health"]["optics_strength"], 0.6)
             health = json.loads(fetch("/api/health"))
             check_hud(health, 0, 1)
             self.assertGreater(health["igtl_port"], 0)
@@ -146,13 +151,16 @@ class NativeStreamTests(unittest.TestCase):
                 stepped = receive("packet")
                 self.assertEqual(stepped["frame_index"], previous + 1)
                 check_hud(stepped, trail, radar)
+                self.assertIs(stepped["optics_enabled"], True)
+                self.assertGreater(stepped["optics_comp_ms"], 0)
                 health = json.loads(fetch("/api/health"))
                 check_hud(health, trail, radar)
                 self.assertEqual(stepped["active_track_trail_len"], health["active_track_trail_len"])
                 for key in ("kalman_cov_rx", "kalman_cov_ry", "kalman_cov_angle_rad",
                             "last_frame_infer_ms", "last_frame_track_ms", "frame_infer_skipped",
                             "sweep_depth_mm", "sweep_arc_length_px", "uncovered_quadrant_mask",
-                            "sweep_dx_px", "sweep_dy_px"):
+                            "sweep_dx_px", "sweep_dy_px", "lumen_center_x", "lumen_center_y",
+                            "lumen_confidence", "optics_comp_ms"):
                     self.assertEqual(stepped[key], health[key], key)
                 self.assertEqual((stepped["privacy_mask_mode"], stepped["hud_style_mode"]), (privacy, hud))
                 self.assertEqual(stepped["privacy_masked_ratio"] > 0, privacy != 3)

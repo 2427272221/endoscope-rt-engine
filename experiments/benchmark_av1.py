@@ -36,6 +36,24 @@ def free_port():
 
 
 @contextlib.contextmanager
+def browser_directory(prefix):
+    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield Path(directory.name)
+    finally:
+        # Windows utility processes can hold profile files briefly after Chrome exits.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                directory.cleanup()
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
+
+
+@contextlib.contextmanager
 def child(command, process_tree=False):
     # Libraries may log device-probe failures; keep them away from public JSON.
     with tempfile.TemporaryFile() as log:
@@ -376,8 +394,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--media-only", action="store_true", help="Diagnostic only; does not satisfy browser acceptance")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="endoscope_av1_") as temporary:
-        result = benchmark(Path(temporary), args.browser_executable, not args.media_only)
+    with browser_directory("endoscope_av1_") as directory:
+        result = benchmark(directory, args.browser_executable, not args.media_only)
     output = args.output or ROOT / ("experiments/av1_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".json")
     with output.open("x", encoding="utf8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)

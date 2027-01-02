@@ -7,18 +7,18 @@ import math
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
+from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from engine.cpp_bridge import CppCoreEngine, RT_RC_OK
-from experiments.benchmark_av1 import CDP, CLI, VIDEO, child, chrome_executable, free_port, wait_http
+from experiments.benchmark_av1 import CDP, CLI, VIDEO, browser_directory, child, chrome_executable, free_port, wait_http
 
 MODEL = ROOT / 'models/polyp_best_int8_qdq.onnx'
 LAYERS = ('ellipsePaints', 'contourPaints', 'loupeSamples', 'waterfallPaints', 'lumenPaints',
@@ -42,7 +42,7 @@ def cockpit(directory, fallback=False, server_args=()):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if (health['schema_version'] != 33 or health['unique_lesion_count'] or health['reid_recall_count']
+        if (health['schema_version'] != 34 or health['unique_lesion_count'] or health['reid_recall_count']
                 or any(health[key] != 0 for key in ('igtl_port', 'igtl_connected_clients',
                                                     'igtl_packets_sent', 'igtl_bytes_sent'))
                 or health['bbps_score'] is not None or health['ghost_anchors'] or health['lesion_links']
@@ -50,7 +50,7 @@ def cockpit(directory, fallback=False, server_args=()):
                 or health['frangi_roi_ms'] is not None or health['uncovered_quadrant_mask'] != 15
                 or health['clinical_interlock_active'] or health['lesion_area_mm2'] != 0
                 or health['watchdog_state'] != 0 or health['bypass_frames'] != 0):
-            raise AssertionError('原生 P33 空闲状态或 P28 覆盖掩码不正确')
+            raise AssertionError('原生 P34 空闲状态或 P28 覆盖掩码不正确')
         pages = json.loads(wait_http(f'http://127.0.0.1:{debug}/json/list', process))
         cdp = CDP(next(p['webSocketDebuggerUrl'] for p in pages if p['type'] == 'page'))
         try:
@@ -61,7 +61,7 @@ def cockpit(directory, fallback=False, server_args=()):
             yield cdp, origin
         finally:
             # 先让 Chromium 释放缓存文件。超时后仍由 child 回收整个进程树。
-            with suppress(OSError, RuntimeError, ConnectionError):
+            with suppress(OSError, RuntimeError, ConnectionClosed):
                 cdp.call('Browser.close')
             cdp.close()
             with suppress(subprocess.TimeoutExpired):
@@ -266,8 +266,7 @@ def validate(result):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='av21-') as temp:
-        directory = Path(temp)
+    with browser_directory('av21-') as directory:
         with cockpit(directory) as (cdp, origin):
             result = dict(video=VIDEO.name, schema_version=28, browser=cdp.call('Browser.getVersion')['product'])
             result['pair'] = align_pair(paired_pass(cdp, origin, False), paired_pass(cdp, origin, True))

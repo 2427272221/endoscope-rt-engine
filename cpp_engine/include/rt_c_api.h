@@ -847,6 +847,18 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p33(
     void* engine, RtTelemetryP33* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P34, 4072 bytes. Normalized frame coordinates, top-left origin. */
+typedef struct RtTelemetryP34 {
+    RtTelemetryP33 p33;
+    float lumen_center_x, lumen_center_y, lumen_confidence, optics_comp_ms;
+} RtTelemetryP34;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p34(
+    void* engine, RtTelemetryP34* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Frame-boundary update. Default off. Strength is finite in [0, 1]. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_optics(void* engine, int32_t enabled, float strength);
 /* Before start. Library default 0 (off), -1 for an ephemeral port. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_igtl(void* engine, int32_t port);
 /* Stopped only. Disabling recall preserves the same lock episode boundaries. */

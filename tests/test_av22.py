@@ -50,7 +50,7 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual([getattr(bridge.RtTelemetryP29, k).offset for k in bridge.AV22_FIELDS],
                          [2488, 2496, 2504, 2508, 2512, 2520])
         with TestClient(create_app()) as client:
-            self.assertEqual(client.get('/api/health').json()['schema_version'], 33)
+            self.assertEqual(client.get('/api/health').json()['schema_version'], 34)
             self.assertEqual(client.get('/api/trace/chrome').json(), {'traceEvents': []})
 
     def test_bypass_bytes_recovery_and_trace(self):
@@ -67,8 +67,10 @@ class SafetyTests(unittest.TestCase):
             finally:
                 writer.release()
             gateway = CompareEngine(case_store=store)
+            # Isolate the injected 150 ms watchdog stall from the separate
+            # end-to-end latency interlock on busy hosts.
             with bridge.CppCoreEngine.create(model, 320, 240, ep='cpu', threads=1, gpu_preprocess='cpu',
-                    render_annotations=True, burn_osd=True, async_media=False, audio_source='off',
+                    render_annotations=True, burn_osd=True, async_media=False, audio_source='off', latency_target_ms=1000,
                     stream_codec='mjpeg', phi_mask='off', case_store=store) as core, TestClient(
                     create_app(case_store=store)) as client:
                 gateway._ctx.native_engine = core

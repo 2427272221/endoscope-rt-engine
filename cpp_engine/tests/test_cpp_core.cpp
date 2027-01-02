@@ -1863,6 +1863,9 @@ void test_av25_exports();
 void test_av26_crc();
 void test_av26_wire();
 void test_av26_lifecycle();
+void test_av27_lumen();
+void test_av27_gain();
+void test_av27_mask();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1940,6 +1943,9 @@ int main(int argc, char** argv) {
         {"av26_crc", test_av26_crc},
         {"av26_wire", test_av26_wire},
         {"av26_lifecycle", test_av26_lifecycle},
+        {"av27_lumen", test_av27_lumen},
+        {"av27_gain", test_av27_gain},
+        {"av27_mask", test_av27_mask},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

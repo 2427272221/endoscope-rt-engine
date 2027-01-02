@@ -702,6 +702,25 @@ class RtTelemetryP33(RtTelemetryP32):
         return {key: getattr(self, key) for key in AV26_FIELDS}
 
 
+class RtTelemetryP34(RtTelemetryP33):
+    _fields_ = [("lumen_center_x", c_float), ("lumen_center_y", c_float),
+                ("lumen_confidence", c_float), ("optics_comp_ms", c_float)]
+
+    def av27_dict(self):
+        return {key: getattr(self, key) for key in AV27_FIELDS}
+
+
+AV27_FIELDS = tuple(key for key, _ in RtTelemetryP34._fields_)
+AV27_IDLE = dict(lumen_center_x=0.5, lumen_center_y=0.5, lumen_confidence=0.0, optics_comp_ms=0.0)
+
+
+def _validate_optics(optics_enabled=False, optics_strength=0.7):
+    if type(optics_enabled) is not bool:
+        raise ValueError("optics_enabled must be a boolean")
+    if type(optics_strength) not in (int, float) or not 0 <= optics_strength <= 1:
+        raise ValueError("optics_strength must be a finite number in [0, 1]")
+
+
 def _validate_igtl_port(port):
     if type(port) is not int or not -1 <= port <= 65535:
         raise ValueError("igtl_port must be -1 (auto) or an integer in 0..65535")
@@ -709,7 +728,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1201,6 +1220,9 @@ class _CoreLibrary:
         if hasattr(lib, "rt_engine_get_chrome_trace_json"):
             lib.rt_engine_get_chrome_trace_json.argtypes = [c_void_p]
             lib.rt_engine_get_chrome_trace_json.restype = c_char_p
+        if hasattr(lib, "rt_engine_configure_optics"):
+            lib.rt_engine_configure_optics.argtypes = [c_void_p, c_int32, c_float]
+            lib.rt_engine_configure_optics.restype = c_int32
         if hasattr(lib, "rt_engine_configure_igtl"):
             lib.rt_engine_configure_igtl.argtypes = [c_void_p, c_int32]
             lib.rt_engine_configure_igtl.restype = c_int32
@@ -1329,6 +1351,8 @@ class CppCoreEngine:
         hud_radar=True,
         camera_intrinsics=None,
         igtl_port=0,
+        optics_enabled=False,
+        optics_strength=0.7,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1339,6 +1363,7 @@ class CppCoreEngine:
         _validate_av6_config(simd_enabled, async_media, rtcp_port)
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
         _validate_igtl_port(igtl_port)
+        _validate_optics(optics_enabled, optics_strength)
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
         _validate_enhance_vascular(enhance_vascular)
@@ -1425,6 +1450,8 @@ class CppCoreEngine:
                 self.configure_av8(rtsp_auth, clip_dir)
             elif rtsp_auth or clip_dir:
                 raise CppCoreUnsupportedError("AV8 configuration requires the P15 DLL")
+            if optics_enabled or optics_strength != 0.7:
+                self.configure_optics(optics_enabled, optics_strength)
             if igtl_port:
                 self.configure_igtl(igtl_port)
             if isinstance(self._telemetry, RtTelemetryP14):
@@ -1542,6 +1569,8 @@ class CppCoreEngine:
         hud_radar=True,
         camera_intrinsics=None,
         igtl_port=0,
+        optics_enabled=False,
+        optics_strength=0.7,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1551,7 +1580,8 @@ class CppCoreEngine:
                    simd_enabled, async_media, rtcp_port, rtsp_port, yuv_simd, aux_video, log_file,
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
-                   privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics, igtl_port)
+                   privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics, igtl_port,
+                   optics_enabled, optics_strength)
 
     def _reset_sweep(self):
         # The borrowed view persists across starts, before the next frame is polled.
@@ -1580,6 +1610,28 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP33):
             for key in AV26_FIELDS:
                 setattr(self._telemetry, key, 0)
+
+        if isinstance(self._telemetry, RtTelemetryP34):
+            for key, value in AV27_IDLE.items():
+                setattr(self._telemetry, key, value)
+
+    @property
+    def supports_optics(self):
+        return isinstance(self._telemetry, RtTelemetryP34) and hasattr(self._lib, "rt_engine_configure_optics")
+
+    def configure_optics(self, enabled, strength=0.7):
+        _validate_optics(enabled, strength)
+        with self._lock:
+            if not self.supports_optics:
+                raise CppCoreUnsupportedError("Optical compensation requires the P34 DLL")
+            self._check(self._lib.rt_engine_configure_optics(self._require_handle(), enabled, strength),
+                        "rt_engine_configure_optics")
+
+    def av27_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP34):
+                raise CppCoreUnsupportedError("AV27 telemetry requires the P34 DLL")
+            return self._telemetry.av27_dict()
 
     def av26_telemetry(self):
         with self._lock:

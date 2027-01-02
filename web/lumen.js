@@ -41,6 +41,7 @@
     uniform sampler2D frame;
     uniform float aspect;
     uniform bool beacon;
+    uniform bool reticle;
     uniform vec2 target;
     out vec3 world;
     out vec3 normal;
@@ -64,6 +65,7 @@
       marker = vec2(0.);
       if (beacon) {
         marker = vec2((gl_VertexID & 1) == 0 ? -16. : 16., gl_VertexID < 2 ? -55. : 12.);
+        if (reticle) marker.y = gl_VertexID < 2 ? -16. : 16.;
         gl_Position.xy += marker * pixel;
       }
     }
@@ -73,6 +75,7 @@
     precision highp float;
     uniform sampler2D frame;
     uniform bool beacon;
+    uniform bool reticle;
     uniform float pulse;
     in vec3 world;
     in vec3 normal;
@@ -86,6 +89,14 @@
     }
     void main() {
       if (beacon) {
+        if (reticle) {
+          float r = length(marker);
+          float lineDist = min(abs(marker.x), abs(marker.y));
+          float dist = min(abs(r - 8.), max(lineDist, max(4. - r, r - 15.)));
+          vec3 ink = pulse >= .45 ? vec3(.45, 1., .93) : vec3(.65, .71, .75);
+          color = vec4(ink * (1. - smoothstep(.6, 1.5, dist)), 1. - smoothstep(1.4, 2.2, dist));
+          return;
+        }
         float base = length(marker * vec2(1., 1.8));
         float tip = length(marker + vec2(0., 39.));
         float shaft = 1. - smoothstep(.65, 1.6, abs(marker.x));
@@ -162,7 +173,7 @@
   }
 
   function setup(gl) {
-    const relief = program(gl, RELIEF_VERTEX, RELIEF_FRAGMENT, ["aspect", "beacon", "target", "pulse"]);
+    const relief = program(gl, RELIEF_VERTEX, RELIEF_FRAGMENT, ["aspect", "beacon", "reticle", "target", "pulse"]);
     const tube = program(gl, TUBE_VERTEX, TUBE_FRAGMENT, ["rows[0]"]);
     if (!relief || !tube) return null;
     const indices = new Uint16Array(COLS * ROWS * 6);
@@ -437,6 +448,17 @@
           this.frame = source.frame;
         }
         drawMesh(ctx, view, this.mesh, aspect, target, pulse);
+        if (source.lumen?.enabled) {
+          const { u, v, tracking } = source.lumen;
+          const h = this.mesh[Math.round(v * (NY - 1)) * NX + Math.round(u * (NX - 1))].h;
+          const x = (2 * u - 1) * aspect, y = 2 * v - 1;
+          const px = view.px(x, y), py = view.py(x, y, h);
+          ctx.beginPath(); ctx.arc(px, py, 8, 0, TAU);
+          ctx.moveTo(px - 15, py); ctx.lineTo(px + 15, py);
+          ctx.moveTo(px, py - 15); ctx.lineTo(px, py + 15);
+          stroke(ctx, "#00151dcc", 3.5);
+          stroke(ctx, tracking ? "#72ffed" : "#a6b5c0", 1.5);
+        }
         return;
       }
       const { gl, relief } = this.gpu;
@@ -452,6 +474,7 @@
       }
       gl.uniform1f(relief.aspect, aspect);
       gl.uniform1i(relief.beacon, 0);
+      gl.uniform1i(relief.reticle, 0);
       gl.enable(gl.DEPTH_TEST);
       gl.drawElements(gl.TRIANGLES, COLS * ROWS * 6, gl.UNSIGNED_SHORT, 0);
       gl.disable(gl.DEPTH_TEST);
@@ -459,6 +482,14 @@
         gl.uniform1i(relief.beacon, 1);
         gl.uniform2f(relief.target, target.u, target.v);
         gl.uniform1f(relief.pulse, pulse);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      if (source.lumen?.enabled) {
+        // Project through the same height sample and camera as the mesh.
+        gl.uniform1i(relief.beacon, 1);
+        gl.uniform1i(relief.reticle, 1);
+        gl.uniform2f(relief.target, source.lumen.u, source.lumen.v);
+        gl.uniform1f(relief.pulse, source.lumen.confidence);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
     }

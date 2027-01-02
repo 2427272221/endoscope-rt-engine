@@ -165,9 +165,10 @@ struct Measurement {
     bool present;
 };
 
-std::array<Measurement, 7> measurements(const ClinicalReport& report) {
+std::array<Measurement, 11> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
+    const auto& optics = report.optics;
     const double bbps = events.cleanliness.bbps_score;
     return {{
         {{"42798000", "SCT", "Area"}, "lesion-area", "mm2", "square millimeter", m.lesion_area_mm2, m.calibrated},
@@ -181,7 +182,15 @@ std::array<Measurement, 7> measurements(const ClinicalReport& report) {
         {{"REID", "99RT", "Re-identification recalls"}, "reid-recall-count", "1", "count",
          static_cast<double>(events.reid_recall_count), report.events.has_value()},
         {{"BBPS-PROXY", "99RT", "Image cleanliness proxy"}, "bbps-score", "1", "score",
-         bbps, bbps >= 0 && bbps <= 3}
+         bbps, bbps >= 0 && bbps <= 3},
+        {{"LUMEN-X", "99RT", "Normalized lumen anchor X (2D proxy)"}, "lumen-center-x",
+         "1", "ratio", optics.lumen_center_x, optics.enabled},
+        {{"LUMEN-Y", "99RT", "Normalized lumen anchor Y (2D proxy)"}, "lumen-center-y",
+         "1", "ratio", optics.lumen_center_y, optics.enabled},
+        {{"LUMEN-CONF", "99RT", "Lumen proxy confidence"}, "lumen-confidence",
+         "1", "ratio", optics.lumen_confidence, optics.enabled},
+        {{"OPTICS-MS", "99RT", "Optical processing time"}, "optics-comp-ms",
+         "ms", "millisecond", optics.optics_comp_ms, optics.enabled}
     }};
 }
 
@@ -201,6 +210,7 @@ std::string conclusion(const ClinicalReport& report) {
         message += report.events->cleanliness.bbps_score >= 0 ? "BBPS proxy. " : "BBPS unavailable. ";
         if (report.events->cleanliness.low()) message += "Low cleanliness. ";
     }
+    if (report.optics.enabled) message += "2D lumen proxy. ";
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
         return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative lesion measurement available.");
@@ -341,7 +351,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));

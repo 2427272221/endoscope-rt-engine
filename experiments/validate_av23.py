@@ -20,7 +20,13 @@ EVENT_METRICS = {
     "reid-recall-count": ("REID", "99RT", "1", "reid_recall_count"),
     "bbps-score": ("BBPS-PROXY", "99RT", "1", "bbps_score"),
 }
-EXPORT_METRICS = {**METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+OPTICS_METRICS = {
+    "lumen-center-x": ("LUMEN-X", "99RT", "1", "lumen_center_x"),
+    "lumen-center-y": ("LUMEN-Y", "99RT", "1", "lumen_center_y"),
+    "lumen-confidence": ("LUMEN-CONF", "99RT", "1", "lumen_confidence"),
+    "optics-comp-ms": ("OPTICS-MS", "99RT", "ms", "optics_comp_ms"),
+}
+EXPORT_METRICS = {**OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -117,7 +123,8 @@ def _expected(conclusion):
     require("Session events." in conclusion and
             (("BBPS unavailable." in conclusion) != ("BBPS proxy." in conclusion)), "event context")
     return [*(METRICS if physical else ()), *([VDI] if vessels else []),
-            *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion)]
+            *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion),
+            *(OPTICS_METRICS if "2D lumen proxy." in conclusion else ())]
 
 
 def _values(values):
@@ -239,6 +246,8 @@ def compare_exports(sr, bundle, telemetry):
         expected[VDI] = telemetry["vascular_density_index"]
     expected.update({key: telemetry[field] for key, (*_, field) in EVENT_METRICS.items()
                      if telemetry[field] is not None})
+    if telemetry.get("optics_comp_ms", 0) > 0:
+        expected.update({key: telemetry[field] for key, (*_, field) in OPTICS_METRICS.items()})
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)
-                                                     for k, v in values.items()), "export differs from P32")
+                                                     for k, v in values.items()), "export differs from frame telemetry")
     return values

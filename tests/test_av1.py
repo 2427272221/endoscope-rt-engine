@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from engine import cpp_bridge as bridge
-from experiments.benchmark_av1 import (ROOT, PROBE, browser_benchmark, decoded_count,
+from experiments.benchmark_av1 import (ROOT, PROBE, browser_benchmark, browser_directory, decoded_count,
                                        native_probe, truncate_recording)
 from experiments.eval_segmentation import fixture_detector
 
@@ -127,8 +127,8 @@ class AV1BrowserTests(unittest.TestCase):
         self.assertEqual(response.content, (ROOT / "web/vendor/echarts.min.js").read_bytes())
 
     def test_headless_local_echarts_video_and_offline_export(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            result = browser_benchmark(Path(temporary))
+        with browser_directory("av1-") as directory:
+            result = browser_benchmark(directory)
         self.assertEqual(result["console_errors"], 0)
         self.assertEqual(result["external_requests"], 0)
         self.assertGreater(result["video_frames"], 0)

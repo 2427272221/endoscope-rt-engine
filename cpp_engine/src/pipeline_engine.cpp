@@ -655,7 +655,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     D3d11Preprocessor gpu_preprocessor(session_bundle.preprocess_mode(config.gpu_preprocess));
     const std::string adapter_name = gpu_preprocessor.adapter_name();
     const bool cpu_yuv = session_bundle.host_binding && config.gpu_preprocess != "d3d11";
-    const bool retain_yuv = yuv_source && (cpu_yuv || gpu_preprocessor.active());
+    const bool retain_yuv = !(config.optics_enabled && config.optics_strength > 0) && yuv_source && (cpu_yuv || gpu_preprocessor.active());
     const bool async_yuv = retain_yuv && gpu_preprocessor.active() && config.gpu_async && !scheduled;
     std::vector<Ort::Value> bound_outputs;
     DmlBinding dml;
@@ -928,7 +928,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     // The decoder submits before quality evaluation, overlapping GPU work with
     // both that CPU pass and the preceding ORT run. Only the immediate context
     // and its two FIFO tickets need serialization; ORT never holds this lock.
+    LumenOpticsEstimator optics;
     struct Transfer {
+        LumenOptics optics;
         SafetyStats safety;
         ArtifactMetrics artifact;
         double artifact_ms = 0;
@@ -1265,7 +1267,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                 }
 
                 slot->frame_index = frame_index;
-                prepare_input(slot, media, masked);
+                const auto optical = optics.process(frame, config.optics_enabled, config.optics_strength);
+                prepare_input(slot, media, masked || (optical.enabled && optical.strength > 0));
+                transfer_for(slot).optics = optical;
                 const std::uint64_t quality_start_ns = steady_now_ns();
                 std::memcpy(slot->bgr, frame.data, kRgbBytes);
                 auto& input = transfer_for(slot);
@@ -1494,6 +1498,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const auto& transfer = transfer_for(slot);
                     const bool skipped = transfer.skipped;
                     const bool bypass = transfer.safety.bypass_active;
+                    acceleration.optics = transfer.optics;
+                    tracker.set_lumen_center(transfer.optics.enabled, transfer.optics.lumen_center_x,
+                                             transfer.optics.lumen_center_y);
                     acceleration.safety = transfer.safety;
                     acceleration.safety.hotpath_alloc_count = arena.allocations() - initial_allocations +
                         tracker.scratch_allocations() + osd_arena.allocations();
@@ -2173,6 +2180,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     igtl.close();
     auto navigation_stats = igtl.stats();
     navigation_stats.port = listener;
+    summary.av27_json = R"({"schema_version":34)";
+    append_p34_json(std::back_inserter(summary.av27_json), acceleration.optics);
+    summary.av27_json += '}';
     summary.av26_json = R"({"schema_version":33)";
     append_p33_json(std::back_inserter(summary.av26_json), navigation_stats);
     summary.av26_json += '}';

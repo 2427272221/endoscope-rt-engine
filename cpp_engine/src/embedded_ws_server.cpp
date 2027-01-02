@@ -327,6 +327,8 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
 }
 
 struct HttpConfigPatch {
+    std::optional<bool> optics_enabled;
+    std::optional<float> optics_strength;
     RtRuntimeConfig runtime{};
     std::optional<std::string> enhancement;
     std::optional<int> detect_interval;
@@ -377,7 +379,18 @@ HttpConfigPatch http_config_patch(std::string_view json) {
             const auto delimiter = json.find_first_of(",} \t\r\n");
             const auto token = json.substr(0, delimiter);
             if (token.empty()) invalid();
-            if (key == "hud_trail" || key == "hud_radar") {
+            if (key == "optics_enabled") {
+                if (token != "true" && token != "false") invalid();
+                patch.optics_enabled = token == "true";
+            } else if (key == "optics_strength") {
+                double strength = 0;
+                const auto end_token = token.data() + token.size();
+                const auto [ptr, error] = std::from_chars(token.data(), end_token, strength);
+                if (error != std::errc{} || ptr != end_token || !(strength >= 0 && strength <= 1) ||
+                    token.front() == '.' || token.back() == '.' ||
+                    (token.size() > 1 && token[0] == '0' && token[1] >= '0' && token[1] <= '9')) invalid();
+                patch.optics_strength = static_cast<float>(strength);
+            } else if (key == "hud_trail" || key == "hud_radar") {
                 int& layer = key == "hud_trail" ? patch.trail : patch.radar;
                 if (token == "true" || token == "\"on\"") layer = 1;
                 else if (token == "false" || token == "\"off\"") layer = 0;
@@ -405,7 +418,7 @@ HttpConfigPatch http_config_patch(std::string_view json) {
     if (!json.empty()) invalid();
     runtime += '}';
     patch.runtime = parse_runtime_config_json(runtime);
-    if (!patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 &&
+    if (!patch.optics_enabled && !patch.optics_strength && !patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 &&
         patch.hud < 0 && patch.trail < 0 && patch.radar < 0)
         invalid();
     return patch;
@@ -921,7 +934,8 @@ struct EmbeddedWsServer::Impl {
             const auto store = CaseSessionStore::open(config.case_store);
             json = navigation_health(with_memory(with_vessels(with_clinical(with_safety(idle_p28(store->active_id(), store->count(), config.detect_interval,
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
-                                        config.hud_trail, config.hud_radar))))), state);
+                                        config.hud_trail, config.hud_radar))))), state, {}, 0,
+                                     {0.5f, 0.5f, 0, 0, config.optics_enabled, config.optics_strength});
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1015,6 +1029,15 @@ struct EmbeddedWsServer::Impl {
                 }
                 if (path == "/api/config") {
                     code = patch.runtime.mask ? rt_engine_update_runtime_config(engine, &patch.runtime) : RT_RC_OK;
+                    if (code >= 0 && (patch.optics_enabled || patch.optics_strength)) {
+                        const bool enabled = patch.optics_enabled.value_or(config.optics_enabled);
+                        const float strength = patch.optics_strength.value_or(config.optics_strength);
+                        code = rt_engine_configure_optics(engine, enabled, strength);
+                        if (code >= 0) {
+                            config.optics_enabled = enabled;
+                            config.optics_strength = strength;
+                        }
+                    }
                     if (code >= 0 && patch.enhancement) {
                         code = rt_engine_set_vascular_enhancement(engine, patch.enhancement->c_str());
                         if (code >= 0) config.enhance_vascular = *patch.enhancement;
@@ -1223,6 +1246,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_p23(engine, config.kalman_track, config.fec_group) < 0 ||
             rt_engine_configure_p24(engine, config.fused_frontend) < 0 ||
             rt_engine_configure_p25(engine, config.privacy_mode, config.hud_style) < 0 ||
+            rt_engine_configure_optics(engine, config.optics_enabled, config.optics_strength) < 0 ||
             rt_engine_configure_igtl(engine, config.igtl_port) < 0 ||
             rt_engine_configure_polyp_memory(engine, config.polyp_memory, config.memory_lost_frames) < 0 ||
             rt_engine_configure_watchdog(engine, config.watchdog_timeout_ms, config.watchdog_test_stall_frames) < 0 ||
@@ -1254,10 +1278,10 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         if (config.igtl_port) {
-            RtTelemetryP33 status;  // Fully populated by the P33 poll before use.
+            RtTelemetryP34 status;  // Fully populated by the P34 poll before use.
             RtFrameView view{};
-            if (rt_engine_poll_latest_view_p33(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
-                std::cout << "igtl_port=" << status.igtl_port << std::endl;
+            if (rt_engine_poll_latest_view_p34(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.p33.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

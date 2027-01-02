@@ -768,8 +768,8 @@ struct OpticalFlowTracker::Impl {
     }
 
     void update_mucosal_radar(const FlowResult& flow, TrackerFrame& frame) {
-        const float cx = fov_rect_.x + fov_rect_.width * 0.5f;
-        const float cy = fov_rect_.y + fov_rect_.height * 0.5f;
+        const float cx = lumen_active_ ? lumen_.x * width_ : fov_rect_.x + fov_rect_.width * 0.5f;
+        const float cy = lumen_active_ ? lumen_.y * height_ : fov_rect_.y + fov_rect_.height * 0.5f;
         const float clarity = std::clamp((frame.blur_score - 20.0f) / 140.0f, 0.2f, 1.0f) *
                               (1.0f - 0.7f * std::clamp(frame.glare_ratio, 0.0f, 1.0f));
         // Integrate at most one motion sample per 10-degree sector per frame.
@@ -1623,6 +1623,8 @@ struct OpticalFlowTracker::Impl {
     RelativeDepthEstimator depth_;
     ExecutionProfiler* profiler_ = nullptr;
     cv::Rect2f fov_rect_;
+    bool lumen_active_ = false;
+    cv::Point2f lumen_{};
     float fov_area_ = 0.0f;
     float fov_diagonal_ = 0.0f;
     bool fov_ready_ = false;
@@ -1669,6 +1671,11 @@ OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept
 
 std::uint64_t OpticalFlowTracker::scratch_allocations() const noexcept {
     return impl_->flow_storage_->allocations() + impl_->median_scratch_.allocations();
+}
+
+void OpticalFlowTracker::set_lumen_center(bool enabled, float x, float y) noexcept {
+    impl_->lumen_active_ = enabled && x >= 0 && x <= 1 && y >= 0 && y <= 1;
+    impl_->lumen_ = {x, y};
 }
 
 void OpticalFlowTracker::set_flow_limit(int points) {

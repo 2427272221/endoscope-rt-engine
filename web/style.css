@@ -272,7 +272,7 @@ option { background: var(--bg-surface); }
 canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
 .viewport-footer { padding: 9px 12px; color: var(--muted); font-size: 11px; flex-wrap: wrap; gap: 4px; }
 .viewport-footer > span { color: var(--soft); }
-.hud-foot { gap: 5px; white-space: nowrap; }
+.hud-foot { gap: 5px; flex-wrap: wrap; max-width: 100%; white-space: nowrap; }
 .hud-foot b { color: var(--text); }
 #leftBacklogVal:not([data-empty]) { color: #FB7185; }
 .hud-foot-sep { opacity: .5; }
@@ -483,7 +483,7 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 .event-panel .research-note { margin:0; line-height:1.5; }
 .clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
 .clinical-panel .resource-readout strong, .loupe-stats { font-variant-numeric:tabular-nums; }
-.loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; white-space:nowrap; }
+.loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; text-wrap:balance; }
 .igtl-readout { margin-top:10px; padding:10px 0 2px; border-top:1px solid #284051; }
 #igtlState { padding:3px 8px; border:1px solid currentColor; border-radius:5px; color:#93a9ba; font-size:12px; }
 #igtlState[data-state="listening"] { color:#9bc9fa; background:#162c42; }
@@ -829,7 +829,7 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 .theater-focus #baselinePanel { position: absolute; z-index: 2; width: clamp(132px, 16vw, 248px); left: 12px; top: 54px; }
 .theater-focus #baselinePanel .viewport { aspect-ratio: 7 / 6; }
 .theater-focus #baselinePanel .viewport-footer { font-size: 10px; }
-.theater-focus .telemetry-inspector { position: absolute; z-index: 3; top: 64px; right: 22px; width: clamp(170px, 18vw, 280px); max-height: min(36vh, 340px); padding: 2px 6px 8px; overflow: auto; }
+.theater-focus .telemetry-inspector { position: absolute; z-index: 3; top: 64px; right: 22px; width: clamp(264px, 18vw, 280px); max-height: min(36vh, 340px); padding: 2px 6px 8px; overflow: auto; }
 .theater-focus .telemetry-inspector .radar-layout, .theater-focus .telemetry-inspector .bento-grid { grid-template-columns: minmax(0, 1fr); }
 @media (max-width: 1100px) {
   .theater-focus .left-column { grid-template-rows: auto; }
@@ -837,11 +837,13 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
   .theater-focus .debug-controls { grid-row: 2; }
   .theater-focus #rightViewport { max-height: 66vh; }
 }
+@media (max-width: 840px) {
+  .theater-focus .telemetry-inspector { position: static; width: auto; max-height: 34vh; }
+}
 @media (max-width: 700px) {
   .theater-focus #baselinePanel { top: auto; bottom: 60px; width: 120px; }
   .theater-focus #baselinePanel .hud, .theater-focus #baselinePanel .viewport-footer { display: none; }
   .theater-focus #baselinePanel .panel-head { padding: 5px; }
-  .theater-focus .telemetry-inspector { position: static; width: auto; max-height: 34vh; }
   .theater-focus.right-only .hud-optimized { position: static; flex-direction: row; background: transparent; border: 0; padding: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -851,3 +853,18 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
   .check-control input:checked + span { outline: 2px solid Highlight; }
   .pipeline-bar i:nth-child(even) { background: repeating-linear-gradient(45deg, CanvasText 0 2px, Canvas 2px 4px); }
 }
+
+.optics-readout {
+  display: grid;
+  gap: 7px;
+  padding: 10px 0;
+  border-block: 1px solid #28404b;
+  color: #a8c4ce;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.optics-readout strong, #lumenConfidence[data-tracking="true"] { color: #79f6e4; }
+.optics-readout .safety-line { flex-wrap: wrap; }
+.optics-gain { display: grid; grid-template-columns: auto minmax(0, 1fr) 5ch; gap: 10px; align-items: center; }
+.optics-gain input { width: 100%; min-width: 0; accent-color: #46dccb; }
+.optics-gain output { text-align: right; }

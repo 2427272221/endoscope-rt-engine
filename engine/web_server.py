@@ -50,6 +50,7 @@ from engine.cpp_bridge import (
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
     AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS, AV26_FIELDS, _validate_igtl_port,
+    AV27_FIELDS, AV27_IDLE, _validate_optics,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -62,9 +63,10 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 33
+HEALTH_SCHEMA_VERSION = 34
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS + AV27_FIELDS +
+                             ("optics_enabled", "optics_strength") +
                              ("igtl_frames_serialized", "igtl_serialization_ns") +
                              ("frames_processed",))
 
@@ -77,6 +79,8 @@ def _split_runtime_config(values):
         _validate_enhance_vascular(enhancement)
     interval = _normalize_detect_interval(values["detect_interval"]) if "detect_interval" in values else None
     runtime = {key: value for key, value in values.items() if key not in ("enhance_vascular", "detect_interval")}
+    optics = {key: runtime.pop(key) for key in ("optics_enabled", "optics_strength") if key in runtime}
+    _validate_optics(**optics)
     visual = {key: runtime.pop(key) for key in ("privacy_mode", "hud_style") if key in runtime}
     if visual:
         _visual_mode_codes(**visual)
@@ -84,7 +88,7 @@ def _split_runtime_config(values):
                 for key in ("hud_trail", "hud_radar") if key in runtime}
     if runtime:
         _validate_runtime_config(runtime)
-    return runtime, enhancement, interval, visual, overlays
+    return runtime, enhancement, interval, visual, overlays, optics
 
 
 def _safe_clip_path(directory, filename):
@@ -586,6 +590,8 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
                 ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV26_FIELDS + ("igtl_frames_serialized", "igtl_serialization_ns"), 0)
            if state == "idle" and backend is None else {}),
+        **(dict(AV27_IDLE, optics_enabled=False, optics_strength=0.7)
+           if state == "idle" and backend is None else {}),
         **(AV21_IDLE if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV23_FIELDS, 0) | {"clinical_interlock_active": False}
            if state == "idle" and backend is None else {}),
@@ -692,9 +698,12 @@ class CompareEngine:
         hud_radar=True,
         camera_intrinsics=None,
         igtl_port=0,
+        optics_enabled=False, optics_strength=0.7,
     ):
         _validate_igtl_port(igtl_port)
         self.igtl_port = igtl_port
+        _validate_optics(optics_enabled, optics_strength)
+        self.optics_enabled, self.optics_strength = optics_enabled, optics_strength
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
         _visual_mode_codes(privacy_mode, hud_style)
@@ -1161,7 +1170,7 @@ class CompareEngine:
 
     def update_runtime_config(self, **values):
         """Serialize the whole update with session transitions and native polling."""
-        runtime_values, enhancement, interval, visual, overlays = _split_runtime_config(values)
+        runtime_values, enhancement, interval, visual, overlays, optics = _split_runtime_config(values)
         with self._lock:
             ctx = self._ctx
             with ctx.condition:
@@ -1175,6 +1184,8 @@ class CompareEngine:
                     raise CppCoreUnsupportedError("Privacy mask and HUD configuration require the native P25 engine")
                 if overlays and not getattr(ctx.native_engine, "supports_hud_overlays", False):
                     raise CppCoreUnsupportedError("HUD trail and radar configuration require the native P26 engine")
+                if optics and not getattr(ctx.native_engine, "supports_optics", False):
+                    raise CppCoreUnsupportedError("Optical compensation requires the native P34 engine")
                 if runtime_values:
                     ctx.native_engine.update_runtime_config(**runtime_values)
                 if enhancement is not None:
@@ -1187,6 +1198,12 @@ class CompareEngine:
                     ctx.native_engine.configure_p25(**visual)
                     self.privacy_mode = visual.get("privacy_mode", self.privacy_mode)
                     self.hud_style = visual.get("hud_style", self.hud_style)
+                if optics:
+                    current = ctx.native_engine.health()
+                    enabled = optics.get("optics_enabled", current["optics_enabled"])
+                    strength = optics.get("optics_strength", current["optics_strength"])
+                    ctx.native_engine.configure_optics(enabled, strength)
+                    self.optics_enabled, self.optics_strength = enabled, strength
                 if overlays:
                     ctx.native_engine.configure_p26(**overlays)
                     self.hud_trail = overlays.get("hud_trail", self.hud_trail)
@@ -1286,6 +1303,7 @@ class CompareEngine:
                         rtsp_auth=self.rtsp_auth, clip_dir=self.clip_dir,
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
                         enhance_vascular=self.enhance_vascular,
+                        optics_enabled=self.optics_enabled, optics_strength=self.optics_strength,
                         srtp_key=self.srtp_key,
                         gpu_preprocess=self.gpu_preprocess,
                         case_store=self.case_store, gpu_async=self.gpu_async,
@@ -1326,6 +1344,8 @@ class CompareEngine:
                     raise CppCoreUnsupportedError("GPU preprocessing configuration requires the native P19 engine")
                 if self.srtp_key:
                     raise CppCoreUnsupportedError("SRTP requires the native P18 engine")
+                if self.optics_enabled:
+                    raise CppCoreUnsupportedError("Optical compensation requires the native P34 engine")
                 if self.enhance_vascular != "auto":
                     raise CppCoreUnsupportedError("Vascular enhancement requires the native P17 engine")
                 if self.right_only:
@@ -1832,8 +1852,10 @@ def create_app(
     hud_radar=True,
     camera_intrinsics=None,
     igtl_port=0,
+    optics_enabled=False, optics_strength=0.7,
 ):
     _validate_igtl_port(igtl_port)
+    _validate_optics(optics_enabled, optics_strength)
     _validate_av16_config(kalman_track, fec_group)
     _validate_fused_frontend(fused_frontend)
     _visual_mode_codes(privacy_mode, hud_style)
@@ -1875,6 +1897,7 @@ def create_app(
                 rtsp_auth=rtsp_auth, clip_dir=clip_dir,
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 enhance_vascular=enhance_vascular,
+                optics_enabled=optics_enabled, optics_strength=optics_strength,
                 srtp_key=srtp_key,
                 gpu_preprocess=gpu_preprocess,
                 case_store=case_store, gpu_async=gpu_async,
@@ -2370,6 +2393,8 @@ if __name__ == "__main__":
     parser.add_argument("--log-file", type=Path, help="Local native asynchronous diagnostic log")
     parser.add_argument("--rtsp-auth", default="", help="Optional local RTSP username:password; never logged")
     parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
+    parser.add_argument("--optics", choices=("on", "off"), default="off")
+    parser.add_argument("--optics-strength", type=float, default=0.7)
     parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
     parser.add_argument("--gpu-preprocess", choices=("auto", "d3d11", "cpu"), default="auto")
@@ -2414,6 +2439,7 @@ if __name__ == "__main__":
                      log_file=args.log_file or "", rtsp_auth=args.rtsp_auth,
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
+                     optics_enabled=args.optics == "on", optics_strength=args.optics_strength,
                      srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
                      case_store=args.case_store, gpu_async=args.gpu_async == "on",
                      detect_interval=args.detect_interval, kalman_track=args.kalman_track, fec_group=args.fec_group,
