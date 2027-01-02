@@ -31,7 +31,7 @@ class InstrumentTests(unittest.TestCase):
                          [4088, 4092, 4096, 4100, 4104])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 39)
+            self.assertEqual(h["schema_version"], 40)
             self.assertEqual({k: h[k] for k in bridge.AV29_FIELDS}, bridge.AV29_IDLE)
 
     def test_native_reports_health_packet_and_point(self):
@@ -55,7 +55,7 @@ class InstrumentTests(unittest.TestCase):
                 h = client.get("/api/health").json()
                 packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
                 for obj in (h, packet):
-                    self.assertEqual(obj["schema_version"], 39)
+                    self.assertEqual(obj["schema_version"], 40)
                     for k, v in frame.items():
                         if v is None:
                             self.assertIsNone(obj[k])

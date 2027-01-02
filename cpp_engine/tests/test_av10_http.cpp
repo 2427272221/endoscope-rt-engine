@@ -197,7 +197,7 @@ void test_av10_http() {
                  reply.body.find(R"("reid_recall_count":0)") != std::string::npos &&
                  reply.body.find(R"("bbps_score":null)") != std::string::npos &&
                  reply.body.find(R"("ghost_anchors":[])") != std::string::npos, "idle P32 events");
-    require_http(reply.body.find(R"("schema_version":39)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":40)") != std::string::npos &&
                  reply.body.find(R"("clinical_interlock_active":false)") != std::string::npos &&
                  reply.body.find(R"("audit_chain_length":0)") != std::string::npos &&
                  reply.body.find(R"("lesion_diameter_mm":0)") != std::string::npos &&
@@ -235,7 +235,7 @@ void test_av10_http() {
                  reply.body.find(R"("queue_wait_p95_ms":0)") != std::string::npos &&
                  reply.body.find(R"("frames_processed":0)") != std::string::npos,
                  "idle embedded health lacks P30 defaults");
-    for (const auto* route : {"/api/export/dicom-sr-dcm", "/api/export/fhir", "/api/audit/verify"})
+    for (const auto* route : {"/api/export/dicom-sr-dcm", "/api/export/fhir", "/api/export/bundle", "/api/audit/verify"})
         require_http(fetch_http(config.port, route).status == 409, "idle clinical endpoint requires a session");
     const auto chrome = fetch_http(config.port, "/api/trace/chrome");
     require_http(chrome.status == 200 && chrome.body == R"({"traceEvents":[]})",

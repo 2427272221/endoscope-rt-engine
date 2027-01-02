@@ -32,7 +32,7 @@ class LumenTests(unittest.TestCase):
     def test_health_and_ranges(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 39)
+            self.assertEqual(health["schema_version"], 40)
             self.assertEqual({k: health[k] for k in bridge.AV27_FIELDS}, bridge.AV27_IDLE)
             self.assertIs(health["optics_enabled"], False)
             for key, value in (("optics_enabled", 1), ("optics_strength", True), ("optics_strength", -1),
@@ -62,7 +62,7 @@ class LumenTests(unittest.TestCase):
                 health = client.get("/api/health").json()
                 packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
                 for data in (health, packet):
-                    self.assertEqual(data["schema_version"], 39)
+                    self.assertEqual(data["schema_version"], 40)
                     self.assertIs(data["optics_enabled"], i < 2)
                     self.assertAlmostEqual(data["optics_strength"], 0.7 if not i else 0.4)
                     for k, v in frame.items():

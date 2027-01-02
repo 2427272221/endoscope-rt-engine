@@ -106,7 +106,8 @@ def decode(messages, frame, width=560, height=480, tools=None, metadata=None):
         if expected[0] == "TRANSFORM":
             require(set(fields) == {"lumen_coverage_pct", "lumen_keyframes_count", "paris_class_code",
                                     "nice_class_code", "boundary_uncertainty_score", "contour_uncertainty_mm",
-                                    "size_risk_tier"}, "P39 navigation metadata")
+                                    "size_risk_tier", "odom_lcc_gain", "odom_radial_offset_mm",
+                                    "odom_damped_steps"}, "P40 navigation metadata")
             if metadata is not None:
                 metadata.update(fields)
         else:

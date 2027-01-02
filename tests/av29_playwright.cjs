@@ -1,4 +1,4 @@
-// AV-29 through AV-32 integration. Run with Node, Playwright and a local Chromium installation.
+// AV-29 through AV-33 integration. Run with Node, Playwright and a local Chromium installation.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { spawn, execFileSync } = require("node:child_process");
@@ -91,7 +91,7 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
     await page.waitForFunction(m => window.av1Performance().lumenBackend === m, mode);
     const health = await (await page.request.get(origin + "/api/health")).json();
-    assert.equal(health.schema_version, 39);
+    assert.equal(health.schema_version, 40);
     const score = health.boundary_uncertainty_score, half = health.contour_uncertainty_mm;
     assert.ok(score > 0 && score <= 1 && half > 0);
     const diameter = health.lesion_diameter_mm.toFixed(2) + " ± " + half.toFixed(2) + " mm";
@@ -132,7 +132,13 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenMode").selectOption("mosaic");
     const ids = await page.locator("[id]").evaluateAll(all => all.map(e => e.id));
     assert.equal(new Set(ids).size, ids.length);
-    assert.equal(ids.length, 338);
+    assert.equal(ids.length, 342);
+    const gain = health.odom_lcc_gain.toFixed(4) + "×";
+    const radius = health.odom_radial_offset_mm.toFixed(3) + " mm";
+    assert.equal(await page.locator("#odomLccGain").textContent(), gain);
+    assert.equal(await page.locator("#odomRadialOffset").textContent(), radius);
+    assert.equal(await page.locator("#odomDampedSteps").textContent(), String(health.odom_damped_steps));
+    const summary = path.join(folder, mode + "-summary.html");
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 920 });
       await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
@@ -147,7 +153,7 @@ async function check(browser, origin, folder, mode) {
         }
         return teal > 100 && amber > 200;
       });
-      const overflow = await page.locator(".boundary-readout, .boundary-row, .boundary-readout .safety-line, .phenotype-codes, .mosaic-readout, #lumenPanel, .specular-control, .specular-metrics")
+      const overflow = await page.locator(".clinical-actions, #clinicalBundleBtn, .odom-readout, .boundary-readout, .boundary-row, .boundary-readout .safety-line, .phenotype-codes, .mosaic-readout, #lumenPanel, .specular-control, .specular-metrics")
         .evaluateAll(elements => elements.some(e => e.scrollWidth > e.clientWidth + 1));
       assert.equal(overflow, false);
       await page.locator("#opticalOverlayCanvas").scrollIntoViewIfNeeded();
@@ -164,7 +170,26 @@ async function check(browser, origin, folder, mode) {
           if (data[i] > 235 && data[i+1] > 145 && data[i+1] < 200 && data[i+2] < 135 && data[i+3] > 125) amber++;
         return amber > 25;
       }, [health.tool_tip_x, health.tool_tip_y]);
+      const zipDownload = page.waitForEvent("download");
+      await page.getByRole("button", {name: "Export Clinical Bundle (.ZIP)", exact: true}).click();
+      const zip = await zipDownload;
+      assert.equal(zip.suggestedFilename(), "clinical_bundle.zip");
+      const target = path.join(folder, mode + "-" + width + ".zip");
+      await zip.saveAs(target);
+      execFileSync(process.env.PYTHON || "python", ["-c", String.raw`
+import sys
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZipFile
+from experiments.benchmark_av33 import verify_bundle
+raw = Path(sys.argv[1]).read_bytes()
+verify_bundle(raw)
+with ZipFile(BytesIO(raw)) as archive:
+    Path(sys.argv[2]).write_bytes(archive.read("clinical_summary.html"))
+`, target, summary], {cwd:root, windowsHide:true});
     }
+    const exported = await (await page.request.get(origin + "/api/health")).json();
+    assert.equal(exported.clinical_bundle_exports, health.clinical_bundle_exports + 2);
     const download = page.waitForEvent("download");
     await page.locator("#exportBtn").click();
     const file = path.join(folder, mode + ".html");
@@ -174,6 +199,8 @@ async function check(browser, origin, folder, mode) {
     await page.goto(pathToFileURL(file).href);
     const text = await page.locator("#instrumentReport").textContent();
     assert.ok(text.includes(distance) && text.includes("器械遮挡保护：形态学读数已冻结"));
+    const odometry = await page.locator("#odometryReport").textContent();
+    assert.ok(odometry.includes(gain) && odometry.includes(radius));
     const boundary = await page.locator("#boundaryReport").textContent();
     for (const value of [diameter, score.toFixed(3), tier, "器械交互冻结"]) assert.ok(boundary.includes(value), value);
     const specular = await page.locator("#specularReport").textContent();
@@ -185,9 +212,14 @@ async function check(browser, origin, folder, mode) {
     const heat = await page.locator("#mosaicReport svg path").evaluateAll(paths =>
       paths.map(p => p.getAttribute("d").split("M").length - 1));
     assert.deepEqual(heat, [864 - covered, covered]);
+    await page.goto(pathToFileURL(summary).href);
+    const panel = page.locator("details").first();
+    assert.ok((await panel.textContent()).includes(radius));
+    await panel.locator("summary").click();
+    assert.equal(await panel.evaluate(el => el.open), false);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log(mode, "390/1280 px, boundary band, size tier, interval, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
+    console.log(mode, "390/1280 px, P40 ZIP and offline readback, boundary band, size tier, interval, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
   } catch (error) {
     console.error(mode, errors, external, await page.evaluate(() => ["notice", "statePill", "lumenBackend",
       "toolState", "toolDistance", "workflowPhase"].map(id => document.getElementById(id)?.textContent)));
@@ -216,7 +248,7 @@ async function main() {
     while (true) {
       if (server.exitCode !== null || Date.now() >= deadline) throw Error("CLI startup");
       const health = await fetch(origin + "/api/health", {signal: AbortSignal.timeout(1200)}).catch(() => null);
-      if (health?.ok && (await health.json()).schema_version === 39) break;
+      if (health?.ok && (await health.json()).schema_version === 40) break;
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || exe, headless: true,

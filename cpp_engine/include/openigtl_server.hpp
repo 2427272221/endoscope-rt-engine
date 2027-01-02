@@ -26,6 +26,7 @@ struct IgtlPoint {
 
 struct LumenStats;
 struct BoundaryStats;
+struct OdometryStats;
 
 struct IgtlFrame {
     std::uint32_t id;
@@ -38,6 +39,7 @@ struct IgtlFrame {
     std::span<const IgtlPoint> points;
     const LumenStats* lumen = nullptr; // Borrowed through synchronous encoding.
     const BoundaryStats* boundary = nullptr;
+    const OdometryStats* odometry = nullptr;
 };
 
 class OpenIgtlServer {

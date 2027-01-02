@@ -279,7 +279,8 @@ PhotoSnapshot AutoPhotoDocManager::snapshot() const {
     return result;
 }
 
-std::string PhotoSnapshot::json(const WorkflowStats& stats, const std::vector<PhaseStart>& timeline) const {
+std::string PhotoSnapshot::json(const WorkflowStats& stats, const std::vector<PhaseStart>& timeline,
+                                bool thumbnails) const {
     std::string out = std::format(
         R"({{"schema_version":38,"workflow_phase":{},"effective_withdrawal_sec":{},"autodoc_captured_count":{},)"
         R"("evaluated_frames":{},"dropped_frames":{},"mean_quality":{},"timeline":[)",
@@ -305,9 +306,13 @@ std::string PhotoSnapshot::json(const WorkflowStats& stats, const std::vector<Ph
             if (&lesion != &photo.lesions.front()) out += ',';
             out += std::format(R"({{"unique_lesion_id":{},"quality_score":{}}})", lesion.unique_lesion_id, lesion.score);
         }
-        out += R"(],"thumbnail_png_base64":")";
-        out += *photo.png;
-        out += R"("})";
+        out += ']';
+        if (thumbnails) {
+            out += R"(,"thumbnail_png_base64":")";
+            out += *photo.png;
+            out += '"';
+        }
+        out += '}';
     }
     return out + "]}";
 }

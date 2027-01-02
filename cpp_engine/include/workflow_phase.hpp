@@ -62,7 +62,8 @@ struct PhotoSnapshot {
     std::vector<Photo> photos;
     std::uint64_t evaluated = 0, dropped = 0;
     double quality_sum = 0;
-    std::string json(const WorkflowStats& stats, const std::vector<PhaseStart>& timeline) const;
+    std::string json(const WorkflowStats& stats, const std::vector<PhaseStart>& timeline,
+                     bool thumbnails = true) const;
 };
 
 class AutoPhotoDocManager {

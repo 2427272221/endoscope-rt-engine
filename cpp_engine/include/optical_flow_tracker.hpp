@@ -127,6 +127,8 @@ struct TrackerFrame {
     bool coherent_flow = false; // Background warp passed support and residual gates.
     float cam_dtheta = 0.0f;  // Radians in image coordinates.
     float cam_scale = 1.0f;
+    float odom_lcc_gain = 1;
+    std::uint64_t odom_lcc_ns = 0;
     float camera_sweep_px_s = 0.0f;
     float relative_depth = 1.0f;
     float calibrated_sweep_speed = 0;
@@ -165,6 +167,7 @@ public:
     OpticalFlowTracker& operator=(const OpticalFlowTracker&) = delete;
 
     std::uint64_t scratch_allocations() const noexcept;
+    void reset_photometry() noexcept;
     void set_lumen_center(bool enabled, float x, float y) noexcept;
     void set_flow_limit(int points);
     void set_boundary_uncertainty(int track_id, float score) noexcept;

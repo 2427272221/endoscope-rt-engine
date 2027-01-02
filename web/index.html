@@ -362,7 +362,7 @@
             </div>
             <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P39 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P40 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="boundary-readout">
               <div class="safety-line"><span>等效直径 ± 半宽</span><strong id="lesionDiameter" class="mono">--</strong></div>
@@ -425,9 +425,15 @@
             <div class="igtl-readout">
               <div class="safety-line"><span>OpenIGTLink v3</span><strong id="igtlState" role="status">等待遥测</strong></div>
               <div id="igtlDetail" class="mono">端口 -- · 客户端 -- · 报文 --</div>
-              <p class="research-note">光流与名义退镜深度估算位姿，仅供研究演示。</p>
+              <div class="odom-readout">
+                <div><span>光度增益</span><strong id="odomLccGain" class="mono">--</strong></div>
+                <div><span>径向偏心距</span><strong id="odomRadialOffset" class="mono">--</strong></div>
+                <div><span>阻尼次数</span><strong id="odomDampedSteps" class="mono">--</strong></div>
+              </div>
+              <p class="research-note">名义管腔约束位姿，未经真实空间定位仪标定。仅供研究演示。</p>
             </div>
             <div class="clinical-actions">
+              <button id="clinicalBundleBtn" class="btn btn-quiet" type="button" disabled>Export Clinical Bundle (.ZIP)</button>
               <button id="dicomBinaryBtn" class="btn btn-quiet" type="button" disabled>DICOM SR · TID 1500</button>
               <button id="fhirBtn" class="btn btn-quiet" type="button" disabled>FHIR R4</button>
               <button id="auditVerifyBtn" class="btn btn-quiet" type="button" disabled>校验审计链</button>

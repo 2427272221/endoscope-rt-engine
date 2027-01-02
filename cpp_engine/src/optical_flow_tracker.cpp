@@ -2,6 +2,7 @@
 #include "frame_arena.hpp"
 #include <span>
 #include "relative_depth.hpp"
+#include "lumen_odometry.hpp"
 #include "tracker.hpp"
 
 #include <algorithm>
@@ -645,9 +646,19 @@ struct OpticalFlowTracker::Impl {
 
     FlowResult estimate_flow(bool adjacent) {
         const bool reuse = select_background(previous_gray_, adjacent);
+        if (adjacent && !reset_lcc_) {
+            const auto start = steady_now_ns();
+            const float scale = options_.flow_scale;
+            lcc_gain_ = LumenConstrainedOdometry::calibrate(previous_gray_, current_gray_,
+                {fov_rect_.x * scale, fov_rect_.y * scale, fov_rect_.width * scale, fov_rect_.height * scale},
+                calibrated_gray_);
+            lcc_ns_ = steady_now_ns() - start;
+        }
         if (points_.empty()) return {};
         const auto count = points_.size();
-        cv::calcOpticalFlowPyrLK(previous_gray_, current_gray_, points_, next_points_,
+        // Only global LK sees the adjusted plane. History and detector input stay unmodified.
+        const auto& next = lcc_gain_ == 1 ? current_gray_ : calibrated_gray_;
+        cv::calcOpticalFlowPyrLK(previous_gray_, next, points_, next_points_,
                                  status_, errors_, cv::Size(21, 21), 3);
         // Compact LK successes in-place. Fit and all downstream gates use source pixels.
         const float restore = 1.0f / options_.flow_scale;
@@ -1297,6 +1308,8 @@ struct OpticalFlowTracker::Impl {
         ScopedTraceEvent flow_trace(profiler_, "flow_4dof", "tracker",
                                     static_cast<std::uint64_t>(std::max(0, frame_index)));
         flow_ = {};
+        lcc_gain_ = 1;
+        lcc_ns_ = 0;
         const double s = options_.flow_scale;
         const cv::Size scaled(cvRound(gray.cols * s), cvRound(gray.rows * s));
         if (options_.max_flow_points && scaled.width > 0 && scaled.height > 0) {
@@ -1559,6 +1572,9 @@ struct OpticalFlowTracker::Impl {
         frame.cam_dy = flow.dy;
         frame.coherent_flow = flow.coherent;
         frame.cam_scale = flow.scale;
+        frame.odom_lcc_gain = lcc_gain_;
+        frame.odom_lcc_ns = lcc_ns_;
+        reset_lcc_ = false;
         frame.cam_dtheta = flow.angle;
         frame.reid_recoveries = reid_recoveries_;
         frame.gallery_recoveries = gallery_recoveries_;
@@ -1634,6 +1650,10 @@ struct OpticalFlowTracker::Impl {
     bool fov_ready_ = false;
     std::unique_ptr<FrameArenaAllocator> flow_storage_;
     FrameArenaAllocator median_scratch_{2 * 80 * sizeof(float) + 64};
+    cv::Mat calibrated_gray_;
+    float lcc_gain_ = 1;
+    std::uint64_t lcc_ns_ = 0;
+    bool reset_lcc_ = false;
     cv::Mat previous_gray_, current_gray_, mask_, history_;
     std::vector<cv::Rect> exclusions_;
     std::vector<cv::Point2f> cached_points_, points_, next_points_, back_points_;
@@ -1677,6 +1697,10 @@ OpticalFlowTracker& OpticalFlowTracker::operator=(OpticalFlowTracker&&) noexcept
 
 std::uint64_t OpticalFlowTracker::scratch_allocations() const noexcept {
     return impl_->flow_storage_->allocations() + impl_->median_scratch_.allocations();
+}
+
+void OpticalFlowTracker::reset_photometry() noexcept {
+    impl_->reset_lcc_ = true;
 }
 
 void OpticalFlowTracker::set_lumen_center(bool enabled, float x, float y) noexcept {

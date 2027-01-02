@@ -1,5 +1,6 @@
 #include "openigtl_server.hpp"
 #include "lumen_mosaic.hpp"
+#include "lumen_odometry.hpp"
 #include "boundary_uncertainty.hpp"
 
 #ifdef _WIN32
@@ -163,7 +164,11 @@ OpenIgtlServer::Bundle OpenIgtlServer::encode(const IgtlFrame& f) {
         const auto& s = *f.lumen;
         const auto code = [](int value) { return value ? std::to_string(value) : std::string("null"); };
         const auto b = f.boundary ? *f.boundary : BoundaryStats{};
-        const std::array<std::pair<std::string_view, std::string>, 7> metadata{{
+        const auto o = f.odometry ? *f.odometry : OdometryStats{};
+        const std::array<std::pair<std::string_view, std::string>, 10> metadata{{
+            {"odom_lcc_gain", std::format("{}", o.odom_lcc_gain)},
+            {"odom_radial_offset_mm", std::format("{}", o.odom_radial_offset_mm)},
+            {"odom_damped_steps", std::to_string(o.odom_damped_steps)},
             {"lumen_coverage_pct", std::format("{}", s.lumen_coverage_pct)},
             {"lumen_keyframes_count", std::to_string(s.lumen_keyframes_count)},
             {"paris_class_code", code(s.phenotype.paris_class_code)},

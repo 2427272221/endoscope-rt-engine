@@ -2,6 +2,7 @@
 
 #include "rt_c_api.h"
 #include "lumen_optics.hpp"
+#include "lumen_odometry.hpp"
 #include "workflow_phase.hpp"
 #include "audit_ledger.hpp"
 #include "lumen_mosaic.hpp"
@@ -26,6 +27,8 @@ struct ClinicalStats {
     LumenStats lumen{};
     SpecularStats specular{};
     BoundaryStats boundary{};
+    OdometryStats odometry{};
+    std::uint32_t clinical_bundle_exports = 0;
 };
 
 class ClinicalInterlock {

@@ -735,6 +735,10 @@
     interlockState: document.getElementById("interlockState"),
     lesionDiameter: document.getElementById("lesionDiameter"),
     boundaryScore: document.getElementById("boundaryScore"),
+    odomLccGain: document.getElementById("odomLccGain"),
+    odomRadialOffset: document.getElementById("odomRadialOffset"),
+    odomDampedSteps: document.getElementById("odomDampedSteps"),
+    clinicalBundleBtn: document.getElementById("clinicalBundleBtn"),
     boundaryGauge: document.getElementById("boundaryGauge"),
     sizeRiskTier: document.getElementById("sizeRiskTier"),
     sizeRiskRange: document.getElementById("sizeRiskRange"),
@@ -1205,6 +1209,22 @@
       note: (instrumentReadout(frame).frozen && score !== null ? "器械交互冻结 · " : "") + note };
   }
 
+  function odometryReadout(frame) {
+    const gain = frame?.odom_lcc_gain, radius = frame?.odom_radial_offset_mm;
+    return {
+      gain: Number.isFinite(gain) && gain > 0 ? gain.toFixed(4) + "×" : "--",
+      radius: Number.isFinite(radius) && radius >= 0 ? radius.toFixed(3) + " mm" : "--",
+      steps: nativeCount(frame?.odom_damped_steps) ?? "--",
+    };
+  }
+
+  function odometryReport(frame) {
+    const o = odometryReadout(frame);
+    return '<section class="report-card" id="odometryReport"><h2>管腔约束里程计</h2>' +
+      '<p>光度增益 ' + o.gain + ' · 径向偏心距 ' + o.radius + ' · 阻尼次数 ' + o.steps + '</p>' +
+      '<p>名义管腔几何约束代理，未经真实电磁或光学空间定位仪标定。</p></section>';
+  }
+
   function showBoundary(frame) {
     const b = boundaryReadout(frame);
     dom.lesionDiameter.textContent = b.diameter;
@@ -1585,6 +1605,12 @@
     dom.interlockState.dataset.limited = String(limited);
     dom.interlockState.textContent = limited === null ? "等待遥测" : limited ? "AI 受限" : "未触发";
     showBoundary(frame);
+    const odom = odometryReadout(frame);
+    dom.odomLccGain.textContent = odom.gain;
+    dom.odomRadialOffset.textContent = odom.radius;
+    dom.odomDampedSteps.textContent = odom.steps;
+    dom.clinicalBundleBtn.disabled = !(s.audit_chain_length > 0) || odom.gain === "--" ||
+      clinicalPending.has(dom.clinicalBundleBtn);
     dom.lesionArea.textContent = s.lesion_area_mm2 === null ? "--" : s.lesion_area_mm2.toFixed(2) + " mm²";
     dom.lesionIrregularity.textContent = s.lesion_irregularity_index?.toFixed(3) ?? "--";
     const v = vesselReadout(s);
@@ -1692,7 +1718,10 @@
       for (let i = 1; i < 256; ++i) sweepPath[i] = sweepPath[2 * i];
       sweepPath.length = 256;
     }
-    sweepPath.push({ x: (last?.x ?? 0) + frame.sweep_dx_px, y: (last?.y ?? 0) + frame.sweep_dy_px,
+    // Absolute RAS samples remain aligned when a viewer misses intermediate frames.
+    const ras = isFiniteNumber(frame.odom_x_mm) && isFiniteNumber(frame.odom_y_mm);
+    sweepPath.push({ x: ras ? frame.odom_x_mm : (last?.x ?? 0) + frame.sweep_dx_px,
+      y: ras ? frame.odom_y_mm : (last?.y ?? 0) + frame.sweep_dy_px,
       z, arc, mask, coverage: radarCoverage(frame) ?? [0, 0, 0, 0] });
   }
 
@@ -6036,6 +6065,7 @@
       ${navigationReport(qc)}
       ${lumenReport(qc)}
       ${boundaryReport(qc)}
+      ${odometryReport(qc)}
       ${specularReport(qc)}
       ${mosaicReport(qc)}
       ${workflowReport(qc)}
@@ -6293,6 +6323,8 @@
     dom.dicomExportBtn.addEventListener("click", exportDicom);
     dom.dicomBinaryBtn.addEventListener("click", () => clinicalRequest(dom.dicomBinaryBtn,
       "/api/export/dicom-sr-dcm", "application/dicom", "endoscope_dicom_sr_tid1500.dcm"));
+    dom.clinicalBundleBtn.addEventListener("click", () => clinicalRequest(dom.clinicalBundleBtn,
+      "/api/export/bundle", "application/zip", "clinical_bundle.zip"));
     dom.fhirBtn.addEventListener("click", () => clinicalRequest(dom.fhirBtn,
       "/api/export/fhir", "application/fhir+json", "endoscope_fhir_r4_bundle.json"));
     dom.auditVerifyBtn.addEventListener("click", () => clinicalRequest(dom.auditVerifyBtn,

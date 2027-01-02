@@ -354,7 +354,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio,"
               "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns,"
               "tool_present,tool_interaction_active,tool_tip_x,tool_tip_y,tool_lesion_distance_mm,instrument_guard_ns,"
-              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms,boundary_uncertainty_score,contour_uncertainty_mm,size_risk_tier,boundary_estimator_ns\n";
+              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms,boundary_uncertainty_score,contour_uncertainty_mm,size_risk_tier,boundary_estimator_ns,"
+              "odom_lcc_gain,odom_radial_offset_mm,odom_damped_steps,clinical_bundle_exports,odom_x_mm,odom_y_mm,odom_compute_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -481,7 +482,11 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
         output << ',' << lumen.lumen_mosaic_ns << ',' << specular.active << ','
                << specular.pixels << ',' << specular.ms << ',' << row.clinical.boundary.boundary_uncertainty_score
                << ',' << row.clinical.boundary.contour_uncertainty_mm << ',' << row.clinical.boundary.size_risk_tier
-               << ',' << row.clinical.boundary.boundary_estimator_ns << '\n';
+               << ',' << row.clinical.boundary.boundary_estimator_ns;
+        const auto& odom = row.clinical.odometry;
+        output << ',' << odom.odom_lcc_gain << ',' << odom.odom_radial_offset_mm << ',' << odom.odom_damped_steps
+               << ',' << row.clinical.clinical_bundle_exports << ',' << odom.x_mm << ',' << odom.y_mm
+               << ',' << odom.odom_compute_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -1691,6 +1696,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         artifact.confidence_scale, audit);
                     acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool, lumen,
                                              bypass ? SpecularStats{} : specular.stats, boundary};
+                    acceleration.clinical.odometry = navigation.advance(bgr.size(), tracked, acceleration.sweep,
+                        row.physical, transfer.optics, slot->source_pts_us, bypass);
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -2243,6 +2250,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av32_json = R"({"schema_version":39)";
     append_p39_json(std::back_inserter(summary.av32_json), acceleration.clinical.boundary);
     summary.av32_json += '}';
+    summary.av33_json = R"({"schema_version":40)";
+    append_p40_json(std::back_inserter(summary.av33_json), acceleration.clinical.odometry, 0);
+    summary.av33_json += '}';
     summary.av29_json = R"({"schema_version":36)";
     append_p36_json(std::back_inserter(summary.av29_json), acceleration.clinical.instrument);
     summary.av29_json += '}';

@@ -757,6 +757,16 @@ class RtTelemetryP39(RtTelemetryP38):
         return {key: getattr(self, key) for key in AV32_FIELDS}
 
 
+class RtTelemetryP40(RtTelemetryP39):
+    _fields_ = [("odom_lcc_gain", c_float), ("odom_radial_offset_mm", c_float),
+                ("odom_damped_steps", c_uint32), ("clinical_bundle_exports", c_uint32)]
+
+    def av33_dict(self):
+        return {key: getattr(self, key) for key in AV33_FIELDS}
+
+
+AV33_IDLE = dict(odom_lcc_gain=1., odom_radial_offset_mm=0., odom_damped_steps=0, clinical_bundle_exports=0)
+AV33_FIELDS = tuple(AV33_IDLE)
 AV32_IDLE = dict(boundary_uncertainty_score=-1., contour_uncertainty_mm=-1., size_risk_tier=0)
 AV32_FIELDS = tuple(AV32_IDLE)
 AV31_FIELDS = tuple(key for key, _ in RtTelemetryP38._fields_)
@@ -786,7 +796,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p39", RtTelemetryP39), ("_p38", RtTelemetryP38), ("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p40", RtTelemetryP40), ("_p39", RtTelemetryP39), ("_p38", RtTelemetryP38), ("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1126,6 +1136,7 @@ class _CoreLibrary:
             ]
             lib.rt_engine_poll_latest_view_p17.restype = c_int32
         for name, arguments in (
+                ("rt_engine_configure_odom_damping", [c_void_p, c_int32]),
                 ("rt_engine_configure_boundary_adaptation", [c_void_p, c_int32]),
                 ("rt_engine_configure_specular_restore", [c_void_p, c_int32]),
                 ("rt_engine_set_vascular_enhancement", [c_void_p, c_char_p]),
@@ -1181,6 +1192,7 @@ class _CoreLibrary:
             lib.rt_engine_configure_p12.restype = c_int32
         for name, args, result in (
             ("rt_engine_export_dicom_sr", [c_void_p, c_char_p], c_int32),
+            ("rt_engine_get_clinical_bundle", [c_void_p, POINTER(c_uint32)], POINTER(c_uint8)),
             ("rt_engine_get_dicom_sr", [c_void_p, POINTER(c_uint32)], POINTER(c_uint8)),
             ("rt_engine_get_fhir_bundle_json", [c_void_p], c_char_p),
             ("rt_engine_get_photodoc_json", [c_void_p], c_char_p),
@@ -1705,6 +1717,16 @@ class CppCoreEngine:
                 setattr(self._telemetry, key, value)
             self._telemetry.boundary_reserved = 0
 
+        if isinstance(self._telemetry, RtTelemetryP40):
+            for key, value in AV33_IDLE.items():
+                setattr(self._telemetry, key, value)
+
+    def av33_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP40):
+                raise CppCoreUnsupportedError("Odometry requires the P40 DLL")
+            return self._telemetry.av33_dict()
+
     def av32_telemetry(self):
         with self._lock:
             if not isinstance(self._telemetry, RtTelemetryP39):
@@ -1718,6 +1740,15 @@ class CppCoreEngine:
             name = "rt_engine_configure_boundary_adaptation"
             if not hasattr(self._lib, name):
                 raise CppCoreUnsupportedError("Boundary adaptation requires the P39 DLL")
+            self._check(getattr(self._lib, name)(self._require_handle(), enabled), name)
+
+    def configure_odom_damping(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("odometry damping must be boolean")
+        with self._lock:
+            name = "rt_engine_configure_odom_damping"
+            if not hasattr(self._lib, name):
+                raise CppCoreUnsupportedError("Odometry damping requires the P40 DLL")
             self._check(getattr(self._lib, name)(self._require_handle(), enabled), name)
 
     def av31_telemetry(self):
@@ -2209,6 +2240,14 @@ class CppCoreEngine:
             data = self._clinical_function("rt_engine_get_dicom_sr")(self._require_handle(), byref(size))
             if not data or not size.value:
                 raise CppCoreStateError("DICOM SR export requires a frame")
+            return ctypes.string_at(data, size.value)
+
+    def export_bundle(self):
+        with self._lock:
+            size = c_uint32()
+            data = self._clinical_function("rt_engine_get_clinical_bundle")(self._require_handle(), byref(size))
+            if not data or not size.value:
+                raise CppCoreStateError("Clinical bundle export requires a frame")
             return ctypes.string_at(data, size.value)
 
     def _clinical_json(self, name):

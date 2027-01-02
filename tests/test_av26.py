@@ -45,7 +45,7 @@ class OpenIgtlTests(unittest.TestCase):
         self.assertEqual(core.av26_telemetry(), dict.fromkeys(bridge.AV26_FIELDS, 0))
         with TestClient(create_app()) as client:
             idle = client.get("/api/health").json()
-            self.assertEqual(idle["schema_version"], 39)
+            self.assertEqual(idle["schema_version"], 40)
             for k in bridge.AV26_FIELDS:
                 self.assertEqual(idle[k], 0)
 
@@ -58,6 +58,8 @@ class OpenIgtlTests(unittest.TestCase):
         core.configure_watchdog(5000)
         # IMAGE carries the display frame. Keep this raw BGR to RGB comparison unfiltered.
         core.configure_specular_restore(False)
+        # Exercise the legacy unbounded translation against exact sweep deltas.
+        core.configure_odom_damping(False)
         core.update_runtime_config(conf_threshold=.15)
         core.start(VIDEO_DIR / "101.mp4")
         port = core.health()["igtl_port"]
@@ -114,7 +116,7 @@ class OpenIgtlTests(unittest.TestCase):
             wait_clients(core, 2)
             stats = client.get("/api/health").json()
             self.assertEqual((stats["schema_version"], stats["igtl_port"], stats["igtl_connected_clients"]),
-                             (39, port, 2))
+                             (40, port, 2))
             fast.settimeout(5)
             for index in range(24):
                 if index == 16:

@@ -1884,6 +1884,8 @@ void test_av32_bands();
 void test_av32_noise();
 void test_av32_tiers();
 void test_av32_freeze();
+void test_av33_photometry();
+void test_av33_drift();
 void test_av29_highlight();
 void test_av29_freeze_phase();
 void test_av29_distance();
@@ -1986,6 +1988,8 @@ int main(int argc, char** argv) {
         {"av32_noise", test_av32_noise},
         {"av32_tiers", test_av32_tiers},
         {"av32_freeze", test_av32_freeze},
+        {"av33_photometry", test_av33_photometry},
+        {"av33_drift", test_av33_drift},
         {"av29_highlight", test_av29_highlight},
         {"av29_freeze_phase", test_av29_freeze_phase},
         {"av29_distance", test_av29_distance},

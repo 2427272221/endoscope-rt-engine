@@ -497,6 +497,19 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #igtlDetail, #igtlEndpoint, #igtlSent { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .clinical-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .clinical-actions .btn { flex:1 0 auto; font-size:12px; }
+#clinicalBundleBtn {
+  flex: 1 1 100%; min-width: 0; min-height: 36px;
+  color: #98ede0; background: #103136; border: 1px solid #28716f;
+  font-weight: 600; white-space: normal;
+}
+#clinicalBundleBtn:hover:enabled { background: #17454a; border-color: #5ad0c2; }
+.odom-readout {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 92px), 1fr));
+  gap: 6px; margin: 10px 0 0;
+}
+.odom-readout > div { display: grid; gap: 4px; border-top: 1px solid #284152; padding-top: 7px; }
+.odom-readout span { color: #adc1ce; font-size: 11px; }
+.odom-readout strong { font-size: 12px; color: #9ae5de; overflow-wrap: anywhere; }
 #interlockState[data-limited="true"], #auditResult[data-valid="false"] { color:#ff978f; }
 #interlockState[data-limited="false"], #auditResult[data-valid="true"] { color:var(--teal-bright); }
 .interlock-alert { position:absolute; z-index:10; bottom:8%; left:50%; transform:translateX(-50%);

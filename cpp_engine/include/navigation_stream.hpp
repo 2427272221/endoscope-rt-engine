@@ -3,6 +3,8 @@
 #include "openigtl_server.hpp"
 #include "boundary_uncertainty.hpp"
 #include "lumen_mosaic.hpp"
+#include "lumen_odometry.hpp"
+#include <chrono>
 #include "polyp_memory_tracker.hpp"
 
 #include <algorithm>
@@ -19,14 +21,41 @@ class NavigationStream {
         IgtlPoint point;
     };
     std::unordered_map<std::uint32_t, Observation> last_;
-    double x_ = 0, y_ = 0, yaw_ = 0;
+    LumenConstrainedOdometry pose_;
+    double yaw_ = 0;
+    float spacing_ = 1;
+    OdometryStats latest_;
     std::int64_t previous_ = -1;
 
 public:
     void reset() {
-        x_ = y_ = yaw_ = 0;
+        pose_ = {};
+        latest_ = {};
+        yaw_ = 0;
         previous_ = -1;
         last_.clear();
+    }
+
+    OdometryStats advance(cv::Size size, const TrackerFrame& frame, const SweepStats& sweep,
+                          const RtPhysicalSize& physical, const LumenOptics& optics,
+                          std::int64_t pts_us, bool bypass, bool damping = true) {
+        using namespace std::chrono;
+        const auto start = steady_clock::now();
+        if (previous_ > pts_us) reset();
+        const float diagonal = frame.fov_diag > 0 ? frame.fov_diag :
+            std::hypot(static_cast<float>(size.width), static_cast<float>(size.height));
+        spacing_ = physical.scale_calibrated && physical.scale_mm_per_px > 0
+            ? physical.scale_mm_per_px : 50.f / diagonal;
+        if (!bypass && pts_us > previous_ && previous_ >= 0 && frame.coherent_flow) {
+            pose_.advance(-spacing_ * sweep.sweep_dx_px, spacing_ * sweep.sweep_dy_px, optics, damping);
+            if (std::isfinite(frame.cam_dtheta)) yaw_ += frame.cam_dtheta;
+        }
+        previous_ = bypass ? -1 : pts_us;
+        latest_ = pose_.stats();
+        latest_.odom_lcc_gain = frame.odom_lcc_gain;
+        latest_.odom_compute_ns = frame.odom_lcc_ns +
+            duration_cast<nanoseconds>(steady_clock::now() - start).count();
+        return latest_;
     }
 
     void publish(OpenIgtlServer& server, const cv::Mat& image, const TrackerFrame& frame,
@@ -34,20 +63,10 @@ public:
                  const RtLesionMemory& memory, std::int64_t pts_us, bool bypass, bool send_frame = true,
                  const InstrumentStats& tool = {}, const LumenStats& lumen = {},
                  const BoundaryStats& boundary = {}) {
-        if (previous_ > pts_us) reset();
         const float w = static_cast<float>(image.cols), h = static_cast<float>(image.rows);
-        const float diagonal = frame.fov_diag > 0 ? frame.fov_diag : std::hypot(w, h);
-        const float spacing = physical.scale_calibrated && physical.scale_mm_per_px > 0
-            ? physical.scale_mm_per_px : 50.f / diagonal;
-        if (!bypass && pts_us > previous_ && previous_ >= 0) {
-            // Image motion has the opposite sign to probe motion.
-            x_ -= spacing * sweep.sweep_dx_px;
-            y_ += spacing * sweep.sweep_dy_px;
-            if (frame.coherent_flow && std::isfinite(frame.cam_dtheta)) yaw_ += frame.cam_dtheta;
-        }
-        previous_ = pts_us;
+        const float spacing = spacing_;
         const float c = static_cast<float>(std::cos(yaw_)), s = static_cast<float>(std::sin(yaw_));
-        const float tx = static_cast<float>(x_), ty = static_cast<float>(y_);
+        const float tx = latest_.x_mm, ty = latest_.y_mm;
         const float z = static_cast<float>(sweep.sweep_depth_mm);
         std::array<IgtlPoint, RT_MAX_TRACKS + RT_MAX_GHOSTS + 1> points{};
         std::size_t count = 0;
@@ -81,7 +100,7 @@ public:
         }
         server.publish({static_cast<std::uint32_t>(frame.frame_index), OpenIgtlServer::timestamp(),
                         image.cols, image.rows, image.step[0], image.data, spacing,
-                        {c, s, 0, -s, c, 0, 0, 0, 1, tx, ty, z}, std::span(points).first(count), &lumen, &boundary});
+                        {c, s, 0, -s, c, 0, 0, 0, 1, tx, ty, z}, std::span(points).first(count), &lumen, &boundary, &latest_});
     }
 };
 

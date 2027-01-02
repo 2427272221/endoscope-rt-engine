@@ -97,7 +97,8 @@ foreach(dll IN LISTS RUNTIME_DLLS)
     endif()
 endforeach()
 
-add_library(rt_media STATIC src/boundary_uncertainty.cpp src/specular_restorer.cpp src/specular_avx2.cpp src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
+add_library(rt_media STATIC src/lumen_odometry.cpp src/clinical_bundle.cpp src/flight_recorder.cpp
+    src/boundary_uncertainty.cpp src/specular_restorer.cpp src/specular_avx2.cpp src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
     src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
@@ -110,7 +111,7 @@ target_include_directories(rt_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
 target_include_directories(rt_media SYSTEM PRIVATE "${FFmpeg_INCLUDE_DIR}")
 target_link_libraries(rt_media PUBLIC ${OpenCV_LIBS} PRIVATE ${FFmpeg_LIBRARIES})
 
-add_executable(media_io_probe src/media_io_probe.cpp src/flight_recorder.cpp src/phi_masker.cpp)
+add_executable(media_io_probe src/media_io_probe.cpp src/phi_masker.cpp)
 target_link_libraries(media_io_probe PRIVATE rt_media)
 
 add_executable(av2_probe src/av2_probe.cpp src/jpeg_encoder.cpp)
@@ -167,7 +168,6 @@ add_executable(rt_engine_cli
     src/main_cli.cpp
     src/embedded_ws_server.cpp
     src/c_api.cpp
-    src/flight_recorder.cpp
     src/execution_profiler.cpp
     src/jpeg_encoder.cpp
     src/optical_modality.cpp
@@ -250,10 +250,10 @@ add_executable(test_cpp_core
     tests/test_av30.cpp
     tests/test_av31.cpp
     tests/test_av32.cpp
+    tests/test_av33.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
-    src/flight_recorder.cpp
     src/execution_profiler.cpp
     src/jpeg_encoder.cpp
     src/optical_modality.cpp

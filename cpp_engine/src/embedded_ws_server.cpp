@@ -1143,6 +1143,15 @@ struct EmbeddedWsServer::Impl {
             return send_http(socket, 200, "application/dicom", body,
                 "Content-Disposition: attachment; filename=\"endoscope_dicom_sr_tid1500.dcm\"\r\n");
         }
+        if (path == "/api/export/bundle") {
+            if (!engine) return send_http(socket, 409, "text/plain", "Clinical bundle export requires a frame\n");
+            std::uint32_t length = 0;
+            const auto* data = rt_engine_get_clinical_bundle(engine, &length);
+            if (!data) return send_http(socket, 409, "text/plain", "Clinical bundle export requires a frame\n");
+            const std::string_view body(reinterpret_cast<const char*>(data), length);
+            return send_http(socket, 200, "application/zip", body,
+                "Content-Disposition: attachment; filename=\"clinical_bundle.zip\"\r\n");
+        }
         if (path == "/api/export/fhir") {
             if (!engine) return send_http(socket, 409, "application/json", R"({"detail":"FHIR export requires a frame"})");
             const char* bundle = rt_engine_get_fhir_bundle_json(engine);
@@ -1297,10 +1306,10 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         if (config.igtl_port) {
-            RtTelemetryP39 status;  // The poll writes all fields before use.
+            RtTelemetryP40 status;  // The poll writes all fields before use.
             RtFrameView view{};
-            if (rt_engine_poll_latest_view_p39(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
-                std::cout << "igtl_port=" << status.p38.p37.p36.p35.p34.p33.igtl_port << std::endl;
+            if (rt_engine_poll_latest_view_p40(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.p39.p38.p37.p36.p35.p34.p33.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

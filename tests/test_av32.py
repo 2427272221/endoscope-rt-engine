@@ -33,7 +33,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual([getattr(cls, k).offset for k, _ in cls._fields_], [4144, 4148, 4152, 4156])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 39)
+            self.assertEqual(h["schema_version"], 40)
             self.assertEqual({k: h[k] for k in bridge.AV32_FIELDS}, bridge.AV32_IDLE)
             self.assertEqual(h["boundary_estimator_ns"], 0)
 
@@ -81,7 +81,7 @@ class BoundaryTests(unittest.TestCase):
                     checked.add(state)
                     h = client.get("/api/health").json()
                     packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
-                    self.assertEqual(packet["schema_version"], 39)
+                    self.assertEqual(packet["schema_version"], 40)
                     self.assertEqual(packet["boundary_estimator_ns"], h["boundary_estimator_ns"])
                     meta = {}
                     decode(bundle, i, metadata=meta)

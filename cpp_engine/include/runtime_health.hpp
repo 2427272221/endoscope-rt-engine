@@ -646,14 +646,23 @@ inline void append_p39_json(Output out, const BoundaryStats& s) {
                    s.boundary_uncertainty_score, s.contour_uncertainty_mm, s.size_risk_tier, s.boundary_estimator_ns);
 }
 
+template<class Output>
+inline void append_p40_json(Output out, const OdometryStats& o, std::uint32_t exports) {
+    std::format_to(out, R"(,"odom_lcc_gain":{},"odom_radial_offset_mm":{},"odom_damped_steps":{},)"
+                   R"("clinical_bundle_exports":{},"odom_x_mm":{},"odom_y_mm":{},"odom_compute_ns":{})",
+                   o.odom_lcc_gain, o.odom_radial_offset_mm, o.odom_damped_steps, exports,
+                   o.x_mm, o.y_mm, o.odom_compute_ns);
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
                                      const LumenOptics& optics = {}, const WorkflowStats& workflow = {},
                                      const InstrumentStats& instrument = {}, const LumenStats& lumen = {},
                                      const SpecularStats& specular = {}, bool specular_enabled = true,
-                                     const BoundaryStats& boundary = {}) {
+                                     const BoundaryStats& boundary = {}, const OdometryStats& odometry = {},
+                                     std::uint32_t exports = 0) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":39");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":40");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
@@ -662,6 +671,7 @@ inline std::string navigation_health(const RtTelemetryP32& p, std::string_view s
     append_p37_json(std::back_inserter(json), lumen);
     append_p38_json(std::back_inserter(json), specular);
     append_p39_json(std::back_inserter(json), boundary);
+    append_p40_json(std::back_inserter(json), odometry, exports);
     std::format_to(std::back_inserter(json), R"(,"specular_restore":{})", specular_enabled);
     json += '}';
     return json;

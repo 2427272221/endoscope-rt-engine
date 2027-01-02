@@ -920,6 +920,23 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p39(
     void* engine, RtTelemetryP39* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P40, 4176 bytes. Frame-local gain, nominal transverse distance, cumulative counters. */
+typedef struct RtTelemetryP40 {
+    RtTelemetryP39 p39;
+    float odom_lcc_gain;
+    float odom_radial_offset_mm;
+    uint32_t odom_damped_steps;
+    uint32_t clinical_bundle_exports;
+} RtTelemetryP40;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p40(
+    void* engine, RtTelemetryP40* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Paired control, configure before start. Both arms use photometric calibration. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_odom_damping(void* engine, int32_t enabled);
+/* Owned by calling thread until its next bundle request. */
+RT_CORE_API const uint8_t* RT_CORE_CALL rt_engine_get_clinical_bundle(void* engine, uint32_t* length);
 /* Paired control. Default enabled, change only before start. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_boundary_adaptation(void* engine, int32_t enabled);
 /* Default on. Frame-boundary update, accepts 0 or 1. */

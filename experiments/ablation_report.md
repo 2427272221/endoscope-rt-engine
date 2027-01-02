@@ -1531,6 +1531,41 @@ LDPolypVideo 共 614 帧，560×480、25 FPS，CPU 两线程，每帧检测，�
 node tests/av29_playwright.cjs
 ```
 
+## 45. AV-33 / P40 光度校准、管腔约束与离线归档
+
+[逐帧轨迹和打包耗时](av33_20270102T114555200164Z.json)。向心阻尼是名义管腔几何约束代理，未经真实电磁或光学空间定位仪标定。 偏心距表示探头横向位置到虚拟轴线的距离。该读数受算法约束，不能用来估算真实定位误差或声称临床精度。
+
+**成对回放**
+
+LDPolypVideo 四段视频每组 614 帧，560×480、25 FPS、CPU 双线程、INT8、每帧检测，阈值 0.15。每段单独归零。箭头左侧关闭向心阻尼，右侧开启。两组都做相同光度校准，并开启 P34 中心测量，亮度补偿强度为零。
+
+| 原片 | 帧 | 末帧偏心距 (mm) | 峰值 (mm) | 平均增益 | 计算耗时 (µs/帧) | 阻尼次数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 101.mp4 | 181 | 6.2867 → 0.7257 | 14.7685 → 3.5089 | 0.996353 | 73.67 → 67.50 | 145 |
+| 102.mp4 | 242 | 4.8644 → 1.8552 | 15.6455 → 4.6217 | 0.999839 | 80.92 → 88.57 | 214 |
+| 103.mp4 | 132 | 15.5189 → 2.8325 | 15.5668 → 4.1638 | 1.001509 | 90.87 → 113.45 | 124 |
+| 117.mp4 | 59 | 1.9790 → 1.6613 | 1.9790 → 1.6613 | 0.999603 | 110.33 → 105.32 | 16 |
+
+计算耗时为圆形视野采样、必要时灰度变换和位姿更新的原生墙钟时间，排除 LK 求解、P34 中心检测、模型推理和传输。两组各单次顺序回放，耗时受调度影响。176 帧应用非单位增益，65 帧的 P34 中心置信度达到 0.45。两组只隔离阻尼影响，不能从该对照单独估计光度校准的收益。
+
+**观测与接口**
+
+- 参考 [CoIVO](https://github.com/HNUicda/CoIVO) 与 [SimCol-Entry](https://github.com/ESandML/SimCol-Entry) 的研究方向，独立实现帧间亮度校准和名义管腔约束。相邻帧在视野内切圆采样，剔除灰度低于 17 或达到 240 的像素，以前帧与当前帧比值的中位数估计增益。增益限制在 0.5 至 2，样本不足 64 或接近单位增益时保留原图。仅全局 LK 读取校正灰度，历史帧保留原值。
+- 横向积分复用有效扫查位移与原有尺度，缺少标定时使用每视野对角线 50 mm 的名义值。1 mm 内自由移动，超出后按距离增加回拉系数，最大 0.35，外半径限于 12 mm。P34 中心可信时移动弹性平衡点，否则回到轴心。退镜深度沿用已有估算。OpenIGTLink TRANSFORM 和驾驶舱轨迹共用绝对横向坐标。
+- `RtTelemetryP40` 为 4176 B，前 4160 B 保留 P39。`rt_engine_poll_latest_view_p40` 追加 `odom_lcc_gain`、`odom_radial_offset_mm`、`odom_damped_steps`、`clinical_bundle_exports`。Schema 40 健康接口与帧包另含 `odom_x_mm`、`odom_y_mm` 和 `odom_compute_ns`。
+
+**原生归档**
+
+`GET /api/export/bundle` 返回 `application/zip`，使用内存 ZIP32 STORE 与已有 CRC32。`102.mp4` 末帧经 FastAPI TestClient 预热 1 次，再测 10 次，平均 18.968 ms、33874.3 bytes，范围 32454 至 35309 bytes。计时涵盖进程内 HTTP 请求、序列化和审计记录，解压校验单独执行。审计记录随导出增长，包大小也会变化。
+
+归档包含 `report_tid1500.dcm`、`fhir_bundle.json`、`audit_chain.json`、`photodoc_manifest.json` 和 `clinical_summary.html`。每次读回复核五项 CRC、DICOM Part 10 与 FHIR 内容一致性、留图摘要、离线报告、SHA-256 链和另外四项成员摘要。审计链取自导出前快照，生成后记录本次 ZIP 的摘要。包内摘要用于一致性核对，未提供外部签名。仅做项目内读回，未经完整标准符合性认证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av33.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av33-archive experiments/av33_20270102T114555200164Z.json
+node tests/av29_playwright.cjs
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

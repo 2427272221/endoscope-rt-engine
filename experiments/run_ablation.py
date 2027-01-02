@@ -2373,6 +2373,83 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av33(archive_path):
+    """按来源发布已核验的成对回放，保留已有表头、记录和章节。"""
+    from experiments.benchmark_av33 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = "向心阻尼是名义管腔几何约束代理，未经真实电磁或光学空间定位仪标定。"
+    rows = [dict(r, experiment="av33", phase="P40", schema_version=40, source=source,
+                 active_ep="cpu", limitations=limit) for r in data["results"]]
+    pairs = list(zip(rows[:-1:2], rows[1:-1:2], strict=True))
+    bundle = rows[-1]
+    table = ["| 原片 | 帧 | 末帧偏心距 (mm) | 峰值 (mm) | 平均增益 | 计算耗时 (µs/帧) | 阻尼次数 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for a, b in pairs:
+        table.append(f'| {a["video"]} | {a["frames_captured"]} | '
+                     f'{a["odom_radial_offset_mm"]:.4f} → {b["odom_radial_offset_mm"]:.4f} | '
+                     f'{a["odom_max_radial_mm"]:.4f} → {b["odom_max_radial_mm"]:.4f} | '
+                     f'{b["odom_lcc_gain"]:.6f} | {a["odom_compute_us"]:.2f} → {b["odom_compute_us"]:.2f} | '
+                     f'{b["odom_damped_steps"]} |')
+    adjusted = sum(b["odom_lcc_adjusted_frames"] for a, b in pairs)
+    anchors = sum(b["odom_anchor_frames"] for a, b in pairs)
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 45. AV-33 / P40 光度校准、管腔约束与离线归档", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.38 AV-33 / P40 光度校准、管腔约束与离线归档", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 33, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧轨迹和打包耗时]({link})。{limit} 偏心距表示探头横向位置到虚拟轴线的距离。该读数受算法约束，不能用来估算真实定位误差或声称临床精度。
+
+**成对回放**
+
+LDPolypVideo 四段视频每组 614 帧，560×480、25 FPS、CPU 双线程、INT8、每帧检测，阈值 0.15。每段单独归零。箭头左侧关闭向心阻尼，右侧开启。两组都做相同光度校准，并开启 P34 中心测量，亮度补偿强度为零。
+
+{chr(10).join(table)}
+
+计算耗时为圆形视野采样、必要时灰度变换和位姿更新的原生墙钟时间，排除 LK 求解、P34 中心检测、模型推理和传输。两组各单次顺序回放，耗时受调度影响。{adjusted} 帧应用非单位增益，{anchors} 帧的 P34 中心置信度达到 0.45。两组只隔离阻尼影响，不能从该对照单独估计光度校准的收益。
+
+**观测与接口**
+
+- 参考 [CoIVO](https://github.com/HNUicda/CoIVO) 与 [SimCol-Entry](https://github.com/ESandML/SimCol-Entry) 的研究方向，独立实现帧间亮度校准和名义管腔约束。相邻帧在视野内切圆采样，剔除灰度低于 17 或达到 240 的像素，以前帧与当前帧比值的中位数估计增益。增益限制在 0.5 至 2，样本不足 64 或接近单位增益时保留原图。仅全局 LK 读取校正灰度，历史帧保留原值。
+- 横向积分复用有效扫查位移与原有尺度，缺少标定时使用每视野对角线 50 mm 的名义值。1 mm 内自由移动，超出后按距离增加回拉系数，最大 0.35，外半径限于 12 mm。P34 中心可信时移动弹性平衡点，否则回到轴心。退镜深度沿用已有估算。OpenIGTLink TRANSFORM 和驾驶舱轨迹共用绝对横向坐标。
+- `RtTelemetryP40` 为 4176 B，前 4160 B 保留 P39。`rt_engine_poll_latest_view_p40` 追加 `odom_lcc_gain`、`odom_radial_offset_mm`、`odom_damped_steps`、`clinical_bundle_exports`。Schema 40 健康接口与帧包另含 `odom_x_mm`、`odom_y_mm` 和 `odom_compute_ns`。
+
+**原生归档**
+
+`GET /api/export/bundle` 返回 `application/zip`，使用内存 ZIP32 STORE 与已有 CRC32。`102.mp4` 末帧经 FastAPI TestClient 预热 1 次，再测 {bundle["bundle_requests"]} 次，平均 {bundle["bundle_mean_ms"]:.3f} ms、{bundle["bundle_mean_bytes"]:.1f} bytes，范围 {bundle["bundle_min_bytes"]} 至 {bundle["bundle_max_bytes"]} bytes。计时涵盖进程内 HTTP 请求、序列化和审计记录，解压校验单独执行。审计记录随导出增长，包大小也会变化。
+
+归档包含 `report_tid1500.dcm`、`fhir_bundle.json`、`audit_chain.json`、`photodoc_manifest.json` 和 `clinical_summary.html`。每次读回复核五项 CRC、DICOM Part 10 与 FHIR 内容一致性、留图摘要、离线报告、SHA-256 链和另外四项成员摘要。审计链取自导出前快照，生成后记录本次 ZIP 的摘要。包内摘要用于一致性核对，未提供外部签名。仅做项目内读回，未经完整标准符合性认证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av33.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av33-archive {source}
+node tests/av29_playwright.cjs
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or count < len(prior) or any(
+            new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av33" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            record[k] != str(v) for row, record in zip(rows, published) for k, v in row.items()):
+        raise ValueError("AV-33 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-33 归档完成，共 {count} 条记录")
+
+
 def refresh_av32(archive_path):
     """核对逐帧统计后发布 AV-32，重复发布同一来源不增加行。"""
     from experiments.benchmark_av32 import validate
@@ -3639,6 +3716,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av33-archive":
+        refresh_av33(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av32-archive":
         refresh_av32(Path(sys.argv[2]))
         return
