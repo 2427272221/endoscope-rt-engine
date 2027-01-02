@@ -42,7 +42,7 @@ def cockpit(directory, fallback=False, server_args=()):
         browser.append('--disable-webgl')
     with child(server) as service, child(browser + ['about:blank'], process_tree=True) as process:
         health = json.loads(wait_http(origin + '/api/health', service))
-        if (health['schema_version'] != 36 or health['unique_lesion_count'] or health['reid_recall_count']
+        if (health['schema_version'] != 37 or health['unique_lesion_count'] or health['reid_recall_count']
                 or any(health[key] != 0 for key in ('igtl_port', 'igtl_connected_clients',
                                                     'igtl_packets_sent', 'igtl_bytes_sent'))
                 or health['bbps_score'] is not None or health['ghost_anchors'] or health['lesion_links']

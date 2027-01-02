@@ -75,7 +75,23 @@ def _name(value):
     return value.rstrip(b"\0").decode("ascii")
 
 
-def decode(messages, frame, width=560, height=480, tools=None):
+def _metadata(body, start, index_size, size):
+    count, = struct.unpack_from(">H", body, start)
+    require(index_size == 2 + 8 * count, "v3 metadata index")
+    pos = start + index_size
+    fields = {}
+    for i in range(count):
+        k, encoding, n = struct.unpack_from(">HHI", body, start + 2 + 8 * i)
+        require(k and n and encoding == 3 and pos + k + n <= len(body), "v3 metadata field")
+        key = body[pos:pos+k].decode("ascii")
+        require(key not in fields, "duplicate metadata key")
+        fields[key] = body[pos+k:pos+k+n].decode("ascii")
+        pos += k + n
+    require(pos == start + index_size + size, "v3 metadata size")
+    return fields
+
+
+def decode(messages, frame, width=560, height=480, tools=None, metadata=None):
     require(len(messages) == 3, "missing message")
     payloads = []
     for (header, body), expected in zip(messages, TYPES):
@@ -83,8 +99,18 @@ def decode(messages, frame, width=560, height=480, tools=None):
         require(version == 2 and (_name(kind), _name(device)) == expected, "general header")
         require(timestamp == messages[0][0][3] and timestamp >> 32 > 0, "timestamp")
         require(length == len(body) and checksum == crc64(body), "CRC64")
-        require(EXTENDED.unpack_from(body) == (12, 2, 0, frame) and body[-2:] == b"\0\0", "v3 extension")
-        payloads.append(memoryview(body)[12:-2])
+        ext, index_size, size, frame_id = EXTENDED.unpack_from(body)
+        end = length - index_size - size
+        require(ext == 12 and frame_id == frame and index_size >= 2 and end >= ext, "v3 extension")
+        fields = _metadata(body, end, index_size, size)
+        if expected[0] == "TRANSFORM":
+            require(set(fields) == {"lumen_coverage_pct", "lumen_keyframes_count", "paris_class_code",
+                                    "nice_class_code"}, "P37 navigation metadata")
+            if metadata is not None:
+                metadata.update(fields)
+        else:
+            require(not fields, "unexpected metadata")
+        payloads.append(memoryview(body)[ext:end])
 
     image, transform, points = payloads
     info = IMAGE.unpack_from(image)

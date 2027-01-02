@@ -97,7 +97,7 @@ foreach(dll IN LISTS RUNTIME_DLLS)
     endif()
 endforeach()
 
-add_library(rt_media STATIC src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
+add_library(rt_media STATIC src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
     src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
@@ -244,6 +244,7 @@ add_executable(test_cpp_core
     tests/test_av27.cpp
     tests/test_av28.cpp
     tests/test_av29.cpp
+    tests/test_av30.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp

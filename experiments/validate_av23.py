@@ -39,7 +39,13 @@ TOOL_METRICS = {
     "tool-tip-y": ("TOOL-Y", "99RT", "1", "tool_tip_y"),
     "tool-lesion-distance-mm": ("TOOL-DIST", "99RT", "mm", "tool_lesion_distance_mm"),
 }
-EXPORT_METRICS = {**TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+MOSAIC_METRICS = {
+    "lumen-coverage-pct": ("LUMEN-COVERAGE", "99RT", "%", "lumen_coverage_pct"),
+    "lumen-keyframes-count": ("LUMEN-KEYFRAMES", "99RT", "1", "lumen_keyframes_count"),
+    "paris-class-code": ("PARIS-CLASS", "99RT", "1", "paris_class_code"),
+    "nice-class-code": ("NICE-CLASS", "99RT", "1", "nice_class_code"),
+}
+EXPORT_METRICS = {**MOSAIC_METRICS, **TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -139,13 +145,17 @@ def _expected(conclusion):
     assessed = tool or "Tool absent." in conclusion
     require(not assessed or (("Nominal tip distance." in conclusion) !=
                              ("Tip distance unavailable." in conclusion)), "tool distance state")
+    require("2D mosaic proxy." in conclusion and
+            (("Research phenotype." in conclusion) != ("Phenotype unavailable." in conclusion)), "mosaic context")
     return [*(METRICS if physical else ()), *([VDI] if vessels else []),
             *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion),
             *(OPTICS_METRICS if "2D lumen proxy." in conclusion else ()),
             *(WORKFLOW_METRICS if "Workflow proxy." in conclusion else ()),
             *(["tool-present", "tool-interaction-active"] if assessed else []),
             *(["tool-tip-x", "tool-tip-y"] if tool else []),
-            *(["tool-lesion-distance-mm"] if tool and "Nominal tip distance." in conclusion else [])]
+            *(["tool-lesion-distance-mm"] if tool and "Nominal tip distance." in conclusion else []),
+            "lumen-coverage-pct", "lumen-keyframes-count",
+            *(["paris-class-code", "nice-class-code"] if "Research phenotype." in conclusion else [])]
 
 
 def _values(values):
@@ -156,6 +166,14 @@ def _values(values):
             continue
         if key == "tool-lesion-distance-mm":
             require(value >= 0 and values["tool-present"], "tip distance")
+            continue
+        if key in MOSAIC_METRICS:
+            if key == "lumen-coverage-pct":
+                require(0 <= value <= 100, "mosaic ratio")
+            elif key == "lumen-keyframes-count":
+                require(int(value) == value and 0 <= value < 2**32, "keyframes")
+            else:
+                require(value in range(1, 3 if key == "paris-class-code" else 4), "class code")
             continue
         if key in WORKFLOW_METRICS:
             require(value >= 0 and (key == "effective-withdrawal-sec" or
@@ -223,7 +241,10 @@ def validate_sr(raw, timeline=None):
     # 沿所有序列计数，拒绝把数值偷偷塞到缺测分支、额外序列或注释下。
     def count(ds, tag):
         return int(tag in ds) + sum(count(child, tag) for vr, seq in ds.values() if vr == "SQ" for child in seq)
-    for tag in (0x0040a300, 0x0040a30a, 0x004008ea):
+    absent = [k for k in MOSAIC_METRICS if k not in expected]
+    require(count(fields, 0x0040a300) == len(expected) + len(absent) and
+            count(fields, 0x0040a301) == len(absent), "numeric value qualifiers")
+    for tag in (0x0040a30a, 0x004008ea):
         require(count(fields, tag) == len(expected), "unexpected numeric content")
     values = {}
     if imaging:
@@ -236,9 +257,13 @@ def validate_sr(raw, timeline=None):
         _content(uid, ("112040", "DCM"), "UIDREF", "HAS OBS CONTEXT")
         require(_get(identifier, 0x0040a160, "UT") + "." in conclusion and _get(uid, 0x0040a124, "UI"),
                 "tracking reference")
-        for item, key in zip(numbers, expected, strict=True):
+        for item, key in zip(numbers, expected + absent, strict=True):
             code, scheme, unit, _ = EXPORT_METRICS[key]
             _content(item, (code, scheme), "NUM")
+            if key in absent:
+                require(not _get(item, 0x0040a300, "SQ") and
+                        _code(item, 0x0040a301) == ("NO-PHENOTYPE", "99RT"), "missing phenotype")
+                continue
             measurement = _one(item, 0x0040a300)
             require(_code(measurement, 0x004008ea) == (unit, "UCUM"), "units")
             values[key] = float(_get(measurement, 0x0040a30a, "DS"))
@@ -306,6 +331,9 @@ def compare_exports(sr, bundle, telemetry):
             values.pop(key, None)
             fhir.pop(key, None)
     require(values == fhir, "SR and FHIR disagree")
+    if "lumen_coverage_pct" not in telemetry:
+        for key in MOSAIC_METRICS:
+            values.pop(key, None)
     if "tool_present" not in telemetry:
         for key in TOOL_METRICS:
             values.pop(key, None)
@@ -318,6 +346,9 @@ def compare_exports(sr, bundle, telemetry):
         expected.update({key: telemetry[field] for key, (*_, field) in WORKFLOW_METRICS.items()})
     if "tool_present" in telemetry:
         expected.update({key: telemetry[field] for key, (*_, field) in TOOL_METRICS.items()
+                         if telemetry[field] is not None})
+    if "lumen_coverage_pct" in telemetry:
+        expected.update({key: telemetry[field] for key, (*_, field) in MOSAIC_METRICS.items()
                          if telemetry[field] is not None})
     if telemetry.get("optics_comp_ms", 0) > 0:
         expected.update({key: telemetry[field] for key, (*_, field) in OPTICS_METRICS.items()})

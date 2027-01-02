@@ -82,14 +82,16 @@ def replay(on):
             bundles, drained = reader.result(timeout=15) if reader else ([], end)
             elapsed = max(end, drained) - begin
             stats = core.health()
-            require(stats["schema_version"] == 36, "native schema")
+            require(stats["schema_version"] == 37, "native schema")
             require(stats["igtl_frames_serialized"] == len(bundles), "serialization count")
             require(stats["igtl_connected_clients"] == int(on), "client count")
     # The native session and sockets have been closed. No disk or CRC work in timed replay.
-    received = crc = locks = ghosts = 0
+    received = crc = locks = ghosts = metadata_bytes = 0
     last = {}
     for index, bundle in enumerate(bundles):
-        rgb, spacing, matrix, points = decode(bundle, index)
+        fields = {}
+        rgb, spacing, matrix, points = decode(bundle, index, metadata=fields)
+        metadata_bytes += sum(8 + len(k) + len(v) for k, v in fields.items())
         depth, observed, dormant = frames[index]
         require(math.isclose(matrix[2][3], depth, abs_tol=1e-4, rel_tol=1e-6), "depth")
         require(len(rgb) == 806400, "RGB size")
@@ -101,7 +103,7 @@ def replay(on):
     return dict(variant="subscriber" if on else "idle", elapsed_ns=elapsed,
                 serialization_ns=stats["igtl_serialization_ns"], packets=stats["igtl_packets_sent"],
                 bytes=stats["igtl_bytes_sent"], received=received, crc_passed=crc,
-                locks=locks, ghosts=ghosts, frames=len(frames))
+                locks=locks, ghosts=ghosts, metadata_bytes=metadata_bytes, frames=len(frames))
 
 
 def validate(data):
@@ -115,6 +117,10 @@ def validate(data):
         require(bool(r["serialization_ns"]) == bool(on), "serialization timing")
         require(r["packets"] == r["crc_passed"] == on * FRAMES * 3, "incomplete stream")
         expected = on * FRAMES * (3 * (58 + 12 + 2) + 72 + 560 * 480 * 3 + 48)
+        # Original P33 archives have an empty metadata index.
+        if "metadata_bytes" in r:
+            require(on * FRAMES * 100 <= r["metadata_bytes"] <= on * FRAMES * 160, "metadata bytes")
+            expected += r["metadata_bytes"]
         require(on or r["locks"] + r["ghosts"] == 0, "unexpected landmarks")
         require(r["received"] == r["bytes"] == expected + 136 * (r["locks"] + r["ghosts"]), "wire size")
     require(data["results"] == list(map(measurements, data["runs"])), "derived metrics")

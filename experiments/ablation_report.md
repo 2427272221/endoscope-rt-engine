@@ -1406,6 +1406,47 @@ cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --web-dir web --igtl-port
 .venv/Scripts/python.exe experiments/run_ablation.py --av29-archive experiments/av29_20270102T073151661927Z.json
 ```
 
+## 42. AV-30 / P37 管腔覆盖拼图与联合研究表型
+
+[逐帧遥测与关键帧网格](av30_20270102T081509204427Z.json)。管腔拼图与 Paris/NICE 分级均为二维研究代理，未经病理切片金标准或双目几何标定验证。图像亮度梯度、色度和血管纹理不能确定真实隆起高度、黏膜面积或组织学性质。仅用于算法演示。
+
+**四序列成对回放**
+
+| 序列 | Mt | 帧 | 关键帧 | 末帧覆盖率 | Paris 1 / 2 | NICE 1 / 2 / 3 | 缺测 | 拼图 µs/帧 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 101.mp4 | 关 | 181 | 19 | 58.333% | 6 / 37 | 4 / 21 / 18 | 138 | 1.42 |
+| 101.mp4 | 开 | 181 | 19 | 55.787% | 6 / 37 | 4 / 21 / 18 | 138 | 161.63 |
+| 102.mp4 | 关 | 242 | 35 | 58.333% | 16 / 61 | 3 / 69 / 5 | 165 | 2.36 |
+| 102.mp4 | 开 | 242 | 35 | 57.639% | 16 / 61 | 3 / 69 / 5 | 165 | 210.79 |
+| 103.mp4 | 关 | 132 | 21 | 37.500% | 0 / 0 | 0 / 0 / 0 | 132 | 1.46 |
+| 103.mp4 | 开 | 132 | 21 | 37.500% | 0 / 0 | 0 / 0 / 0 | 132 | 147.39 |
+| 117.mp4 | 关 | 59 | 3 | 8.333% | 0 / 5 | 5 / 0 / 0 | 54 | 1.27 |
+| 117.mp4 | 开 | 59 | 3 | 3.704% | 0 / 5 | 5 / 0 / 0 | 54 | 196.16 |
+| 四段 | 关 | 614 | 78 | 40.625% | 22 / 103 | 12 / 90 / 23 | 489 | 1.79 |
+| 四段 | 开 | 614 | 78 | 38.657% | 22 / 103 | 12 / 90 / 23 | 489 | 181.26 |
+
+每组独立回放 LDPolypVideo 的同一批 614 帧（560×480，25 FPS），使用 `polyp_best_int8_qdq.onnx`、CPU 双线程、检测间隔 1、阈值 0.15。只切换拼图器的 Mt，既有运动质量门控、器械保护与表型计算保持启用。关闭时每个空间关键帧计满一圈。开启后四段末帧覆盖率等权均值变化 -1.97 个百分点。四段合计覆盖格数从 1404 变为 1336，未用真实覆盖标注评估准确率。117.mp4 关闭时取帧 [0, 36, 52]，开启时取帧 [1, 36, 52]（从 0 计）。
+
+四段行的帧数、关键帧和分型计数为求和，覆盖率取各段末帧算术平均。时间为所有帧的原生拼图均耗，包括视野采样、关键帧判断与网格更新，排除检测、分级、网络及渲染。计时和异步轮廓可随调度变化。表型按帧计，含同一目标的重复观察。Mt 开启时 125 帧可分级，缺测不计入任何类别。
+
+**算法与接口**
+
+- 设计参考 [EndoGSLAM](https://github.com/Loping151/EndoGSLAM) 的曝光筛选和稀疏关键帧思路，以及 PICCOLO 和 [deep-learning-colonoscopy](https://github.com/sing-group/deep-learning-colonoscopy) 的形态与表面表型任务。此处不运行 SLAM 或训练分型网络。
+- 圆形视野的环带按顺时针划分 36 个扇区。每区 6 条射线、12 个径向采样点，至少 80% 曝光有效且有效点中至少 1/8 有局部纹理。过滤黑边、过曝、严重模糊和冲洗，至少 4 个扇区有效才参与拼图。首个有效帧初始化，随后光流累计弧长增加视野短边的 5% 或名义深度变化 3 mm 才取帧。按相机累计转角反向配准，同格重复观察只计一次。
+- 分母固定为 36 × 24 = 864 格。深度每 3 mm 一层，末层合并 ≥69 mm 的尾段。深度沿用光流估计，无法定位真实褶皱或推断全肠检查率。`lumen_grid` 每层一个 36 位整数，最低位对应图像右方。WebGL2 与 Canvas 2D 共用完整快照，支持拖动查看背面，离线 HTML 展开所有扇区。换源或换病例重置拼图。
+- 匹配实测主目标与有效轮廓，剔除低置信度读数。轮廓内外均值亮度差的绝对值加一半内部平均梯度，达到 24 记 Paris 1（0-Ip/Is），否则记 2（0-IIa）。Frangi VDI 加两倍归一化红蓝色度差（加项上限 0.30），按 0.15、0.45 两个阈值分为 NICE 1、2、3。均为启发式阈值。`tool_interaction_active` 时保持同一目标最近的有效分级，无基线则缺测。旧版 NBI `nice_type` 独立保留。
+- `RtTelemetryP37` 为 4128 B，保留 P36 的 4112 B 前缀。`rt_engine_poll_latest_view_p37`、Schema 37 健康接口与帧包输出 `lumen_coverage_pct`、`lumen_keyframes_count`、`paris_class_code`、`nice_class_code`。表型缺测使用 ABI 0、JSON null、页面 --。
+- DICOM TID 1500 SR 和 FHIR R4 Bundle 使用 99RT 本地研究编码，表型缺测分别写空 Measured Value Sequence 加 Numeric Value Qualifier（NO-PHENOTYPE）和 `dataAbsentReason`。OpenIGTLink v3 的 `ProbeToRAS` TRANSFORM 元数据使用同名 ASCII 键，缺测为文本 `null`。已做本项目读回核对，未做完整标准符合性验证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av30.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av30-archive experiments/av30_20270102T081509204427Z.json
+node tests/av29_playwright.cjs
+# 可选，已有 Node Playwright 时用它启动本地 Chromium，沿用原 CDP 断言
+$env:RT_TEST_PLAYWRIGHT = "1"
+.venv/Scripts/python.exe -m unittest discover -s tests -v
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

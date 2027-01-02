@@ -168,16 +168,16 @@ class P26NativeTests(unittest.TestCase):
             render_annotations=False, async_media=False, audio_source="off", stream_codec="mjpeg",
             phi_mask="off", case_store=self.store, **options)
 
-    def test_p8_through_p36_poll_sentinels_and_prestart_overrides(self):
+    def test_p8_through_p37_poll_sentinels_and_prestart_overrides(self):
         with self.engine(privacy_mode="solid", hud_style="classic", hud_trail="off", hud_radar=True) as core:
             core.start(self.video)
-            for version in range(8, 37):
+            for version in range(8, 38):
                 with self.subTest(version=version):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     view_type = getattr(bridge, f"RtTelemetryP{version}")
                     poll = getattr(core._lib, f"rt_engine_poll_latest_view_p{version}")
                     # Guard even the largest view against a write past its tail.
-                    raw = bytearray(b"\xa5" * (ctypes.sizeof(bridge.RtTelemetryP36) + 32))
+                    raw = bytearray(b"\xa5" * (ctypes.sizeof(bridge.RtTelemetryP37) + 32))
                     view, frame = view_type.from_buffer(raw), bridge.RtFrameView()
                     result = poll(core._handle, ctypes.byref(view), None, 0, None, None, 0, None, ctypes.byref(frame))
                     self.assertEqual(result, bridge.RT_RC_NEW_FRAME)

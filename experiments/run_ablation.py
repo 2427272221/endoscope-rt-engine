@@ -2373,6 +2373,94 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av30(archive_path):
+    """根据逐帧网格复算，再按来源追加。"""
+    from experiments.benchmark_av30 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = "管腔拼图与 Paris/NICE 分级均为二维研究代理，未经病理切片金标准或双目几何标定验证。"
+    rows = [dict(r, experiment="av30", phase="P37", source=source,
+                 scope="aggregate" if r["video"] == "all_4" else "video",
+                 model=data["model"], schema_version=37, detect_interval=1, active_ep="cpu",
+                 threshold=data["threshold"], limitations=limit) for r in data["results"]]
+    table = markdown_table(
+        ["序列", "Mt", "帧", "关键帧", "末帧覆盖率", "Paris 1 / 2", "NICE 1 / 2 / 3", "缺测", "拼图 µs/帧"],
+        [["四段" if r["video"] == "all_4" else r["video"], "开" if r["variant"] == "mt_on" else "关",
+          str(r["frames_captured"]), str(r["lumen_keyframes_count"]), f'{r["lumen_coverage_pct"]:.3f}%',
+          f'{r["paris_1_frames"]} / {r["paris_2_frames"]}',
+          f'{r["nice_1_frames"]} / {r["nice_2_frames"]} / {r["nice_3_frames"]}',
+          str(r["phenotype_missing_frames"]), f'{r["lumen_mosaic_us"]:.2f}'] for r in rows])
+    off, on = rows[-2:]
+    delta = on["lumen_coverage_pct"] - off["lumen_coverage_pct"]
+
+    def indices(run):
+        samples = run["samples"]
+        return [frame[0] for i, frame in enumerate(samples) if frame[2] > (samples[i - 1][2] if i else 0)]
+
+    details = []
+    for a, b in zip(data["runs"][::2], data["runs"][1::2], strict=True):
+        before, after = indices(a), indices(b)
+        if before != after:
+            details.append(f'{a["video"]} 关闭时取帧 {before}，开启时取帧 {after}（从 0 计）。')
+    cells = [sum(sum(x.bit_count() for x in run["grids"][-1]) for run in data["runs"][j::2] if run["grids"])
+             for j in range(2)]
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 42. AV-30 / P37 管腔覆盖拼图与联合研究表型", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.35 AV-30 / P37 管腔覆盖拼图与联合研究表型", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 30, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧遥测与关键帧网格]({link})。{limit}图像亮度梯度、色度和血管纹理不能确定真实隆起高度、黏膜面积或组织学性质。仅用于算法演示。
+
+**四序列成对回放**
+
+{table}
+
+每组独立回放 LDPolypVideo 的同一批 614 帧（560×480，25 FPS），使用 `{data["model"]}`、CPU 双线程、检测间隔 1、阈值 {data["threshold"]}。只切换拼图器的 Mt，既有运动质量门控、器械保护与表型计算保持启用。关闭时每个空间关键帧计满一圈。开启后四段末帧覆盖率等权均值变化 {delta:+.2f} 个百分点。四段合计覆盖格数从 {cells[0]} 变为 {cells[1]}，未用真实覆盖标注评估准确率。{"".join(details)}
+
+四段行的帧数、关键帧和分型计数为求和，覆盖率取各段末帧算术平均。时间为所有帧的原生拼图均耗，包括视野采样、关键帧判断与网格更新，排除检测、分级、网络及渲染。计时和异步轮廓可随调度变化。表型按帧计，含同一目标的重复观察。Mt 开启时 {on["frames_captured"] - on["phenotype_missing_frames"]} 帧可分级，缺测不计入任何类别。
+
+**算法与接口**
+
+- 设计参考 [EndoGSLAM](https://github.com/Loping151/EndoGSLAM) 的曝光筛选和稀疏关键帧思路，以及 PICCOLO 和 [deep-learning-colonoscopy](https://github.com/sing-group/deep-learning-colonoscopy) 的形态与表面表型任务。此处不运行 SLAM 或训练分型网络。
+- 圆形视野的环带按顺时针划分 36 个扇区。每区 6 条射线、12 个径向采样点，至少 80% 曝光有效且有效点中至少 1/8 有局部纹理。过滤黑边、过曝、严重模糊和冲洗，至少 4 个扇区有效才参与拼图。首个有效帧初始化，随后光流累计弧长增加视野短边的 5% 或名义深度变化 3 mm 才取帧。按相机累计转角反向配准，同格重复观察只计一次。
+- 分母固定为 36 × 24 = 864 格。深度每 3 mm 一层，末层合并 ≥69 mm 的尾段。深度沿用光流估计，无法定位真实褶皱或推断全肠检查率。`lumen_grid` 每层一个 36 位整数，最低位对应图像右方。WebGL2 与 Canvas 2D 共用完整快照，支持拖动查看背面，离线 HTML 展开所有扇区。换源或换病例重置拼图。
+- 匹配实测主目标与有效轮廓，剔除低置信度读数。轮廓内外均值亮度差的绝对值加一半内部平均梯度，达到 24 记 Paris 1（0-Ip/Is），否则记 2（0-IIa）。Frangi VDI 加两倍归一化红蓝色度差（加项上限 0.30），按 0.15、0.45 两个阈值分为 NICE 1、2、3。均为启发式阈值。`tool_interaction_active` 时保持同一目标最近的有效分级，无基线则缺测。旧版 NBI `nice_type` 独立保留。
+- `RtTelemetryP37` 为 4128 B，保留 P36 的 4112 B 前缀。`rt_engine_poll_latest_view_p37`、Schema 37 健康接口与帧包输出 `lumen_coverage_pct`、`lumen_keyframes_count`、`paris_class_code`、`nice_class_code`。表型缺测使用 ABI 0、JSON null、页面 --。
+- DICOM TID 1500 SR 和 FHIR R4 Bundle 使用 99RT 本地研究编码，表型缺测分别写空 Measured Value Sequence 加 Numeric Value Qualifier（NO-PHENOTYPE）和 `dataAbsentReason`。OpenIGTLink v3 的 `ProbeToRAS` TRANSFORM 元数据使用同名 ASCII 键，缺测为文本 `null`。已做本项目读回核对，未做完整标准符合性验证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av30.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av30-archive {source}
+node tests/av29_playwright.cjs
+# 可选，已有 Node Playwright 时用它启动本地 Chromium，沿用原 CDP 断言
+$env:RT_TEST_PLAYWRIGHT = "1"
+.venv/Scripts/python.exe -m unittest discover -s tests -v
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or count < len(prior) or any(
+            new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av30" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            not all(record[k] == str(v) for k, v in row.items()) for row, record in zip(rows, published)):
+        raise ValueError("AV-30 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-30 归档完成，共 {count} 条记录")
+
+
 def refresh_av29(archive_path):
     """按逐帧记录复算。相同来源重复运行不追加，已有行和列保持原值。"""
     from experiments.benchmark_av29 import validate
@@ -3370,6 +3458,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av30-archive":
+        refresh_av30(Path(sys.argv[2]))
+        return
+
     if len(sys.argv) == 3 and sys.argv[1] == "--av29-archive":
         refresh_av29(Path(sys.argv[2]))
         return
@@ -3458,7 +3550,7 @@ def main():
         return
 
     if sys.argv[1:] not in ([], ["--tracking-only"], ["--p2-only"]):
-        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..27)]")
+        raise SystemExit("Usage: run_ablation.py [--tracking-only | --p2-only | --avN-archive PATH (N=6..30)]")
 
     videos = [VIDEO_DIR / name for name in TEST_FRAMES]
     for video in videos:

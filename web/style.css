@@ -781,6 +781,18 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 #lumenHint { position: absolute; inset: 0; display: grid; place-content: center; pointer-events: none; color: var(--muted); font-size: 11px; }
 .sweep-meta { display: flex; flex-wrap: wrap; gap: 5px; justify-content: space-between; color: var(--muted); font-size: 10px; }
 #sweepMetrics { color: #89e6dc; }
+.mosaic-readout { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 8px; font-size: 11px; color: var(--soft); }
+.mosaic-readout strong { margin-left: 3px; font-size: 14px; color: var(--teal-bright); }
+.map-key { display: inline-flex; align-items: center; gap: 5px; color: #9ce9e1; }
+.map-key::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: #32ccb9; }
+.map-key.gap { color: #efbd82; }
+.map-key.gap::before { background: #b3783e; }
+.phenotype-readout { margin-top: 10px; padding: 10px 0 0; border-top: 1px solid var(--line); color: var(--soft); }
+.phenotype-readout .mono { font-size: 10px; color: var(--muted); }
+.phenotype-codes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin-top: 7px; }
+.phenotype-codes span { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding: 6px 8px; font-size: 11px; background: #10252f; border: 1px solid #22434f; border-radius: 5px; }
+.phenotype-codes strong.mono { font-size: 12px; color: #75edda; }
+.phenotype-codes strong[data-frozen="true"] { color: #ffbf76; }
 @media (max-width: 840px) { .spatial-grid { grid-template-columns: minmax(0, 1fr); } }
 .optical-layer { --layer: #6ee7c6; }
 .optical-trace { padding: 12px; }

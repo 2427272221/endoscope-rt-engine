@@ -881,6 +881,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p36(
     void* engine, RtTelemetryP36* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P37, 4128 bytes. Research proxies. Class 0 means absent.
+   Paris 1 = 0-Ip/Is, 2 = 0-IIa. NICE 1/2/3. */
+typedef struct RtTelemetryP37 {
+    RtTelemetryP36 p36;
+    float lumen_coverage_pct;
+    uint32_t lumen_keyframes_count;
+    int32_t paris_class_code, nice_class_code;
+} RtTelemetryP37;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p37(
+    void* engine, RtTelemetryP37* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Mt defaults on. Disable before start for a paired mosaic control. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_lumen_mt(void* engine, int32_t enabled);
 /* Enabled by default. Stopped engines only, for paired replay. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_instrument_guard(void* engine, int32_t enabled);
 /* JSON is borrowed until the next call on this thread. Reset preserves the phase clock. */

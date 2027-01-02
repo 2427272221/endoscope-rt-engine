@@ -163,13 +163,16 @@ struct Measurement {
     std::string_view id, unit, unit_name;
     double value;
     bool present;
+    bool qualify_absence = false;
 };
 
-std::array<Measurement, 19> measurements(const ClinicalReport& report) {
+std::array<Measurement, 23> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
     const auto& optics = report.optics;
     const auto tool = report.instrument.value_or(InstrumentStats{});
+    const auto lumen = report.lumen.value_or(LumenStats{});
+    const auto& p = lumen.phenotype;
     const bool workflow = !report.timeline.empty();
     const double bbps = events.cleanliness.bbps_score;
     return {{
@@ -206,12 +209,26 @@ std::array<Measurement, 19> measurements(const ClinicalReport& report) {
         {{"TOOL-X", "99RT", "Normalized tip X"}, "tool-tip-x", "1", "ratio", tool.tool_tip_x, tool.tool_present},
         {{"TOOL-Y", "99RT", "Normalized tip Y"}, "tool-tip-y", "1", "ratio", tool.tool_tip_y, tool.tool_present},
         {{"TOOL-DIST", "99RT", "Tip to contour nominal plane distance"}, "tool-lesion-distance-mm",
-         "mm", "millimeter", tool.tool_lesion_distance_mm, tool.tool_present && tool.tool_lesion_distance_mm >= 0}
+         "mm", "millimeter", tool.tool_lesion_distance_mm, tool.tool_present && tool.tool_lesion_distance_mm >= 0},
+        {{"LUMEN-COVERAGE", "99RT", "Lumen mosaic grid coverage proxy"}, "lumen-coverage-pct",
+         "%", "percent", lumen.lumen_coverage_pct, report.lumen.has_value()},
+        {{"LUMEN-KEYFRAMES", "99RT", "Spatial keyframe count"}, "lumen-keyframes-count",
+         "1", "count", static_cast<double>(lumen.lumen_keyframes_count), report.lumen.has_value()},
+        {{"PARIS-CLASS", "99RT", "Paris research proxy (1 Ip/Is, 2 IIa)"}, "paris-class-code",
+         "1", "index", static_cast<double>(p.paris_class_code), p.paris_class_code != 0, report.lumen.has_value()},
+        {{"NICE-CLASS", "99RT", "NICE research proxy (1/2/3)"}, "nice-class-code",
+         "1", "index", static_cast<double>(p.nice_class_code), p.nice_class_code != 0, report.lumen.has_value()}
     }};
 }
 
 Bytes numeric_content(const Measurement& m) {
     auto body = content(m.name, "NUM");
+    if (!m.present) {
+        // Empty Measured Value Sequence and a coded Numeric Value Qualifier.
+        append(body, sequence(0x0040, 0xa300, {}));
+        append(body, code_sequence({"NO-PHENOTYPE", "99RT", "dataAbsentReason unknown (no valid paired lesion)"}, 0xa301));
+        return item(body);
+    }
     auto measured = code_sequence({m.unit, "UCUM", m.unit_name}, 0x08ea);
     text(measured, 0x0040, 0xa30a, "DS", decimal(m.value));
     append(body, sequence(0x0040, 0xa300, {item(measured)}));
@@ -234,6 +251,10 @@ std::string conclusion(const ClinicalReport& report) {
             "Nominal tip distance. " : "Tip distance unavailable. ";
     }
     if (report.optics.enabled) message += "2D lumen proxy. ";
+    if (report.lumen) {
+        message += "2D mosaic proxy. ";
+        message += report.lumen->phenotype.paris_class_code ? "Research phenotype. " : "Phenotype unavailable. ";
+    }
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
         return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative lesion measurement available.");
@@ -362,7 +383,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (report.lumen || report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));
@@ -370,7 +391,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
             context({"112039", "DCM", "Tracking Identifier"}, "Frame " + std::to_string(report.frame_index)),
             context({"112040", "DCM", "Tracking Unique Identifier"}, unique_uid(), true)};
         for (const auto& m : measurements(report)) {
-            if (m.present) values.push_back(numeric_content(m));
+            if (m.present || m.qualify_absence) values.push_back(numeric_content(m));
         }
         append(group, sequence(0x0040, 0xa730, values));
         append(imaging, sequence(0x0040, 0xa730, {item(group)}));

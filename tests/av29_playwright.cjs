@@ -1,4 +1,4 @@
-// Run with Node, Playwright and a local Chromium installation. No downloaded runtime assets.
+// AV-29/30 integration. Run with Node, Playwright and a local Chromium installation.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { spawn, execFileSync } = require("node:child_process");
@@ -68,7 +68,7 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
     await page.waitForFunction(m => window.av1Performance().lumenBackend === m, mode);
     const health = await (await page.request.get(origin + "/api/health")).json();
-    assert.equal(health.schema_version, 36);
+    assert.equal(health.schema_version, 37);
     assert.equal(health.bypass_active, false);
     assert.equal(health.tool_present, 1);
     assert.equal(health.tool_interaction_active, 1);
@@ -77,10 +77,39 @@ async function check(browser, origin, folder, mode) {
     const distance = health.tool_lesion_distance_mm.toFixed(2) + " mm";
     assert.equal(await page.locator("#toolDistance").textContent(), distance);
     assert.ok(await page.locator("#toolFreeze").isVisible());
+    const paris = ["--", "0-Ip/Is", "0-IIa"][health.paris_class_code];
+    const nice = "NICE-" + health.nice_class_code;
+    assert.ok(paris && [1, 2, 3].includes(health.nice_class_code), "frozen paired phenotype");
+    assert.equal(await page.locator("#parisClassCode").textContent(), paris);
+    assert.equal(await page.locator("#niceClassCode").textContent(), nice);
+    assert.equal(await page.locator("#parisClassCode").getAttribute("data-frozen"), "true");
+    const pct = health.lumen_coverage_pct.toFixed(2) + "%";
+    assert.equal(await page.locator("#lumenCoveragePct").textContent(), pct);
+    assert.equal(await page.locator("#lumenKeyframesCount").textContent(), String(health.lumen_keyframes_count));
+    assert.equal(health.lumen_grid.length, 24);
+    const covered = health.lumen_grid.reduce((n, row) => n + row.toString(2).replaceAll("0", "").length, 0);
+    assert.ok(covered > 0 && covered < 864);
+    assert.equal((100 * covered / 864).toFixed(2) + "%", pct);
+    await page.locator("#lumenMode").selectOption("mosaic");
     const ids = await page.locator("[id]").evaluateAll(all => all.map(e => e.id));
     assert.equal(new Set(ids).size, ids.length);
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 920 });
+      await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => {
+        const c = document.querySelector("#lumenCanvas");
+        if (c.width !== c.clientWidth) return false;
+        const pixels = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+        let teal = 0, amber = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i] < 65 && pixels[i+1] > 95 && pixels[i+2] > 83) ++teal;
+          if (pixels[i] > 90 && pixels[i+1] > 58 && pixels[i+2] < 75) ++amber;
+        }
+        return teal > 100 && amber > 200;
+      });
+      const overflow = await page.locator(".phenotype-codes, .mosaic-readout, #lumenPanel")
+        .evaluateAll(elements => elements.some(e => e.scrollWidth > e.clientWidth + 1));
+      assert.equal(overflow, false);
       await page.locator("#opticalOverlayCanvas").scrollIntoViewIfNeeded();
       await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
       // Check the actual rendered amber reticle around the same-frame normalized tip.
@@ -105,9 +134,15 @@ async function check(browser, origin, folder, mode) {
     await page.goto(pathToFileURL(file).href);
     const text = await page.locator("#instrumentReport").textContent();
     assert.ok(text.includes(distance) && text.includes("器械遮挡保护：形态学读数已冻结"));
+    const report = await page.locator("#mosaicReport").textContent();
+    for (const label of [paris, nice, pct, "空间关键帧 " + health.lumen_keyframes_count, "器械交互冻结"])
+      assert.ok(report.includes(label), label);
+    const heat = await page.locator("#mosaicReport svg path").evaluateAll(paths =>
+      paths.map(p => p.getAttribute("d").split("M").length - 1));
+    assert.deepEqual(heat, [864 - covered, covered]);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log(mode, "390/1280 px, reticle, mm, freeze, offline HTML, 0 errors, 0 external requests");
+    console.log(mode, "390/1280 px, reticle, mm, frozen Paris/NICE, mosaic pixels, offline HTML, 0 errors, 0 external requests");
   } catch (error) {
     console.error(mode, errors, external, await page.evaluate(() => ["notice", "statePill", "lumenBackend",
       "toolState", "toolDistance", "workflowPhase"].map(id => document.getElementById(id)?.textContent)));
@@ -136,7 +171,7 @@ async function main() {
     while (true) {
       if (server.exitCode !== null || Date.now() >= deadline) throw Error("CLI startup");
       const health = await fetch(origin + "/api/health", {signal: AbortSignal.timeout(1200)}).catch(() => null);
-      if (health?.ok && (await health.json()).schema_version === 36) break;
+      if (health?.ok && (await health.json()).schema_version === 37) break;
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || exe, headless: true,

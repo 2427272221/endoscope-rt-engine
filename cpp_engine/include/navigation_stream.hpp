@@ -1,7 +1,7 @@
 #pragma once
 
 #include "openigtl_server.hpp"
-#include "instrument_guard.hpp"
+#include "lumen_mosaic.hpp"
 #include "polyp_memory_tracker.hpp"
 
 #include <algorithm>
@@ -31,7 +31,7 @@ public:
     void publish(OpenIgtlServer& server, const cv::Mat& image, const TrackerFrame& frame,
                  const SweepStats& sweep, const RtPhysicalSize& physical,
                  const RtLesionMemory& memory, std::int64_t pts_us, bool bypass, bool send_frame = true,
-                 const InstrumentStats& tool = {}) {
+                 const InstrumentStats& tool = {}, const LumenStats& lumen = {}) {
         if (previous_ > pts_us) reset();
         const float w = static_cast<float>(image.cols), h = static_cast<float>(image.rows);
         const float diagonal = frame.fov_diag > 0 ? frame.fov_diag : std::hypot(w, h);
@@ -79,7 +79,7 @@ public:
         }
         server.publish({static_cast<std::uint32_t>(frame.frame_index), OpenIgtlServer::timestamp(),
                         image.cols, image.rows, image.step[0], image.data, spacing,
-                        {c, s, 0, -s, c, 0, 0, 0, 1, tx, ty, z}, std::span(points).first(count)});
+                        {c, s, 0, -s, c, 0, 0, 0, 1, tx, ty, z}, std::span(points).first(count), &lumen});
     }
 };
 

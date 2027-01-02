@@ -730,6 +730,17 @@ class RtTelemetryP36(RtTelemetryP35):
                 for value in (getattr(self, key),)}
 
 
+class RtTelemetryP37(RtTelemetryP36):
+    _fields_ = [("lumen_coverage_pct", c_float), ("lumen_keyframes_count", c_uint32),
+                ("paris_class_code", c_int32), ("nice_class_code", c_int32)]
+
+    def av30_dict(self):
+        return dict(lumen_coverage_pct=self.lumen_coverage_pct, lumen_keyframes_count=self.lumen_keyframes_count,
+                    paris_class_code=self.paris_class_code or None, nice_class_code=self.nice_class_code or None)
+
+
+AV30_FIELDS = tuple(key for key, _ in RtTelemetryP37._fields_)
+AV30_IDLE = RtTelemetryP37().av30_dict()
 AV29_FIELDS = tuple(key for key, _ in RtTelemetryP36._fields_)
 AV29_IDLE = dict(tool_present=0, tool_interaction_active=0, tool_tip_x=None,
                  tool_tip_y=None, tool_lesion_distance_mm=None)
@@ -753,7 +764,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1151,6 +1162,7 @@ class _CoreLibrary:
             ("rt_engine_get_photodoc_json", [c_void_p], c_char_p),
             ("rt_engine_reset_photodoc", [c_void_p], c_int32),
             ("rt_engine_get_audit_verify_json", [c_void_p], c_char_p),
+            ("rt_engine_configure_lumen_mt", [c_void_p, c_int32], c_int32),
             ("rt_engine_configure_instrument_guard", [c_void_p, c_int32], c_int32),
             ("rt_engine_configure_camera_intrinsics", [c_void_p] + [c_double] * 7, c_int32),
         ):
@@ -1650,6 +1662,25 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP36):
             for key, value in AV29_IDLE.items():
                 setattr(self._telemetry, key, -1 if value is None else value)
+
+        if isinstance(self._telemetry, RtTelemetryP37):
+            for key in AV30_FIELDS:
+                setattr(self._telemetry, key, 0)
+
+    def av30_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP37):
+                raise CppCoreUnsupportedError("Lumen mosaic requires the P37 DLL")
+            return self._telemetry.av30_dict()
+
+    def configure_lumen_mt(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("lumen_mt must be boolean")
+        with self._lock:
+            name = "rt_engine_configure_lumen_mt"
+            if not hasattr(self._lib, name):
+                raise CppCoreUnsupportedError("Exposure filtering requires the P37 DLL")
+            self._check(getattr(self._lib, name)(self._require_handle(), enabled), name)
 
     def av29_telemetry(self):
         with self._lock:

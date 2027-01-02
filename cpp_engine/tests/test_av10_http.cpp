@@ -197,7 +197,7 @@ void test_av10_http() {
                  reply.body.find(R"("reid_recall_count":0)") != std::string::npos &&
                  reply.body.find(R"("bbps_score":null)") != std::string::npos &&
                  reply.body.find(R"("ghost_anchors":[])") != std::string::npos, "idle P32 events");
-    require_http(reply.body.find(R"("schema_version":36)") != std::string::npos &&
+    require_http(reply.body.find(R"("schema_version":37)") != std::string::npos &&
                  reply.body.find(R"("clinical_interlock_active":false)") != std::string::npos &&
                  reply.body.find(R"("audit_chain_length":0)") != std::string::npos &&
                  reply.body.find(R"("lesion_diameter_mm":0)") != std::string::npos &&

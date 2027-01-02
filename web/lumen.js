@@ -153,6 +153,57 @@
     }
   `;
 
+  // Split each 36-bit mask into two exactly representable 18-bit words.
+  const MOSAIC_VERTEX = PROJECT + `
+    uniform highp uvec2 layers[24];
+    uniform float roll;
+    flat out vec3 tint;
+    void main() {
+      int layer = gl_InstanceID / 36, sector = gl_InstanceID % 36;
+      uint word = layers[layer][sector / 18];
+      bool seen = (word & (1u << uint(sector % 18))) != 0u;
+      float x = (float(layer) + ((gl_VertexID & 1) == 0 ? .045 : .955) - 12.) * .25;
+      float t = (float(sector) + (gl_VertexID < 2 ? .055 : .945)) * .174532925 + roll;
+      float mid = (float(sector) + .5) * .174532925 + roll;
+      float light = .75 + .25 * cos(mid - .55);
+      tint = (seen ? vec3(.17, .88, .77) : vec3(.77, .51, .25)) * light;
+      gl_Position = project(vec3(x, cos(t), sin(t)));
+    }
+  `;
+
+  const MOSAIC_FRAGMENT = `#version 300 es
+    precision highp float;
+    flat in vec3 tint;
+    out vec4 color;
+    void main() { color = vec4(tint, 1.); }
+  `;
+
+  // Same angular indexing and camera as the instanced mesh. Draw rear strips first.
+  function mosaicCanvas(ctx, view, grid, roll) {
+    const strips = Array.from({ length: 36 }, (_, i) => {
+      const a = (i + .5) * TAU / 36 + roll;
+      return { i, depth: view.b * view.c * Math.cos(a) + view.a * Math.sin(a), light: .75 + .25 * Math.cos(a - .55) };
+    });
+    strips.sort((a, b) => a.depth - b.depth);
+    for (const { i, light } of strips) {
+      const a = (i + .055) * TAU / 36 + roll, b = (i + .945) * TAU / 36 + roll;
+      const y = Math.cos(a), z = Math.sin(a), v = Math.cos(b), w = Math.sin(b);
+      const colors = [[196, 130, 64], [43, 224, 196]].map(rgb =>
+        "rgb(" + rgb.map(c => Math.round(c * light)).join(",") + ")");
+      for (let layer = 0; layer < grid.length; ++layer) {
+        const x = (layer + .045 - 12) * .25, u = x + .91 * .25;
+        ctx.beginPath();
+        ctx.moveTo(view.px(x, y), view.py(x, y, z));
+        ctx.lineTo(view.px(u, y), view.py(u, y, z));
+        ctx.lineTo(view.px(u, v), view.py(u, v, w));
+        ctx.lineTo(view.px(x, v), view.py(x, v, w));
+        ctx.closePath();
+        ctx.fillStyle = colors[Math.floor(grid[layer] / 2 ** i) % 2];
+        ctx.fill();
+      }
+    }
+  }
+
   function program(gl, vertex, fragment, uniforms) {
     const id = gl.createProgram();
     for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
@@ -175,7 +226,8 @@
   function setup(gl) {
     const relief = program(gl, RELIEF_VERTEX, RELIEF_FRAGMENT, ["aspect", "beacon", "reticle", "target", "pulse"]);
     const tube = program(gl, TUBE_VERTEX, TUBE_FRAGMENT, ["rows[0]"]);
-    if (!relief || !tube) return null;
+    const mosaic = program(gl, MOSAIC_VERTEX, MOSAIC_FRAGMENT, ["layers[0]", "roll"]);
+    if (!relief || !tube || !mosaic) return null;
     const indices = new Uint16Array(COLS * ROWS * 6);
     let i = 0;
     for (let y = 0; y < ROWS; ++y) {
@@ -194,7 +246,7 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    return { gl, relief, tube };
+    return { gl, relief, tube, mosaic };
   }
 
   function useCamera(gl, program, view) {
@@ -360,6 +412,7 @@
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d", { alpha: false });
       this.rows = new Float32Array(LIMIT * 8);
+      this.masks = new Uint32Array(48);
       // Keep the visible canvas usable if a WebView loses its WebGL context.
       this.surface = document.createElement("canvas");
       this.surface.addEventListener("webglcontextlost", event => {
@@ -494,6 +547,28 @@
       }
     }
 
+    mosaic(ctx, grid, width, height) {
+      // Drag rolls all 36 sectors into view. Depth increases to the right.
+      const view = camera(.34, this.pitch, width, height, this.zoom);
+      const h = 3 * view.a * view.s + Math.hypot(view.a * view.c, view.b);
+      view.fit(-3.2, 3.2, -h, h);
+      if (!this.gpu) {
+        mosaicCanvas(ctx, view, grid, this.yaw);
+        return;
+      }
+      const { gl, mosaic } = this.gpu;
+      for (let i = 0; i < grid.length; ++i) {
+        this.masks[i * 2] = grid[i] % 262144;
+        this.masks[i * 2 + 1] = Math.floor(grid[i] / 262144);
+      }
+      useCamera(gl, mosaic, view);
+      gl.uniform2uiv(mosaic["layers[0]"], this.masks);
+      gl.uniform1f(mosaic.roll, this.yaw);
+      gl.enable(gl.DEPTH_TEST);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, grid.length * 36);
+      gl.disable(gl.DEPTH_TEST);
+    }
+
     draw(source, anchor, points, mode) {
       if (this.gpu === undefined) this.init();
       if (this.gpu && this.gl.isContextLost()) this.gpu = null;
@@ -509,8 +584,10 @@
       for (let x = width / 2 % 24; x < width; x += 24) { ctx.moveTo(x, 0); ctx.lineTo(x, height); }
       for (let y = height / 2 % 24; y < height; y += 24) { ctx.moveTo(0, y); ctx.lineTo(width, y); }
       stroke(ctx, "#76c8d010", 1);
-      const w = mode === "both" ? width / 2 : width;
-      if (mode === "both") {
+      if (mode === "map" && !source?.grid) mode = "both";
+      const split = mode === "both" || mode === "map";
+      const w = split ? width / 2 : width;
+      if (split) {
         ctx.fillStyle = "#76c8d037"; ctx.fillRect(w, 9, 1, height - 18);
       }
       const gl = this.gpu?.gl;
@@ -529,14 +606,25 @@
         gl.viewport(left, 0, size, canvas.height);
         gl.scissor(left, 0, size, canvas.height);
       };
-      if (mode !== "sweep" && source?.image) {
+      if (mode !== "sweep" && mode !== "mosaic" && source?.image) {
         if (gl) viewport(0);
         else pane(0);
         this.relief(ctx, camera(this.yaw - .23, this.pitch, w, height, this.zoom), source, anchor);
         if (!gl) ctx.restore();
       }
       let sweep, n;
-      if (mode !== "relief" && points.length) {
+      if (mode === "map" || mode === "mosaic") {
+        if (source?.grid) {
+          if (gl) viewport(width - w);
+          else pane(width - w);
+          this.mosaic(ctx, source.grid, w, height);
+          if (!gl) ctx.restore();
+        } else {
+          ctx.fillStyle = "#9aafb9";
+          ctx.textAlign = "center";
+          ctx.fillText("暂无拼图数据", width / 2, height / 2);
+        }
+      } else if (mode !== "relief" && points.length) {
         sweep = camera(this.yaw + .47, this.pitch, w, height, this.zoom);
         n = sweepRows(sweep, points, rows);
         if (gl && n > 1) {

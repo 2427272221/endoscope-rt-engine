@@ -255,13 +255,19 @@
               <header class="chart-head">
                 <h2>3D Lumen <span id="lumenBackend" class="mono">STANDBY</span></h2>
                 <select id="lumenMode" aria-label="3D view" lang="zh-CN">
+                  <option value="map">地形+拼图</option><option value="mosaic">覆盖拼图</option>
                   <option value="both">地形+轨迹</option><option value="sweep">纯轨迹</option><option value="relief">地形网格</option>
                 </select>
                 <button id="lumenResetBtn" type="button" class="btn">Reset view</button>
               </header>
               <div class="lumen-stage">
-                <canvas id="lumenCanvas" aria-label="Image-derived relief and sweep proxy. Drag to orbit, wheel to zoom."></canvas>
+                <canvas id="lumenCanvas" aria-label="Image-derived relief, cumulative wall coverage and sweep proxy. Drag to orbit, wheel to zoom."></canvas>
                 <span id="lumenHint" class="mono">Waiting for image · Geometry proxy only</span>
+              </div>
+              <div class="mosaic-readout">
+                <span>累计覆盖 <strong id="lumenCoveragePct" class="mono">--</strong></span>
+                <span>空间关键帧 <strong id="lumenKeyframesCount" class="mono">--</strong></span>
+                <span class="map-key">已覆盖</span><span class="map-key gap">未覆盖</span>
               </div>
               <div class="sweep-meta mono"><span id="sweepMetrics">Depth -- mm · Arc -- px · Uncovered --</span><span>Drag / scroll · Proxy only</span></div>
             </section>
@@ -356,7 +362,7 @@
             </div>
             <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P36 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P37 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
@@ -365,6 +371,14 @@
               <div>血管密度 VDI <strong id="vascularDensityIndex">--</strong></div>
               <div>Frangi ROI <strong id="frangiRoiMs">--</strong></div>
               <div>审计记录 <strong id="auditLength">--</strong></div>
+            </div>
+            <div class="phenotype-readout">
+              <div class="safety-line"><span>联合研究表型</span><span class="mono">2D PROXY</span></div>
+              <div class="phenotype-codes">
+                <span>Paris <strong id="parisClassCode" class="mono">--</strong></span>
+                <span>NICE <strong id="niceClassCode" class="mono">--</strong></span>
+              </div>
+              <p class="research-note">亮度梯度、色度与 VDI 估算。未用病理或双目标定验证。</p>
             </div>
             <div class="instrument-readout">
               <div class="safety-line"><span>器械尖端</span><strong id="toolState" role="status">等待遥测</strong></div>
@@ -639,7 +653,7 @@
           </div>
           <div class="qc-readout clinical-routing" aria-label="Optical modality, NICE classification and JPEG timing">
             <div>Optical Modality <strong id="opticalModalityVal" data-level="WLI">WLI</strong></div>
-            <div>NICE Classification <strong class="mono" id="niceTypeVal">N/A</strong><span class="mono" id="niceConfidenceVal">--</span></div>
+            <div>NBI · NICE Classification <strong class="mono" id="niceTypeVal">N/A</strong><span class="mono" id="niceConfidenceVal">--</span></div>
             <div>JPEG encode <strong class="mono" id="jpegEncodeVal">-- ms</strong></div>
           </div>
           <section class="mucosal-radar" aria-labelledby="mucosalRadarTitle">

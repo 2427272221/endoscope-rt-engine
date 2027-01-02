@@ -1,4 +1,5 @@
 #include "openigtl_server.hpp"
+#include "lumen_mosaic.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -67,10 +68,10 @@ void floats(Bytes& out, std::span<const float> values) {
 }
 
 void begin_message(Bytes& out, const IgtlFrame& frame, std::string_view type,
-                   std::string_view device, std::size_t length) {
-    // Protocol v3 uses general header v2. Body includes the extended header
-    // and an empty metadata index (uint16 count) after the content.
-    const auto body = 12 + length + 2;
+                   std::string_view device, std::size_t length, std::size_t index_bytes = 2,
+                   std::size_t data_bytes = 0) {
+    // Protocol v3 uses general header v2. Both metadata sections follow the content.
+    const auto body = 12 + length + index_bytes + data_bytes;
     out.reserve(header_size + body);
     number(out, 2, 2);
     fixed(out, type, 12);
@@ -79,8 +80,8 @@ void begin_message(Bytes& out, const IgtlFrame& frame, std::string_view type,
     number(out, body, 8);
     number(out, 0, 8);
     number(out, 12, 2);
-    number(out, 2, 2);
-    number(out, 0, 4);
+    number(out, index_bytes, 2);
+    number(out, data_bytes, 4);
     number(out, frame.id, 4);
 }
 
@@ -156,8 +157,35 @@ OpenIgtlServer::Bundle OpenIgtlServer::encode(const IgtlFrame& f) {
             dst[2] = src[0];
         }
     }
-    begin_message(transform, f, "TRANSFORM", "ProbeToRAS", 48);
-    floats(transform, f.transform);
+    number(image, 0, 2);
+    if (f.lumen) {
+        const auto& s = *f.lumen;
+        const auto code = [](int value) { return value ? std::to_string(value) : std::string("null"); };
+        const std::array<std::pair<std::string_view, std::string>, 4> metadata{{
+            {"lumen_coverage_pct", std::format("{}", s.lumen_coverage_pct)},
+            {"lumen_keyframes_count", std::to_string(s.lumen_keyframes_count)},
+            {"paris_class_code", code(s.phenotype.paris_class_code)},
+            {"nice_class_code", code(s.phenotype.nice_class_code)}
+        }};
+        std::size_t bytes = 0;
+        for (const auto& [key, value] : metadata) bytes += key.size() + value.size();
+        begin_message(transform, f, "TRANSFORM", "ProbeToRAS", 48, 2 + 8 * metadata.size(), bytes);
+        floats(transform, f.transform);
+        number(transform, metadata.size(), 2);
+        for (const auto& [key, value] : metadata) {
+            number(transform, key.size(), 2);
+            number(transform, 3, 2); // US-ASCII
+            number(transform, value.size(), 4);
+        }
+        for (const auto& [key, value] : metadata) {
+            transform.insert(transform.end(), key.begin(), key.end());
+            transform.insert(transform.end(), value.begin(), value.end());
+        }
+    } else {
+        begin_message(transform, f, "TRANSFORM", "ProbeToRAS", 48);
+        floats(transform, f.transform);
+        number(transform, 0, 2);
+    }
     begin_message(points, f, "POINT", "PolypMemory", 136 * f.points.size());
     for (const auto& p : f.points) {
         if (p.tool) {
@@ -175,8 +203,8 @@ OpenIgtlServer::Bundle OpenIgtlServer::encode(const IgtlFrame& f) {
         number(points, std::bit_cast<std::uint32_t>(p.radius), 4);
         fixed(points, "", 20);  // World coordinates, no owning image.
     }
+    number(points, 0, 2);
     for (auto& packet : result) {
-        number(packet, 0, 2);
         auto crc = crc64(std::span(packet).subspan(header_size));
         for (int i = 0; i < 8; ++i, crc >>= 8)
             packet[57 - i] = static_cast<std::uint8_t>(crc);

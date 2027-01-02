@@ -24,6 +24,8 @@ struct IgtlPoint {
     double distance_mm = -1;
 };
 
+struct LumenStats;
+
 struct IgtlFrame {
     std::uint32_t id;
     std::uint64_t timestamp;  // Unix seconds and fractional seconds (32.32).
@@ -33,6 +35,7 @@ struct IgtlFrame {
     float spacing;
     std::array<float, 12> transform;  // RAS columns, implicit last row [0 0 0 1].
     std::span<const IgtlPoint> points;
+    const LumenStats* lumen = nullptr; // Borrowed through synchronous encoding.
 };
 
 class OpenIgtlServer {

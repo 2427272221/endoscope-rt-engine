@@ -56,11 +56,24 @@ def browser_directory(prefix):
 @contextlib.contextmanager
 def child(command, process_tree=False):
     # Libraries may log device-probe failures; keep them away from public JSON.
+    playwright = process_tree and os.environ.get("RT_TEST_PLAYWRIGHT") == "1"
+    if playwright:
+        command = ["node", ROOT / "experiments/playwright_browser.cjs", *command]
     with tempfile.TemporaryFile() as log:
-        process = subprocess.Popen([str(x) for x in command], cwd=ROOT, stdout=log, stderr=log)
+        process = subprocess.Popen([str(x) for x in command], cwd=ROOT, stderr=log,
+                                   stdin=subprocess.PIPE if playwright else None,
+                                   stdout=subprocess.PIPE if playwright else log)
         try:
+            if playwright and process.stdout.readline().strip() != b"ready":
+                log.seek(0)
+                raise RuntimeError("Playwright launch failed: " + log.read().decode(errors="replace")[-1000:])
             yield process
         finally:
+            if playwright:
+                process.stdin.close()
+                process.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=10)
             if process.poll() is None:
                 if process_tree and os.name == "nt":
                     subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],

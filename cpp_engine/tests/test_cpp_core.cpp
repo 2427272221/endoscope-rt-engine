@@ -1871,6 +1871,11 @@ void test_av28_special_phases();
 void test_av28_replacement();
 void test_av28_multiple_targets();
 void test_av28_reports();
+void test_av30_exposure();
+void test_av30_sparse();
+void test_av30_roll();
+void test_av30_grade();
+void test_av30_exports();
 void test_av29_highlight();
 void test_av29_freeze_phase();
 void test_av29_distance();
@@ -1960,6 +1965,11 @@ int main(int argc, char** argv) {
         {"av28_replacement", test_av28_replacement},
         {"av28_multiple_targets", test_av28_multiple_targets},
         {"av28_reports", test_av28_reports},
+        {"av30_exposure", test_av30_exposure},
+        {"av30_sparse", test_av30_sparse},
+        {"av30_roll", test_av30_roll},
+        {"av30_grade", test_av30_grade},
+        {"av30_exports", test_av30_exports},
         {"av29_highlight", test_av29_highlight},
         {"av29_freeze_phase", test_av29_freeze_phase},
         {"av29_distance", test_av29_distance},

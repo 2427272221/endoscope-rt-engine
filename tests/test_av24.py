@@ -32,7 +32,7 @@ class P31Tests(unittest.TestCase):
     def test_idle_and_measured_zero(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 36)
+            self.assertEqual(health["schema_version"], 37)
             self.assertEqual({k: health[k] for k in bridge.AV24_FIELDS}, dict.fromkeys(bridge.AV24_FIELDS))
         value = bridge.RtTelemetryP31(vascular_density_index=0, frangi_roi_ms=.125)
         self.assertEqual(value.av24_dict(), dict(vascular_density_index=0, frangi_roi_ms=.125))

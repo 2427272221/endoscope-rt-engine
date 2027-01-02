@@ -619,17 +619,33 @@ inline void append_p36_json(Output out, const InstrumentStats& t) {
         std::format_to(out, R"(,"tool_lesion_distance_mm":null,"tool_boundary_x":null,"tool_boundary_y":null)");
 }
 
+template<class Output>
+inline void append_p37_json(Output out, const LumenStats& s) {
+    std::format_to(out, R"(,"lumen_coverage_pct":{},"lumen_keyframes_count":{},"lumen_mosaic_ns":{},"lumen_mt_enabled":{})",
+                   s.lumen_coverage_pct, s.lumen_keyframes_count, s.lumen_mosaic_ns, s.lumen_mt_enabled);
+    const auto& p = s.phenotype;
+    if (p.paris_class_code && p.nice_class_code)
+        std::format_to(out, R"(,"paris_class_code":{},"nice_class_code":{})", p.paris_class_code, p.nice_class_code);
+    else
+        std::format_to(out, R"(,"paris_class_code":null,"nice_class_code":null)");
+    std::format_to(out, R"(,"lumen_grid":[)");
+    for (std::size_t i = 0; i < s.lumen_grid.size(); ++i)
+        std::format_to(out, "{}{}", i ? "," : "", s.lumen_grid[i]);
+    std::format_to(out, "]");
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
                                      const LumenOptics& optics = {}, const WorkflowStats& workflow = {},
-                                     const InstrumentStats& instrument = {}) {
+                                     const InstrumentStats& instrument = {}, const LumenStats& lumen = {}) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":36");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":37");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
     append_p35_json(std::back_inserter(json), workflow);
     append_p36_json(std::back_inserter(json), instrument);
+    append_p37_json(std::back_inserter(json), lumen);
     json += '}';
     return json;
 }

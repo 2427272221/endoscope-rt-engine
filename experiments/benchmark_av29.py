@@ -65,7 +65,7 @@ def replay(directory, path, count, enabled, injected):
         for i in range(count):
             require(core.step() == RT_RC_OK and core.poll_latest_view().frame_index == i, "frame gap")
             t, h = core.telemetry(), core.health()
-            require(h["schema_version"] == 36 and t.pts_us == i * 40000, "schema or clock")
+            require(h["schema_version"] == 37 and t.pts_us == i * 40000, "schema or clock")
             require(not (t.bypass_active or t.frame_infer_skipped or t.governor_level), "degraded replay")
             obs = core.av29_telemetry()
             for k, v in obs.items():

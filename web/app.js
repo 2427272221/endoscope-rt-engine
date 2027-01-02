@@ -735,6 +735,10 @@
     interlockState: document.getElementById("interlockState"),
     lesionDiameter: document.getElementById("lesionDiameter"),
     toolState: document.getElementById("toolState"),
+    lumenCoveragePct: document.getElementById("lumenCoveragePct"),
+    lumenKeyframesCount: document.getElementById("lumenKeyframesCount"),
+    parisClassCode: document.getElementById("parisClassCode"),
+    niceClassCode: document.getElementById("niceClassCode"),
     toolDistance: document.getElementById("toolDistance"),
     toolFreeze: document.getElementById("toolFreeze"),
     lesionArea: document.getElementById("lesionArea"),
@@ -1061,6 +1065,41 @@
         (100 * x).toFixed(1) + "% / " + (100 * y).toFixed(1) + "%" : "已检出",
       distance: tip && Number.isFinite(mm) && mm >= 0 ? mm.toFixed(2) + " mm" : "--",
     };
+  }
+
+  function mosaicReadout(frame) {
+    const pct = frame?.lumen_coverage_pct, count = frame?.lumen_keyframes_count;
+    const a = frame?.paris_class_code, b = frame?.nice_class_code;
+    const paired = !nativeFlag(frame?.bypass_active) && [1, 2].includes(a) && [1, 2, 3].includes(b);
+    return {
+      coverage: Number.isFinite(pct) && pct >= 0 && pct <= 100 ? pct.toFixed(2) + "%" : "--",
+      count: Number.isSafeInteger(count) && count >= 0 ? String(count) : "--",
+      paris: paired ? (a === 1 ? "0-Ip/Is" : "0-IIa") : "--",
+      nice: paired ? "NICE-" + b : "--",
+    };
+  }
+
+  function mosaicGrid(frame) {
+    const grid = frame?.lumen_grid;
+    return Array.isArray(grid) && grid.length === 24 &&
+      grid.every(row => Number.isSafeInteger(row) && row >= 0 && row < 2 ** 36) ? grid : null;
+  }
+
+  function mosaicReport(frame) {
+    const s = mosaicReadout(frame), grid = mosaicGrid(frame);
+    const cells = ["", ""];
+    // A flat map keeps every sector visible on an offline page, including the far side.
+    grid?.forEach((bits, layer) => {
+      for (let i = 0; i < 36; ++i)
+        cells[Math.floor(bits / 2 ** i) % 2] += "M" + (layer * 14) + " " + (i * 5) + "h13v4h-13Z";
+    });
+    const map = !grid ? "" : '<svg viewBox="0 0 336 180" role="img" aria-label="36 扇区 × 24 深度层" style="width:100%;max-width:580px">' +
+      '<path fill="#b3783e" d="' + cells[0] + '"/><path fill="#32ccb9" d="' + cells[1] + '"/></svg>' +
+      '<p>横轴为相对深度，纵轴为顺时针扇区。青色已覆盖，琥珀色未覆盖。</p>';
+    return '<section id="mosaicReport" class="report-card"><h2>管腔覆盖拼图与联合研究表型</h2>' +
+      '<p>累计覆盖 ' + s.coverage + ' · 空间关键帧 ' + s.count + ' · Paris ' + s.paris + ' · NICE ' + s.nice +
+      (instrumentReadout(frame).frozen ? ' · 器械交互冻结' : '') + '</p>' + map +
+      '<p>基于亮度梯度、色度及 Frangi VDI 的二维研究代理。未经病理金标准或双目几何标定验证。</p></section>';
   }
 
   function instrumentReport(frame) {
@@ -1434,6 +1473,12 @@
     dom.toolState.dataset.present = String(tool.present);
     dom.toolDistance.textContent = tool.distance;
     dom.toolFreeze.hidden = !tool.frozen;
+    const mosaic = mosaicReadout(frame);
+    dom.lumenCoveragePct.textContent = mosaic.coverage;
+    dom.lumenKeyframesCount.textContent = mosaic.count;
+    dom.parisClassCode.textContent = mosaic.paris;
+    dom.niceClassCode.textContent = mosaic.nice;
+    dom.parisClassCode.dataset.frozen = dom.niceClassCode.dataset.frozen = String(tool.frozen);
     updateNavigation(frame);
     updateLumen(frame);
     const events = eventReadout(frame);
@@ -1730,7 +1775,7 @@
         if (this.panel.dataset.rim !== rim) this.panel.dataset.rim = rim;
         if (this.status.textContent !== label) this.status.textContent = label;
       }
-      this.source = { image: view.image, frame, lumen: lumenSnapshot(frame), x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
+      this.source = { image: view.image, frame, lumen: lumenSnapshot(frame), grid: mosaicGrid(frame), x, y, scale, width, height, canvas: view.canvas, dpr: view.dpr };
       if (!this.effects.checked) return;
       this.lumenDirty = true;
       const events = this.pendingEvents.get(frame.frame_index);
@@ -1751,7 +1796,7 @@
       if (point) this.metrics.textContent = `Depth ${point.z.toFixed(1)} mm · Arc ${point.arc.toFixed(1)} px · Uncovered ${blindSpotNames(point.mask).join("/") || "none"}`;
       this.lumenDirty = false;
       observedPerformance.lumenPaints += 1;
-      if (anchor && this.mode.value !== "sweep") observedPerformance.anchorPaints += 1;
+      if (anchor && this.mode.value !== "sweep" && this.mode.value !== "mosaic") observedPerformance.anchorPaints += 1;
     }
 
     drawOptics(now) {
@@ -5866,6 +5911,7 @@
       ${safetyReport(qc)}
       ${navigationReport(qc)}
       ${lumenReport(qc)}
+      ${mosaicReport(qc)}
       ${workflowReport(qc)}
       ${eventReport(qc)}
       ${instrumentReport(qc)}
