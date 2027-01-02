@@ -2373,6 +2373,79 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av29(archive_path):
+    """按逐帧记录复算。相同来源重复运行不追加，已有行和列保持原值。"""
+    from experiments.benchmark_av29 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = "金属高光与轴向几何启发式检测，未经真实手术器械像素真值标定。"
+    rows = [dict(r, experiment="av29", phase="P36", source=source,
+                 scope="aggregate" if r["video"] == "all_4" else "video",
+                 model=data["model"], schema_version=36, detect_interval=1, active_ep="cpu",
+                 threshold=data["threshold"], limitations=limit) for r in data["results"]]
+    off, on = rows[:2]
+    shifts = markdown_table(
+        ["冻结窗口", "关闭时最大偏移", "开启时最大偏移", "抑制率", "有效帧 关 / 开"],
+        [[label, f'{off[key + "_max_shift"]:.6f}', f'{on[key + "_max_shift"]:.6f}',
+          f'{on[key + "_suppression_pct"]:.2f}%', f'{off[key + "_valid"]} / {on[key + "_valid"]}']
+         for key, label in (("area", "投影面积 mm²"), ("irregularity", "不规则度"), ("vdi", "VDI"))])
+    controls = markdown_table(
+        ["原始视频", "帧数", "检出帧", "表观误检率", "冻结帧", "保护器 µs/帧", "回放耗时 s"],
+        [[r["video"], str(r["frames_captured"]), str(r["tool_frames"]), f'{r["tool_fpr_pct"]:.4f}%',
+          str(r["frozen_frames"]), f'{r["guard_us"]:.2f}', f'{r["elapsed_s"]:.3f}'] for r in rows[2:]])
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 41. AV-29 / P36 器械交互与定量冻结", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.34 AV-29 / P36 器械交互与定量冻结", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 29, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧数值归档]({link})。InstrumentGuard 默认开启，使用纯 C++ 与已有 OpenCV，无需器械分割权重。{limit}仅供教学研究，不能用于临床避碰或切除决策。
+
+在 `102.mp4` 前 {data["frames"]} 帧上，以 FFV1 无损保存同一段渐进伸入序列。第 {data["injection"][0]}–{data["injection"][1]-1} 帧加入水平金属杆、高光芯线和钳口，随后移除。关闭与开启各独立回放一次。两组取保护开启时的 {on["contact_frames"]} 个交互帧，用同一目标接触前最近的有效非低置信实测值（第 {on["reference_frame"]} 帧，从 0 计）作为共同基线。最大偏移为有效帧与该基线的最大绝对差，缺测不补零。抑制率为 1 减去开启与关闭时的偏移之比。冻结直接复用基线，零偏移只说明保持功能生效。运动和分割本身也会改变关闭组读数。
+
+{shifts}
+
+- 注入检出 {on["detected_frames"]}/{on["injected_frames"]} 帧，进入干预阶段 {on["intervention_frames"]} 帧。尖端平均欧氏误差 {on["tip_mae_px"]:.3f} px，最大 {on["tip_max_px"]:.3f} px。可测 {on["distance_frames"]} 帧，距离 MAE {on["distance_mae_mm"]:.4f} mm，最大 {on["distance_max_mm"]:.4f} mm。参考值由已知注入尖端到同帧输出轮廓的独立点到多边形计算获得。模拟内参 fx = fy = 500 px、主点 (280, 240)、零畸变、工作距离 30 mm。该比较无法衡量真实轮廓、深度或标定误差。
+- 合成序列保护器均耗 {on["guard_us"]:.2f} µs/帧，整段回放关闭 {off["elapsed_s"]:.3f} s、开启 {on["elapsed_s"]:.3f} s。原生计时覆盖检测、交互判定、测距与基线维护。回放计时含逐帧推理、轮询、健康检查和 EOF 排空，不含启动和生成视频。两次单独回放的耗时差受调度和异步分割影响。
+- 原始 LDPolypVideo 按无器械假设统计检出帧占比。四段均为 560×480、25 FPS，`{data["model"]}`，CPU 双线程，阈值 {data["threshold"]}，逐帧推理。初次回放中 `103.mp4` 的弯曲亮带触发过一次误检。下表为增加方向矩形填充率筛选后的同集复测，四段参与调试，不能代表独立测试集性能。
+
+{controls}
+
+**接口与边界**
+
+- 圆形视野内筛选低饱和亮芯线，检查边缘连通性、长宽比和沿轴高光连续性。可由调用方提供 `InstrumentHead` 接入可选 ONNX 头。暗色、偏色、弯曲、截断和多个器械均可能失检，强反光可能误检。器械在场驱动既有阶段机，连续至少 3 帧且满 120 ms 后进入 `INTERVENTION`（4）。
+- 杆身穿过锁定框或尖端接近框边（芯线半宽至少 2 px，另加短边的 10%）立即冻结。框收缩时也检查仍相交的最近无遮挡框。暂停新 ROI 分割和 VDI 计算，复用同锁定 ID 的稳定形态量（含等效直径）和 VDI。无基线按原有缺测规则显示，换锁、换病例及旁路清空。VDI 冻结时 `frangi_roi_ms` 为 0。
+- `tool_lesion_distance_mm` 是去径向畸变后在名义工作平面上到闭合轮廓各线段的最小无符号距离。尖端在内部时仍计算至边界的距离。无器械、无实测锁定、无有效配对轮廓或无内参时缺测。分割轮廓沿用已有的 12 帧时效限制。使用 `--camera-fx`、`--camera-fy`、`--camera-cx`、`--camera-cy`、`--camera-dist-k1`、`--camera-dist-k2`、`--working-dist-mm` 配置。
+- `RtTelemetryP36` 4112 B 保留 P35 的 4088 B 前缀。`rt_engine_poll_latest_view_p36`、Schema 36 和帧包提供 `tool_present`、`tool_interaction_active`、`tool_tip_x`、`tool_tip_y` 与 `tool_lesion_distance_mm`。坐标按画面宽高归一化，缺测为 ABI −1、JSON null。驾驶舱准星与连线使用同帧投影端点，离线 Export Summary HTML 同步冻结状态。
+- 二进制 TID 1500 SR 与 FHIR R4 Bundle 使用 99RT 本地数值编码。SR 省略缺测 NUM 并写入说明，FHIR 使用 `dataAbsentReason`。OpenIGTLink v3 在原 `PolypMemory` POINT 列表追加 `ToolTip`，组名 `Tool/Live/数值mm` 或 `Tool/Frozen/数值mm`，缺测写 `NAmm`，无器械时省略该点。位置沿用图像平面的近似 RAS 变换。此为研究扩展，未做完整标准符合性验证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av29.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av29-archive {source}
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av29" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            not all(record[k] == str(v) for k, v in row.items()) for row, record in zip(rows, published)):
+        raise ValueError("AV-29 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-29 归档完成，共 {count} 条记录")
+
+
 def refresh_av28(archive_path):
     """核对逐帧证据，按来源去重追加。历史列和值一并保留。"""
     from experiments.benchmark_av28 import PHASES, validate
@@ -3297,6 +3370,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av29-archive":
+        refresh_av29(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av28-archive":
         refresh_av28(Path(sys.argv[2]))
         return

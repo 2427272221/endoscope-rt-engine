@@ -869,6 +869,20 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p35(
     void* engine, RtTelemetryP35* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P36, 4112 bytes. Normalized tip and nominal plane distance use -1 for missing. */
+typedef struct RtTelemetryP36 {
+    RtTelemetryP35 p35;
+    int32_t tool_present, tool_interaction_active;
+    float tool_tip_x, tool_tip_y;
+    double tool_lesion_distance_mm;
+} RtTelemetryP36;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p36(
+    void* engine, RtTelemetryP36* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Enabled by default. Stopped engines only, for paired replay. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_instrument_guard(void* engine, int32_t enabled);
 /* JSON is borrowed until the next call on this thread. Reset preserves the phase clock. */
 RT_CORE_API const char* RT_CORE_CALL rt_engine_get_photodoc_json(void* engine);
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_reset_photodoc(void* engine);

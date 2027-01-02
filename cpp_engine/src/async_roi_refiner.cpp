@@ -291,7 +291,7 @@ int AsyncRoiRefiner::backend() const {
 }
 
 RefinedMask AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& frame,
-                                     int level, int optical_modality) {
+                                     int level, int optical_modality, bool submit) {
     RefinedMask result{};
     result.governor_level = level;
     if (!impl_) return result;
@@ -313,7 +313,7 @@ RefinedMask AsyncRoiRefiner::update(const cv::Mat& bgr, const TrackerFrame& fram
     const auto box = cv::Rect(cv::Point(cvFloor(b.x1), cvFloor(b.y1)),
                               cv::Point(cvCeil(b.x2), cvCeil(b.y2))) & bounds;
     if (box.width < 4 || box.height < 4) return result;
-    if (frame.frame_index - state.last_index >= (level ? 8 : 3)) {
+    if (submit && frame.frame_index - state.last_index >= (level ? 8 : 3)) {
         const auto roi = padded_roi(box, bounds, backend());
         state.requests.post(std::make_unique<Request>(Request{
             bgr(roi).clone(), box - roi.tl(), id, frame.frame_index,

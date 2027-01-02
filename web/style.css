@@ -481,6 +481,11 @@ th { position: sticky; top: 0; background: var(--bg-hover); color: var(--soft); 
 #bbpsScore[data-low="true"] { color:#ffd897; background:#493318; }
 #cleanlinessAlert { margin:8px 0; color:#ffd897; font-size:12px; }
 .event-panel .research-note { margin:0; line-height:1.5; }
+.instrument-readout { margin-top:10px; padding:8px 0; border-block:1px solid #25464b; }
+.instrument-readout .safety-line + .safety-line { margin-top:6px; }
+#toolState[data-present="true"], #toolDistance { color:#79f6e4; font-variant-numeric:tabular-nums; }
+#toolFreeze { margin:8px 0 0; padding:6px 8px; border:1px solid #925c29; border-radius:5px;
+  color:#ffcf91; background:#30251c; font-size:12px; line-height:1.5; }
 .clinical-panel .research-note { margin:8px 0 0; line-height:1.5; }
 .clinical-panel .resource-readout strong, .loupe-stats { font-variant-numeric:tabular-nums; }
 .loupe-stats { font:11px/1.5 ui-monospace,monospace; color:#95ddd8; text-wrap:balance; }

@@ -604,15 +604,32 @@ inline void append_p35_json(Output out, const WorkflowStats& s) {
                    s.autodoc_captured_count, s.workflow_phase_ns);
 }
 
+template<class Output>
+inline void append_p36_json(Output out, const InstrumentStats& t) {
+    std::format_to(out, R"(,"tool_present":{},"tool_interaction_active":{},"instrument_guard_ns":{})",
+                   static_cast<int>(t.tool_present), static_cast<int>(t.tool_interaction_active), t.instrument_guard_ns);
+    if (t.tool_present)
+        std::format_to(out, R"(,"tool_tip_x":{},"tool_tip_y":{})", t.tool_tip_x, t.tool_tip_y);
+    else
+        std::format_to(out, R"(,"tool_tip_x":null,"tool_tip_y":null)");
+    if (t.tool_lesion_distance_mm >= 0)
+        std::format_to(out, R"(,"tool_lesion_distance_mm":{},"tool_boundary_x":{},"tool_boundary_y":{})",
+                       t.tool_lesion_distance_mm, t.tool_boundary_x, t.tool_boundary_y);
+    else
+        std::format_to(out, R"(,"tool_lesion_distance_mm":null,"tool_boundary_x":null,"tool_boundary_y":null)");
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
-                                     const LumenOptics& optics = {}, const WorkflowStats& workflow = {}) {
+                                     const LumenOptics& optics = {}, const WorkflowStats& workflow = {},
+                                     const InstrumentStats& instrument = {}) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":35");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":36");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
     append_p35_json(std::back_inserter(json), workflow);
+    append_p36_json(std::back_inserter(json), instrument);
     json += '}';
     return json;
 }

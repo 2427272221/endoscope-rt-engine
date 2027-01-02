@@ -19,6 +19,9 @@ struct IgtlPoint {
     bool ghost;
     std::array<float, 3> position;
     float radius;
+    bool tool = false;
+    bool frozen = false;
+    double distance_mm = -1;
 };
 
 struct IgtlFrame {

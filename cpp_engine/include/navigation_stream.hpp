@@ -1,6 +1,7 @@
 #pragma once
 
 #include "openigtl_server.hpp"
+#include "instrument_guard.hpp"
 #include "polyp_memory_tracker.hpp"
 
 #include <algorithm>
@@ -29,7 +30,8 @@ public:
 
     void publish(OpenIgtlServer& server, const cv::Mat& image, const TrackerFrame& frame,
                  const SweepStats& sweep, const RtPhysicalSize& physical,
-                 const RtLesionMemory& memory, std::int64_t pts_us, bool bypass, bool send_frame = true) {
+                 const RtLesionMemory& memory, std::int64_t pts_us, bool bypass, bool send_frame = true,
+                 const InstrumentStats& tool = {}) {
         if (previous_ > pts_us) reset();
         const float w = static_cast<float>(image.cols), h = static_cast<float>(image.rows);
         const float diagonal = frame.fov_diag > 0 ? frame.fov_diag : std::hypot(w, h);
@@ -45,7 +47,7 @@ public:
         const float c = static_cast<float>(std::cos(yaw_)), s = static_cast<float>(std::sin(yaw_));
         const float tx = static_cast<float>(x_), ty = static_cast<float>(y_);
         const float z = static_cast<float>(sweep.sweep_depth_mm);
-        std::array<IgtlPoint, RT_MAX_TRACKS + RT_MAX_GHOSTS> points{};
+        std::array<IgtlPoint, RT_MAX_TRACKS + RT_MAX_GHOSTS + 1> points{};
         std::size_t count = 0;
         std::erase_if(last_, [pts_us](const auto& pair) { return pts_us - pair.second.pts_us > 15000000; });
         for (std::uint32_t i = 0; !bypass && i < memory.link_count && i < RT_MAX_TRACKS; ++i) {
@@ -69,6 +71,12 @@ public:
             points[count++].ghost = true;
         }
         if (!send_frame) return;
+        if (!bypass && tool.tool_present) {
+            const float u = (tool.tool_tip_x - .5f) * w * spacing;
+            const float v = (.5f - tool.tool_tip_y) * h * spacing;
+            points[count++] = {0, false, {tx + c*u - s*v, ty + s*u + c*v, z}, 0, true,
+                               tool.tool_interaction_active, tool.tool_lesion_distance_mm};
+        }
         server.publish({static_cast<std::uint32_t>(frame.frame_index), OpenIgtlServer::timestamp(),
                         image.cols, image.rows, image.step[0], image.data, spacing,
                         {c, s, 0, -s, c, 0, 0, 0, 1, tx, ty, z}, std::span(points).first(count)});

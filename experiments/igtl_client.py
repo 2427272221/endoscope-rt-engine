@@ -75,7 +75,7 @@ def _name(value):
     return value.rstrip(b"\0").decode("ascii")
 
 
-def decode(messages, frame, width=560, height=480):
+def decode(messages, frame, width=560, height=480, tools=None):
     require(len(messages) == 3, "missing message")
     payloads = []
     for (header, body), expected in zip(messages, TYPES):
@@ -108,6 +108,16 @@ def decode(messages, frame, width=560, height=480):
 
     landmarks = {}
     for name, group, r, g, b, alpha, x, y, z, radius, owner in POINT.iter_unpack(points):
+        if _name(name) == "ToolTip":
+            prefix, state, distance = _name(group).split("/")
+            require(prefix == "Tool" and state in ("Live", "Frozen") and distance.endswith("mm"), "tool state")
+            mm = None if distance == "NAmm" else float(distance[:-2])
+            require(mm is None or (math.isfinite(mm) and mm >= 0), "tool distance")
+            require(not _name(owner) and radius == 0 and all(map(math.isfinite, (x, y, z))) and
+                    (r, g, b, alpha) == (255, 151, 85, 255), "tool POINT")
+            if tools is not None:
+                tools.append(((x, y, z), state == "Frozen", mm))
+            continue
         ghost = _name(group) == "Ghost"
         require(_name(group) in ("Ghost", "Locked") and not _name(owner), "POINT group")
         require((r, g, b, alpha) == ((255, 191, 96, 255) if ghost else (49, 222, 197, 255)), "POINT color")

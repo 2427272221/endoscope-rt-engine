@@ -1871,6 +1871,10 @@ void test_av28_special_phases();
 void test_av28_replacement();
 void test_av28_multiple_targets();
 void test_av28_reports();
+void test_av29_highlight();
+void test_av29_freeze_phase();
+void test_av29_distance();
+void test_av29_reports();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1956,6 +1960,10 @@ int main(int argc, char** argv) {
         {"av28_replacement", test_av28_replacement},
         {"av28_multiple_targets", test_av28_multiple_targets},
         {"av28_reports", test_av28_reports},
+        {"av29_highlight", test_av29_highlight},
+        {"av29_freeze_phase", test_av29_freeze_phase},
+        {"av29_distance", test_av29_distance},
+        {"av29_reports", test_av29_reports},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

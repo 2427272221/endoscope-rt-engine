@@ -734,6 +734,9 @@
     interlockAlert: document.getElementById("interlockAlert"),
     interlockState: document.getElementById("interlockState"),
     lesionDiameter: document.getElementById("lesionDiameter"),
+    toolState: document.getElementById("toolState"),
+    toolDistance: document.getElementById("toolDistance"),
+    toolFreeze: document.getElementById("toolFreeze"),
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
     opticsToggle: document.getElementById("opticsToggle"),
@@ -1047,11 +1050,84 @@
 
   const sweepPath = [];
   const clinicalPending = new Set();
+  function instrumentReadout(frame) {
+    const present = nativeFlag(frame?.bypass_active) ? null : nativeFlag(frame?.tool_present);
+    const frozen = present === true && nativeFlag(frame?.tool_interaction_active) === true;
+    const x = frame?.tool_tip_x, y = frame?.tool_tip_y, mm = frame?.tool_lesion_distance_mm;
+    const tip = present && [x, y].every(v => Number.isFinite(v) && v >= 0 && v <= 1);
+    return {
+      present, frozen, tip, x, y,
+      label: present === null ? "等待遥测" : !present ? "未检出" : tip ?
+        (100 * x).toFixed(1) + "% / " + (100 * y).toFixed(1) + "%" : "已检出",
+      distance: tip && Number.isFinite(mm) && mm >= 0 ? mm.toFixed(2) + " mm" : "--",
+    };
+  }
+
+  function instrumentReport(frame) {
+    const t = instrumentReadout(frame), s = clinicalSnapshot(frame);
+    return '<section class="report-card" id="instrumentReport"><h2>器械与病灶边距</h2><p>尖端 X / Y ' +
+      t.label + ' · 至轮廓边界 ' + t.distance + '</p><p>' +
+      (t.frozen ? "器械遮挡保护：形态学读数已冻结" : t.present === null ? "等待遥测" : "未冻结") +
+      ' · 投影面积 ' + (s.lesion_area_mm2?.toFixed(2) ?? "--") + ' mm² · 不规则度 ' +
+      (s.lesion_irregularity_index?.toFixed(3) ?? "--") + ' · VDI ' + vesselReadout(s).density +
+      '</p><p>几何高光启发式检测。距离基于名义工作平面，仅供研究。</p></section>';
+  }
+
+  function drawInstrument(ctx, frame, left, top, width, height) {
+    const t = instrumentReadout(frame);
+    if (!t.tip) return;
+    const x = left + t.x * width, y = top + t.y * height;
+    const color = t.frozen ? "#ffb461" : "#79f6e4";
+    ctx.save();
+    ctx.beginPath(); ctx.rect(left, top, width, height); ctx.clip();
+    ctx.strokeStyle = color;
+    ctx.shadowColor = "#031017";
+    ctx.shadowBlur = 3;
+    ctx.lineWidth = 1.7;
+    if (t.distance !== "--" && pairedMask(frame) && validContour(frame.contour)) {
+      // The engine measures in the calibrated plane. Older packets only have the screen polygon.
+      let best = Infinity, bx, by;
+      const polygon = frame.contour;
+      if ([frame.tool_boundary_x, frame.tool_boundary_y].every(v => Number.isFinite(v) && v >= 0 && v <= 1)) {
+        bx = left + frame.tool_boundary_x * width;
+        by = top + frame.tool_boundary_y * height;
+      } else {
+        for (let i = 0; i < polygon.length; i++) {
+          const [ax, ay] = polygon[i], [ex, ey] = polygon[(i + 1) % polygon.length];
+          const u = left + ax * width, v = top + ay * height;
+          const dx = (ex - ax) * width, dy = (ey - ay) * height;
+          const k = Math.max(0, Math.min(1, ((x - u) * dx + (y - v) * dy) / (dx * dx + dy * dy || 1)));
+          const px = u + k * dx, py = v + k * dy, d = (x - px) ** 2 + (y - py) ** 2;
+          if (d < best) { best = d; bx = px; by = py; }
+        }
+      }
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(bx, by); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(bx, by, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "bold 12px ui-monospace, Consolas, monospace";
+      const w = ctx.measureText(t.distance).width + 14;
+      const tx = Math.max(left, Math.min(left + width - w, (x + bx - w) / 2));
+      const ty = Math.max(top, Math.min(top + height - 21, y < top + 39 ? y + 15 : y - 36));
+      ctx.fillStyle = "rgba(4, 18, 26, .92)"; ctx.fillRect(tx, ty, w, 21);
+      ctx.fillStyle = color; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(t.distance, tx + 7, ty + 11);
+    }
+    ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2);
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      ctx.moveTo(x + 5 * dx, y + 5 * dy); ctx.lineTo(x + 13 * dx, y + 13 * dy);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function clinicalSnapshot(frame) {
     const diameter = frame?.lesion_diameter_mm, area = frame?.lesion_area_mm2;
     const index = frame?.lesion_irregularity_index;
     const vdi = frame?.vascular_density_index, ms = frame?.frangi_roi_ms;
-    const vessels = Number.isFinite(vdi) && vdi >= 0 && vdi <= 1 && Number.isFinite(ms) && ms > 0;
+    const vessels = Number.isFinite(vdi) && vdi >= 0 && vdi <= 1 && Number.isFinite(ms) &&
+      (ms > 0 || (ms === 0 && instrumentReadout(frame).frozen));
     const measured = Number.isFinite(diameter) && diameter > 0 && Number.isFinite(area) && area > 0;
     return {
       clinical_interlock_active: nativeFlag(frame?.clinical_interlock_active),
@@ -1068,7 +1144,7 @@
     const vdi = snapshot.vascular_density_index, ms = snapshot.frangi_roi_ms;
     return {
       density: vdi === null ? "--" : (vdi * 100).toFixed(2) + "%",
-      timing: ms === null ? "--" : ms.toFixed(3) + " ms",
+      timing: ms === null ? "--" : ms === 0 ? "已冻结" : ms.toFixed(3) + " ms",
     };
   }
 
@@ -1353,6 +1429,11 @@
 
   function updateClinical(frame) {
     updateWorkflow(frame);
+    const tool = instrumentReadout(frame);
+    dom.toolState.textContent = tool.label;
+    dom.toolState.dataset.present = String(tool.present);
+    dom.toolDistance.textContent = tool.distance;
+    dom.toolFreeze.hidden = !tool.frozen;
     updateNavigation(frame);
     updateLumen(frame);
     const events = eventReadout(frame);
@@ -1713,6 +1794,7 @@
         if (this.pointer && px >= 0 && px < width && py >= 0 && py < height) this.drawLoupe(source, px, py);
         else if (target?.track.state === 1 && nativeFlag(target.track.observed)) this.drawLoupe(source, target.x, target.y);
       }
+      drawInstrument(ctx, frame, x, y, width * scale, height * scale);
       ctx.restore();
       return Boolean(motion && (ellipse || heat));
     }
@@ -2267,6 +2349,8 @@
       ctx.drawImage(this.image, offsetX, offsetY, drawWidth, drawHeight);
       if (!opticalCockpit || opticalCockpit.effects.checked) this.drawOverlay(ctx, offsetX, offsetY, scale, imageWidth, imageHeight);
       if (this.side === "right") {
+        if (!opticalCockpit || !opticalCockpit.effects.checked)
+          drawInstrument(ctx, this.overlay, offsetX, offsetY, drawWidth, drawHeight);
         opticalCockpit?.setView(this, offsetX, offsetY, scale, imageWidth, imageHeight);
         observedPerformance.drawMs += performance.now() - start;
       }
@@ -5784,6 +5868,7 @@
       ${lumenReport(qc)}
       ${workflowReport(qc)}
       ${eventReport(qc)}
+      ${instrumentReport(qc)}
       ${vesselReport(qc)}
       ${sweepReport(qc)}
       ${opticalReport(opticalCockpit?.keyframes, escapeHtml)}

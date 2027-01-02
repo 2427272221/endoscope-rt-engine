@@ -1369,6 +1369,43 @@ cpp_engine/build/rt_engine_cli.exe --serve --port 2002 --web-dir web --igtl-port
 .venv/Scripts/python.exe experiments/run_ablation.py --av28-archive experiments/av28_20270102T045815072959Z.json
 ```
 
+## 41. AV-29 / P36 器械交互与定量冻结
+
+[逐帧数值归档](av29_20270102T073151661927Z.json)。InstrumentGuard 默认开启，使用纯 C++ 与已有 OpenCV，无需器械分割权重。金属高光与轴向几何启发式检测，未经真实手术器械像素真值标定。仅供教学研究，不能用于临床避碰或切除决策。
+
+在 `102.mp4` 前 68 帧上，以 FFV1 无损保存同一段渐进伸入序列。第 37–59 帧加入水平金属杆、高光芯线和钳口，随后移除。关闭与开启各独立回放一次。两组取保护开启时的 11 个交互帧，用同一目标接触前最近的有效非低置信实测值（第 41 帧，从 0 计）作为共同基线。最大偏移为有效帧与该基线的最大绝对差，缺测不补零。抑制率为 1 减去开启与关闭时的偏移之比。冻结直接复用基线，零偏移只说明保持功能生效。运动和分割本身也会改变关闭组读数。
+
+| 冻结窗口 | 关闭时最大偏移 | 开启时最大偏移 | 抑制率 | 有效帧 关 / 开 |
+| --- | --- | --- | --- | --- |
+| 投影面积 mm² | 9.465107 | 0.000000 | 100.00% | 7 / 11 |
+| 不规则度 | 0.255923 | 0.000000 | 100.00% | 7 / 11 |
+| VDI | 0.659836 | 0.000000 | 100.00% | 7 / 11 |
+
+- 注入检出 23/23 帧，进入干预阶段 23 帧。尖端平均欧氏误差 2.000 px，最大 2.000 px。可测 22 帧，距离 MAE 0.0930 mm，最大 0.1200 mm。参考值由已知注入尖端到同帧输出轮廓的独立点到多边形计算获得。模拟内参 fx = fy = 500 px、主点 (280, 240)、零畸变、工作距离 30 mm。该比较无法衡量真实轮廓、深度或标定误差。
+- 合成序列保护器均耗 980.17 µs/帧，整段回放关闭 3.870 s、开启 4.153 s。原生计时覆盖检测、交互判定、测距与基线维护。回放计时含逐帧推理、轮询、健康检查和 EOF 排空，不含启动和生成视频。两次单独回放的耗时差受调度和异步分割影响。
+- 原始 LDPolypVideo 按无器械假设统计检出帧占比。四段均为 560×480、25 FPS，`polyp_best_int8_qdq.onnx`，CPU 双线程，阈值 0.15，逐帧推理。初次回放中 `103.mp4` 的弯曲亮带触发过一次误检。下表为增加方向矩形填充率筛选后的同集复测，四段参与调试，不能代表独立测试集性能。
+
+| 原始视频 | 帧数 | 检出帧 | 表观误检率 | 冻结帧 | 保护器 µs/帧 | 回放耗时 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 101.mp4 | 181 | 0 | 0.0000% | 0 | 910.33 | 9.400 |
+| 102.mp4 | 242 | 0 | 0.0000% | 0 | 781.53 | 12.651 |
+| 103.mp4 | 132 | 0 | 0.0000% | 0 | 749.37 | 5.552 |
+| 117.mp4 | 59 | 0 | 0.0000% | 0 | 637.07 | 2.589 |
+| all_4 | 614 | 0 | 0.0000% | 0 | 798.70 | 30.193 |
+
+**接口与边界**
+
+- 圆形视野内筛选低饱和亮芯线，检查边缘连通性、长宽比和沿轴高光连续性。可由调用方提供 `InstrumentHead` 接入可选 ONNX 头。暗色、偏色、弯曲、截断和多个器械均可能失检，强反光可能误检。器械在场驱动既有阶段机，连续至少 3 帧且满 120 ms 后进入 `INTERVENTION`（4）。
+- 杆身穿过锁定框或尖端接近框边（芯线半宽至少 2 px，另加短边的 10%）立即冻结。框收缩时也检查仍相交的最近无遮挡框。暂停新 ROI 分割和 VDI 计算，复用同锁定 ID 的稳定形态量（含等效直径）和 VDI。无基线按原有缺测规则显示，换锁、换病例及旁路清空。VDI 冻结时 `frangi_roi_ms` 为 0。
+- `tool_lesion_distance_mm` 是去径向畸变后在名义工作平面上到闭合轮廓各线段的最小无符号距离。尖端在内部时仍计算至边界的距离。无器械、无实测锁定、无有效配对轮廓或无内参时缺测。分割轮廓沿用已有的 12 帧时效限制。使用 `--camera-fx`、`--camera-fy`、`--camera-cx`、`--camera-cy`、`--camera-dist-k1`、`--camera-dist-k2`、`--working-dist-mm` 配置。
+- `RtTelemetryP36` 4112 B 保留 P35 的 4088 B 前缀。`rt_engine_poll_latest_view_p36`、Schema 36 和帧包提供 `tool_present`、`tool_interaction_active`、`tool_tip_x`、`tool_tip_y` 与 `tool_lesion_distance_mm`。坐标按画面宽高归一化，缺测为 ABI −1、JSON null。驾驶舱准星与连线使用同帧投影端点，离线 Export Summary HTML 同步冻结状态。
+- 二进制 TID 1500 SR 与 FHIR R4 Bundle 使用 99RT 本地数值编码。SR 省略缺测 NUM 并写入说明，FHIR 使用 `dataAbsentReason`。OpenIGTLink v3 在原 `PolypMemory` POINT 列表追加 `ToolTip`，组名 `Tool/Live/数值mm` 或 `Tool/Frozen/数值mm`，缺测写 `NAmm`，无器械时省略该点。位置沿用图像平面的近似 RAS 变换。此为研究扩展，未做完整标准符合性验证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av29.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av29-archive experiments/av29_20270102T073151661927Z.json
+```
+
 ## Engineering Limits
 
 - Absolute latency results are host-dependent workstation measurements and were not collected under a hard real-time scheduler.

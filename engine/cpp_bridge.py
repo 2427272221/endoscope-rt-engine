@@ -644,6 +644,9 @@ class RtTelemetryP31(RtTelemetryP30):
     _fields_ = [("vascular_density_index", c_double), ("frangi_roi_ms", c_double)]
 
     def av24_dict(self):
+        if (getattr(self, "tool_interaction_active", 0) and 0 <= self.vascular_density_index <= 1
+                and self.frangi_roi_ms == 0):
+            return dict(vascular_density_index=self.vascular_density_index, frangi_roi_ms=0.0)
         if not 0 <= self.vascular_density_index <= 1 or not 0 < self.frangi_roi_ms < math.inf:
             return dict.fromkeys(AV24_FIELDS)
         return {key: float(getattr(self, key)) for key in AV24_FIELDS}
@@ -718,6 +721,18 @@ class RtTelemetryP35(RtTelemetryP34):
         return {key: getattr(self, key) for key in AV28_FIELDS}
 
 
+class RtTelemetryP36(RtTelemetryP35):
+    _fields_ = [("tool_present", c_int32), ("tool_interaction_active", c_int32),
+                ("tool_tip_x", c_float), ("tool_tip_y", c_float), ("tool_lesion_distance_mm", c_double)]
+
+    def av29_dict(self):
+        return {key: value if value >= 0 else None for key in AV29_FIELDS
+                for value in (getattr(self, key),)}
+
+
+AV29_FIELDS = tuple(key for key, _ in RtTelemetryP36._fields_)
+AV29_IDLE = dict(tool_present=0, tool_interaction_active=0, tool_tip_x=None,
+                 tool_tip_y=None, tool_lesion_distance_mm=None)
 AV28_FIELDS = tuple(key for key, _ in RtTelemetryP35._fields_)
 AV28_IDLE = dict(workflow_phase=0, effective_withdrawal_sec=0.0, autodoc_captured_count=0)
 AV27_FIELDS = tuple(key for key, _ in RtTelemetryP34._fields_)
@@ -738,7 +753,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1136,6 +1151,7 @@ class _CoreLibrary:
             ("rt_engine_get_photodoc_json", [c_void_p], c_char_p),
             ("rt_engine_reset_photodoc", [c_void_p], c_int32),
             ("rt_engine_get_audit_verify_json", [c_void_p], c_char_p),
+            ("rt_engine_configure_instrument_guard", [c_void_p, c_int32], c_int32),
             ("rt_engine_configure_camera_intrinsics", [c_void_p] + [c_double] * 7, c_int32),
         ):
             function = getattr(lib, name, None)
@@ -1630,6 +1646,25 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP35):
             for key, value in AV28_IDLE.items():
                 setattr(self._telemetry, key, value)
+
+        if isinstance(self._telemetry, RtTelemetryP36):
+            for key, value in AV29_IDLE.items():
+                setattr(self._telemetry, key, -1 if value is None else value)
+
+    def av29_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP36):
+                raise CppCoreUnsupportedError("Instrument telemetry requires the P36 DLL")
+            return self._telemetry.av29_dict()
+
+    def configure_instrument_guard(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("instrument_guard must be boolean")
+        with self._lock:
+            name = "rt_engine_configure_instrument_guard"
+            if not hasattr(self._lib, name):
+                raise CppCoreUnsupportedError("Instrument guard requires the P36 DLL")
+            self._check(getattr(self._lib, name)(self._require_handle(), enabled), name)
 
     def av28_telemetry(self):
         with self._lock:

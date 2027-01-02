@@ -352,7 +352,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px,"
               "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index,vascular_density_index,frangi_roi_ms,"
               "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio,"
-              "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns\n";
+              "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns,"
+              "tool_present,tool_interaction_active,tool_tip_x,tool_tip_y,tool_lesion_distance_mm,instrument_guard_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -462,7 +463,14 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
             output << ",,,";
         }
         output << ',' << static_cast<int>(row.workflow.phase) << ',' << row.workflow.effective_withdrawal_sec
-               << ',' << row.workflow.autodoc_captured_count << ',' << row.workflow.workflow_phase_ns << '\n';
+               << ',' << row.workflow.autodoc_captured_count << ',' << row.workflow.workflow_phase_ns;
+        const auto& tool = row.clinical.instrument;
+        output << ',' << tool.tool_present << ',' << tool.tool_interaction_active << ',';
+        if (tool.tool_present) output << tool.tool_tip_x << ',' << tool.tool_tip_y;
+        else output << ',';
+        output << ',';
+        if (tool.tool_lesion_distance_mm >= 0) output << tool.tool_lesion_distance_mm;
+        output << ',' << tool.instrument_guard_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -623,6 +631,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     audit.append("session_started", "offline pipeline");
     ClinicalInterlock interlock;
     VesselnessAnalyzer vesselness;
+    InstrumentGuard instrument;
     WorkflowPhaseEngine workflow;
     AutoPhotoDocManager photos(kFrameWidth, kFrameHeight);
     std::atomic<double> completed_latency_ms{0};
@@ -1620,8 +1629,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         static_cast<double>(slot->infer_done_ns - slot->capture_ns) / 1e6;
                     const auto dispatch_start = steady_now_ns();
                     const int optical_modality = bypass ? 0 : modality_detector.update(bgr, tracked.fov_rect);
+                    auto tool = bypass ? InstrumentStats{} : instrument.detect(bgr, tracked);
                     const auto mask = bypass ? RefinedMask{} : refiner.update(bgr, tracked, config.governor ? governor.level() : 0,
-                                                     optical_modality);
+                                                     optical_modality, !tool.tool_interaction_active);
                     row.refinement = mask;
                     const auto dispatch_end = steady_now_ns();
                     row.gpu_preprocess_active = skipped && previous ? previous->gpu_preprocess_active : slot->gpu_preprocess_active;
@@ -1631,14 +1641,16 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const auto ref = references.find(tracked.frame_index);
                     row.physical = bypass ? RtPhysicalSize{} : calibrator.update(bgr, tracked, scratch.forceps, refiner.backend(),
                         mask.pixels, ref == references.end() ? 0 : ref->second);
-                    const auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
-                    const auto vessels = bypass ? VesselnessStats{} : vesselness.analyze(bgr, mask);
+                    auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
+                    auto vessels = bypass || tool.tool_interaction_active ? VesselnessStats{} :
+                        vesselness.analyze(bgr, mask);
+                    instrument.apply(tool, tracked, mask, bgr.size(), camera, morphology, vessels);
                     auto events = polyp_memory.update(tracked, bgr, slot->source_pts_us,
                         morphology.lesion_diameter_mm, vessels.vascular_density_index);
                     if (!bypass) events.cleanliness = QualityScorer::cleanliness(bgr);
                     acceleration.memory = polyp_memory.memory();
                     row.workflow = workflow.observe(tracked, artifact, vessels.vascular_density_index,
-                        !scratch.forceps.empty(), bypass, slot->source_pts_us, video_fps);
+                        tool.tool_present || !scratch.forceps.empty(), bypass, slot->source_pts_us, video_fps);
                     if (!bypass) photos.submit(bgr, tracked, artifact, acceleration.memory,
                                                row.workflow.phase, slot->source_pts_us);
                     row.workflow.autodoc_captured_count = photos.count();
@@ -1649,7 +1661,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const bool limited = interlock.observe(bypass,
                         std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
                         artifact.confidence_scale, audit);
-                    acceleration.clinical = {limited, audit.size(), morphology, vessels, events};
+                    acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool};
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -1709,7 +1721,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const bool navigation_view = igtl.stats().clients != 0;
                     if (config.igtl_port && !navigation_view)
                         navigation.publish(igtl, bgr, tracked, acceleration.sweep, row.physical,
-                                           acceleration.memory, slot->source_pts_us, bypass, false);
+                                           acceleration.memory, slot->source_pts_us, bypass, false, tool);
                     if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || shm ||
                         navigation_view || !config.aux_video.empty()) {
                         auto& p12 = row.health.p12;
@@ -1846,7 +1858,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             OsdCompositor::draw_interlock(rendered);
                         }
                         if (navigation_view) navigation.publish(igtl, rendered.empty() ? display : rendered,
-                            tracked, acceleration.sweep, row.physical, acceleration.memory, slot->source_pts_us, bypass);
+                            tracked, acceleration.sweep, row.physical, acceleration.memory, slot->source_pts_us, bypass, true, tool);
                         acceleration.igtl = igtl.stats();
                         fill_media_stats(row.health);
                         if (rtp || rtsp || clips || mp4_recorder || shm) {
@@ -2193,6 +2205,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     auto navigation_stats = igtl.stats();
     navigation_stats.port = listener;
     acceleration.workflow.autodoc_captured_count = photos.count();
+    summary.av29_json = R"({"schema_version":36)";
+    append_p36_json(std::back_inserter(summary.av29_json), acceleration.clinical.instrument);
+    summary.av29_json += '}';
     summary.av28_json = R"({"schema_version":35)";
     append_p35_json(std::back_inserter(summary.av28_json), acceleration.workflow);
     summary.av28_json += '}';

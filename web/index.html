@@ -356,7 +356,7 @@
             </div>
             <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P35 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P36 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
@@ -365,6 +365,11 @@
               <div>血管密度 VDI <strong id="vascularDensityIndex">--</strong></div>
               <div>Frangi ROI <strong id="frangiRoiMs">--</strong></div>
               <div>审计记录 <strong id="auditLength">--</strong></div>
+            </div>
+            <div class="instrument-readout">
+              <div class="safety-line"><span>器械尖端</span><strong id="toolState" role="status">等待遥测</strong></div>
+              <div class="safety-line"><span>至轮廓边界 · 估算</span><strong id="toolDistance" class="mono">--</strong></div>
+              <p id="toolFreeze" role="status" hidden>器械遮挡保护：形态学读数已冻结</p>
             </div>
             <p class="research-note">仅供研究。未接入测距传感器，名义工作距离下的数值为标定近似值。VDI 为病灶轮廓内暗线响应面积占比，仅反映图像纹理。缺测显示为 --。</p>
             <div class="optics-readout">

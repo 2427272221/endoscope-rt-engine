@@ -19,6 +19,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <format>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -159,9 +160,17 @@ OpenIgtlServer::Bundle OpenIgtlServer::encode(const IgtlFrame& f) {
     floats(transform, f.transform);
     begin_message(points, f, "POINT", "PolypMemory", 136 * f.points.size());
     for (const auto& p : f.points) {
-        fixed(points, (p.ghost ? "Ghost-" : "Lock-") + std::to_string(p.id), 64);
-        fixed(points, p.ghost ? "Ghost" : "Locked", 32);
-        number(points, p.ghost ? 0xffbf60ffu : 0x31dec5ffu, 4);
+        if (p.tool) {
+            // POINT name indicates presence. Keep radius geometric and use the group for state and mm.
+            fixed(points, "ToolTip", 64);
+            const auto distance = p.distance_mm >= 0 ? std::format("{:.8g}", p.distance_mm) : "NA";
+            fixed(points, std::format("Tool/{}/{}mm", p.frozen ? "Frozen" : "Live", distance), 32);
+            number(points, 0xff9755ffu, 4);
+        } else {
+            fixed(points, (p.ghost ? "Ghost-" : "Lock-") + std::to_string(p.id), 64);
+            fixed(points, p.ghost ? "Ghost" : "Locked", 32);
+            number(points, p.ghost ? 0xffbf60ffu : 0x31dec5ffu, 4);
+        }
         floats(points, p.position);
         number(points, std::bit_cast<std::uint32_t>(p.radius), 4);
         fixed(points, "", 20);  // World coordinates, no owning image.

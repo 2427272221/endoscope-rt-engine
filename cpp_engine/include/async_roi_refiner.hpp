@@ -69,7 +69,7 @@ public:
     // Single Stage 1 caller. No frame storage is borrowed after return.
     int backend() const;
     RefinedMask update(const cv::Mat& bgr, const TrackerFrame& frame, int level,
-                        int optical_modality = 0);
+                        int optical_modality = 0, bool submit = true);
 
 private:
     struct Impl;

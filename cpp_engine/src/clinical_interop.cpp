@@ -165,10 +165,11 @@ struct Measurement {
     bool present;
 };
 
-std::array<Measurement, 14> measurements(const ClinicalReport& report) {
+std::array<Measurement, 19> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
     const auto& optics = report.optics;
+    const auto tool = report.instrument.value_or(InstrumentStats{});
     const bool workflow = !report.timeline.empty();
     const double bbps = events.cleanliness.bbps_score;
     return {{
@@ -197,7 +198,15 @@ std::array<Measurement, 14> measurements(const ClinicalReport& report) {
         {{"WITHDRAWAL", "99RT", "Effective withdrawal time proxy"}, "effective-withdrawal-sec", "s", "second",
          report.workflow.effective_withdrawal_sec, workflow},
         {{"AUTODOC", "99RT", "Auto photo count"}, "autodoc-captured-count", "1", "count",
-         static_cast<double>(report.workflow.autodoc_captured_count), workflow}
+         static_cast<double>(report.workflow.autodoc_captured_count), workflow},
+        {{"TOOL-PRESENT", "99RT", "Instrument present"}, "tool-present", "1", "flag",
+         static_cast<double>(tool.tool_present), report.instrument.has_value()},
+        {{"TOOL-FROZEN", "99RT", "Instrument interaction morphology freeze"}, "tool-interaction-active", "1", "flag",
+         static_cast<double>(tool.tool_interaction_active), report.instrument.has_value()},
+        {{"TOOL-X", "99RT", "Normalized tip X"}, "tool-tip-x", "1", "ratio", tool.tool_tip_x, tool.tool_present},
+        {{"TOOL-Y", "99RT", "Normalized tip Y"}, "tool-tip-y", "1", "ratio", tool.tool_tip_y, tool.tool_present},
+        {{"TOOL-DIST", "99RT", "Tip to contour nominal plane distance"}, "tool-lesion-distance-mm",
+         "mm", "millimeter", tool.tool_lesion_distance_mm, tool.tool_present && tool.tool_lesion_distance_mm >= 0}
     }};
 }
 
@@ -218,6 +227,12 @@ std::string conclusion(const ClinicalReport& report) {
         if (report.events->cleanliness.low()) message += "Low cleanliness. ";
     }
     if (!report.timeline.empty()) message += "Workflow proxy. ";
+    if (report.instrument) {
+        message += report.instrument->tool_present ? "Tool present. " : "Tool absent. ";
+        if (report.instrument->tool_interaction_active) message += "Morphology frozen. ";
+        message += report.instrument->tool_lesion_distance_mm >= 0 ?
+            "Nominal tip distance. " : "Tip distance unavailable. ";
+    }
     if (report.optics.enabled) message += "2D lumen proxy. ";
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
@@ -259,23 +274,11 @@ PhysicalMorphology quantify_morphology(const RtPhysicalSize& physical, const RtR
     for (int i = 0; i <= n; ++i) {
         double x = first_x, y = first_y;
         if (i < n) {
-            const double dx = (static_cast<double>(mask.contour_x[i]) * width - camera.cx) / camera.fx;
-            const double dy = (static_cast<double>(mask.contour_y[i]) * height - camera.cy) / camera.fy;
-            const double rd = std::hypot(dx, dy);
-            double r = rd;
-            for (int iteration = 0; iteration < 12; ++iteration) {
-                const double r2 = r * r;
-                const double derivative = 1 + r2 * (3 * camera.k1 + 5 * camera.k2 * r2);
-                if (!(derivative > 0)) return {};
-                const double error = r * (1 + r2 * (camera.k1 + camera.k2 * r2)) - rd;
-                if (std::abs(error) < 1e-10) break;
-                if (iteration == 11) return {};
-                r -= error / derivative;
-                if (!(r >= 0)) return {};
-            }
-            const double scale = camera.nominal_working_distance_mm * (rd > 0 ? r / rd : 1);
-            x = dx * scale;
-            y = dy * scale;
+            const auto point = project_mm({static_cast<double>(mask.contour_x[i]) * width,
+                                           static_cast<double>(mask.contour_y[i]) * height}, camera);
+            if (!point) return {};
+            x = point->x;
+            y = point->y;
         }
         if (i == 0) {
             first_x = x;
@@ -359,7 +362,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (!report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));

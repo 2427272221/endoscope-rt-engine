@@ -4,7 +4,7 @@
 #include "lumen_optics.hpp"
 #include "workflow_phase.hpp"
 #include "audit_ledger.hpp"
-#include "vesselness_analyzer.hpp"
+#include "instrument_guard.hpp"
 #include "polyp_memory_tracker.hpp"
 #include <optional>
 
@@ -14,33 +14,13 @@
 
 namespace rt {
 
-struct CameraIntrinsics {
-    double fx = 0;
-    double fy = 0;
-    double cx = 0;
-    double cy = 0;
-    double k1 = 0;
-    double k2 = 0;
-    double nominal_working_distance_mm = 0;
-
-    bool enabled() const noexcept {
-        return fx > 0 && fy > 0 && nominal_working_distance_mm > 0;
-    }
-};
-
-struct PhysicalMorphology {
-    double lesion_diameter_mm = 0;
-    double lesion_area_mm2 = 0;
-    double lesion_irregularity_index = 0;
-    bool calibrated = false;
-};
-
 struct ClinicalStats {
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;
     PhysicalMorphology morphology{};
     VesselnessStats vessels{};
     EventMetrics events{};
+    InstrumentStats instrument{};
 };
 
 class ClinicalInterlock {
@@ -65,6 +45,7 @@ struct ClinicalReport {
     std::optional<EventMetrics> events;
     LumenOptics optics{};
     WorkflowStats workflow{};
+    std::optional<InstrumentStats> instrument;
     std::vector<PhaseStart> timeline;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;

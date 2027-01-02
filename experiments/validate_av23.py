@@ -32,7 +32,14 @@ WORKFLOW_METRICS = {
     "effective-withdrawal-sec": ("WITHDRAWAL", "99RT", "s", "effective_withdrawal_sec"),
     "autodoc-captured-count": ("AUTODOC", "99RT", "1", "autodoc_captured_count"),
 }
-EXPORT_METRICS = {**WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+TOOL_METRICS = {
+    "tool-present": ("TOOL-PRESENT", "99RT", "1", "tool_present"),
+    "tool-interaction-active": ("TOOL-FROZEN", "99RT", "1", "tool_interaction_active"),
+    "tool-tip-x": ("TOOL-X", "99RT", "1", "tool_tip_x"),
+    "tool-tip-y": ("TOOL-Y", "99RT", "1", "tool_tip_y"),
+    "tool-lesion-distance-mm": ("TOOL-DIST", "99RT", "mm", "tool_lesion_distance_mm"),
+}
+EXPORT_METRICS = {**TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -128,15 +135,28 @@ def _expected(conclusion):
     require(absent == (not physical and not vessels), "inconsistent missing measurements")
     require("Session events." in conclusion and
             (("BBPS unavailable." in conclusion) != ("BBPS proxy." in conclusion)), "event context")
+    tool = "Tool present." in conclusion
+    assessed = tool or "Tool absent." in conclusion
+    require(not assessed or (("Nominal tip distance." in conclusion) !=
+                             ("Tip distance unavailable." in conclusion)), "tool distance state")
     return [*(METRICS if physical else ()), *([VDI] if vessels else []),
             *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion),
             *(OPTICS_METRICS if "2D lumen proxy." in conclusion else ()),
-            *(WORKFLOW_METRICS if "Workflow proxy." in conclusion else ())]
+            *(WORKFLOW_METRICS if "Workflow proxy." in conclusion else ()),
+            *(["tool-present", "tool-interaction-active"] if assessed else []),
+            *(["tool-tip-x", "tool-tip-y"] if tool else []),
+            *(["tool-lesion-distance-mm"] if tool and "Nominal tip distance." in conclusion else [])]
 
 
 def _values(values):
     for key, value in values.items():
         require(type(value) in (int, float) and math.isfinite(value), "invalid number")
+        if key in ("tool-present", "tool-interaction-active"):
+            require(value in (0, 1) and value <= values["tool-present"], "instrument flag")
+            continue
+        if key == "tool-lesion-distance-mm":
+            require(value >= 0 and values["tool-present"], "tip distance")
+            continue
         if key in WORKFLOW_METRICS:
             require(value >= 0 and (key == "effective-withdrawal-sec" or
                     int(value) == value <= (4 if key == "workflow-phase" else 24)), "workflow range")
@@ -286,6 +306,9 @@ def compare_exports(sr, bundle, telemetry):
             values.pop(key, None)
             fhir.pop(key, None)
     require(values == fhir, "SR and FHIR disagree")
+    if "tool_present" not in telemetry:
+        for key in TOOL_METRICS:
+            values.pop(key, None)
     expected = {key: telemetry[field] for key, (*_, field) in METRICS.items()} if telemetry["lesion_area_mm2"] else {}
     if telemetry["vascular_density_index"] is not None:
         expected[VDI] = telemetry["vascular_density_index"]
@@ -293,6 +316,9 @@ def compare_exports(sr, bundle, telemetry):
                      if telemetry[field] is not None})
     if "workflow_phase" in telemetry:
         expected.update({key: telemetry[field] for key, (*_, field) in WORKFLOW_METRICS.items()})
+    if "tool_present" in telemetry:
+        expected.update({key: telemetry[field] for key, (*_, field) in TOOL_METRICS.items()
+                         if telemetry[field] is not None})
     if telemetry.get("optics_comp_ms", 0) > 0:
         expected.update({key: telemetry[field] for key, (*_, field) in OPTICS_METRICS.items()})
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)

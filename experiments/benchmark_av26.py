@@ -82,7 +82,7 @@ def replay(on):
             bundles, drained = reader.result(timeout=15) if reader else ([], end)
             elapsed = max(end, drained) - begin
             stats = core.health()
-            require(stats["schema_version"] == 35, "native schema")
+            require(stats["schema_version"] == 36, "native schema")
             require(stats["igtl_frames_serialized"] == len(bundles), "serialization count")
             require(stats["igtl_connected_clients"] == int(on), "client count")
     # The native session and sockets have been closed. No disk or CRC work in timed replay.
