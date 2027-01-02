@@ -203,6 +203,10 @@ static_assert(sizeof(RtTelemetryP34) == 4072 && offsetof(RtTelemetryP34, p33) ==
               offsetof(RtTelemetryP34, lumen_center_y) == 4060 &&
               offsetof(RtTelemetryP34, lumen_confidence) == 4064 &&
               offsetof(RtTelemetryP34, optics_comp_ms) == 4068);
+static_assert(sizeof(RtTelemetryP35) == 4088 && offsetof(RtTelemetryP35, p34) == 0 &&
+              offsetof(RtTelemetryP35, workflow_phase) == sizeof(RtTelemetryP34) &&
+              offsetof(RtTelemetryP35, autodoc_captured_count) == 4076 &&
+              offsetof(RtTelemetryP35, effective_withdrawal_sec) == 4080);
 static_assert(sizeof(RtGhostAnchor) == 56 && sizeof(RtLesionMemory) == 1416);
 static_assert(sizeof(RtTelemetryP32) == 4032 && offsetof(RtTelemetryP32, p31) == 0 &&
               offsetof(RtTelemetryP32, unique_lesion_count) == sizeof(RtTelemetryP31) &&
@@ -402,6 +406,7 @@ public:
         }
         model_ = std::make_unique<Model>(env_, config_.model, config_);
         const auto pixels = static_cast<std::size_t>(width_) * height_;
+        photos_ = std::make_unique<rt::AutoPhotoDocManager>(width_, height_);
         scratch_ = std::make_unique<rt::FrameArenaAllocator>(pixels * 5 + 192);
         discard_tensor_.resize(kTensorElements);
         gpu_preprocess_mode_ = config_.gpu_preprocess;
@@ -619,6 +624,10 @@ public:
             std::lock_guard<std::mutex> publish_lock(publish_mutex_);
             publish_version_ = 0;
             acceleration_ = {};
+            workflow_.reset();
+            photos_->reset();
+            workflow_case_.clear();
+            timeline_.clear();
             acceleration_.scheduling.spinning = config_.ort_spin;
             acceleration_.frontend.fused_frontend_active = fused_frontend_;
             schedule_ = {};
@@ -1064,6 +1073,39 @@ public:
         return rt::with_vessels(p30_snapshot(p13, current), acceleration_.clinical.vessels);
     }
 
+    rt::WorkflowStats workflow_snapshot() const {
+        if (workflow_case_ != cases_->active_id()) return {};
+        auto current = acceleration_.workflow;
+        current.autodoc_captured_count = photos_->count();
+        return current;
+    }
+
+    RtTelemetryP35 p35_snapshot(const RtTelemetryP13& p13) const {
+        const auto s = workflow_snapshot();
+        return {p34_snapshot(p13), static_cast<int32_t>(s.phase), s.autodoc_captured_count, s.effective_withdrawal_sec};
+    }
+
+    std::string photodoc_json() {
+        rt::WorkflowStats stats;
+        std::vector<rt::PhaseStart> timeline;
+        rt::PhotoSnapshot gallery;
+        {
+            std::lock_guard publish(publish_mutex_);
+            if (workflow_case_ == cases_->active_id()) {
+                stats = acceleration_.workflow;
+                timeline = timeline_;
+                gallery = photos_->snapshot();
+            }
+        }
+        return gallery.json(stats, timeline);
+    }
+
+    void reset_photodoc() {
+        std::lock_guard publish(publish_mutex_);
+        photos_->reset();
+        acceleration_.workflow.autodoc_captured_count = 0;
+    }
+
     RtTelemetryP34 p34_snapshot(const RtTelemetryP13& p13) const {
         const auto& s = acceleration_.optics;
         return {p33_snapshot(p13), s.lumen_center_x, s.lumen_center_y, s.lumen_confidence, s.optics_comp_ms};
@@ -1095,6 +1137,8 @@ public:
         report.vessels = acceleration_.clinical.vessels;
         report.events = acceleration_.clinical.events;
         report.optics = acceleration_.optics;
+        report.workflow = workflow_snapshot();
+        report.timeline = timeline_;
         report.clinical_interlock_active = acceleration_.clinical.clinical_interlock_active;
         report.audit_chain_length = audit_.size();
         return report;
@@ -1269,7 +1313,7 @@ public:
         const auto requested = optics_config_.load();
         optics.enabled = requested.enabled;
         optics.strength = requested.strength;
-        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics);
+        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics, workflow_snapshot());
         return result.c_str();
     }
 
@@ -1623,7 +1667,7 @@ public:
                         RtTelemetryP27* p27 = nullptr, RtTelemetryP28* p28 = nullptr, RtTelemetryP29* p29 = nullptr,
                         RtTelemetryP30* p30 = nullptr, RtTelemetryP31* p31 = nullptr,
                         RtTelemetryP32* p32 = nullptr, RtTelemetryP33* p33 = nullptr,
-                        RtTelemetryP34* p34 = nullptr) {
+                        RtTelemetryP34* p34 = nullptr, RtTelemetryP35* p35 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1637,7 +1681,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p34) *p34 = p34_snapshot(latest_p13_);
+            if (p35) *p35 = p35_snapshot(latest_p13_);
+            else if (p34) *p34 = p34_snapshot(latest_p13_);
             else if (p33) *p33 = p33_snapshot(latest_p13_);
             else if (p32) *p32 = p32_snapshot(latest_p13_);
             else if (p31) *p31 = p31_snapshot(latest_p13_);
@@ -1665,7 +1710,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34 || p35)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1676,7 +1721,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p34) *p34 = p34_snapshot(latest_p13_);
+        if (p35) *p35 = p35_snapshot(latest_p13_);
+        else if (p34) *p34 = p34_snapshot(latest_p13_);
         else if (p33) *p33 = p33_snapshot(latest_p13_);
         else if (p32) *p32 = p32_snapshot(latest_p13_);
         else if (p31) *p31 = p31_snapshot(latest_p13_);
@@ -1840,6 +1886,7 @@ private:
     bool finish_media() {
         if (media_finished_) return !mp4_recorder_ || mp4_recorder_->error().empty();
         media_finished_ = true;
+        photos_->drain();
         clip_control_.fetch_or(2u, std::memory_order_acq_rel);
         bool output_ok = true;
         try { finish_case(); }
@@ -2510,6 +2557,7 @@ private:
         if (case_id != quality_case_) {
             finish_case();
             quality_case_ = case_id;
+            workflow_.reset();
             quality_scorer_.reset();
             optics_.reset();
             polyp_memory_.reset();
@@ -2646,6 +2694,8 @@ private:
         if (!bypass) events.cleanliness = rt::QualityScorer::cleanliness(frame);
         const auto quality_score = quality_scorer_.observe_frame(
             tracked, refinement, optical_modality, source_pts_us, fps_, quality.artifact_flagged);
+        auto workflow = workflow_.observe(tracked, quality, vessels.vascular_density_index,
+            !detection_scratch.forceps.empty(), bypass, source_pts_us, fps_);
         if (!bypass) miner_->observe(frame, tracked, masked);
         // Inference, quality, tracker, Stage2 and mining have all finished with
         // the source. Annotation is confined to a separate output image below.
@@ -2873,6 +2923,16 @@ private:
             acceleration_.memory = polyp_memory_.memory();
             acceleration_.igtl = igtl_.stats();
             acceleration_.optics = optics;
+            if (workflow_case_ != case_id) {
+                workflow_case_ = case_id;
+                timeline_.clear();
+                photos_->reset();
+            }
+            if (timeline_.empty() || timeline_.back().phase != workflow.phase)
+                timeline_.push_back({workflow.phase, tracked.frame_index, source_pts_us});
+            if (!bypass) photos_->submit(clean_frame, tracked, quality, acceleration_.memory, workflow.phase, source_pts_us);
+            workflow.autodoc_captured_count = photos_->count();
+            acceleration_.workflow = workflow;
             acceleration_.robustness.glare_ratio = quality.glare_ratio;
             acceleration_.robustness.artifact_suppressed_frames += suppressed;
             acceleration_.frontend.gray_plane_reused_frames += tracked.gray_plane_reused;
@@ -2955,6 +3015,10 @@ private:
     std::string quality_case_, export_case_;
     std::mutex clip_mutex_;
     std::string confirmed_case_, manual_case_;
+    rt::WorkflowPhaseEngine workflow_;
+    std::unique_ptr<rt::AutoPhotoDocManager> photos_;
+    std::vector<rt::PhaseStart> timeline_; // published transitions only
+    std::string workflow_case_;
     rt::QualityScorer quality_scorer_;
     rt::PolypMemoryTracker polyp_memory_;
     std::atomic<rt::OpticsConfig> optics_config_{rt::OpticsConfig{}};
@@ -3633,7 +3697,7 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
             rt::with_safety(rt::idle_p28(store->active_id(), store->count()))))), "idle");
         return json.c_str();
     } catch (...) {
-        return R"({"schema_version":34,"lumen_center_x":0.5,"lumen_center_y":0.5,"lumen_confidence":0,)"
+        return R"({"schema_version":35,"workflow_phase":0,"effective_withdrawal_sec":0,"autodoc_captured_count":0,"workflow_phase_ns":0,"lumen_center_x":0.5,"lumen_center_y":0.5,"lumen_confidence":0,)"
                R"("optics_comp_ms":0,"optics_enabled":false,"optics_strength":0.7,"igtl_connected_clients":0,"igtl_port":0,"igtl_packets_sent":0,"igtl_bytes_sent":0,"igtl_frames_serialized":0,"igtl_serialization_ns":0,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
                R"("uncovered_quadrant_mask":15,"sweep_dx_px":0,"sweep_dy_px":0,"clinical_interlock_active":false,"audit_chain_length":0,"lesion_diameter_mm":0,"lesion_area_mm2":0,"lesion_irregularity_index":0,"vascular_density_index":null,"frangi_roi_ms":null,)"
                R"("unique_lesion_count":0,"reid_recall_count":0,"unique_lesion_id":0,"bbps_score":null,"low_cleanliness":null,)"
@@ -4033,6 +4097,38 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p34(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p35(
+    void* engine, RtTelemetryP35* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p34.p33.p32.p31.p30.p29.p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_photodoc_json(void* engine) {
+    try {
+        thread_local std::string json;
+        json = engine ? static_cast<Engine*>(engine)->photodoc_json() : rt::PhotoSnapshot{}.json({}, {});
+        return json.c_str();
+    } catch (...) { return nullptr; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_reset_photodoc(void* engine) {
+    if (!engine) return RT_RC_ERR_ARGUMENT;
+    try {
+        static_cast<Engine*>(engine)->reset_photodoc();
+        return RT_RC_OK;
     } catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 

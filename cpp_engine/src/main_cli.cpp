@@ -609,6 +609,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV19 " << summary.av19_json << '\n';
         std::cout << "AV22 " << summary.av22_json << '\n';
         std::cout << "AV27 " << summary.av27_json << '\n';
+        std::cout << "AV28 " << summary.av28_json << '\n';
         std::cout << "AV26 " << summary.av26_json << '\n';
         std::cout << "AV25 " << summary.av25_json << '\n';
         std::cout << "AV24 " << summary.av24_json << '\n';

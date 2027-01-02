@@ -26,7 +26,13 @@ OPTICS_METRICS = {
     "lumen-confidence": ("LUMEN-CONF", "99RT", "1", "lumen_confidence"),
     "optics-comp-ms": ("OPTICS-MS", "99RT", "ms", "optics_comp_ms"),
 }
-EXPORT_METRICS = {**OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+PHASES = ("ADVANCEMENT", "WITHDRAWAL_INSPECTION", "CLOSEUP_VASCULAR", "MUCOSAL_WASH", "INTERVENTION")
+WORKFLOW_METRICS = {
+    "workflow-phase": ("PHASE", "99RT", "1", "workflow_phase"),
+    "effective-withdrawal-sec": ("WITHDRAWAL", "99RT", "s", "effective_withdrawal_sec"),
+    "autodoc-captured-count": ("AUTODOC", "99RT", "1", "autodoc_captured_count"),
+}
+EXPORT_METRICS = {**WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -124,12 +130,17 @@ def _expected(conclusion):
             (("BBPS unavailable." in conclusion) != ("BBPS proxy." in conclusion)), "event context")
     return [*(METRICS if physical else ()), *([VDI] if vessels else []),
             *(key for key in EVENT_METRICS if key != "bbps-score" or "BBPS proxy." in conclusion),
-            *(OPTICS_METRICS if "2D lumen proxy." in conclusion else ())]
+            *(OPTICS_METRICS if "2D lumen proxy." in conclusion else ()),
+            *(WORKFLOW_METRICS if "Workflow proxy." in conclusion else ())]
 
 
 def _values(values):
     for key, value in values.items():
         require(type(value) in (int, float) and math.isfinite(value), "invalid number")
+        if key in WORKFLOW_METRICS:
+            require(value >= 0 and (key == "effective-withdrawal-sec" or
+                    int(value) == value <= (4 if key == "workflow-phase" else 24)), "workflow range")
+            continue
         if key in EVENT_METRICS:
             require(0 <= value <= 3 if key == "bbps-score" else 0 <= value < 2**32 and int(value) == value,
                     "invalid event metric")
@@ -139,7 +150,19 @@ def _values(values):
     return values
 
 
-def validate_sr(raw):
+def _check_timeline(starts, values, target):
+    require(bool(starts) == ("workflow-phase" in values), "workflow context")
+    previous = -1
+    for phase, frame, pts in starts:
+        require(phase in PHASES and type(frame) is int and frame > previous and type(pts) is int, "phase start")
+        previous = frame
+    if starts:
+        require(PHASES[int(values["workflow-phase"])] == starts[-1][0], "last phase")
+    if target is not None:
+        target.extend(starts)
+
+
+def validate_sr(raw, timeline=None):
     require(raw[:132] == bytes(128) + b"DICM" and len(raw) >= 144, "Part 10 preamble")
     fields = _dataset(raw, 132, len(raw))
     meta_end = 144 + _get(fields, 0x00020000, "UL")
@@ -166,7 +189,13 @@ def validate_sr(raw):
             _code(observer, 0x0040a168) == ("121007", "DCM") and _get(device, 0x0040a124, "UI") and
             _code(procedure, 0x0040a168) == ("ENDOSCOPY", "99RT"), "observer or procedure")
     _content(evaluation, ("C0034375", "UMLS"), "CONTAINER")
-    note = _one(evaluation, 0x0040a730)
+    note, *events = _get(evaluation, 0x0040a730, "SQ")
+    starts = []
+    for event in events:
+        _content(event, ("PHASE-START", "99RT"), "TEXT")
+        match = re.fullmatch(r"([A-Z_]+) frame=(\d+) pts_us=(-?\d+)", _get(event, 0x0040a160, "UT"))
+        require(match, "phase text")
+        starts.append((match[1], int(match[2]), int(match[3])))
     _content(note, ("121106", "DCM"), "TEXT")
     conclusion = _get(note, 0x0040a160, "UT")
     expected = _expected(conclusion)
@@ -193,10 +222,11 @@ def validate_sr(raw):
             measurement = _one(item, 0x0040a300)
             require(_code(measurement, 0x004008ea) == (unit, "UCUM"), "units")
             values[key] = float(_get(measurement, 0x0040a30a, "DS"))
-    return _values(values)
+    _check_timeline(starts, _values(values), timeline)
+    return values
 
 
-def validate_fhir(bundle):
+def validate_fhir(bundle, timeline=None):
     require((bundle["resourceType"], bundle["type"]) == ("Bundle", "collection"), "R4 collection")
     resources = {entry["fullUrl"]: entry["resource"] for entry in bundle["entry"]}
     require(len(resources) == len(bundle["entry"]) == 2 + len(EXPORT_METRICS) and
@@ -235,17 +265,34 @@ def validate_fhir(bundle):
             q = obs["valueQuantity"]
             require(q["system"] == "http://unitsofmeasure.org" and q["code"] == q["unit"] == unit, "UCUM")
             values[key] = q["value"]
-    return _values(values)
+    starts = []
+    for ext in report["extension"]:
+        if ext["url"] == "urn:rt:workflow-phase-start":
+            fields = {e["url"]: e for e in ext["extension"]}
+            starts.append((fields["phase"]["valueCode"], fields["frame-index"]["valueInteger"],
+                           fields["pts-us"]["valueDecimal"]))
+    _check_timeline(starts, _values(values), timeline)
+    return values
 
 
 def compare_exports(sr, bundle, telemetry):
-    values = validate_sr(sr)
-    require(values == validate_fhir(bundle), "SR and FHIR disagree")
+    sr_starts, fhir_starts = [], []
+    values = validate_sr(sr, sr_starts)
+    fhir = validate_fhir(bundle, fhir_starts)
+    require(sr_starts == fhir_starts, "phase timeline mismatch")
+    # Legacy callers request only their original projection. The async count can change between reads.
+    if "workflow_phase" not in telemetry:
+        for key in WORKFLOW_METRICS:
+            values.pop(key, None)
+            fhir.pop(key, None)
+    require(values == fhir, "SR and FHIR disagree")
     expected = {key: telemetry[field] for key, (*_, field) in METRICS.items()} if telemetry["lesion_area_mm2"] else {}
     if telemetry["vascular_density_index"] is not None:
         expected[VDI] = telemetry["vascular_density_index"]
     expected.update({key: telemetry[field] for key, (*_, field) in EVENT_METRICS.items()
                      if telemetry[field] is not None})
+    if "workflow_phase" in telemetry:
+        expected.update({key: telemetry[field] for key, (*_, field) in WORKFLOW_METRICS.items()})
     if telemetry.get("optics_comp_ms", 0) > 0:
         expected.update({key: telemetry[field] for key, (*_, field) in OPTICS_METRICS.items()})
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)

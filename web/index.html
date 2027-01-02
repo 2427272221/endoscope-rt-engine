@@ -343,7 +343,20 @@
             <p id="cleanlinessAlert" role="status" hidden>图像清洁度偏低，注意遮挡区域。</p>
             <p class="research-note">虚线框为离场位置。BBPS 为单帧图像代理，仅供研究。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P34 research measurements">
+          <section class="safety-strip workflow-panel" aria-label="检查阶段与自动留图">
+            <div class="safety-line"><span>检查阶段</span><strong id="workflowPhase" role="status">等待遥测</strong></div>
+            <div class="workflow-clock">
+              <div>有效退镜净时长<strong id="withdrawalTimer" class="mono">--:--.--</strong></div>
+              <div>自动留图<strong id="autodocCount" class="mono">-- / 24</strong></div>
+            </div>
+            <div id="photodocGallery" aria-label="自动关键帧"></div>
+            <div class="safety-line">
+              <span id="photodocStatus" role="status">等待原生视频</span>
+              <button type="button" id="photodocReset" class="btn btn-quiet" disabled>重置留图</button>
+            </div>
+            <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
+          </section>
+          <section class="safety-strip clinical-panel" aria-label="P35 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
@@ -674,6 +687,14 @@
       <span class="demo-label">Research demo</span>
     </footer>
   </div>
+  <dialog id="photodocPreview" class="panel" aria-labelledby="photodocCaption">
+    <form method="dialog" class="safety-line">
+      <strong id="photodocCaption">自动留图</strong>
+      <button class="btn btn-quiet">关闭</button>
+    </form>
+    <img id="photodocImage" alt="自动留图预览">
+    <p class="research-note" id="photodocDetail"></p>
+  </dialog>
   <dialog id="clipReviewDrawer" class="clip-review panel" aria-labelledby="clipReviewTitle">
     <header class="clip-review-head">
       <h2 id="clipReviewTitle">Saved Clips Review</h2>

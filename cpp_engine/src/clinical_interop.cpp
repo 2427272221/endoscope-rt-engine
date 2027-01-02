@@ -165,10 +165,11 @@ struct Measurement {
     bool present;
 };
 
-std::array<Measurement, 11> measurements(const ClinicalReport& report) {
+std::array<Measurement, 14> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
     const auto& optics = report.optics;
+    const bool workflow = !report.timeline.empty();
     const double bbps = events.cleanliness.bbps_score;
     return {{
         {{"42798000", "SCT", "Area"}, "lesion-area", "mm2", "square millimeter", m.lesion_area_mm2, m.calibrated},
@@ -190,7 +191,13 @@ std::array<Measurement, 11> measurements(const ClinicalReport& report) {
         {{"LUMEN-CONF", "99RT", "Lumen proxy confidence"}, "lumen-confidence",
          "1", "ratio", optics.lumen_confidence, optics.enabled},
         {{"OPTICS-MS", "99RT", "Optical processing time"}, "optics-comp-ms",
-         "ms", "millisecond", optics.optics_comp_ms, optics.enabled}
+         "ms", "millisecond", optics.optics_comp_ms, optics.enabled},
+        {{"PHASE", "99RT", "Workflow phase proxy"}, "workflow-phase", "1", "index",
+         static_cast<double>(report.workflow.phase), workflow},
+        {{"WITHDRAWAL", "99RT", "Effective withdrawal time proxy"}, "effective-withdrawal-sec", "s", "second",
+         report.workflow.effective_withdrawal_sec, workflow},
+        {{"AUTODOC", "99RT", "Auto photo count"}, "autodoc-captured-count", "1", "count",
+         static_cast<double>(report.workflow.autodoc_captured_count), workflow}
     }};
 }
 
@@ -210,6 +217,7 @@ std::string conclusion(const ClinicalReport& report) {
         message += report.events->cleanliness.bbps_score >= 0 ? "BBPS proxy. " : "BBPS unavailable. ";
         if (report.events->cleanliness.low()) message += "Low cleanliness. ";
     }
+    if (!report.timeline.empty()) message += "Workflow proxy. ";
     if (report.optics.enabled) message += "2D lumen proxy. ";
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
@@ -351,7 +359,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (!report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));
@@ -368,7 +376,15 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
     auto evaluation = content({"C0034375", "UMLS", "Qualitative Evaluations"}, "CONTAINER");
     auto note = content({"121106", "DCM", "Comment"}, "TEXT");
     text(note, 0x0040, 0xa160, "UT", conclusion(report));
-    append(evaluation, sequence(0x0040, 0xa730, {item(note)}));
+    std::vector<Bytes> notes{item(note)};
+    for (const auto& t : report.timeline) {
+        auto phase = content({"PHASE-START", "99RT", "Workflow phase start (source time)"}, "TEXT");
+        const std::string value = std::string(phase_name(t.phase)) + " frame=" + std::to_string(t.frame_index)
+                                + " pts_us=" + std::to_string(t.pts_us);
+        text(phase, 0x0040, 0xa160, "UT", value);
+        notes.push_back(item(phase));
+    }
+    append(evaluation, sequence(0x0040, 0xa730, notes));
     children.push_back(item(evaluation));
     append(out, sequence(0x0040, 0xa730, children));
     return out;
@@ -410,7 +426,14 @@ std::string encode_fhir_bundle(const ClinicalReport& report) {
     result += R"({"url":"urn:rt:clinical-interlock-active","valueBoolean":)";
     result += report.clinical_interlock_active ? "true" : "false";
     result += R"(},{"url":"urn:rt:audit-chain-length","valueUnsignedInt":)" + std::to_string(report.audit_chain_length);
-    result += R"(},{"url":"urn:rt:frame-index","valueInteger":)" + std::to_string(report.frame_index) + "}]}}";
+    result += R"(},{"url":"urn:rt:frame-index","valueInteger":)" + std::to_string(report.frame_index) + "}";
+    for (const auto& t : report.timeline) {
+        result += R"(,{"url":"urn:rt:workflow-phase-start","extension":[{"url":"phase","valueCode":")";
+        result += phase_name(t.phase);
+        result += R"("},{"url":"frame-index","valueInteger":)" + std::to_string(t.frame_index);
+        result += R"(},{"url":"pts-us","valueDecimal":)" + std::to_string(t.pts_us) + "}]}";
+    }
+    result += "]}}";
     result += observations + R"(,{"fullUrl":")" + patient + R"(","resource":{"resourceType":"Patient","id":"RESEARCH"}}]})";
     return result;
 }

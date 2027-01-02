@@ -740,6 +740,16 @@
     opticsCost: document.getElementById("opticsCost"),
     opticsStrength: document.getElementById("opticsStrength"),
     opticsValue: document.getElementById("opticsValue"),
+    workflowPhase: document.getElementById("workflowPhase"),
+    withdrawalTimer: document.getElementById("withdrawalTimer"),
+    autodocCount: document.getElementById("autodocCount"),
+    photodocGallery: document.getElementById("photodocGallery"),
+    photodocReset: document.getElementById("photodocReset"),
+    photodocStatus: document.getElementById("photodocStatus"),
+    photodocPreview: document.getElementById("photodocPreview"),
+    photodocCaption: document.getElementById("photodocCaption"),
+    photodocImage: document.getElementById("photodocImage"),
+    photodocDetail: document.getElementById("photodocDetail"),
     lumenPosition: document.getElementById("lumenPosition"),
     lumenConfidence: document.getElementById("lumenConfidence"),
     igtlState: document.getElementById("igtlState"),
@@ -1211,7 +1221,138 @@
     ctx.restore();
   }
 
+  const phaseLabels = ["进镜推进", "退镜筛查", "近距血管精查", "黏膜冲洗", "器械干预"];
+  let photoSnapshot = null, photoRequest = null, photoRevision = 0, photoCase = null;
+
+  function workflowValid(frame) {
+    return Number.isInteger(frame?.workflow_phase) && Boolean(phaseLabels[frame.workflow_phase]) &&
+      Number.isFinite(frame.effective_withdrawal_sec) && frame.effective_withdrawal_sec >= 0 &&
+      Number.isInteger(frame.autodoc_captured_count) && frame.autodoc_captured_count >= 0 &&
+      frame.autodoc_captured_count <= 24;
+  }
+
+  function workflowTime(value) {
+    const ticks = Math.round(value * 100);
+    const pad = n => String(n).padStart(2, "0");
+    return pad(Math.floor(ticks / 6000)) + ":" + pad(Math.floor(ticks / 100) % 60) + "." + pad(ticks % 100);
+  }
+
+  function clearPhotos() {
+    photoRevision++;
+    photoRequest = photoSnapshot = photoCase = null;
+    dom.photodocGallery.replaceChildren();
+    if (dom.photodocPreview.open) dom.photodocPreview.close();
+    dom.photodocImage.removeAttribute?.("src");
+    dom.photodocReset.disabled = true;
+    dom.photodocStatus.textContent = "等待原生视频";
+  }
+
+  function updateWorkflow(frame) {
+    const ok = workflowValid(frame);
+    if ((!ok && (photoSnapshot || photoRequest || photoCase !== null)) ||
+        (ok && photoCase !== null && frame.active_case_id !== photoCase)) clearPhotos();
+    if (ok) photoCase = frame.active_case_id ?? null;
+    dom.workflowPhase.textContent = ok ? phaseLabels[frame.workflow_phase] : "等待遥测";
+    dom.workflowPhase.dataset.phase = ok ? String(frame.workflow_phase) : "";
+    dom.withdrawalTimer.textContent = ok ? workflowTime(frame.effective_withdrawal_sec) : "--:--.--";
+    dom.autodocCount.textContent = (ok ? frame.autodoc_captured_count : "--") + " / 24";
+  }
+
+  function photoData(data) {
+    const validStart = p => Number.isSafeInteger(p?.frame_index) && p.frame_index >= 0 &&
+      Number.isSafeInteger(p.pts_us) && Number.isInteger(p.workflow_phase) && Boolean(phaseLabels[p.workflow_phase]);
+    if (!workflowValid(data) || !Array.isArray(data.photos) || data.photos.length !== data.autodoc_captured_count ||
+        !Array.isArray(data.timeline) || !data.timeline.every(validStart)) throw new Error("Invalid workflow");
+    const photos = data.photos.map(p => {
+      const png = p?.thumbnail_png_base64;
+      if (!validStart(p) || !Number.isFinite(p.quality_score) || p.quality_score < 0 || p.quality_score > 1 ||
+          typeof png !== "string" || png.length > 300000 || !/^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(png) ||
+          !Array.isArray(p.lesions) || !p.lesions.every(t => Number.isSafeInteger(t?.unique_lesion_id) &&
+            t.unique_lesion_id > 0)) throw new Error("Invalid photo");
+      const ids = p.lesions.map(t => "#" + t.unique_lesion_id);
+      const label = [phaseLabels[p.workflow_phase], ...ids, "F" + p.frame_index].join(" · ");
+      return { src: "data:image/png;base64," + png, label, frame: p.frame_index,
+        detail: (p.pts_us / 1e6).toFixed(2) + " s · 质量 " + (p.quality_score * 100).toFixed(1) + " / 100" };
+    });
+    return { ...data, photos };
+  }
+
+  function renderPhotos(data) {
+    const changed = !photoSnapshot || data.photos.length !== photoSnapshot.photos.length ||
+      data.photos.some((p, i) => p.label !== photoSnapshot.photos[i].label || p.src !== photoSnapshot.photos[i].src);
+    photoSnapshot = data;
+    dom.autodocCount.textContent = data.photos.length + " / 24";
+    dom.photodocReset.disabled = !data.photos.length;
+    dom.photodocStatus.textContent = data.photos.length ? "点击缩略图预览" : "暂无留图";
+    if (!changed) return;
+    dom.photodocGallery.replaceChildren(...data.photos.map(p => {
+      const button = document.createElement("button"), img = document.createElement("img");
+      button.type = "button";
+      button.title = p.label;
+      button.setAttribute("aria-haspopup", "dialog");
+      img.alt = p.label;
+      img.src = p.src;
+      button.append(img, "F" + p.frame);
+      button.addEventListener("click", () => {
+        dom.photodocCaption.textContent = p.label;
+        dom.photodocImage.src = p.src;
+        dom.photodocDetail.textContent = p.detail;
+        dom.photodocPreview.showModal();
+      });
+      return button;
+    }));
+  }
+
+  function refreshPhotos(reset = false) {
+    if (!socketConnected || !workflowValid(latest.right)) return Promise.resolve();
+    if (!reset && photoRequest) return photoRequest;
+    const revision = ++photoRevision, session = av8HealthRevision, finished = appState === "finished";
+    if (reset) dom.photodocReset.disabled = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3000);
+    photoRequest = (async () => {
+      try {
+        const response = await fetch(API_ORIGIN + "/api/photodoc" + (reset ? "/reset" : ""), {
+          method: reset ? "POST" : "GET", cache: "no-store", signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const data = photoData(await response.json());
+        if (revision !== photoRevision || session !== av8HealthRevision) return;
+        if (reset) {
+          dom.photodocPreview.close?.();
+          dom.photodocImage.removeAttribute?.("src");
+          latest.right.autodoc_captured_count = data.autodoc_captured_count;
+        }
+        renderPhotos({ ...data, finished });
+      } catch {
+        if (revision !== photoRevision || session !== av8HealthRevision) return;
+        dom.photodocStatus.textContent = reset ? "重置失败，请重试" : "留图暂不可用";
+        dom.photodocReset.disabled = !photoSnapshot?.photos.length;
+      } finally {
+        window.clearTimeout(timer);
+        if (revision === photoRevision) photoRequest = null;
+      }
+    })();
+    return photoRequest;
+  }
+
+  function workflowReport(frame) {
+    if (!workflowValid(frame)) return "";
+    const data = photoSnapshot || frame;
+    const phases = (data.timeline || []).map(t =>
+      (t.pts_us / 1e6).toFixed(2) + " s · F" + t.frame_index + " " + phaseLabels[t.workflow_phase]);
+    const gallery = (data.photos || []).map(p =>
+      '<figure><img src="' + p.src + '" alt="' + p.label + '"><figcaption>' + p.label +
+      '<br>' + p.detail + '</figcaption></figure>').join("");
+    return '<section class="report-card"><h2>Workflow · 检查阶段与自动留图</h2><p>' +
+      phaseLabels[data.workflow_phase] + " · 有效退镜净时长 " + workflowTime(data.effective_withdrawal_sec) +
+      " · 留图 " + data.autodoc_captured_count + ' / 24</p><p>' + phases.join(" → ") +
+      '</p><div class="photo-grid">' + gallery + '</div><p>基于运动与光学特征的时序代理，未经完整解剖部位标注验证。' +
+      '导出包含遮蔽四角的缩略图，分享前请检查图像。</p></section>';
+  }
+
   function updateClinical(frame) {
+    updateWorkflow(frame);
     updateNavigation(frame);
     updateLumen(frame);
     const events = eventReadout(frame);
@@ -3237,6 +3378,7 @@
       select.replaceChildren(...cases.map(entry => new Option(entry.id, entry.id)));
     }
     if (select.value !== id) select.value = id;
+    if (catalogId !== null && catalogId !== id) clearPhotos();
     const changed = catalogId !== id || catalogCount !== cases.length;
     catalogId = id;
     catalogCount = cases.length;
@@ -3309,6 +3451,15 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const health = await response.json();
         if (revision !== av8HealthRevision || !latest.right || !health.available || !health.native) return;
+        if (workflowValid(health) && health.active_case_id === latest.right.active_case_id) {
+          if (health.frame_index === latest.right.frame_index || appState === "finished") {
+            latest.right.autodoc_captured_count = health.autodoc_captured_count;
+            updateWorkflow(latest.right);
+          }
+          if (appState !== "finished" || !photoSnapshot?.finished ||
+              photoSnapshot.autodoc_captured_count !== health.autodoc_captured_count)
+            void refreshPhotos();
+        }
         if (health.igtl_port != null) {
           Object.assign(latest.right, navigationSnapshot(health));
           updateNavigation(latest.right);
@@ -5533,6 +5684,7 @@
     dom.exportBtn.disabled = true;
     const chartSource = await echartsSourceReady;
     if (browserInitialized) await refreshAv8Health();
+    if (browserInitialized) await refreshPhotos();
     // Reset may run while the one-time source request is completing.
     if (!sessionTelemetry.length) {
       exportInProgress = false;
@@ -5621,6 +5773,7 @@
       .report-trends{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.report-trends>div{min-width:0}.report-chart{height:300px;width:100%;background:var(--inset);border-radius:6px}.report-radar{width:280px;height:260px;max-width:100%}h3{color:var(--text);font-size:12px;font-weight:600}label{color:var(--muted);font-size:12px}select{background:var(--inset);border:1px solid var(--line);color:var(--text);border-radius:4px;padding:5px;margin-bottom:6px}#offlineLatency{margin-top:37px}
       @media(max-width:700px){body{padding:16px}.report-stats,.report-trends{grid-template-columns:repeat(2,minmax(0,1fr))}.report-trends{grid-template-columns:minmax(0,1fr)}.report-stat{padding:12px}.report-stat strong{font-size:17px}.report-header h1{font-size:19px}#offlineLatency{margin-top:0}}
       table.latency-matrix{min-width:0}.latency-matrix tr>:not(:first-child){text-align:right}.latency-matrix tbody tr:last-child>*{color:var(--teal)}
+      .photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}.photo-grid figure{margin:0;font-size:12px}.photo-grid img{width:100%;border-radius:6px}
       .report-header{border-color:#336c74;background:linear-gradient(115deg,#112a35,#101720)}.optical-review{margin:10px 0;padding:10px;background:var(--inset);border-radius:8px}.optical-review summary{cursor:pointer;color:var(--teal);font-family:var(--mono)}
       .split-view{--split:50%;position:relative;width:fit-content;max-width:100%;margin:10px auto}.split-view img{display:block;max-width:100%}.split-view img+img{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}.split-view::after{content:"";position:absolute;inset:0 auto 0 var(--split);width:2px;background:white;pointer-events:none}.split-view input{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize;touch-action:none}.split-view:focus-within{outline:2px solid var(--teal)}
     </style></head><body><main class="report-shell">
@@ -5629,6 +5782,7 @@
       ${safetyReport(qc)}
       ${navigationReport(qc)}
       ${lumenReport(qc)}
+      ${workflowReport(qc)}
       ${eventReport(qc)}
       ${vesselReport(qc)}
       ${sweepReport(qc)}
@@ -5883,6 +6037,7 @@
       "/api/export/fhir", "application/fhir+json", "endoscope_fhir_r4_bundle.json"));
     dom.auditVerifyBtn.addEventListener("click", () => clinicalRequest(dom.auditVerifyBtn,
       "/api/audit/verify", "application/json"));
+    dom.photodocReset.addEventListener("click", () => refreshPhotos(true));
     dom.exportBtn.addEventListener("click", exportSummary);
     dom.traceExportBtn.addEventListener("click", exportPerfettoTrace);
     dom.chromeTraceBtn.addEventListener("click", exportPerfettoTrace);

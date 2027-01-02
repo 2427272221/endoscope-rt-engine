@@ -2373,6 +2373,69 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av28(archive_path):
+    """核对逐帧证据，按来源去重追加。历史列和值一并保留。"""
+    from experiments.benchmark_av28 import PHASES, validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    rows = [dict(r, experiment="av28", phase="P35", source=source,
+                 scope="aggregate" if r["video"] == "all_4" else "video",
+                 model=data["model"], schema_version=35, detect_interval=1, active_ep="cpu",
+                 threshold=data["threshold"], limitations="运动与光学启发式时序代理，未经完整解剖部位标注验证。")
+            for r in data["results"]]
+    table = markdown_table(
+        ["视频", "帧", "推进 %", "退镜 %", "精查 %", "冲洗 %", "干预 %", "切换", "净退镜 s", "留图",
+         "全帧均分", "留图均分", "相对提升", "阶段 µs/帧"],
+        [[r["video"], str(r["frames_captured"]), *(f'{r[k.lower() + "_pct"]:.2f}' for k in PHASES),
+          str(r["phase_transitions"]), f'{r["effective_withdrawal_sec"]:.2f}', str(r["autodoc_captured_count"]),
+          f'{r["frame_quality_mean"]:.4f}', f'{r["autodoc_quality_mean"]:.4f}',
+          f'{r["autodoc_gain_pct"]:+.2f}%', f'{r["workflow_phase_us"]:.3f}'] for r in rows])
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 40. AV-28 / P35 工作流阶段与自动留图", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.33 AV-28 / P35 工作流阶段与自动留图", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 28, marker)
+        link = path.name if target == REPORT_PATH else source
+        absent = "、".join(label for label, name in zip(("推进", "退镜", "精查", "冲洗", "干预"), PHASES)
+                          if not rows[-1][name.lower() + "_pct"])
+        caveat = f"四段中未触发{absent}，相应分支仅有合成测试证据。" if absent else ""
+        section = f"""{heading}
+
+[逐帧实测归档]({link})。LDPolypVideo 四段短视频，560×480、25 FPS，CPU 双线程，`{data["model"]}`，阈值 {data["threshold"]}，每段独立启动原生 DLL，逐帧同步推理，MJPEG，关闭音频、导航与光照补偿。检查阶段是基于运动与光学特征的启发式时序代理，未经完整解剖部位标注验证。{caveat}阶段占比不能解释为识别准确率。
+
+{table}
+
+- 全局光流扩张表示推进候选，收缩表示退镜候选。使用通过一致性检查的每秒对数缩放，±0.04 内沿用已确认方向。当前帧器械检测、高反光和低速近距高 VDI 依次优先。切换需连续至少 3 帧且驻留满 120 ms。初始为推进，按视频内相邻帧计切换。退镜净时长只累计已确认且方向相符、光流可信、无降质与快速扫查的源帧，每帧至多 1/FPS 秒，丢帧和旁路不补时。
+- 异步队列复用原生 Laplacian 方差 L 和反光率 G，评分为 0.45 L/(L+100) + 0.25 (1−G) + 0.15 居中度 + 0.15 置信度。居中度由框中心到画面中心的归一化距离计算，缺少实测锁定框时后两项为零。帧分取该帧实测目标的最高分。每阶段及每个去重病灶独立择优，同帧合并，最多 24 张，满时优先保留阶段代表。队列忙时放弃候选并计数，本次丢弃 {rows[-1]["autodoc_dropped_frames"]} 帧。
+- 全帧和留图分别按帧数和不同留图数汇总。相对提升为留图均分除以全帧均分再减一。选图和评估使用同一启发式分数，无法证明诊断收益。耗时只覆盖原生状态机的单次更新，含计时开销，不含已有光流、推理、缩略图编码与 HTTP。
+- `RtTelemetryP35` 为 4088 B，完整保留 P34 的 4072 B 前缀。`rt_engine_poll_latest_view_p35`、Schema 35 与实时包提供阶段、有效退镜秒数和留图数。阶段编号 0–4 依次为 `ADVANCEMENT`、`WITHDRAWAL_INSPECTION`、`CLOSEUP_VASCULAR`、`MUCOSAL_WASH`、`INTERVENTION`。留图数随后台处理更新，结束时排空队列。
+- `GET /api/photodoc` 返回 `timeline`、评分统计及 `photos`，含阶段、源帧、时间戳、病灶 ID 和 `thumbnail_png_base64`。`POST /api/photodoc/reset` 清空当前画廊与评分，保留时间轴和计时。驾驶舱可预览，Export Summary HTML 内嵌 PNG。二进制 TID 1500 SR 与 FHIR R4 Bundle 以 99RT 本地编码写入数值，以 SR 文本和 DiagnosticReport 扩展记录阶段起点。仅供学习，未做完整标准符合性验证。四角遮蔽无法保证去标识化，分享前需复核。基准归档只保留数值与阶段信息。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av28.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av28-archive {source}
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or any(new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av28" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            not any(all(record[k] == str(v) for k, v in row.items()) for record in published) for row in rows):
+        raise ValueError("AV-28 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-28 归档完成，共 {count} 条记录")
+
+
 def refresh_av27(archive_path):
     """Recompute all four groups before changing any archived measurements."""
     from experiments.benchmark_av27 import validate
@@ -3234,6 +3297,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av28-archive":
+        refresh_av28(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av27-archive":
         refresh_av27(Path(sys.argv[2]))
         return

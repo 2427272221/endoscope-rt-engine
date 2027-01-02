@@ -45,7 +45,7 @@ class OpenIgtlTests(unittest.TestCase):
         self.assertEqual(core.av26_telemetry(), dict.fromkeys(bridge.AV26_FIELDS, 0))
         with TestClient(create_app()) as client:
             idle = client.get("/api/health").json()
-            self.assertEqual(idle["schema_version"], 34)
+            self.assertEqual(idle["schema_version"], 35)
             for k in bridge.AV26_FIELDS:
                 self.assertEqual(idle[k], 0)
 
@@ -112,7 +112,7 @@ class OpenIgtlTests(unittest.TestCase):
             wait_clients(core, 2)
             stats = client.get("/api/health").json()
             self.assertEqual((stats["schema_version"], stats["igtl_port"], stats["igtl_connected_clients"]),
-                             (34, port, 2))
+                             (35, port, 2))
             fast.settimeout(5)
             for index in range(24):
                 if index == 16:

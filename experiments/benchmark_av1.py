@@ -284,6 +284,10 @@ def browser_benchmark(directory, executable=None):
                           "document.querySelector('#latestClipPath').textContent.endsWith('.mp4')", timeout=30)
                 cdp.until("document.querySelector('#statePill').textContent.includes('FINISHED')", timeout=60)
                 result["clips_saved_count"] = cdp.evaluate("Number(document.querySelector('#clipsSavedCount').textContent)")
+                cdp.until("document.querySelector('#photodocGallery img')?.naturalWidth > 0")
+                cdp.evaluate("document.querySelector('#photodocGallery button').click()")
+                cdp.until("document.querySelector('#photodocPreview').open && document.querySelector('#photodocImage').naturalWidth > 0")
+                cdp.evaluate("document.querySelector('#photodocPreview').close()")
                 if result["clips_saved_count"] != len(list((directory / "clips").glob("*.mp4"))):
                     raise AssertionError("Displayed final clip count differs from completed files")
                 result["responsive_widths"] = []
@@ -316,6 +320,11 @@ def browser_benchmark(directory, executable=None):
                     # Drain CDP events and let the browser finish its own download.
                     cdp.evaluate("document.readyState")
                     time.sleep(.05)
+                net = cdp.evaluate("document.querySelector('#withdrawalTimer').textContent")
+                cdp.evaluate("document.querySelector('#photodocReset').click()")
+                cdp.until("document.querySelector('#autodocCount').textContent === '0 / 24' && !document.querySelector('#photodocGallery img')")
+                if net == "--:--.--" or net != cdp.evaluate("document.querySelector('#withdrawalTimer').textContent"):
+                    raise AssertionError("Photo reset affected withdrawal clock")
                 cdp.evaluate("document.querySelector('#resetBtn').click()")
                 cdp.until("document.querySelector('#statePill').textContent.includes('IDLE')")
                 # IDLE still polls localhost. Unload the live document before
@@ -327,6 +336,7 @@ def browser_benchmark(directory, executable=None):
                 cdp.call("Page.navigate", {"url": report.as_uri()})
                 cdp.until("!!window.echarts && !!document.getElementById('offlineTelemetry')")
                 cdp.until("document.body.textContent.includes('Image artifacts and RTP recovery')")
+                cdp.until("document.querySelector('.photo-grid img')?.naturalWidth > 0")
                 result["report_interactive"] = zoom_chart(cdp, "offlineLatency")
                 offline_events = cdp.events[event_start:]
                 result["report_external_requests"] = sum(

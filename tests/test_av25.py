@@ -29,7 +29,7 @@ class P32Tests(unittest.TestCase):
     def test_idle_and_threshold(self):
         with TestClient(create_app()) as client:
             data = client.get("/api/health").json()
-            self.assertEqual(data["schema_version"], 34)
+            self.assertEqual(data["schema_version"], 35)
             self.assertEqual({k: data[k] for k in bridge.AV25_FIELDS},
                              bridge.RtTelemetryP32(bbps_score=-1).av25_dict())
         for score, low in ((-1, None), (0, True), (1.499, True), (1.5, False), (3, False), (3.5, None)):
@@ -52,7 +52,7 @@ class P32Tests(unittest.TestCase):
                 self.assertEqual(core.poll_latest_view().frame_index, index)
                 e = core.av25_telemetry()
                 health = core.health()
-                self.assertEqual(health["schema_version"], 34)
+                self.assertEqual(health["schema_version"], 35)
                 for field in ("bbps_score", "unique_lesion_count", "reid_recall_count", "lesion_links"):
                     self.assertEqual(e[field], health[field])
                 for g in e["ghost_anchors"]:

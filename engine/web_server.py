@@ -50,7 +50,7 @@ from engine.cpp_bridge import (
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
     AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS, AV26_FIELDS, _validate_igtl_port,
-    AV27_FIELDS, AV27_IDLE, _validate_optics,
+    AV27_FIELDS, AV27_IDLE, AV28_FIELDS, AV28_IDLE, _validate_optics,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -63,9 +63,9 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 34
+HEALTH_SCHEMA_VERSION = 35
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
-                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS + AV27_FIELDS +
+                             AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS + AV27_FIELDS + AV28_FIELDS + ("workflow_phase_ns",) +
                              ("optics_enabled", "optics_strength") +
                              ("igtl_frames_serialized", "igtl_serialization_ns") +
                              ("frames_processed",))
@@ -560,6 +560,11 @@ def draw_optimized_frame(frame, snapshot):
     return canvas
 
 
+def _empty_photodoc():
+    return dict(AV28_IDLE, schema_version=HEALTH_SCHEMA_VERSION, timeline=[], photos=[],
+                mean_quality=0.0, evaluated_frames=0, dropped_frames=0)
+
+
 def _unavailable_health(state="idle", backend=None, reason="No native engine is active"):
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
@@ -590,6 +595,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
                 ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV26_FIELDS + ("igtl_frames_serialized", "igtl_serialization_ns"), 0)
            if state == "idle" and backend is None else {}),
+        **(dict(AV28_IDLE, workflow_phase_ns=0) if state == "idle" and backend is None else {}),
         **(dict(AV27_IDLE, optics_enabled=False, optics_strength=0.7)
            if state == "idle" and backend is None else {}),
         **(AV21_IDLE if state == "idle" and backend is None else {}),
@@ -1041,7 +1047,7 @@ class CompareEngine:
                 ctx.dicom_sc = ctx.native_engine.export_dicom_sc()
             except (CppCoreError, OSError):
                 pass  # A missing frame, unavailable exporter or unwritable path must not prevent teardown.
-            for name in ("export_dicom_sr", "export_fhir", "verify_audit"):
+            for name in ("export_dicom_sr", "export_fhir", "verify_audit", "photodoc"):
                 try:
                     ctx.clinical_exports[name] = getattr(ctx.native_engine, name)()
                 except (CppCoreError, OSError, ValueError, AttributeError):
@@ -1241,6 +1247,23 @@ class CompareEngine:
             if ctx.native_engine is not None:
                 return ctx.native_engine.export_perfetto_trace()
             return ctx.perfetto_trace
+
+    def photodoc(self, reset=False):
+        with self._lock:
+            ctx = self._ctx
+        with ctx.condition:
+            if ctx.native_engine is not None:
+                if reset:
+                    ctx.native_engine.reset_photodoc()
+                return ctx.native_engine.photodoc()
+            snapshot = ctx.clinical_exports.get("photodoc", _empty_photodoc())
+            if reset:
+                snapshot = dict(snapshot, photos=[], autodoc_captured_count=0,
+                                evaluated_frames=0, dropped_frames=0, mean_quality=0.0)
+                ctx.clinical_exports["photodoc"] = snapshot
+                if ctx.health_snapshot:
+                    ctx.health_snapshot["autodoc_captured_count"] = 0
+            return snapshot
 
     def clinical_export(self, name):
         with self._lock:
@@ -2166,6 +2189,22 @@ def create_app(
     @app.get("/api/videos")
     def api_videos():
         return {"videos": list_test_videos(resolved_video_dir)}
+
+    def photo_response(reset=False):
+        engine = app.state.active_engine
+        try:
+            payload = engine.photodoc(reset=reset) if engine is not None else _empty_photodoc()
+        except (CppCoreError, AttributeError, ValueError, OSError) as exc:
+            return control_error(exc)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/photodoc")
+    def api_photodoc():
+        return photo_response()
+
+    @app.post("/api/photodoc/reset")
+    def api_photodoc_reset():
+        return photo_response(reset=True)
 
     @app.get("/api/export/dicom")
     def api_export_dicom():

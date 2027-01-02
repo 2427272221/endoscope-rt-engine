@@ -857,6 +857,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p34(
     void* engine, RtTelemetryP34* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P35, 4088 bytes. Causal research phase, current gallery size, net source seconds. */
+typedef struct RtTelemetryP35 {
+    RtTelemetryP34 p34;
+    int32_t workflow_phase;
+    uint32_t autodoc_captured_count;
+    double effective_withdrawal_sec;
+} RtTelemetryP35;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p35(
+    void* engine, RtTelemetryP35* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* JSON is borrowed until the next call on this thread. Reset preserves the phase clock. */
+RT_CORE_API const char* RT_CORE_CALL rt_engine_get_photodoc_json(void* engine);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_reset_photodoc(void* engine);
 /* Frame-boundary update. Default off. Strength is finite in [0, 1]. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_optics(void* engine, int32_t enabled, float strength);
 /* Before start. Library default 0 (off), -1 for an ephemeral port. */

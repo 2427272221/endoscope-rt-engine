@@ -42,7 +42,7 @@ class NativeStreamTests(unittest.TestCase):
                 http.close()
 
         def check_hud(data, trail, radar):
-            self.assertEqual(data["schema_version"], 34)
+            self.assertEqual(data["schema_version"], 35)
             self.assertIs(type(data["uncovered_quadrant_mask"]), int)
             self.assertIn(data["uncovered_quadrant_mask"], range(16))
             for key in ("sweep_depth_mm", "sweep_arc_length_px"):
@@ -132,6 +132,14 @@ class NativeStreamTests(unittest.TestCase):
             self.assertGreater(health["igtl_port"], 0)
             self.assertEqual(health["igtl_port"], stepped["igtl_port"])
             self.assertEqual(health["igtl_connected_clients"], 0)
+            for key in ("workflow_phase", "effective_withdrawal_sec"):
+                self.assertEqual(health[key], stepped[key])
+            doc = json.loads(fetch("/api/photodoc"))
+            self.assertEqual(doc["autodoc_captured_count"], len(doc["photos"]))
+            self.assertTrue(doc["photos"][0]["thumbnail_png_base64"].startswith("iVBORw0KGgo"))
+            reset = json.loads(fetch("/api/photodoc/reset", {}))
+            self.assertEqual(reset["photos"], [])
+            self.assertEqual(reset["timeline"], doc["timeline"])
             self.assertEqual(health["privacy_mask_mode"], 0)
             updates = (({"hud_radar": False}, 0, 0, 0, 0),
                        ({"privacy_mode": "frosted", "hud_style": "classic", "hud_trail": True, "hud_radar": "on"}, 1, 1, 1, 1),

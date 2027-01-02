@@ -2,6 +2,7 @@
 
 #include "rt_c_api.h"
 #include "lumen_optics.hpp"
+#include "workflow_phase.hpp"
 #include "audit_ledger.hpp"
 #include "vesselness_analyzer.hpp"
 #include "polyp_memory_tracker.hpp"
@@ -63,6 +64,8 @@ struct ClinicalReport {
     VesselnessStats vessels{};
     std::optional<EventMetrics> events;
     LumenOptics optics{};
+    WorkflowStats workflow{};
+    std::vector<PhaseStart> timeline;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;
 };

@@ -1866,6 +1866,11 @@ void test_av26_lifecycle();
 void test_av27_lumen();
 void test_av27_gain();
 void test_av27_mask();
+void test_av28_withdrawal();
+void test_av28_special_phases();
+void test_av28_replacement();
+void test_av28_multiple_targets();
+void test_av28_reports();
 void test_av16_network();
 int run_av9_shm_reader(const char* name);
 
@@ -1946,6 +1951,11 @@ int main(int argc, char** argv) {
         {"av27_lumen", test_av27_lumen},
         {"av27_gain", test_av27_gain},
         {"av27_mask", test_av27_mask},
+        {"av28_withdrawal", test_av28_withdrawal},
+        {"av28_special_phases", test_av28_special_phases},
+        {"av28_replacement", test_av28_replacement},
+        {"av28_multiple_targets", test_av28_multiple_targets},
+        {"av28_reports", test_av28_reports},
         {"av16_fec_abr", test_av16_network},
         {"clinical_audio_frame_events", test_clinical_audio_frame_events},
         {"h264_sei_zero_sequences", test_h264_sei_zero_sequences},

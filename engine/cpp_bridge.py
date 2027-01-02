@@ -710,6 +710,16 @@ class RtTelemetryP34(RtTelemetryP33):
         return {key: getattr(self, key) for key in AV27_FIELDS}
 
 
+class RtTelemetryP35(RtTelemetryP34):
+    _fields_ = [("workflow_phase", c_int32), ("autodoc_captured_count", c_uint32),
+                ("effective_withdrawal_sec", c_double)]
+
+    def av28_dict(self):
+        return {key: getattr(self, key) for key in AV28_FIELDS}
+
+
+AV28_FIELDS = tuple(key for key, _ in RtTelemetryP35._fields_)
+AV28_IDLE = dict(workflow_phase=0, effective_withdrawal_sec=0.0, autodoc_captured_count=0)
 AV27_FIELDS = tuple(key for key, _ in RtTelemetryP34._fields_)
 AV27_IDLE = dict(lumen_center_x=0.5, lumen_center_y=0.5, lumen_confidence=0.0, optics_comp_ms=0.0)
 
@@ -728,7 +738,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1123,6 +1133,8 @@ class _CoreLibrary:
             ("rt_engine_export_dicom_sr", [c_void_p, c_char_p], c_int32),
             ("rt_engine_get_dicom_sr", [c_void_p, POINTER(c_uint32)], POINTER(c_uint8)),
             ("rt_engine_get_fhir_bundle_json", [c_void_p], c_char_p),
+            ("rt_engine_get_photodoc_json", [c_void_p], c_char_p),
+            ("rt_engine_reset_photodoc", [c_void_p], c_int32),
             ("rt_engine_get_audit_verify_json", [c_void_p], c_char_p),
             ("rt_engine_configure_camera_intrinsics", [c_void_p] + [c_double] * 7, c_int32),
         ):
@@ -1615,6 +1627,26 @@ class CppCoreEngine:
             for key, value in AV27_IDLE.items():
                 setattr(self._telemetry, key, value)
 
+        if isinstance(self._telemetry, RtTelemetryP35):
+            for key, value in AV28_IDLE.items():
+                setattr(self._telemetry, key, value)
+
+    def av28_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP35):
+                raise CppCoreUnsupportedError("Workflow telemetry requires the P35 DLL")
+            return self._telemetry.av28_dict()
+
+    def photodoc(self):
+        return self._clinical_json("rt_engine_get_photodoc_json")
+
+    def reset_photodoc(self):
+        with self._lock:
+            function = self._clinical_function("rt_engine_reset_photodoc")
+            self._check(function(self._require_handle()), "rt_engine_reset_photodoc")
+            if isinstance(self._telemetry, RtTelemetryP35):
+                self._telemetry.autodoc_captured_count = 0
+
     @property
     def supports_optics(self):
         return isinstance(self._telemetry, RtTelemetryP34) and hasattr(self._lib, "rt_engine_configure_optics")
@@ -2022,7 +2054,8 @@ class CppCoreEngine:
     def _clinical_function(self, name):
         function = getattr(self._lib, name, None)
         if function is None:
-            raise CppCoreUnsupportedError(f"{name} requires the P30 DLL")
+            version = "P35" if "photodoc" in name else "P30"
+            raise CppCoreUnsupportedError(f"{name} requires the {version} DLL")
         return function
 
     def configure_camera_intrinsics(self, fx, fy, cx, cy, k1, k2, working_dist_mm):

@@ -290,6 +290,7 @@ struct AccelerationStats {
     RtLesionMemory memory{};
     IgtlStats igtl{};
     LumenOptics optics{};
+    WorkflowStats workflow{};
 };
 
 inline RtTelemetryP21 idle_p21(std::string_view id, std::uint64_t count, int interval = 1) {
@@ -596,14 +597,22 @@ inline void append_p34_json(Output out, const LumenOptics& s) {
                    s.optics_comp_ms, s.enabled, s.strength);
 }
 
+template<class Output>
+inline void append_p35_json(Output out, const WorkflowStats& s) {
+    std::format_to(out, R"(,"workflow_phase":{},"effective_withdrawal_sec":{},"autodoc_captured_count":{},)"
+                   R"("workflow_phase_ns":{})", static_cast<int>(s.phase), s.effective_withdrawal_sec,
+                   s.autodoc_captured_count, s.workflow_phase_ns);
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
-                                     const LumenOptics& optics = {}) {
+                                     const LumenOptics& optics = {}, const WorkflowStats& workflow = {}) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":34");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":35");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
+    append_p35_json(std::back_inserter(json), workflow);
     json += '}';
     return json;
 }

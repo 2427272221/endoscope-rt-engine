@@ -295,7 +295,8 @@ std::string request_path(std::string_view request) {
     line >> method >> target >> version;
     const auto query = target.find('?');
     if (query != std::string::npos) target.resize(query);
-    const bool post_only = target == "/api/config" || target == "/api/clip/trigger" || target == "/api/cases/select";
+    const bool post_only = target == "/api/config" || target == "/api/clip/trigger" ||
+                           target == "/api/photodoc/reset" || target == "/api/cases/select";
     if (method == "POST") {
         if (!post_only && target != "/api/webrtc/offer" && target != "/api/cases") return {};
     } else if (post_only || (method != "GET" && method != "HEAD")) return {};
@@ -1091,6 +1092,13 @@ struct EmbeddedWsServer::Impl {
             return serve_clip_sei(socket, std::string_view(path).substr(11, path.size() - 15));
         if (path.starts_with("/api/clips/")) return serve_clip(socket, std::string_view(path).substr(11), request);
         if (path == "/api/videos") return send_http(socket, 200, "application/json; charset=utf-8", videos_json());
+        if (path == "/api/photodoc" || path == "/api/photodoc/reset") {
+            if (path == "/api/photodoc/reset" && engine && rt_engine_reset_photodoc(engine) < 0)
+                return send_http(socket, 500, "application/json", R"({"detail":"Photo reset failed"})");
+            const char* photos = rt_engine_get_photodoc_json(engine);
+            if (!photos) return send_http(socket, 500, "application/json", R"({"detail":"Photo snapshot failed"})");
+            return send_http(socket, 200, "application/json; charset=utf-8", photos);
+        }
         if (path == "/api/health") {
             try {
                 return send_http(socket, 200, "application/json; charset=utf-8", native_health_json());
@@ -1278,10 +1286,10 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         if (config.igtl_port) {
-            RtTelemetryP34 status;  // Fully populated by the P34 poll before use.
+            RtTelemetryP35 status;  // The poll writes all fields before use.
             RtFrameView view{};
-            if (rt_engine_poll_latest_view_p34(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
-                std::cout << "igtl_port=" << status.p33.igtl_port << std::endl;
+            if (rt_engine_poll_latest_view_p35(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.p34.p33.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

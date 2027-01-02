@@ -254,6 +254,7 @@ struct FrameRow {
     RtRefinement refinement{};
     RtPhysicalSize physical{};
     ClinicalStats clinical{};
+    WorkflowStats workflow{};
     double stage2_dispatch_ms = 0;
     double window_ms = 0;
     double drop_rate = 0;
@@ -350,7 +351,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "gray_plane_reused,blur_suppressed,glare_suppressed,"
               "sweep_depth_mm,sweep_arc_length_px,uncovered_quadrant_mask,sweep_dx_px,sweep_dy_px,"
               "clinical_interlock_active,audit_chain_length,lesion_diameter_mm,lesion_area_mm2,lesion_irregularity_index,vascular_density_index,frangi_roi_ms,"
-              "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio\n";
+              "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio,"
+              "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -459,7 +461,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
         } else {
             output << ",,,";
         }
-        output << '\n';
+        output << ',' << static_cast<int>(row.workflow.phase) << ',' << row.workflow.effective_withdrawal_sec
+               << ',' << row.workflow.autodoc_captured_count << ',' << row.workflow.workflow_phase_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -620,6 +623,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     audit.append("session_started", "offline pipeline");
     ClinicalInterlock interlock;
     VesselnessAnalyzer vesselness;
+    WorkflowPhaseEngine workflow;
+    AutoPhotoDocManager photos(kFrameWidth, kFrameHeight);
     std::atomic<double> completed_latency_ms{0};
     // Optional frame-indexed sidecar keeps the P4 .rtrec bytes unchanged.
     std::map<int, float> references;
@@ -1632,6 +1637,12 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         morphology.lesion_diameter_mm, vessels.vascular_density_index);
                     if (!bypass) events.cleanliness = QualityScorer::cleanliness(bgr);
                     acceleration.memory = polyp_memory.memory();
+                    row.workflow = workflow.observe(tracked, artifact, vessels.vascular_density_index,
+                        !scratch.forceps.empty(), bypass, slot->source_pts_us, video_fps);
+                    if (!bypass) photos.submit(bgr, tracked, artifact, acceleration.memory,
+                                               row.workflow.phase, slot->source_pts_us);
+                    row.workflow.autodoc_captured_count = photos.count();
+                    acceleration.workflow = row.workflow;
                     const auto result_ns = steady_now_ns();
                     row.stage2_dispatch_ms = static_cast<double>(dispatch_end - dispatch_start) / 1e6;
                     row.e2e_result_ms = static_cast<double>(result_ns - slot->capture_ns) / 1e6;
@@ -2044,6 +2055,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (replay_thread.joinable()) replay_thread.join();
     infer_thread.join();
     postprocess_thread.join();
+    photos.drain();
     watchdog.drain();
     bool outputs_finalized = !aac && !clips;
     const auto finalize_outputs = [&] {
@@ -2180,6 +2192,10 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     igtl.close();
     auto navigation_stats = igtl.stats();
     navigation_stats.port = listener;
+    acceleration.workflow.autodoc_captured_count = photos.count();
+    summary.av28_json = R"({"schema_version":35)";
+    append_p35_json(std::back_inserter(summary.av28_json), acceleration.workflow);
+    summary.av28_json += '}';
     summary.av27_json = R"({"schema_version":34)";
     append_p34_json(std::back_inserter(summary.av27_json), acceleration.optics);
     summary.av27_json += '}';

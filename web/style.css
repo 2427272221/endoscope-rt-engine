@@ -868,3 +868,23 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 .optics-gain { display: grid; grid-template-columns: auto minmax(0, 1fr) 5ch; gap: 10px; align-items: center; }
 .optics-gain input { width: 100%; min-width: 0; accent-color: #46dccb; }
 .optics-gain output { text-align: right; }
+
+.workflow-panel { min-width:0; }
+#workflowPhase { border:1px solid #335060; color:#afbdcc; border-radius:5px; padding:3px 8px; }
+#workflowPhase[data-phase="0"] { color:#8fc9ff; background:#132b3e; }
+#workflowPhase[data-phase="1"] { color:#73efda; background:#0f302f; border-color:#23665c; }
+#workflowPhase[data-phase="2"] { color:#d4baff; background:#272041; }
+#workflowPhase[data-phase="3"], #workflowPhase[data-phase="4"] { color:#ffcf76; background:#322817; }
+.workflow-clock { display:grid; grid-template-columns:1.2fr 1fr; margin:12px 0 8px; gap:6px; }
+.workflow-clock > div, #photodocStatus { font-size:11px; color:#97acbd; line-height:1.5; }
+.workflow-clock strong { display:block; font-size:18px; color:#d8ebf4; font-variant-numeric:tabular-nums; }
+#withdrawalTimer { color:#79f6e4; }
+#photodocGallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(78px,1fr)); gap:6px; max-height:232px; overflow:auto; }
+#photodocGallery:not(:empty) { margin-bottom:10px; }
+#photodocGallery button { border:1px solid #314654; background:#101c27; padding:0 0 5px; font:11px/1.5 var(--mono); color:#c6dde6; cursor:pointer; border-radius:5px; overflow:hidden; }
+#photodocGallery button:is(:hover,:focus-visible) { border-color:#79f6e4; color:#79f6e4; }
+#photodocGallery img { width:100%; aspect-ratio:7/6; object-fit:contain; display:block; background:#06090c; margin-bottom:4px; }
+#photodocReset { font-size:11px; flex-shrink:0; }
+#photodocPreview { width:min(92vw,520px); margin:auto; color:#e7edf4; padding:16px; background:#111b27; border:1px solid #34505d; }
+#photodocPreview::backdrop { background:rgba(3,8,14,.83); }
+#photodocImage { width:100%; display:block; max-height:65vh; object-fit:contain; margin:12px auto; }
