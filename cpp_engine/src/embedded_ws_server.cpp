@@ -1297,10 +1297,10 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         if (config.igtl_port) {
-            RtTelemetryP38 status;  // The poll writes all fields before use.
+            RtTelemetryP39 status;  // The poll writes all fields before use.
             RtFrameView view{};
-            if (rt_engine_poll_latest_view_p38(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
-                std::cout << "igtl_port=" << status.p37.p36.p35.p34.p33.igtl_port << std::endl;
+            if (rt_engine_poll_latest_view_p39(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.p38.p37.p36.p35.p34.p33.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

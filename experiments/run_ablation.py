@@ -2373,6 +2373,95 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av32(archive_path):
+    """核对逐帧统计后发布 AV-32，重复发布同一来源不增加行。"""
+    from experiments.benchmark_av32 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = ("边界不确定性和 5 mm / 10 mm 尺寸分档是基于名义工作距离与二维图像梯度的研究代理，"
+             "未经实体标定尺或离体病理测量验证。")
+    rows = [dict(r, experiment="av32", phase="P39", schema_version=39, source=source,
+                 active_ep="cpu", limitations=limit) for r in data["results"]]
+    original, paired = rows[:5], rows[5:]
+    total = original[-1]
+    clean, fixed, adaptive = paired
+
+    def values(row, *fields):
+        return " / ".join(f"{row[k]:.4f}" if k in row else "—" for k in fields)
+
+    videos = markdown_table(
+        ["原片", "帧", "有效", "评分均值 / P95", "半宽 P05 / 中位 / P95 (mm)",
+         "缺测 / <5 / 5–<10 / ≥10 mm", "均耗 / P95 (µs)"],
+        [["四段" if r["scope"] == "aggregate" else r["video"], str(r["frames_captured"]),
+          str(r["boundary_valid_frames"]), values(r, "boundary_score_mean", "boundary_score_p95"),
+          values(r, "half_mm_p05", "half_mm_median", "half_mm_p95"),
+          " / ".join(str(r[f"size_tier_{n}_frames"]) for n in range(4)),
+          f'{r["boundary_estimator_us"]:.2f} / {r["boundary_estimator_p95_us"]:.2f}'] for r in original])
+    controls = markdown_table(
+        ["102.mp4 对照", "共同有效帧 / 相邻帧对", "平均评分", "半宽中位数 (mm)", "中心位移标准差 (px)"],
+        [[label, f'{r["boundary_valid_frames"]} / {r["boundary_pairs"]}', f'{r["boundary_score_mean"]:.4f}',
+          f'{r["half_mm_median"]:.4f}', f'{r["center_jitter_px"]:.4f}']
+         for label, r in zip(("原片，自适应", "注入，固定 R", "注入，自适应 R"), paired, strict=True)])
+
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 44. AV-32 / P39 边界不确定性与尺寸分档", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.37 AV-32 / P39 边界不确定性与尺寸分档", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 32, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧记录与注入轮廓]({link})。{limit} 分档只描述尺寸，不能据此判断病理风险。半宽是启发式误差带，没有统计置信水平。
+
+**四段原片**
+
+{videos}
+
+LDPolypVideo 共 {total["frames_captured"]} 帧，560×480、25 FPS，CPU 两线程，每帧检测，置信度阈值 0.15。沿用 AV-29 名义参数，焦距 500 px、主点 (280, 240)、径向畸变系数为零、工作距离 30 mm。均值与分位数按有效帧合并，P05、P95 取最近秩。共 {total["boundary_valid_frames"]} 帧可用，{total["size_tier_0_frames"]} 帧缺测。缺测表示没有可用于该读数的配对观测，不能推断病灶不存在。耗时为原生估计器墙钟时间，计入缺测快速返回，排除解码、检测、轮廓细化和传输。
+
+**局部边缘模糊与阴影抖动**
+
+{controls}
+
+在 102.mp4 的 {clean["frames_captured"]} 帧中，按原片的 {clean["injected_frames"]} 个有效轮廓，在两侧各约 13 px 的窄带内施加 σ=5 px 高斯模糊及左右交替阴影，边界羽化后以 FFV1 无损保存。固定与自适应分支读取同一注入视频，只切换边界噪声倍率。固定分支沿用原有框尺度与置信度噪声模型。
+
+三支均有有效测量、未冻结且两个注入中心分别距原片中心不超过 40 px 时纳入对照。仅使用各支内部轨迹 ID 均连续的相邻帧对。抖动按 sqrt(Var(Δx) + Var(Δy)) 计算，采用总体方差。注入后自适应分支评分相对原片变化 {adaptive["boundary_score_mean"] - clean["boundary_score_mean"]:+.4f}，相对固定分支的抖动抑制率为 {adaptive["jitter_suppression_pct"]:.2f}%。位移包含真实运动，筛选排除了失配与断轨。该结果不衡量定位精度、召回率或其他视频上的抑制率。
+
+**实现和读数**
+
+- 参照 UACANet 与 BDG-Net 关注边界模糊区域的思路，独立实现 C++ 窄带采样。沿配对轮廓法向在 ±1 和 ±4 px 处双线性采样，按边长合并亮度与色差对比、局部锐度及高亮低色差残留。评分范围 0–1。半宽取 (0.5 + 3.5 × 评分) px，按同一轮廓的物理等效直径与像素等效直径之比换算。
+- 当前帧先关联、再细化轮廓。同一主轨迹下一次关联门控与四状态卡尔曼更新使用相同倍率 1 + 15 × max(0, (评分 − 0.20) / 0.80)²。缺测和低分保留基础噪声。交互遮挡期间维持同一轨迹上一次可靠读数，换轨和重启清空。
+- 尺寸编码 0 缺测、1 Diminutive（<5 mm）、2 Small（5 至不足 10 mm）、3 Large（≥10 mm）。区间跨阈值时按中心值编码并明确提示。在没有有效尺度时保留图像评分，毫米半宽为 −1，分档为 0。无有效轮廓时两项连续量均为 −1。
+- `RtTelemetryP39` 为 4160 B，保留 P38 的 4144 B 前缀。`rt_engine_poll_latest_view_p39`、Schema 39 健康接口、帧包及 OpenIGTLink TRANSFORM 元数据提供 `boundary_uncertainty_score`、`contour_uncertainty_mm`、`size_risk_tier`。DICOM TID 1500 SR 与 FHIR R4 使用 99RT 本地研究编码 BND-SCORE、BND-HALF、SIZE-TIER。缺测在 SR 中使用空数值序列和限定码，在 FHIR 中使用 `dataAbsentReason`。已做项目内读回核验，未经完整标准符合性认证。
+- 驾驶舱用紫色半透明带表示评分，显示宽度随分数变化。尺寸区间、分档和冻结状态同步写入离线 Export Summary HTML。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av32.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av32-archive {source}
+node tests/av29_playwright.cjs
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or count < len(prior) or any(
+            new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av32" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            record[k] != str(v) for row, record in zip(rows, published) for k, v in row.items()):
+        raise ValueError("AV-32 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-32 归档完成，共 {count} 条记录")
+
+
 def refresh_av31(archive_path):
     """仅从已核验的逐帧记录生成表格，保留历史行、扩展列和后续章节。"""
     from experiments.benchmark_av31 import validate
@@ -3548,6 +3637,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av32-archive":
+        refresh_av32(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av31-archive":

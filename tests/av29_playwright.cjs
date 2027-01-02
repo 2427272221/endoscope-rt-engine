@@ -1,4 +1,4 @@
-// AV-29/30/31 integration. Run with Node, Playwright and a local Chromium installation.
+// AV-29 through AV-32 integration. Run with Node, Playwright and a local Chromium installation.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { spawn, execFileSync } = require("node:child_process");
@@ -91,7 +91,17 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
     await page.waitForFunction(m => window.av1Performance().lumenBackend === m, mode);
     const health = await (await page.request.get(origin + "/api/health")).json();
-    assert.equal(health.schema_version, 38);
+    assert.equal(health.schema_version, 39);
+    const score = health.boundary_uncertainty_score, half = health.contour_uncertainty_mm;
+    assert.ok(score > 0 && score <= 1 && half > 0);
+    const diameter = health.lesion_diameter_mm.toFixed(2) + " ± " + half.toFixed(2) + " mm";
+    const tier = ["--", "Diminutive", "Small", "Large"][health.size_risk_tier];
+    assert.ok(tier && tier !== "--");
+    assert.equal(await page.locator("#boundaryScore").textContent(), score.toFixed(3));
+    assert.equal(await page.locator("#lesionDiameter").textContent(), diameter);
+    assert.equal(await page.locator("#sizeRiskTier").textContent(), tier);
+    assert.match(await page.locator("#boundaryNote").textContent(), /器械交互冻结/);
+    assert.ok(await page.evaluate(() => window.av1Performance().boundaryPaints > 0), "contour halo");
     assert.equal(health.specular_restore_active, true);
     assert.ok(health.specular_restored_pixels > 0 && health.specular_restore_ms > 0);
     const restored = String(health.specular_restored_pixels);
@@ -122,6 +132,7 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenMode").selectOption("mosaic");
     const ids = await page.locator("[id]").evaluateAll(all => all.map(e => e.id));
     assert.equal(new Set(ids).size, ids.length);
+    assert.equal(ids.length, 338);
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 920 });
       await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
@@ -136,7 +147,7 @@ async function check(browser, origin, folder, mode) {
         }
         return teal > 100 && amber > 200;
       });
-      const overflow = await page.locator(".phenotype-codes, .mosaic-readout, #lumenPanel, .specular-control, .specular-metrics")
+      const overflow = await page.locator(".boundary-readout, .boundary-row, .boundary-readout .safety-line, .phenotype-codes, .mosaic-readout, #lumenPanel, .specular-control, .specular-metrics")
         .evaluateAll(elements => elements.some(e => e.scrollWidth > e.clientWidth + 1));
       assert.equal(overflow, false);
       await page.locator("#opticalOverlayCanvas").scrollIntoViewIfNeeded();
@@ -163,6 +174,8 @@ async function check(browser, origin, folder, mode) {
     await page.goto(pathToFileURL(file).href);
     const text = await page.locator("#instrumentReport").textContent();
     assert.ok(text.includes(distance) && text.includes("器械遮挡保护：形态学读数已冻结"));
+    const boundary = await page.locator("#boundaryReport").textContent();
+    for (const value of [diameter, score.toFixed(3), tier, "器械交互冻结"]) assert.ok(boundary.includes(value), value);
     const specular = await page.locator("#specularReport").textContent();
     for (const label of ["Specular Restore", "ON", "修复像素 " + restored, time])
       assert.ok(specular.includes(label), label);
@@ -174,7 +187,7 @@ async function check(browser, origin, folder, mode) {
     assert.deepEqual(heat, [864 - covered, covered]);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log(mode, "390/1280 px, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
+    console.log(mode, "390/1280 px, boundary band, size tier, interval, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
   } catch (error) {
     console.error(mode, errors, external, await page.evaluate(() => ["notice", "statePill", "lumenBackend",
       "toolState", "toolDistance", "workflowPhase"].map(id => document.getElementById(id)?.textContent)));
@@ -203,7 +216,7 @@ async function main() {
     while (true) {
       if (server.exitCode !== null || Date.now() >= deadline) throw Error("CLI startup");
       const health = await fetch(origin + "/api/health", {signal: AbortSignal.timeout(1200)}).catch(() => null);
-      if (health?.ok && (await health.json()).schema_version === 38) break;
+      if (health?.ok && (await health.json()).schema_version === 39) break;
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || exe, headless: true,

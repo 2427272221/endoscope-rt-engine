@@ -167,6 +167,7 @@ public:
     std::uint64_t scratch_allocations() const noexcept;
     void set_lumen_center(bool enabled, float x, float y) noexcept;
     void set_flow_limit(int points);
+    void set_boundary_uncertainty(int track_id, float score) noexcept;
     void set_profiler(ExecutionProfiler* profiler) noexcept;
     // Optional pre-inference gate. Pass the same buffers to the matching update.
     bool prepare_flow(const cv::Mat& gray, int frame_index, cv::Mat* gray_half = nullptr);

@@ -1880,6 +1880,10 @@ void test_av31_texture();
 void test_av31_mask();
 void test_av31_simd_flow();
 void test_av31_exports();
+void test_av32_bands();
+void test_av32_noise();
+void test_av32_tiers();
+void test_av32_freeze();
 void test_av29_highlight();
 void test_av29_freeze_phase();
 void test_av29_distance();
@@ -1978,6 +1982,10 @@ int main(int argc, char** argv) {
         {"av31_mask", test_av31_mask},
         {"av31_simd_flow", test_av31_simd_flow},
         {"av31_exports", test_av31_exports},
+        {"av32_bands", test_av32_bands},
+        {"av32_noise", test_av32_noise},
+        {"av32_tiers", test_av32_tiers},
+        {"av32_freeze", test_av32_freeze},
         {"av29_highlight", test_av29_highlight},
         {"av29_freeze_phase", test_av29_freeze_phase},
         {"av29_distance", test_av29_distance},

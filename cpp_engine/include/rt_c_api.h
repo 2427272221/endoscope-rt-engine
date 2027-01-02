@@ -907,6 +907,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p38(
     void* engine, RtTelemetryP38* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P39. Scores and half-widths use -1 for unavailable. Size tier 0 is missing. */
+typedef struct RtTelemetryP39 {
+    RtTelemetryP38 p38;
+    float boundary_uncertainty_score;
+    float contour_uncertainty_mm;
+    int32_t size_risk_tier;
+    int32_t boundary_reserved;
+} RtTelemetryP39;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p39(
+    void* engine, RtTelemetryP39* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Paired control. Default enabled, change only before start. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_boundary_adaptation(void* engine, int32_t enabled);
 /* Default on. Frame-boundary update, accepts 0 or 1. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_specular_restore(void* engine, int32_t enabled);
 /* Mt defaults on. Disable before start for a paired mosaic control. */

@@ -50,7 +50,12 @@ SPECULAR_METRICS = {
     "specular-restored-pixels": ("SPEC-PIXELS", "99RT", "1", "specular_restored_pixels"),
     "specular-restore-ms": ("SPEC-MS", "99RT", "ms", "specular_restore_ms"),
 }
-EXPORT_METRICS = {**SPECULAR_METRICS, **MOSAIC_METRICS, **TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+BOUNDARY_METRICS = {
+    "boundary-uncertainty-score": ("BND-SCORE", "99RT", "1", "boundary_uncertainty_score"),
+    "contour-uncertainty-mm": ("BND-HALF", "99RT", "mm", "contour_uncertainty_mm"),
+    "size-risk-tier": ("SIZE-TIER", "99RT", "1", "size_risk_tier"),
+}
+EXPORT_METRICS = {**BOUNDARY_METRICS, **SPECULAR_METRICS, **MOSAIC_METRICS, **TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -161,7 +166,9 @@ def _expected(conclusion):
             *(["tool-lesion-distance-mm"] if tool and "Nominal tip distance." in conclusion else []),
             "lumen-coverage-pct", "lumen-keyframes-count",
             *(["paris-class-code", "nice-class-code"] if "Research phenotype." in conclusion else []),
-            *(SPECULAR_METRICS if "Specular interpolation metrics." in conclusion else ())]
+            *(SPECULAR_METRICS if "Specular interpolation metrics." in conclusion else ()),
+            *(["boundary-uncertainty-score"] if "Edge measured." in conclusion else []),
+            *(["contour-uncertainty-mm", "size-risk-tier"] if "Size interval available." in conclusion else [])]
 
 
 def _values(values):
@@ -172,6 +179,10 @@ def _values(values):
             continue
         if key == "tool-lesion-distance-mm":
             require(value >= 0 and values["tool-present"], "tip distance")
+            continue
+        if key in BOUNDARY_METRICS:
+            require(0 <= value <= 1 if key == "boundary-uncertainty-score" else
+                    value in (1, 2, 3) if key == "size-risk-tier" else value > 0, "boundary measurement")
             continue
         if key in SPECULAR_METRICS:
             require(value >= 0 and (key == "specular-restore-ms" or int(value) == value < 2**32),
@@ -254,6 +265,8 @@ def validate_sr(raw, timeline=None):
     def count(ds, tag):
         return int(tag in ds) + sum(count(child, tag) for vr, seq in ds.values() if vr == "SQ" for child in seq)
     absent = [k for k in MOSAIC_METRICS if k not in expected]
+    if "Boundary proxy." in conclusion:
+        absent.extend(k for k in BOUNDARY_METRICS if k not in expected)
     require(count(fields, 0x0040a300) == len(expected) + len(absent) and
             count(fields, 0x0040a301) == len(absent), "numeric value qualifiers")
     for tag in (0x0040a30a, 0x004008ea):
@@ -269,14 +282,17 @@ def validate_sr(raw, timeline=None):
         _content(uid, ("112040", "DCM"), "UIDREF", "HAS OBS CONTEXT")
         require(_get(identifier, 0x0040a160, "UT") + "." in conclusion and _get(uid, 0x0040a124, "UI"),
                 "tracking reference")
-        order = [key for key in expected if key not in SPECULAR_METRICS] + absent
+        order = [key for key in expected if key not in SPECULAR_METRICS and key not in BOUNDARY_METRICS]
+        order.extend(key for key in absent if key in MOSAIC_METRICS)
         order.extend(key for key in expected if key in SPECULAR_METRICS)
+        order.extend(key for key in BOUNDARY_METRICS if key in expected or key in absent)
         for item, key in zip(numbers, order, strict=True):
             code, scheme, unit, _ = EXPORT_METRICS[key]
             _content(item, (code, scheme), "NUM")
             if key in absent:
+                qualifier = "NO-BOUNDARY" if key in BOUNDARY_METRICS else "NO-PHENOTYPE"
                 require(not _get(item, 0x0040a300, "SQ") and
-                        _code(item, 0x0040a301) == ("NO-PHENOTYPE", "99RT"), "missing phenotype")
+                        _code(item, 0x0040a301) == (qualifier, "99RT"), "missing quantitative value")
                 continue
             measurement = _one(item, 0x0040a300)
             require(_code(measurement, 0x004008ea) == (unit, "UCUM"), "units")
@@ -345,6 +361,9 @@ def compare_exports(sr, bundle, telemetry):
             values.pop(key, None)
             fhir.pop(key, None)
     require(values == fhir, "SR and FHIR disagree")
+    if "boundary_uncertainty_score" not in telemetry:
+        for key in BOUNDARY_METRICS:
+            values.pop(key, None)
     if "specular_restore_active" not in telemetry:
         for key in SPECULAR_METRICS:
             values.pop(key, None)
@@ -367,6 +386,9 @@ def compare_exports(sr, bundle, telemetry):
     if "lumen_coverage_pct" in telemetry:
         expected.update({key: telemetry[field] for key, (*_, field) in MOSAIC_METRICS.items()
                          if telemetry[field] is not None})
+    if "boundary_uncertainty_score" in telemetry:
+        expected.update({key: telemetry[field] for key, (*_, field) in BOUNDARY_METRICS.items()
+                         if telemetry[field] > (0 if field == "size_risk_tier" else -1)})
     if "specular_restore_active" in telemetry:
         expected.update({key: telemetry[field] for key, (*_, field) in SPECULAR_METRICS.items()})
     if telemetry.get("optics_comp_ms", 0) > 0:

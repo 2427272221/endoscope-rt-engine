@@ -16,6 +16,13 @@ public:
     double mahalanobis_squared(double cx, double cy, double variance = 9.0) const noexcept;
     bool update(double cx, double cy, double variance = 9.0) noexcept;
 
+    static double observation_variance(double base, double score) noexcept {
+        // Keep the original noise floor for missing or sharp boundaries.
+        if (!(score > .20 && score <= 1.)) return base;
+        const double relative = (score - .20) / .80;
+        return base * (1. + 15. * relative * relative);
+    }
+
     static constexpr double gate_squared = 13.81551;  // 99.9% chi-square, two coordinates.
     const cv::Vec4d& state() const noexcept { return state_; }
     const cv::Matx44d& covariance() const noexcept { return covariance_; }

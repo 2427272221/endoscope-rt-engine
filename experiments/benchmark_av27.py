@@ -66,7 +66,7 @@ def replay(trial, mode, enabled):
         core.configure_optics(enabled, STRENGTH)
         start(core)
         health = core.health()
-        require(health["schema_version"] == 38 and health["optics_enabled"] is enabled, "wrong engine")
+        require(health["schema_version"] == 39 and health["optics_enabled"] is enabled, "wrong engine")
         samples = []
         rss_start = process.memory_info().rss
         if paced:

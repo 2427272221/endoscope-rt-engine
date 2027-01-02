@@ -354,7 +354,7 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio,"
               "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns,"
               "tool_present,tool_interaction_active,tool_tip_x,tool_tip_y,tool_lesion_distance_mm,instrument_guard_ns,"
-              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms\n";
+              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms,boundary_uncertainty_score,contour_uncertainty_mm,size_risk_tier,boundary_estimator_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -479,7 +479,9 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
         if (lumen.phenotype.nice_class_code) output << lumen.phenotype.nice_class_code;
         const auto& specular = row.clinical.specular;
         output << ',' << lumen.lumen_mosaic_ns << ',' << specular.active << ','
-               << specular.pixels << ',' << specular.ms << '\n';
+               << specular.pixels << ',' << specular.ms << ',' << row.clinical.boundary.boundary_uncertainty_score
+               << ',' << row.clinical.boundary.contour_uncertainty_mm << ',' << row.clinical.boundary.size_risk_tier
+               << ',' << row.clinical.boundary.boundary_estimator_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -641,6 +643,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     ClinicalInterlock interlock;
     VesselnessAnalyzer vesselness;
     InstrumentGuard instrument;
+    BoundaryUncertaintyEstimator estimator;
     LumenMosaicMapper mosaic;
     WorkflowPhaseEngine workflow;
     AutoPhotoDocManager photos(kFrameWidth, kFrameHeight);
@@ -1666,6 +1669,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     auto vessels = bypass || tool.tool_interaction_active ? VesselnessStats{} :
                         vesselness.analyze(diffuse, mask);
                     instrument.apply(tool, tracked, mask, bgr.size(), camera, morphology, vessels);
+                    const auto boundary = estimator.update(diffuse, tracked, mask, morphology, tool);
+                    tracker.set_boundary_uncertainty(tracked.primary_track_id, boundary.boundary_uncertainty_score);
                     auto events = polyp_memory.update(tracked, bgr, slot->source_pts_us,
                         morphology.lesion_diameter_mm, vessels.vascular_density_index);
                     if (!bypass) events.cleanliness = QualityScorer::cleanliness(bgr);
@@ -1685,7 +1690,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
                         artifact.confidence_scale, audit);
                     acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool, lumen,
-                                             bypass ? SpecularStats{} : specular.stats};
+                                             bypass ? SpecularStats{} : specular.stats, boundary};
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -1745,7 +1750,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const bool navigation_view = igtl.stats().clients != 0;
                     if (config.igtl_port && !navigation_view)
                         navigation.publish(igtl, bgr, tracked, acceleration.sweep, row.physical,
-                                           acceleration.memory, slot->source_pts_us, bypass, false, tool, lumen);
+                                           acceleration.memory, slot->source_pts_us, bypass, false, tool, lumen, boundary);
                     if (mp4_recorder || config.burn_osd || pip_enabled || rtp || rtsp || clips || shm ||
                         navigation_view || !config.aux_video.empty()) {
                         auto& p12 = row.health.p12;
@@ -1882,7 +1887,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             OsdCompositor::draw_interlock(rendered);
                         }
                         if (navigation_view) navigation.publish(igtl, rendered.empty() ? display : rendered,
-                            tracked, acceleration.sweep, row.physical, acceleration.memory, slot->source_pts_us, bypass, true, tool, lumen);
+                            tracked, acceleration.sweep, row.physical, acceleration.memory, slot->source_pts_us, bypass, true, tool, lumen, boundary);
                         acceleration.igtl = igtl.stats();
                         fill_media_stats(row.health);
                         if (rtp || rtsp || clips || mp4_recorder || shm) {
@@ -2235,6 +2240,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av31_json = R"({"schema_version":38)";
     append_p38_json(std::back_inserter(summary.av31_json), acceleration.clinical.specular);
     summary.av31_json += '}';
+    summary.av32_json = R"({"schema_version":39)";
+    append_p39_json(std::back_inserter(summary.av32_json), acceleration.clinical.boundary);
+    summary.av32_json += '}';
     summary.av29_json = R"({"schema_version":36)";
     append_p36_json(std::back_inserter(summary.av29_json), acceleration.clinical.instrument);
     summary.av29_json += '}';

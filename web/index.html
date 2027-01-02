@@ -362,10 +362,23 @@
             </div>
             <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P38 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P39 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
+            <div class="boundary-readout">
+              <div class="safety-line"><span>等效直径 ± 半宽</span><strong id="lesionDiameter" class="mono">--</strong></div>
+              <div class="boundary-row">
+                <span>边界不确定性</span>
+                <span id="boundaryGauge" aria-hidden="true"></span>
+                <strong id="boundaryScore" class="mono">--</strong>
+              </div>
+              <div class="safety-line">
+                <span>尺寸分档 <span id="sizeRiskRange" class="mono"></span></span>
+                <strong id="sizeRiskTier" data-tier="0">--</strong>
+              </div>
+              <p id="boundaryNote" class="research-note">无有效配对轮廓</p>
+              <p class="research-note">二维梯度与投影尺度估算，仅供研究。紫色轮廓带表示边界不确定性。</p>
+            </div>
             <div class="qc-readout stream-readout resource-readout mono">
-              <div>等效直径 <strong id="lesionDiameter">--</strong></div>
               <div>投影面积 <strong id="lesionArea">--</strong></div>
               <div>不规则度 <strong id="lesionIrregularity">--</strong></div>
               <div>血管密度 VDI <strong id="vascularDensityIndex">--</strong></div>

@@ -455,7 +455,7 @@
   const observedPerformance = {
     rafFrames: 0, videoFrames: 0, leftVideoFrames: 0,
     renderedVideoFrames: 0, leftRenderedVideoFrames: 0, chartRefreshes: 0,
-    loupeSamples: 0, ellipsePaints: 0, contourPaints: 0, waterfallPaints: 0, extrapolatedRows: 0,
+    loupeSamples: 0, ellipsePaints: 0, contourPaints: 0, boundaryPaints: 0, waterfallPaints: 0, extrapolatedRows: 0,
     drawMs: 0, lumenPaints: 0, gpuLoupePaints: 0, gpuContourPaints: 0, anchorPaints: 0,
   };
   Object.defineProperty(window, "av1Performance", {
@@ -734,6 +734,11 @@
     interlockAlert: document.getElementById("interlockAlert"),
     interlockState: document.getElementById("interlockState"),
     lesionDiameter: document.getElementById("lesionDiameter"),
+    boundaryScore: document.getElementById("boundaryScore"),
+    boundaryGauge: document.getElementById("boundaryGauge"),
+    sizeRiskTier: document.getElementById("sizeRiskTier"),
+    sizeRiskRange: document.getElementById("sizeRiskRange"),
+    boundaryNote: document.getElementById("boundaryNote"),
     toolState: document.getElementById("toolState"),
     lumenCoveragePct: document.getElementById("lumenCoveragePct"),
     lumenKeyframesCount: document.getElementById("lumenKeyframesCount"),
@@ -1183,6 +1188,58 @@
     };
   }
 
+  function boundaryReadout(frame) {
+    const raw = frame?.boundary_uncertainty_score, u = frame?.contour_uncertainty_mm;
+    const d = clinicalSnapshot(frame).lesion_diameter_mm;
+    const score = Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : null;
+    const tier = frame?.size_risk_tier;
+    const valid = score !== null && d !== null && Number.isFinite(u) && u > 0 &&
+      tier === (d < 5 ? 1 : d < 10 ? 2 : 3);
+    const crossing = valid ? [5, 10].filter(t => d - u < t && d + u >= t) : [];
+    const label = valid ? ["", "Diminutive", "Small", "Large"][tier] : "--";
+    const range = valid ? ["", "< 5 mm", "5 – < 10 mm", "≥ 10 mm"][tier] : "";
+    const diameter = d === null ? "--" : d.toFixed(2) + (valid ? " ± " + u.toFixed(2) : "") + " mm";
+    const note = crossing.length ? "区间跨 " + crossing.join(" / ") + " mm，按中心值分档" :
+      valid ? "尺寸区间在同一档内" : score === null ? "无有效配对轮廓" : "物理尺度缺测";
+    return { score, diameter, tier: valid ? tier : 0, label, range,
+      note: (instrumentReadout(frame).frozen && score !== null ? "器械交互冻结 · " : "") + note };
+  }
+
+  function showBoundary(frame) {
+    const b = boundaryReadout(frame);
+    dom.lesionDiameter.textContent = b.diameter;
+    dom.boundaryScore.textContent = b.score?.toFixed(3) ?? "--";
+    dom.boundaryGauge.style.setProperty("--amount", ((b.score ?? 0) * 100).toFixed(2) + "%");
+    dom.sizeRiskTier.textContent = b.label;
+    dom.sizeRiskTier.dataset.tier = String(b.tier);
+    dom.sizeRiskRange.textContent = b.range;
+    dom.boundaryNote.textContent = b.note;
+  }
+
+  function boundaryReport(frame) {
+    const b = boundaryReadout(frame);
+    return '<section class="report-card" id="boundaryReport"><h2>边界不确定性与尺寸分档</h2>' +
+      '<p>等效直径 ' + b.diameter + ' · 边界不确定性 ' + (b.score?.toFixed(3) ?? "--") + '</p>' +
+      '<p>尺寸分档 ' + b.label + ' ' + b.range.replace("<", "&lt;") + ' · ' + b.note + '</p>' +
+      '<p>半宽来自二维图像梯度与投影尺度。尺寸仅为研究代理，未经实体标定尺或离体病理测量验证。</p></section>';
+  }
+
+  function hasBoundaryBand(frame) {
+    const score = frame.boundary_uncertainty_score;
+    return Number.isFinite(score) && score > 0 && score <= 1 && !nativeFlag(frame.bypass_active);
+  }
+
+  function drawBoundaryBand(ctx, frame, width) {
+    if (!hasBoundaryBand(frame)) return;
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = frame.boundary_uncertainty_score * Math.min(32, Math.max(12, width * .035));
+    ctx.strokeStyle = "rgba(167, 154, 255, 0.36)";
+    ctx.stroke();
+    ctx.restore();
+    observedPerformance.boundaryPaints += 1;
+  }
+
   function vesselReadout(snapshot) {
     const vdi = snapshot.vascular_density_index, ms = snapshot.frangi_roi_ms;
     return {
@@ -1527,7 +1584,7 @@
     dom.interlockAlert.hidden = limited !== true;
     dom.interlockState.dataset.limited = String(limited);
     dom.interlockState.textContent = limited === null ? "等待遥测" : limited ? "AI 受限" : "未触发";
-    dom.lesionDiameter.textContent = s.lesion_diameter_mm === null ? "--" : s.lesion_diameter_mm.toFixed(2) + " mm";
+    showBoundary(frame);
     dom.lesionArea.textContent = s.lesion_area_mm2 === null ? "--" : s.lesion_area_mm2.toFixed(2) + " mm²";
     dom.lesionIrregularity.textContent = s.lesion_irregularity_index?.toFixed(3) ?? "--";
     const v = vesselReadout(s);
@@ -2446,7 +2503,8 @@
       const point = (x, y) => [offsetX + x * scale, offsetY + y * scale];
       const polygon = overlay.contour;
       const burned = nativeFlag(overlay.osd_enabled) === true;
-      if (!burned && overlayState.contour && pairedMask(overlay) && validContour(polygon)) {
+      if (overlayState.contour && (!burned || hasBoundaryBand(overlay)) &&
+          pairedMask(overlay) && validContour(polygon)) {
         ctx.save();
         ctx.beginPath();
         polygon.forEach(([x, y], index) => {
@@ -2454,13 +2512,16 @@
           if (index === 0) ctx.moveTo(position[0], position[1]); else ctx.lineTo(position[0], position[1]);
         });
         ctx.closePath();
-        if (overlay.hud_style_mode !== 0) {
+        drawBoundaryBand(ctx, overlay, imageWidth * scale);
+        if (!burned && overlay.hud_style_mode !== 0) {
           ctx.fillStyle = "rgba(20, 184, 166, 0.16)";
           ctx.fill();
         }
-        ctx.strokeStyle = COLOR.optimizedBright;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+        if (!burned) {
+          ctx.strokeStyle = COLOR.optimizedBright;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
         ctx.restore();
       }
       // Native media already carries privacy masking; only the unburned HUD belongs on canvas.
@@ -5974,6 +6035,7 @@
       ${safetyReport(qc)}
       ${navigationReport(qc)}
       ${lumenReport(qc)}
+      ${boundaryReport(qc)}
       ${specularReport(qc)}
       ${mosaicReport(qc)}
       ${workflowReport(qc)}

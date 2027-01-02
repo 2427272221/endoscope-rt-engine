@@ -787,6 +787,30 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 .map-key::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: #32ccb9; }
 .map-key.gap { color: #efbd82; }
 .map-key.gap::before { background: #b3783e; }
+.boundary-readout {
+  margin: 10px 0;
+  padding: 10px 12px;
+  background: #0b1622;
+  border: 1px solid #24394a;
+  border-radius: 6px;
+  display: grid;
+  gap: 8px;
+  color: var(--soft);
+  font-size: 12px;
+}
+.boundary-readout .safety-line { flex-wrap: wrap; }
+.boundary-row { display: grid; grid-template-columns: auto minmax(20px, 1fr) auto; gap: 10px; align-items: center; }
+#lesionDiameter { font-size: 14px; font-variant-numeric: tabular-nums; color: #e7f4fd; }
+#boundaryScore { color: #c1b9ff; }
+#boundaryGauge { height: 4px; border-radius: 3px; background: #283848; overflow: hidden; }
+#boundaryGauge::before { content: ""; display: block; width: var(--amount, 0%); height: 100%; background: #a79aff; }
+#sizeRiskRange { color: var(--muted); font-size: 11px; }
+#sizeRiskTier { font-size: 11px; padding: 2px 7px; border-radius: 4px; background: #162735; color: var(--muted); }
+#sizeRiskTier[data-tier="1"] { background: #12353a; color: #85efdc; }
+#sizeRiskTier[data-tier="2"] { background: #192f4b; color: #98ceff; }
+#sizeRiskTier[data-tier="3"] { background: #382d22; color: #ffd399; }
+.boundary-readout .research-note { margin: 0; line-height: 1.5; }
+#boundaryNote { color: #c1cfe0; }
 .phenotype-readout { margin-top: 10px; padding: 10px 0 0; border-top: 1px solid var(--line); color: var(--soft); }
 .phenotype-readout .mono { font-size: 10px; color: var(--muted); }
 .phenotype-codes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin-top: 7px; }

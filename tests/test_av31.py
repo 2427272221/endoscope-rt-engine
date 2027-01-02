@@ -54,7 +54,7 @@ class SpecularTests(unittest.TestCase):
         for requested in (True, False):
             with TestClient(create_app(specular_restore=requested)) as client:
                 h = client.get("/api/health").json()
-                self.assertEqual(h["schema_version"], 38)
+                self.assertEqual(h["schema_version"], 39)
                 self.assertIs(h["specular_restore"], requested)
                 self.assertEqual({k: h[k] for k in bridge.AV31_FIELDS}, bridge.AV31_IDLE)
                 self.assertEqual(client.post("/api/config", json={"specular_restore": False}).status_code, 409)
@@ -91,7 +91,7 @@ class SpecularTests(unittest.TestCase):
                     self.assertEqual(stats, bridge.AV31_IDLE)
                 packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
                 for data in (packet, client.get("/api/health").json()):
-                    self.assertEqual(data["schema_version"], 38)
+                    self.assertEqual(data["schema_version"], 39)
                     self.assertEqual({k: data[k] for k in bridge.AV31_FIELDS}, stats)
                 sr = client.get("/api/export/dicom-sr-dcm").content
                 fhir = client.get("/api/export/fhir").json()

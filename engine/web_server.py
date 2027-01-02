@@ -51,7 +51,7 @@ from engine.cpp_bridge import (
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
     AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS, AV26_FIELDS, _validate_igtl_port,
     AV27_FIELDS, AV27_IDLE, AV28_FIELDS, AV28_IDLE, AV29_FIELDS, AV29_IDLE, AV30_FIELDS, AV30_IDLE,
-    AV31_FIELDS, AV31_IDLE, _validate_optics,
+    AV31_FIELDS, AV31_IDLE, AV32_FIELDS, AV32_IDLE, _validate_optics,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -64,10 +64,10 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 38
+HEALTH_SCHEMA_VERSION = 39
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
                              AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS + AV27_FIELDS + AV28_FIELDS + AV29_FIELDS +
-                             AV30_FIELDS + AV31_FIELDS + ("specular_restore", "lumen_grid", "lumen_mosaic_ns", "lumen_mt_enabled") +
+                             AV30_FIELDS + AV31_FIELDS + AV32_FIELDS + ("boundary_estimator_ns", "specular_restore", "lumen_grid", "lumen_mosaic_ns", "lumen_mt_enabled") +
                              ("workflow_phase_ns", "instrument_guard_ns", "tool_boundary_x", "tool_boundary_y") +
                              ("optics_enabled", "optics_strength") +
                              ("igtl_frames_serialized", "igtl_serialization_ns") +
@@ -600,7 +600,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
                 ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV26_FIELDS + ("igtl_frames_serialized", "igtl_serialization_ns"), 0)
            if state == "idle" and backend is None else {}),
-        **(dict(AV29_IDLE, **AV30_IDLE, **AV31_IDLE, specular_restore=specular_restore, lumen_grid=[0] * 24, lumen_mosaic_ns=0,
+        **(dict(AV29_IDLE, **AV30_IDLE, **AV31_IDLE, **AV32_IDLE, boundary_estimator_ns=0, specular_restore=specular_restore, lumen_grid=[0] * 24, lumen_mosaic_ns=0,
                 lumen_mt_enabled=True, instrument_guard_ns=0) if state == "idle" and backend is None else {}),
         **(dict(AV28_IDLE, workflow_phase_ns=0) if state == "idle" and backend is None else {}),
         **(dict(AV27_IDLE, optics_enabled=False, optics_strength=0.7)

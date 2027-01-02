@@ -166,7 +166,7 @@ struct Measurement {
     bool qualify_absence = false;
 };
 
-std::array<Measurement, 26> measurements(const ClinicalReport& report) {
+std::array<Measurement, 29> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
     const auto& optics = report.optics;
@@ -174,6 +174,7 @@ std::array<Measurement, 26> measurements(const ClinicalReport& report) {
     const auto lumen = report.lumen.value_or(LumenStats{});
     const auto& p = lumen.phenotype;
     const auto specular = report.specular.value_or(SpecularStats{});
+    const auto boundary = report.boundary.value_or(BoundaryStats{});
     const bool workflow = !report.timeline.empty();
     const double bbps = events.cleanliness.bbps_score;
     return {{
@@ -224,7 +225,13 @@ std::array<Measurement, 26> measurements(const ClinicalReport& report) {
         {{"SPEC-PIXELS", "99RT", "Interpolated highlight pixel count"}, "specular-restored-pixels",
          "1", "count", static_cast<double>(specular.pixels), report.specular.has_value()},
         {{"SPEC-MS", "99RT", "Specular restoration time"}, "specular-restore-ms",
-         "ms", "millisecond", specular.ms, report.specular.has_value()}
+         "ms", "millisecond", specular.ms, report.specular.has_value()},
+        {{"BND-SCORE", "99RT", "Boundary uncertainty proxy"}, "boundary-uncertainty-score",
+         "1", "ratio", boundary.boundary_uncertainty_score, boundary.boundary_uncertainty_score >= 0, report.boundary.has_value()},
+        {{"BND-HALF", "99RT", "Contour uncertainty half-width proxy"}, "contour-uncertainty-mm",
+         "mm", "millimeter", boundary.contour_uncertainty_mm, boundary.contour_uncertainty_mm >= 0, report.boundary.has_value()},
+        {{"SIZE-TIER", "99RT", "Equivalent diameter size tier proxy"}, "size-risk-tier",
+         "1", "index", static_cast<double>(boundary.size_risk_tier), boundary.size_risk_tier > 0, report.boundary.has_value()}
     }};
 }
 
@@ -233,7 +240,8 @@ Bytes numeric_content(const Measurement& m) {
     if (!m.present) {
         // Empty Measured Value Sequence and a coded Numeric Value Qualifier.
         append(body, sequence(0x0040, 0xa300, {}));
-        append(body, code_sequence({"NO-PHENOTYPE", "99RT", "dataAbsentReason unknown (no valid paired lesion)"}, 0xa301));
+        const bool boundary = m.id == "boundary-uncertainty-score" || m.id == "contour-uncertainty-mm" || m.id == "size-risk-tier";
+        append(body, code_sequence({boundary ? "NO-BOUNDARY" : "NO-PHENOTYPE", "99RT", "dataAbsentReason unknown (no valid paired lesion)"}, 0xa301));
         return item(body);
     }
     auto measured = code_sequence({m.unit, "UCUM", m.unit_name}, 0x08ea);
@@ -263,6 +271,11 @@ std::string conclusion(const ClinicalReport& report) {
         message += report.lumen->phenotype.paris_class_code ? "Research phenotype. " : "Phenotype unavailable. ";
     }
     if (report.specular) message += "Specular interpolation metrics. ";
+    if (report.boundary) {
+        message += "Boundary proxy. ";
+        if (report.boundary->boundary_uncertainty_score >= 0) message += "Edge measured. ";
+        if (report.boundary->size_risk_tier) message += "Size interval available. ";
+    }
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
         return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative lesion measurement available.");
@@ -391,7 +404,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.specular || report.lumen || report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (report.boundary || report.specular || report.lumen || report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));

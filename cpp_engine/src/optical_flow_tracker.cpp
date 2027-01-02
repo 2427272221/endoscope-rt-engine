@@ -1006,9 +1006,13 @@ struct OpticalFlowTracker::Impl {
                distance <= std::min(0.10 * fov_diagonal_, (weak ? 0.40 : 0.55) * span);
     }
 
-    double cnn_variance(const CenterTrack& motion, bool low_conf) const {
+    double observation_variance(int id, double base) const {
+        return KalmanFilter2D::observation_variance(base, id == boundary_id_ ? boundary_score_ : -1.f);
+    }
+
+    double cnn_variance(int id, const CenterTrack& motion, bool low_conf) const {
         const double sigma = std::max(3.0, 0.035 * std::min(motion.w, motion.h));
-        return sigma * sigma * (low_conf ? std::max(1.0f, options_.low_conf_r) : 1.0f);
+        return observation_variance(id, sigma * sigma * (low_conf ? std::max(1.0f, options_.low_conf_r) : 1.0f));
     }
 
     std::vector<Assignment> associate(const std::vector<Track*>& tracks,
@@ -1042,7 +1046,7 @@ struct OpticalFlowTracker::Impl {
                 double normalized_distance = distance / diagonal;
                 if (const auto* motion = std::get_if<CenterTrack>(&track.filter)) {
                     const auto c = center(detection.box);
-                    const double variance = cnn_variance(*motion, detection.score < options_.high_conf);
+                    const double variance = cnn_variance(track.id, *motion, detection.score < options_.high_conf);
                     const double d2 = motion->filter.mahalanobis_squared(c.x, c.y, variance);
                     if (!(d2 <= KalmanFilter2D::gate_squared)) continue;
                     normalized_distance = d2 / KalmanFilter2D::gate_squared;
@@ -1100,7 +1104,7 @@ struct OpticalFlowTracker::Impl {
         const auto observed = center(detection.box);
         if (auto* motion = std::get_if<CenterTrack>(&track.filter)) {
             // Association has already tested this exact innovation and noise.
-            motion->filter.update(observed.x, observed.y, cnn_variance(*motion, low_conf));
+            motion->filter.update(observed.x, observed.y, cnn_variance(track.id, *motion, low_conf));
             const float weight = low_conf ? 0.25f : 0.65f;
             motion->w += weight * (std::max(kMinSize, detection.box.x2 - detection.box.x1) - motion->w);
             motion->h += weight * (std::max(kMinSize, detection.box.y2 - detection.box.y1) - motion->h);
@@ -1485,7 +1489,7 @@ struct OpticalFlowTracker::Impl {
                     // Only reciprocal target LK can correct a skip; background LK
                     // is a control input, not independent measurement evidence.
                     const auto& p = motion->flow_position;
-                    motion->filter.update(p.x, p.y, 16.0);
+                    motion->filter.update(p.x, p.y, observation_variance(track.id, 16.0));
                     track.box = motion->box(width_, height_);
                 }
             } else {
@@ -1656,6 +1660,8 @@ struct OpticalFlowTracker::Impl {
     int confirmed_tracks_ = 0;
     int id_switches_ = 0;
     int filtered_noise_ = 0;
+    int boundary_id_ = 0;
+    float boundary_score_ = -1;
     int primary_id_ = 0;
     int last_nonempty_primary_id_ = 0;
     std::vector<Track> tracks_;
@@ -1684,6 +1690,11 @@ void OpticalFlowTracker::set_flow_limit(int points) {
         impl_->options_.max_flow_points = limit;
         impl_->prepared_ = false;
     }
+}
+
+void OpticalFlowTracker::set_boundary_uncertainty(int track_id, float score) noexcept {
+    impl_->boundary_id_ = track_id;
+    impl_->boundary_score_ = score;
 }
 
 void OpticalFlowTracker::set_profiler(ExecutionProfiler* profiler) noexcept {

@@ -6,6 +6,7 @@
 #include "audit_ledger.hpp"
 #include "lumen_mosaic.hpp"
 #include "specular_restorer.hpp"
+#include "boundary_uncertainty.hpp"
 #include "polyp_memory_tracker.hpp"
 #include <optional>
 
@@ -24,6 +25,7 @@ struct ClinicalStats {
     InstrumentStats instrument{};
     LumenStats lumen{};
     SpecularStats specular{};
+    BoundaryStats boundary{};
 };
 
 class ClinicalInterlock {
@@ -51,6 +53,7 @@ struct ClinicalReport {
     std::optional<InstrumentStats> instrument;
     std::optional<LumenStats> lumen;
     std::optional<SpecularStats> specular;
+    std::optional<BoundaryStats> boundary;
     std::vector<PhaseStart> timeline;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;

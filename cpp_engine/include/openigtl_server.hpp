@@ -25,6 +25,7 @@ struct IgtlPoint {
 };
 
 struct LumenStats;
+struct BoundaryStats;
 
 struct IgtlFrame {
     std::uint32_t id;
@@ -36,6 +37,7 @@ struct IgtlFrame {
     std::array<float, 12> transform;  // RAS columns, implicit last row [0 0 0 1].
     std::span<const IgtlPoint> points;
     const LumenStats* lumen = nullptr; // Borrowed through synchronous encoding.
+    const BoundaryStats* boundary = nullptr;
 };
 
 class OpenIgtlServer {

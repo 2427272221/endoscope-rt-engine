@@ -34,7 +34,7 @@ class LumenTests(unittest.TestCase):
                          [4112, 4116, 4120, 4124])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 38)
+            self.assertEqual(h["schema_version"], 39)
             self.assertEqual(h["lumen_grid"], [0] * 24)
             self.assertEqual({k: h[k] for k in bridge.AV30_FIELDS}, bridge.AV30_IDLE)
 
@@ -64,8 +64,8 @@ class LumenTests(unittest.TestCase):
                     obs = core.av30_telemetry()
                     h = client.get("/api/health").json()
                     packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
-                    self.assertEqual(h["schema_version"], 38)
-                    self.assertEqual(packet["schema_version"], 38)
+                    self.assertEqual(h["schema_version"], 39)
+                    self.assertEqual(packet["schema_version"], 39)
                     self.assertEqual(h["lumen_grid"], packet["lumen_grid"])
                     self.assertEqual(h["lumen_mosaic_ns"], packet["lumen_mosaic_ns"])
                     self.assertTrue(h["lumen_mt_enabled"])
@@ -92,7 +92,7 @@ class LumenTests(unittest.TestCase):
                         continue
                     meta = {}
                     decode(bundle, i, metadata=meta)
-                    self.assertEqual({k: json.loads(v) for k, v in meta.items()}, {k: h[k] for k in obs})
+                    self.assertEqual({k: json.loads(v) for k, v in meta.items()}, {k: h[k] for k in obs | core.av32_telemetry()})
                     sr = client.get("/api/export/dicom-sr-dcm").content
                     fhir = client.get("/api/export/fhir").json()
                     values = compare_exports(sr, fhir, core.av23_telemetry() | core.av24_telemetry() |
@@ -153,6 +153,12 @@ class LumenTests(unittest.TestCase):
             self.assertEqual((len(rows), final["schema_version"], len(final["lumen_grid"])), (59, 37, 24))
             p38 = json.loads(next(line[5:] for line in result.stdout.splitlines() if line.startswith(b"AV31 ")))
             self.assertEqual(p38["schema_version"], 38)
+            p39 = json.loads(next(line[5:] for line in result.stdout.splitlines() if line.startswith(b"AV32 ")))
+            self.assertEqual(p39["schema_version"], 39)
+            for field in (*bridge.AV32_FIELDS, "boundary_estimator_ns"):
+                self.assertAlmostEqual(float(rows[-1][field]), p39[field], places=4)
+            self.assertTrue(any(float(r["boundary_uncertainty_score"]) >= 0 for r in rows))
+            self.assertTrue(all(int(r["size_risk_tier"]) == 0 for r in rows))
             self.assertTrue(p38["specular_restore_active"])
             self.assertEqual(int(rows[-1]["specular_restored_pixels"]), p38["specular_restored_pixels"])
             self.assertTrue(all(float(r["specular_restore_ms"]) > 0 for r in rows))

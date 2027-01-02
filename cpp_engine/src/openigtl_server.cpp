@@ -1,5 +1,6 @@
 #include "openigtl_server.hpp"
 #include "lumen_mosaic.hpp"
+#include "boundary_uncertainty.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -161,11 +162,15 @@ OpenIgtlServer::Bundle OpenIgtlServer::encode(const IgtlFrame& f) {
     if (f.lumen) {
         const auto& s = *f.lumen;
         const auto code = [](int value) { return value ? std::to_string(value) : std::string("null"); };
-        const std::array<std::pair<std::string_view, std::string>, 4> metadata{{
+        const auto b = f.boundary ? *f.boundary : BoundaryStats{};
+        const std::array<std::pair<std::string_view, std::string>, 7> metadata{{
             {"lumen_coverage_pct", std::format("{}", s.lumen_coverage_pct)},
             {"lumen_keyframes_count", std::to_string(s.lumen_keyframes_count)},
             {"paris_class_code", code(s.phenotype.paris_class_code)},
-            {"nice_class_code", code(s.phenotype.nice_class_code)}
+            {"nice_class_code", code(s.phenotype.nice_class_code)},
+            {"boundary_uncertainty_score", std::format("{}", b.boundary_uncertainty_score)},
+            {"contour_uncertainty_mm", std::format("{}", b.contour_uncertainty_mm)},
+            {"size_risk_tier", std::to_string(b.size_risk_tier)}
         }};
         std::size_t bytes = 0;
         for (const auto& [key, value] : metadata) bytes += key.size() + value.size();
