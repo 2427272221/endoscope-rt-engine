@@ -2373,6 +2373,87 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av34(archive_path):
+    """逐项复算覆盖率，按来源追加，重发同一份归档不重复计数。"""
+    from experiments.benchmark_av34 import small_rescues, validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = "低阈值关联可改善微小目标连续性，也可能引入短时低置信度候选波动，需结合时间持续性滤波综合判读。"
+    rows = [dict(r, experiment="av34", phase="P41", schema_version=41, source=source,
+                 active_ep="cpu", safety_first_active=int(r["variant"] == "on"), limitations=limit)
+            for r in data["results"]]
+    injected = rows[:2]
+    table = ["| 原片 | 帧 | 有效追踪帧 | 覆盖率 | 增量 (百分点) | 挽救目标帧 | 平均匹配 IoU | 关联耗时 (µs/帧) |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for off, on in zip(rows[2::2], rows[3::2], strict=True):
+        video = "合计" if off["scope"] == "aggregate" else off["video"]
+        iou = " → ".join(f'{r["multi_tracker_mean_iou"]:.3f}' if r["multi_tracker_mean_iou"] != ""
+                         else "无匹配" for r in (off, on))
+        delta = 100 * (on["tracked_frames"] - off["tracked_frames"]) / off["frames_captured"]
+        table.append(f'| {video} | {off["frames_captured"]} | {off["tracked_frames"]} → {on["tracked_frames"]} | '
+                     f'{off["track_coverage_pct"]:.2f}% → {on["track_coverage_pct"]:.2f}% | {delta:+.2f} | '
+                     f'{on["small_lesion_rescued_count"]} | {iou} | '
+                     f'{off["multi_tracker_us"]:.4f} → {on["multi_tracker_us"]:.4f} |')
+    a, b = injected
+    tiny = small_rescues(data)
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 46. AV-34 / P41 安全优先双阈值多病灶追踪", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.39 AV-34 / P41 安全优先双阈值多病灶追踪", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 34, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧观测、配对计时与输入摘要]({link})。表中箭头均表示关闭 → 开启 Safety-First。{limit}
+
+**原始四段视频。** CPU 双线程、INT8 QDQ、560 × 480、25 FPS、检测间隔 1，检测置信度下限 0.15。每段原片各跑两次，交替先后顺序。有效追踪帧要求至少一个 P41 实测框，排除仅预测帧。挽救按低分关联成功的目标帧累加，同一目标可以重复计入。
+
+{chr(10).join(table)}
+
+按有效视野复核，{rows[-1]['small_lesion_rescued_count']} 次挽救中有 {tiny} 次符合面积 <4% 条件，其余 {rows[-1]['small_lesion_rescued_count'] - tiny} 次仅满足短时模糊条件。平均 IoU 是关联前后两个实测框的交并比，按成功匹配次数加权，首帧新建不参与。耗时为 C++ 关联器内部逐帧计时的算术平均，排除推理、解码和网络。单次成对回放不能证明耗时优势。覆盖率没有使用病理或逐帧真实标签，不能解释为召回率、诊断准确率或新增独立病灶数。
+
+**102.mp4 检测框注入。** 在每帧原始高分框旁加入一个移动的 16 × 16 微小框，每 12 帧先 5 帧 0.83，再 7 帧 0.32。两组共用输入和 C++ 关联器。以 IoU ≥ 0.5 确认注入目标，ID 变化比较相邻两次命中，包含断轨后重现。注入发生在检测后，仅考察关联连续性。
+
+| 模式 | 命中帧 | 目标覆盖率 | ID 变化 | 挽救目标帧 | 同帧至少两个目标 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| off | {a['tracked_frames']}/{a['frames_captured']} | {a['track_coverage_pct']:.2f}% | {a['injected_id_switches']} | {a['small_lesion_rescued_count']} | {a['multi_lesion_frames']} |
+| on | {b['tracked_frames']}/{b['frames_captured']} | {b['track_coverage_pct']:.2f}% | {b['injected_id_switches']} | {b['small_lesion_rescued_count']} | {b['multi_lesion_frames']} |
+
+设计参考 [foroughm423/polyp-detection-safety-first](https://github.com/foroughm423/polyp-detection-safety-first) 的双阈值防漏检思路。以下为本项目的实现和口径。
+
+- `SafetyFirstMultiTracker` 最多维护 8 条轨迹。按 IoU 从大到小一对一匹配，先用 ≥0.45 的框（IoU ≥0.20），再用 [0.25, 0.45) 的框（IoU ≥0.30）续接未匹配轨迹。低分框不能建轨。框与有效视野相交的面积严格小于视野的 4% 时可持续续接，其他框仅在模糊主导时最多连续续接两帧。两次观测源帧号差超过 3 时原 ID 失效。
+- `--safety-first on|off` 默认 on。两种服务均接受 `POST /api/config` 的 `{{"safety_first":false}}` 或 on/off 字符串。Schema 41 的 `safety_first` 表示请求状态，`safety_first_active` 表示当前帧模式。启停不清零累计值，新会话或病例切换重置。上游置信度过滤和质量衰减仍生效。
+- `RtTelemetryP41` 为 4192 B。保留 P8–P40 的 ABI，`rt_engine_poll_latest_view_p41` 在 4176 B 前缀后追加 `safety_first_active`、`active_lesion_count`、`small_lesion_rescued_count` 和零值 `tracker_reserved`。健康接口和帧包另含 `active_lesions`、`multi_tracker_mean_iou`、`multi_tracker_matches` 和 `multi_tracker_ns`。
+- 主锁定与测量继续使用光流追踪器。次级框以虚线和独立 L 编号显示，LOW 表示低分续接。离线 HTML、研究用二进制 DICOM TID 1500 SR（99RT 文本项）及 FHIR R4 Bundle（DiagnosticReport 扩展）记录模式、活跃数和累计挽救目标帧。该演示仅用于算法学习。
+
+构建 Release 并保留本地模型与测试视频后，可复跑基准。第二条命令重复发布现有归档时保留原有记录，发布新一次测量时换成新生成的文件名。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av34.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av34-archive {source}
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or count < len(prior) or any(
+            new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av34" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            record[k] != str(v) for row, record in zip(rows, published) for k, v in row.items()):
+        raise ValueError("AV-34 归档与 CSV 不一致")
+    for target, content in docs:
+        target.write_text(content, encoding="utf-8", newline="\n")
+    print(f"AV-34 归档完成，共 {count} 条记录")
+
+
 def refresh_av33(archive_path):
     """按来源发布已核验的成对回放，保留已有表头、记录和章节。"""
     from experiments.benchmark_av33 import validate
@@ -3716,6 +3797,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--av34-archive":
+        refresh_av34(Path(sys.argv[2]))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--av33-archive":
         refresh_av33(Path(sys.argv[2]))
         return

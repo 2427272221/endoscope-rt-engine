@@ -44,7 +44,9 @@ def verify_bundle(data):
     require(sr[128:132] == b"DICM", "Part 10")
     bundle = json.loads(contents["fhir_bundle.json"])
     sr_phases, fhir_phases = [], []
-    require(validate_sr(sr, sr_phases) == validate_fhir(bundle, fhir_phases), "SR/FHIR values")
+    sr_multi, fhir_multi = {}, {}
+    require(validate_sr(sr, sr_phases, sr_multi) == validate_fhir(bundle, fhir_phases, fhir_multi), "SR/FHIR values")
+    require(sr_multi == fhir_multi, "SR/FHIR multi-lesion metadata")
     manifest = json.loads(contents["photodoc_manifest.json"])
     require(sr_phases == fhir_phases, "timeline")
     require(len(manifest["photos"]) == manifest["autodoc_captured_count"] and
@@ -103,7 +105,7 @@ def replay(directory, video, damped):
         for i in range(TEST_FRAMES[video]):
             require(core.step() == RT_RC_OK and core.poll_latest_view().frame_index == i, "frame gap")
             t, h = core.telemetry(), core.health()
-            require(h["schema_version"] == 40 and t.pts_us == i * 40000 and h["optics_enabled"], "clock/ABI")
+            require(h["schema_version"] == 41 and t.pts_us == i * 40000 and h["optics_enabled"], "clock/ABI")
             require(not (t.bypass_active or t.frame_infer_skipped or t.governor_level), "degraded replay")
             require(all(math.isclose(h[k], v, abs_tol=2e-6, rel_tol=1e-6)
                         for k, v in core.av33_telemetry().items()), "poll/health")

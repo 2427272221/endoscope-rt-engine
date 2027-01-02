@@ -35,7 +35,7 @@ class OdometryTests(unittest.TestCase):
         self.assertEqual([getattr(cls, name).offset for name in bridge.AV33_FIELDS], [4160, 4164, 4168, 4172])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 40)
+            self.assertEqual(h["schema_version"], 41)
             self.assertEqual({k: h[k] for k in bridge.AV33_FIELDS}, bridge.AV33_IDLE)
             self.assertEqual(client.get("/api/export/bundle").status_code, 409)
 
@@ -100,7 +100,7 @@ class OdometryTests(unittest.TestCase):
                     _, _, matrix, _ = decode(receive(sock), i, metadata=metadata)
                     h = core.health()
                     p = unpack_packet(core.poll_latest_packet())[0]
-                    self.assertEqual(p["schema_version"], 40)
+                    self.assertEqual(p["schema_version"], 41)
                     for k, v in core.av33_telemetry().items():
                         self.assertEqual(h[k], p[k])
                         self.assertAlmostEqual(h[k], v, places=5)

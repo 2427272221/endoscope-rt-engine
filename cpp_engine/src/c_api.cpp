@@ -222,6 +222,11 @@ static_assert(sizeof(RtTelemetryP38) == 4144 && offsetof(RtTelemetryP38, p37) ==
               offsetof(RtTelemetryP38, specular_restore_active) == sizeof(RtTelemetryP37) &&
               offsetof(RtTelemetryP38, specular_restored_pixels) == 4132 &&
               offsetof(RtTelemetryP38, specular_restore_ms) == 4136);
+static_assert(sizeof(RtTelemetryP41) == 4192 && offsetof(RtTelemetryP41, p40) == 0 &&
+              offsetof(RtTelemetryP41, safety_first_active) == sizeof(RtTelemetryP40) &&
+              offsetof(RtTelemetryP41, active_lesion_count) == 4180 &&
+              offsetof(RtTelemetryP41, small_lesion_rescued_count) == 4184 &&
+              offsetof(RtTelemetryP41, tracker_reserved) == 4188);
 static_assert(sizeof(RtTelemetryP40) == 4176 && offsetof(RtTelemetryP40, p39) == 0 &&
               offsetof(RtTelemetryP40, odom_lcc_gain) == sizeof(RtTelemetryP39) &&
               offsetof(RtTelemetryP40, odom_radial_offset_mm) == 4164 &&
@@ -621,7 +626,8 @@ public:
         tracker_options.depth_model = config_.depth_model;
         tracker_options.kalman_track = kalman_track_;
         try {
-            tracker_ = std::make_unique<rt::OpticalFlowTracker>(width_, height_, tracker_options);
+            multi_tracker_ = {};
+        tracker_ = std::make_unique<rt::OpticalFlowTracker>(width_, height_, tracker_options);
         } catch (const std::exception& e) {
             finish_media();
             return fail(RT_RC_ERR_RUNTIME, std::string("tracker/depth: ") + e.what());
@@ -1140,6 +1146,22 @@ public:
         return workflow_case_ == cases_->active_id() ? acceleration_.clinical.odometry : rt::OdometryStats{};
     }
 
+    rt::MultiLesionStats multi_snapshot() const {
+        if (publish_version_ && workflow_case_ == cases_->active_id()) return acceleration_.clinical.multi;
+        return {safety_first_.load()};
+    }
+
+    RtTelemetryP41 p41_snapshot(const RtTelemetryP13& p13) const {
+        const auto s = multi_snapshot();
+        return {p40_snapshot(p13), s.safety_first_active, s.active_lesion_count, s.small_lesion_rescued_count, 0};
+    }
+
+    int32_t configure_safety_first(int enabled) {
+        if (enabled != 0 && enabled != 1) return RT_RC_ERR_ARGUMENT;
+        safety_first_.store(enabled != 0);
+        return RT_RC_OK;
+    }
+
     RtTelemetryP40 p40_snapshot(const RtTelemetryP13& p13) const {
         const auto o = odometry_snapshot();
         return {p39_snapshot(p13), o.odom_lcc_gain, o.odom_radial_offset_mm, o.odom_damped_steps, bundle_exports_};
@@ -1244,6 +1266,7 @@ public:
         report.lumen = lumen_snapshot();
         report.specular = acceleration_.clinical.specular;
         report.boundary = boundary_snapshot();
+        report.multi = multi_snapshot();
         report.timeline = timeline_;
         report.clinical_interlock_active = acceleration_.clinical.clinical_interlock_active;
         report.audit_chain_length = audit_.size();
@@ -1421,7 +1444,7 @@ public:
         optics.strength = requested.strength;
         result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics, workflow_snapshot(), instrument_snapshot(), lumen_snapshot(),
                                        acceleration_.clinical.specular, specular_enabled_.load(), boundary_snapshot(),
-                                       odometry_snapshot(), bundle_exports_);
+                                       odometry_snapshot(), bundle_exports_, multi_snapshot(), safety_first_.load());
         return result.c_str();
     }
 
@@ -1820,7 +1843,7 @@ public:
                         RtTelemetryP34* p34 = nullptr, RtTelemetryP35* p35 = nullptr,
                         RtTelemetryP36* p36 = nullptr, RtTelemetryP37* p37 = nullptr,
                         RtTelemetryP38* p38 = nullptr, RtTelemetryP39* p39 = nullptr,
-                        RtTelemetryP40* p40 = nullptr) {
+                        RtTelemetryP40* p40 = nullptr, RtTelemetryP41* p41 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1834,7 +1857,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p40) *p40 = p40_snapshot(latest_p13_);
+            if (p41) *p41 = p41_snapshot(latest_p13_);
+            else if (p40) *p40 = p40_snapshot(latest_p13_);
             else if (p39) *p39 = p39_snapshot(latest_p13_);
             else if (p38) *p38 = p38_snapshot(latest_p13_);
             else if (p37) *p37 = p37_snapshot(latest_p13_);
@@ -1868,7 +1892,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34 || p35 || p36 || p37 || p38 || p39 || p40)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34 || p35 || p36 || p37 || p38 || p39 || p40 || p41)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1879,7 +1903,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p40) *p40 = p40_snapshot(latest_p13_);
+        if (p41) *p41 = p41_snapshot(latest_p13_);
+        else if (p40) *p40 = p40_snapshot(latest_p13_);
         else if (p39) *p39 = p39_snapshot(latest_p13_);
         else if (p38) *p38 = p38_snapshot(latest_p13_);
         else if (p37) *p37 = p37_snapshot(latest_p13_);
@@ -2613,6 +2638,7 @@ private:
         rt::VisualStats visuals;
         const auto frame_config = runtime_snapshot(&visuals);
         const bool restore = specular_enabled_.load();
+        const bool safety_first = safety_first_.load();
         const auto enhance_mode = static_cast<rt::VascularEnhancementMode>(
             vascular_mode_.load(std::memory_order_acquire));
         active_conf_threshold_.store(frame_config.conf_threshold);
@@ -2721,6 +2747,7 @@ private:
         if (case_id != quality_case_) {
             finish_case();
             quality_case_ = case_id;
+            multi_tracker_ = {};
             workflow_.reset();
             instrument_.reset();
             boundary_.reset();
@@ -2741,6 +2768,7 @@ private:
         const double phi_ms = prefetched ? prepared.phi_ms : ms_between(phi_start, steady_now_ns());
         const auto config = optics_config_.load();
         if (looped) {
+            multi_tracker_.clear_tracks();
             navigation_.reset();
             tracker_->reset_photometry();
             optics_.reset();
@@ -2851,6 +2879,8 @@ private:
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.sharpness_score, quality.glare_ratio,
             static_cast<double>(frame_index_) / fps_, {}, diffuse, skipped, gray_half);
+        const auto multi = rt::associate_lesions(multi_tracker_, detection_scratch.kept, tracked,
+                                                  safety_first, quality.blur_dominant);
         const std::uint64_t tracker_done_ns = steady_now_ns();
         if (!bypass) blackbox_.record(frame_index_, rt::Stage::Track, tracker_start_ns, tracker_done_ns);
 
@@ -3113,6 +3143,7 @@ private:
             acceleration_.clinical = {interlock, audit_.size(), morphology, vessels, events, tool, lumen,
                                       bypass ? rt::SpecularStats{} : specular_.stats, boundary};
             acceleration_.clinical.odometry = odometry;
+            acceleration_.clinical.multi = multi;
             acceleration_.clinical.clinical_bundle_exports = bundle_exports_;
             acceleration_.memory = polyp_memory_.memory();
             acceleration_.igtl = igtl_.stats();
@@ -3231,6 +3262,8 @@ private:
     rt::VesselnessAnalyzer vesselness_;
     rt::SpecularRestorer restorer_;
     rt::SpecularFrame specular_;
+    rt::SafetyFirstMultiTracker multi_tracker_;
+    std::atomic<bool> safety_first_{true};
     std::atomic<bool> specular_enabled_{true};
     std::atomic<double> completed_latency_ms_{0};
     rt::ClinicalStats export_clinical_{};
@@ -3916,7 +3949,7 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
             rt::with_safety(rt::idle_p28(store->active_id(), store->count()))))), "idle");
         return json.c_str();
     } catch (...) {
-        return R"({"schema_version":40,"odom_lcc_gain":1,"odom_radial_offset_mm":0,"odom_damped_steps":0,"clinical_bundle_exports":0,"odom_x_mm":0,"odom_y_mm":0,"odom_compute_ns":0,"boundary_uncertainty_score":-1,"contour_uncertainty_mm":-1,"size_risk_tier":0,"boundary_estimator_ns":0,"specular_restore":true,"specular_restore_active":false,)"
+        return R"({"schema_version":41,"safety_first":true,"safety_first_active":true,"active_lesion_count":0,"small_lesion_rescued_count":0,"active_lesions":[],"multi_tracker_mean_iou":0,"multi_tracker_matches":0,"multi_tracker_ns":0,"odom_lcc_gain":1,"odom_radial_offset_mm":0,"odom_damped_steps":0,"clinical_bundle_exports":0,"odom_x_mm":0,"odom_y_mm":0,"odom_compute_ns":0,"boundary_uncertainty_score":-1,"contour_uncertainty_mm":-1,"size_risk_tier":0,"boundary_estimator_ns":0,"specular_restore":true,"specular_restore_active":false,)"
                R"("specular_restored_pixels":0,"specular_restore_ms":0,"lumen_coverage_pct":0,"lumen_keyframes_count":0,"paris_class_code":null,)"
                R"("nice_class_code":null,"lumen_grid":null,"lumen_mt_enabled":null,"lumen_mosaic_ns":0,"tool_present":0,"tool_interaction_active":0,"tool_tip_x":null,"tool_tip_y":null,)"
                R"("tool_lesion_distance_mm":null,"tool_boundary_x":null,"tool_boundary_y":null,"instrument_guard_ns":0,"workflow_phase":0,"effective_withdrawal_sec":0,"autodoc_captured_count":0,"workflow_phase_ns":0,"lumen_center_x":0.5,"lumen_center_y":0.5,"lumen_confidence":0,)"
@@ -4416,6 +4449,28 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p40(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p41(
+    void* engine, RtTelemetryP41* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p40.p39.p38.p37.p36.p35.p34.p33.p32.p31.p30.p29.p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_safety_first(void* engine, int32_t enabled) {
+    if (!engine) return RT_RC_ERR_ARGUMENT;
+    try { return static_cast<Engine*>(engine)->configure_safety_first(enabled); }
+    catch (...) { return RT_RC_ERR_RUNTIME; }
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_boundary_adaptation(void* engine, int32_t enabled) {

@@ -753,6 +753,11 @@
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
     opticsToggle: document.getElementById("opticsToggle"),
+    safetyFirstToggle: document.getElementById("safetyFirstToggle"),
+    activeLesionCount: document.getElementById("activeLesionCount"),
+    smallLesionRescuedCount: document.getElementById("smallLesionRescuedCount"),
+    multiTrackerIou: document.getElementById("multiTrackerIou"),
+    safetyFirstHint: document.getElementById("safetyFirstHint"),
     specularRestoreToggle: document.getElementById("specularRestoreToggle"),
     specularRestoredPixels: document.getElementById("specularRestoredPixels"),
     specularRestoreMs: document.getElementById("specularRestoreMs"),
@@ -1306,6 +1311,69 @@
     dom.opticsValue.textContent = Math.round((s?.strength ?? .7) * 100) + "%";
   }
 
+  function multiSnapshot(frame) {
+    const active = nativeFlag(frame?.safety_first_active);
+    const count = nativeCount(frame?.active_lesion_count);
+    const rescued = nativeCount(frame?.small_lesion_rescued_count);
+    if (active === null || count === null || count > 8 || rescued === null) return null;
+    const overlap = frame.multi_tracker_mean_iou;
+    const iou = frame.multi_tracker_matches > 0 && Number.isFinite(overlap) && overlap >= 0 && overlap <= 1
+      ? overlap.toFixed(3) : "--";
+    return {active, count, rescued, iou};
+  }
+
+  function showMulti(frame) {
+    const s = multiSnapshot(frame);
+    dom.activeLesionCount.textContent = String(s?.count ?? "--");
+    dom.smallLesionRescuedCount.textContent = String(s?.rescued ?? "--");
+    dom.multiTrackerIou.textContent = s?.iou ?? "--";
+    if (s && !safetyPending && safetyRequested === s.active) safetyRequested = null;
+    if (!safetyPending) dom.safetyFirstToggle.checked = safetyRequested ?? s?.active ?? true;
+    dom.safetyFirstHint.textContent = !s ? "等待追踪遥测。" :
+      safetyRequested !== null ? "已切换，等候下一帧。读数对应当前画面。" :
+      s.active ? "虚线为次级轨迹。琥珀色表示低分续接，按目标帧累计，含短时模糊。" :
+        "虚线为次级轨迹。低分续接已关闭，累计值保留。";
+  }
+
+  function multiReport(frame) {
+    const s = multiSnapshot(frame);
+    if (!s) return "";
+    return '<section class="report-card" id="multiLesionReport"><h2>安全优先防漏检 · Safety-First ' +
+      (s.active ? "ON" : "OFF") + '</h2><p>活跃病灶 ' + s.count + ' · 微小目标挽救 ' + s.rescued +
+      ' 目标帧 · 平均 IoU ' + s.iou + '</p><p>累计值包含短时模糊续接。低置信度候选可能波动，请结合时间持续性滤波判读。</p></section>';
+  }
+
+  function drawSecondaryLesions(ctx, frame, point, width, height) {
+    if (!Array.isArray(frame?.active_lesions) || nativeFlag(frame.bypass_active)) return;
+    const [left, top] = point(0, 0), [right, bottom] = point(width, height);
+    for (const track of frame.active_lesions.slice(0, 8)) {
+      const box = track?.box;
+      if (track?.primary !== false || !(nativeCount(track.id) > 0) ||
+          !Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) continue;
+      const [a, b] = point(box[0], box[1]), [c, d] = point(box[2], box[3]);
+      const x = Math.max(left, a), y = Math.max(top, b);
+      const w = Math.min(right, c) - x, h = Math.min(bottom, d) - y;
+      if (w <= 0 || h <= 0) continue;
+      const color = track.rescued ? "#ffcf8b" : "#90d3ff";
+      const label = "L" + track.id + (track.rescued ? " LOW" : "");
+      ctx.save();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = color;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.font = "600 12px monospace";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      const size = Math.min(right - left, ctx.measureText(label).width + 10);
+      const tx = Math.min(x, right - size), ty = y - top >= 19 ? y - 19 : Math.min(y + h + 1, bottom - 18);
+      ctx.fillStyle = "rgba(5, 15, 26, .92)";
+      ctx.fillRect(tx, ty, size, 18);
+      ctx.fillStyle = color;
+      ctx.fillText(label, tx + 5, ty + 9, Math.max(1, size - 10));
+      ctx.restore();
+    }
+  }
+
   function specularSnapshot(frame) {
     const active = frame?.specular_restore_active;
     const pixels = frame?.specular_restored_pixels, ms = frame?.specular_restore_ms;
@@ -1594,6 +1662,7 @@
     updateNavigation(frame);
     updateLumen(frame);
     showSpecular(frame);
+    showMulti(frame);
     const events = eventReadout(frame);
     dom.uniqueLesionCount.textContent = String(events.unique);
     dom.reidRecallCount.textContent = String(events.recalls);
@@ -2336,6 +2405,7 @@
       };
 
       for (const track of overlay.tracks) {
+        if (Array.isArray(overlay.active_lesions) && track.id !== overlay.primary_track_id) continue;
         if (!track.observed && Array.isArray(overlay.ghost_anchors) &&
             overlay.ghost_anchors.some(g => g?.track_id === track.id)) continue;
         const link = Array.isArray(overlay.lesion_links) && overlay.lesion_links.find(t => t?.track_id === track.id);
@@ -2564,6 +2634,7 @@
           this.drawQuadrantRadar(ctx, overlay, offsetX + width, offsetY + height, Math.min(39, width / 6, height / 5));
         }
       }
+      if (this.side === "right") drawSecondaryLesions(ctx, overlay, point, imageWidth, imageHeight);
       if (!nativeFlag(overlay.bypass_active)) drawGhosts(ctx, overlay.ghost_anchors, point, imageWidth, imageHeight);
       if (overlayState.fov && overlay.fov) {
         const fov = overlay.fov;
@@ -2752,6 +2823,7 @@
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
+    dom.safetyFirstToggle.disabled = !liveNative || safetyPending || !multiSnapshot(latest.right);
     dom.specularRestoreToggle.disabled = !liveNative || specularPending || !specularSnapshot(latest.right);
     dom.opticsToggle.disabled = dom.opticsStrength.disabled =
       !liveNative || opticsPending || !lumenSnapshot(latest.right);
@@ -3070,6 +3142,7 @@
   let vascularMode = "auto";
   let vascularPending = false;
   let opticsPending = false;
+  let safetyPending = false, safetyRequested = null;
   let specularPending = false, specularRequested = null;
 
   function nativeCount(value) {
@@ -3510,6 +3583,29 @@
     dom.clipReviewVideo.removeAttribute("src");
     dom.clipReviewVideo.load();
     dom.clipReviewMetadata.textContent = "Select a clip to view its saved SEI lesion metadata.";
+  }
+
+  async function updateSafetyFirst() {
+    if (safetyPending) return;
+    const revision = av8HealthRevision;
+    const enabled = dom.safetyFirstToggle.checked;
+    safetyPending = true;
+    updateButtons();
+    try {
+      const result = await postNativeControl("/api/config", { safety_first: enabled });
+      if (revision !== av8HealthRevision) return;
+      if (result.status !== "applied" || result.health?.safety_first !== enabled)
+        throw new Error("Native update was not applied");
+      safetyRequested = enabled;
+    } catch (error) {
+      if (revision === av8HealthRevision) runtimeNotice("安全优先切换失败 " + error.message, "error");
+    } finally {
+      if (revision === av8HealthRevision) {
+        safetyPending = false;
+        showMulti(latest.right);
+        updateButtons();
+      }
+    }
   }
 
   async function updateSpecular() {
@@ -4018,6 +4114,7 @@
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
+    dom.safetyFirstToggle.disabled = !liveNative || safetyPending || !multiSnapshot(latest.right);
     dom.specularRestoreToggle.disabled = !liveNative || specularPending || !specularSnapshot(latest.right);
     dom.opticsToggle.disabled = dom.opticsStrength.disabled =
       !liveNative || opticsPending || !lumenSnapshot(latest.right);
@@ -4196,6 +4293,8 @@
     cancelIntervalUpdate();
     cancelVisualUpdates();
     av8HealthRevision += 1;
+    safetyPending = false;
+    safetyRequested = null;
     specularPending = false;
     specularRequested = null;
     av8HealthRequest = null;
@@ -6066,6 +6165,7 @@
       ${lumenReport(qc)}
       ${boundaryReport(qc)}
       ${odometryReport(qc)}
+      ${multiReport(qc)}
       ${specularReport(qc)}
       ${mosaicReport(qc)}
       ${workflowReport(qc)}
@@ -6163,6 +6263,8 @@
       cancelIntervalUpdate();
       cancelVisualUpdates();
       av8HealthRevision += 1;
+      safetyPending = false;
+      safetyRequested = null;
       specularPending = false;
       specularRequested = null;
       av8HealthRequest = null;
@@ -6276,6 +6378,7 @@
       dom.clipReviewVideo.addEventListener(event, () => { stopReviewAnimation(); drawReviewOverlay(); });
     }
     window.addEventListener("resize", drawReviewOverlay);
+    dom.safetyFirstToggle.addEventListener("change", updateSafetyFirst);
     dom.specularRestoreToggle.addEventListener("change", updateSpecular);
     dom.opticsToggle.addEventListener("change", updateOptics);
     dom.opticsStrength.addEventListener("input", () => {

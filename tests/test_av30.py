@@ -34,7 +34,7 @@ class LumenTests(unittest.TestCase):
                          [4112, 4116, 4120, 4124])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 40)
+            self.assertEqual(h["schema_version"], 41)
             self.assertEqual(h["lumen_grid"], [0] * 24)
             self.assertEqual({k: h[k] for k in bridge.AV30_FIELDS}, bridge.AV30_IDLE)
 
@@ -64,8 +64,8 @@ class LumenTests(unittest.TestCase):
                     obs = core.av30_telemetry()
                     h = client.get("/api/health").json()
                     packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
-                    self.assertEqual(h["schema_version"], 40)
-                    self.assertEqual(packet["schema_version"], 40)
+                    self.assertEqual(h["schema_version"], 41)
+                    self.assertEqual(packet["schema_version"], 41)
                     self.assertEqual(h["lumen_grid"], packet["lumen_grid"])
                     self.assertEqual(h["lumen_mosaic_ns"], packet["lumen_mosaic_ns"])
                     self.assertTrue(h["lumen_mt_enabled"])

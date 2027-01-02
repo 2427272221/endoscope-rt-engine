@@ -34,7 +34,7 @@ class WorkflowTests(unittest.TestCase):
     def test_idle(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 40)
+            self.assertEqual(health["schema_version"], 41)
             self.assertEqual({k: health[k] for k in bridge.AV28_FIELDS}, bridge.AV28_IDLE)
             self.assertEqual(client.get("/api/photodoc").json()["photos"], [])
             self.assertEqual(client.post("/api/photodoc/reset").json()["timeline"], [])

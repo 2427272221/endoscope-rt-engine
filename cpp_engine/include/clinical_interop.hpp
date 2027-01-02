@@ -3,6 +3,7 @@
 #include "rt_c_api.h"
 #include "lumen_optics.hpp"
 #include "lumen_odometry.hpp"
+#include "multi_lesion_tracker.hpp"
 #include "workflow_phase.hpp"
 #include "audit_ledger.hpp"
 #include "lumen_mosaic.hpp"
@@ -29,6 +30,7 @@ struct ClinicalStats {
     BoundaryStats boundary{};
     OdometryStats odometry{};
     std::uint32_t clinical_bundle_exports = 0;
+    MultiLesionStats multi{};
 };
 
 class ClinicalInterlock {
@@ -57,6 +59,7 @@ struct ClinicalReport {
     std::optional<LumenStats> lumen;
     std::optional<SpecularStats> specular;
     std::optional<BoundaryStats> boundary;
+    std::optional<MultiLesionStats> multi;
     std::vector<PhaseStart> timeline;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;

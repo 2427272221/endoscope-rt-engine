@@ -97,7 +97,7 @@ foreach(dll IN LISTS RUNTIME_DLLS)
     endif()
 endforeach()
 
-add_library(rt_media STATIC src/lumen_odometry.cpp src/clinical_bundle.cpp src/flight_recorder.cpp
+add_library(rt_media STATIC src/multi_lesion_tracker.cpp src/lumen_odometry.cpp src/clinical_bundle.cpp src/flight_recorder.cpp
     src/boundary_uncertainty.cpp src/specular_restorer.cpp src/specular_avx2.cpp src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
     src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
@@ -195,6 +195,10 @@ if(MSVC)
     target_compile_options(av23_audit_probe PRIVATE /W4 /permissive-)
 endif()
 
+add_executable(av34_probe src/av34_probe.cpp)
+target_include_directories(av34_probe PRIVATE include)
+target_link_libraries(av34_probe PRIVATE rt_media)
+
 add_executable(test_cpp_core
     tests/test_cpp_core.cpp
     tests/test_av3_audio.cpp
@@ -251,6 +255,7 @@ add_executable(test_cpp_core
     tests/test_av31.cpp
     tests/test_av32.cpp
     tests/test_av33.cpp
+    tests/test_av34.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
@@ -338,6 +343,7 @@ if(MSVC)
     set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp src/vesselness_avx2.cpp src/specular_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     target_compile_options(av16_probe PRIVATE /W4 /permissive-)
     target_compile_options(av18_probe PRIVATE /W4 /permissive-)
+    target_compile_options(av34_probe PRIVATE /W4 /permissive-)
     target_compile_options(av31_probe PRIVATE /W4 /permissive-)
     target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av2_probe PRIVATE /W4 /permissive- /arch:AVX2)

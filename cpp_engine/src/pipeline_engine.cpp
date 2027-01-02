@@ -355,7 +355,8 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns,"
               "tool_present,tool_interaction_active,tool_tip_x,tool_tip_y,tool_lesion_distance_mm,instrument_guard_ns,"
               "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms,boundary_uncertainty_score,contour_uncertainty_mm,size_risk_tier,boundary_estimator_ns,"
-              "odom_lcc_gain,odom_radial_offset_mm,odom_damped_steps,clinical_bundle_exports,odom_x_mm,odom_y_mm,odom_compute_ns\n";
+              "odom_lcc_gain,odom_radial_offset_mm,odom_damped_steps,clinical_bundle_exports,odom_x_mm,odom_y_mm,odom_compute_ns,"
+              "safety_first_active,active_lesion_count,small_lesion_rescued_count,multi_tracker_mean_iou,multi_tracker_matches,multi_tracker_ns\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -486,7 +487,11 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
         const auto& odom = row.clinical.odometry;
         output << ',' << odom.odom_lcc_gain << ',' << odom.odom_radial_offset_mm << ',' << odom.odom_damped_steps
                << ',' << row.clinical.clinical_bundle_exports << ',' << odom.x_mm << ',' << odom.y_mm
-               << ',' << odom.odom_compute_ns << '\n';
+               << ',' << odom.odom_compute_ns;
+        const auto& multi = row.clinical.multi;
+        output << ',' << multi.safety_first_active << ',' << multi.active_lesion_count
+               << ',' << multi.small_lesion_rescued_count << ',' << multi.mean_iou
+               << ',' << multi.matches << ',' << multi.compute_ns << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -775,6 +780,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     if (!config.optical_flow) {
         tracker_options.max_flow_points = 0;
     }
+    SafetyFirstMultiTracker multi_tracker;
     OpticalFlowTracker tracker(kFrameWidth, kFrameHeight, tracker_options);
     tracker.set_profiler(&profiler);
 
@@ -1587,6 +1593,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
                         }, diffuse, skipped, half_for(slot));
+                    const auto multi = associate_lesions(multi_tracker, scratch.kept, tracked,
+                                                         config.safety_first, artifact.blur_dominant);
                     const std::uint64_t tracker_done_ns = steady_now_ns();
                     if (!bypass) blackbox.record(slot->frame_index, Stage::Track, tracker_start_ns, tracker_done_ns);
                     if (scheduled) flow_budget.push(config.governor ? governor.flow_limit(tracker_options.max_flow_points)
@@ -1696,6 +1704,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         artifact.confidence_scale, audit);
                     acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool, lumen,
                                              bypass ? SpecularStats{} : specular.stats, boundary};
+                    acceleration.clinical.multi = multi;
                     acceleration.clinical.odometry = navigation.advance(bgr.size(), tracked, acceleration.sweep,
                         row.physical, transfer.optics, slot->source_pts_us, bypass);
                     row.clinical = acceleration.clinical;
@@ -2250,6 +2259,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av32_json = R"({"schema_version":39)";
     append_p39_json(std::back_inserter(summary.av32_json), acceleration.clinical.boundary);
     summary.av32_json += '}';
+    summary.av34_json = R"({"schema_version":41)";
+    append_p41_json(std::back_inserter(summary.av34_json), acceleration.clinical.multi);
+    summary.av34_json += '}';
     summary.av33_json = R"({"schema_version":40)";
     append_p40_json(std::back_inserter(summary.av33_json), acceleration.clinical.odometry, 0);
     summary.av33_json += '}';

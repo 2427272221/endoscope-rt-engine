@@ -72,7 +72,7 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
                 << "  [--rtsp-auth user:pass] [--clip-dir path]\n"
                 << "  [--srtp-key hex_or_base64_master_key_and_salt]\n"
                 << "  [--rtsp-timeout-sec 15] [--shm-sink mapping_name]\n"
-                << "  [--enhance-vascular auto|on|off] [--specular-restore on|off]\n"
+                << "  [--enhance-vascular auto|on|off] [--specular-restore on|off] [--safety-first on|off]\n"
                 << "  [--gpu-preprocess auto|d3d11|cpu] [--gpu-async on|off] [--case-store path]\n"
                 << "  [--detect-interval auto|1|2|3] [--flow-scale 0.5|1] [--flow-reuse on|off] [--hsv-stride 1|2]\n"
                 << "  [--kalman-track 0|1] [--fec-group 0|2..32] [--fused-frontend 0|1]\n"
@@ -211,6 +211,9 @@ rt::PipelineConfig parse_args(int argc, char** argv) {
             config.rtsp_timeout_sec = to_int(value, "--rtsp-timeout-sec");
             if (config.rtsp_timeout_sec < 1 || config.rtsp_timeout_sec > 86400)
                 throw std::invalid_argument("--rtsp-timeout-sec must be in [1, 86400]");
+        } else if (flag == "--safety-first") {
+            if (value != "on" && value != "off") throw std::invalid_argument("--safety-first must be on or off");
+            config.safety_first = value == "on";
         } else if (flag == "--specular-restore") {
             if (value != "on" && value != "off") throw std::invalid_argument("--specular-restore must be on or off");
             config.specular_restore = value == "on";
@@ -439,6 +442,7 @@ int main_impl(int argc, char** argv) {
             server_config.stream_codec = config.stream_codec;
             server_config.enhance_vascular = config.enhance_vascular;
             server_config.specular_restore = config.specular_restore;
+            server_config.safety_first = config.safety_first;
             server_config.gpu_preprocess = config.gpu_preprocess;
             server_config.gpu_async = config.gpu_async;
             server_config.detect_interval = config.detect_interval;
@@ -618,6 +622,7 @@ int main_impl(int argc, char** argv) {
         std::cout << "AV30 " << summary.av30_json << '\n';
         std::cout << "AV31 " << summary.av31_json << '\n';
         std::cout << "AV32 " << summary.av32_json << '\n';
+        std::cout << "AV34 " << summary.av34_json << '\n';
         std::cout << "AV33 " << summary.av33_json << '\n';
         std::cout << "AV26 " << summary.av26_json << '\n';
         std::cout << "AV25 " << summary.av25_json << '\n';

@@ -1,4 +1,4 @@
-// AV-29 through AV-33 integration. Run with Node, Playwright and a local Chromium installation.
+// AV-29 through AV-34 integration. Run with Node, Playwright and a local Chromium installation.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { spawn, execFileSync } = require("node:child_process");
@@ -48,6 +48,43 @@ async function check(browser, origin, folder, mode) {
     }
     return route.continue();
   });
+  // 只改测试浏览器收到的中间 RTFR 帧，末帧、报告和服务器读数均来自原生引擎。
+  await page.addInitScript(() => {
+    window.av34Labels = [];
+    window.av34Frames = 0;
+    const fill = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function(value, ...args) {
+      if (value === "L9001 LOW" || value === "L9002")
+        window.av34Labels.push([value, this.getLineDash().join(","), this.fillStyle]);
+      return fill.call(this, value, ...args);
+    };
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener("message", event => {
+          if (!(event.data instanceof ArrayBuffer)) return;
+          const view = new DataView(event.data);
+          if (view.getUint32(0) !== 0x52544652) return;
+          const length = view.getUint32(4, true);
+          const header = JSON.parse(new TextDecoder().decode(new Uint8Array(event.data, 8, length)));
+          if (header.frame_index < 10 || header.frame_index > 35) return;
+          window.av34Frames++;
+          header.active_lesions = [
+            {id:9001, box:[120,110,138,128], conf:.32, primary:false, rescued:true},
+            {id:9002, box:[210,210,275,275], conf:.78, primary:true, rescued:false},
+          ];
+          header.active_lesion_count = 2;
+          const bytes = new TextEncoder().encode(JSON.stringify(header));
+          const result = new Uint8Array(event.data.byteLength - length + bytes.length);
+          result.set(new Uint8Array(event.data, 0, 4));
+          new DataView(result.buffer).setUint32(4, bytes.length, true);
+          result.set(bytes, 8);
+          result.set(new Uint8Array(event.data, length + 8), bytes.length + 8);
+          Object.defineProperty(event, "data", {value: result.buffer});
+        });
+      }
+    };
+  });
   if (mode === "canvas2d") await page.addInitScript(() => {
     const original = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function(type, ...args) {
@@ -58,6 +95,7 @@ async function check(browser, origin, folder, mode) {
     await page.goto(origin);
     await page.waitForFunction(() => !document.getElementById("startBtn").disabled);
     await page.locator("#videoSelect").selectOption("injection.mp4");
+    await page.locator("#streamCodecSelect").selectOption("mjpeg");
     await page.locator("#startBtn").click();
     await page.waitForFunction(() => !document.getElementById("confidenceInput").disabled);
     await page.evaluate(() => {
@@ -68,6 +106,20 @@ async function check(browser, origin, folder, mode) {
     await page.waitForFunction(() => !document.querySelector("#specularRestoreToggle").disabled);
     await page.locator("#pauseBtn").click();
     await page.waitForFunction(() => !document.querySelector("#stepBtn").disabled);
+    const safety = page.locator("#safetyFirstToggle");
+    assert.ok(await safety.isChecked());
+    const changeSafety = async enabled => {
+      const response = page.waitForResponse(r => r.url().endsWith("/api/config") &&
+        r.request().postDataJSON()?.safety_first === enabled);
+      await safety.setChecked(enabled);
+      const ack = await (await response).json();
+      assert.equal(ack.status, "applied");
+      assert.equal(ack.health.safety_first, enabled);
+      await page.waitForFunction(() => !document.querySelector("#safetyFirstToggle").disabled);
+    };
+    const invalid = await page.request.post(origin + "/api/config", {data: {safety_first: 1}});
+    assert.equal(invalid.status(), 422);
+    await changeSafety(false);
     const toggle = page.locator("#specularRestoreToggle");
     assert.ok(await toggle.isChecked());
     const change = async enabled => {
@@ -84,6 +136,8 @@ async function check(browser, origin, folder, mode) {
     await page.waitForFunction(() => document.querySelector("#specularHint").textContent.includes("已关闭"));
     assert.equal(await page.locator("#specularRestoredPixels").textContent(), "0");
     assert.equal(await page.locator("#specularRestoreMs").textContent(), "0.000 ms");
+    await page.waitForFunction(() => document.querySelector("#safetyFirstHint").textContent.includes("已关闭"));
+    await changeSafety(true);
     await change(true);
     await page.locator("#pauseBtn").click();
     await page.waitForFunction(() => document.getElementById("statePill").textContent.includes("FINISHED"),
@@ -91,7 +145,7 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
     await page.waitForFunction(m => window.av1Performance().lumenBackend === m, mode);
     const health = await (await page.request.get(origin + "/api/health")).json();
-    assert.equal(health.schema_version, 40);
+    assert.equal(health.schema_version, 41);
     const score = health.boundary_uncertainty_score, half = health.contour_uncertainty_mm;
     assert.ok(score > 0 && score <= 1 && half > 0);
     const diameter = health.lesion_diameter_mm.toFixed(2) + " ± " + half.toFixed(2) + " mm";
@@ -132,7 +186,14 @@ async function check(browser, origin, folder, mode) {
     await page.locator("#lumenMode").selectOption("mosaic");
     const ids = await page.locator("[id]").evaluateAll(all => all.map(e => e.id));
     assert.equal(new Set(ids).size, ids.length);
-    assert.equal(ids.length, 342);
+    assert.equal(ids.length, 347);
+    const labels = await page.evaluate(() => window.av34Labels);
+    assert.ok(await page.evaluate(() => window.av34Frames > 0), "test RTFR frames received");
+    assert.ok(labels.length && labels.every(([label, dash, color]) =>
+      label === "L9001 LOW" && dash === "6,4" && color === "#ffcf8b"), "secondary dash and ID");
+    assert.equal(health.safety_first_active, true);
+    assert.equal(await page.locator("#activeLesionCount").textContent(), String(health.active_lesion_count));
+    assert.equal(await page.locator("#smallLesionRescuedCount").textContent(), String(health.small_lesion_rescued_count));
     const gain = health.odom_lcc_gain.toFixed(4) + "×";
     const radius = health.odom_radial_offset_mm.toFixed(3) + " mm";
     assert.equal(await page.locator("#odomLccGain").textContent(), gain);
@@ -141,6 +202,9 @@ async function check(browser, origin, folder, mode) {
     const summary = path.join(folder, mode + "-summary.html");
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 920 });
+      const fits = await page.locator(".lesion-control").evaluate(e =>
+        e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1);
+      assert.ok(fits, "Safety-First controls fit viewport");
       await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
       await page.waitForFunction(() => {
         const c = document.querySelector("#lumenCanvas");
@@ -199,6 +263,9 @@ with ZipFile(BytesIO(raw)) as archive:
     await page.goto(pathToFileURL(file).href);
     const text = await page.locator("#instrumentReport").textContent();
     assert.ok(text.includes(distance) && text.includes("器械遮挡保护：形态学读数已冻结"));
+    const multi = await page.locator("#multiLesionReport").textContent();
+    for (const label of ["Safety-First ON", "活跃病灶 " + health.active_lesion_count,
+                         "微小目标挽救 " + health.small_lesion_rescued_count]) assert.ok(multi.includes(label), label);
     const odometry = await page.locator("#odometryReport").textContent();
     assert.ok(odometry.includes(gain) && odometry.includes(radius));
     const boundary = await page.locator("#boundaryReport").textContent();
@@ -213,13 +280,14 @@ with ZipFile(BytesIO(raw)) as archive:
       paths.map(p => p.getAttribute("d").split("M").length - 1));
     assert.deepEqual(heat, [864 - covered, covered]);
     await page.goto(pathToFileURL(summary).href);
+    assert.ok((await page.locator("body").textContent()).includes("安全优先 开 · 活跃病灶 " + health.active_lesion_count));
     const panel = page.locator("details").first();
     assert.ok((await panel.textContent()).includes(radius));
     await panel.locator("summary").click();
     assert.equal(await panel.evaluate(el => el.open), false);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log(mode, "390/1280 px, P40 ZIP and offline readback, boundary band, size tier, interval, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
+    console.log(mode, "390/1280 px, P41 Safety-First OFF/ON, secondary dashed ID, ZIP and offline readback, boundary band, size tier, interval, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
   } catch (error) {
     console.error(mode, errors, external, await page.evaluate(() => ["notice", "statePill", "lumenBackend",
       "toolState", "toolDistance", "workflowPhase"].map(id => document.getElementById(id)?.textContent)));
@@ -248,7 +316,7 @@ async function main() {
     while (true) {
       if (server.exitCode !== null || Date.now() >= deadline) throw Error("CLI startup");
       const health = await fetch(origin + "/api/health", {signal: AbortSignal.timeout(1200)}).catch(() => null);
-      if (health?.ok && (await health.json()).schema_version === 40) break;
+      if (health?.ok && (await health.json()).schema_version === 41) break;
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || exe, headless: true,

@@ -59,16 +59,23 @@ std::string summary(const ClinicalReport& r, const PhotoSnapshot& photos, const 
     std::string html = R"(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
-<title>Clinical Summary · P40</title><style>
+<title>Clinical Summary · P41</title><style>
 body{background:#08111d;color:#dce8f5;font:16px/1.7 system-ui;margin:6vh auto;max-width:50rem;padding:0 5vw}
 small,summary{color:#70e2d6}summary{cursor:pointer;font-weight:600}details{border-top:1px solid #294059;padding:1rem 0}
 b{font-variant-numeric:tabular-nums}h1{line-height:1.2}li{margin:.4rem 0}</style>
-<main><small>RESEARCH / P40</small><h1>Clinical Summary</h1>)";
+<main><small>RESEARCH / P41</small><h1>Clinical Summary</h1>)";
     html += std::format("<p>帧 {} · PTS {} µs · {} × {}</p>", r.frame_index, r.pts_us, r.frame_width, r.frame_height);
     html += std::format("<details open><summary>探头轨迹</summary><p>光度增益 <b>{:.4f}</b> · 径向偏心距 "
                         "<b>{:.3f} mm</b> · 阻尼 {} 次</p><p>横向坐标 ({:.3f}, {:.3f}) mm</p>"
                         "<small>名义管腔几何约束代理，未经真实电磁或光学空间定位仪标定。</small></details>",
                         o.odom_lcc_gain, o.odom_radial_offset_mm, o.odom_damped_steps, o.x_mm, o.y_mm);
+    if (r.multi) {
+        const auto& s = *r.multi;
+        html += std::format("<details open><summary>多病灶追踪</summary><p>安全优先 {} · 活跃病灶 {} · "
+                            "累计挽救 {} 目标帧 · 平均 IoU {:.3f}</p></details>",
+                            s.safety_first_active ? "开" : "关", s.active_lesion_count,
+                            s.small_lesion_rescued_count, s.mean_iou);
+    }
     html += "<details open><summary>当前帧测量</summary><p>等效直径 ";
     html += r.morphology.calibrated ? std::format("{:.2f} mm", r.morphology.lesion_diameter_mm) : "缺测";
     if (r.boundary && r.boundary->contour_uncertainty_mm > 0)

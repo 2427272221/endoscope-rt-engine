@@ -932,6 +932,30 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 .specular-control .check-control { justify-self: start; white-space: normal; line-height: 1.45; }
 .specular-control .check-control span { white-space: normal; text-align: left; }
 .specular-control small { display: block; color: #9bb3c2; font-size: 11px; letter-spacing: .04em; }
+.lesion-control { border-color: #315262; }
+.lesion-readout {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr 1fr;
+  gap: 6px;
+  color: #a6bdca;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.lesion-readout strong {
+  display: block;
+  font: 600 16px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+  color: #90d3ff;
+}
+#smallLesionRescuedCount { color: #ffcf8b; }
+#multiTrackerIou { color: #d8ebf4; }
+#safetyFirstHint::before {
+  content: "";
+  display: inline-block;
+  width: 16px;
+  margin: 0 5px 3px 0;
+  border-top: 2px dashed #90d3ff;
+}
 .specular-metrics > span { white-space: nowrap; }
 .specular-metrics strong { margin-left: 4px; }
 .specular-control .research-note { margin: 0; line-height: 1.55; }

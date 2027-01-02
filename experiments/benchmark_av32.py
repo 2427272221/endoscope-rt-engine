@@ -41,7 +41,7 @@ def replay(directory, source, count, adaptive, contours=None):
         for i in range(count):
             require(core.step() == RT_RC_OK and core.poll_latest_view().frame_index == i, "frame gap")
             t, h = core.telemetry(), core.health()
-            require(h["schema_version"] == 40 and t.pts_us == 40000 * i and t.boundary_reserved == 0, "clock or ABI")
+            require(h["schema_version"] == 41 and t.pts_us == 40000 * i and t.boundary_reserved == 0, "clock or ABI")
             require(not (t.bypass_active or t.frame_infer_skipped or t.governor_level), "degraded replay")
             require(all(math.isclose(h[k], v, abs_tol=1e-6) for k, v in core.av32_telemetry().items()), "health")
             track = next((a for a in core.tracks() if a.id == t.primary_track_id and a.observed), None)

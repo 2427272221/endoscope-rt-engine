@@ -329,7 +329,7 @@ std::filesystem::path safe_web_path(const std::filesystem::path& root,
 
 struct HttpConfigPatch {
     std::optional<bool> optics_enabled;
-    std::optional<bool> specular_restore;
+    std::optional<bool> specular_restore, safety_first;
     std::optional<float> optics_strength;
     RtRuntimeConfig runtime{};
     std::optional<std::string> enhancement;
@@ -381,9 +381,10 @@ HttpConfigPatch http_config_patch(std::string_view json) {
             const auto delimiter = json.find_first_of(",} \t\r\n");
             const auto token = json.substr(0, delimiter);
             if (token.empty()) invalid();
-            if (key == "specular_restore") {
-                if (token == "true" || token == "\"on\"") patch.specular_restore = true;
-                else if (token == "false" || token == "\"off\"") patch.specular_restore = false;
+            if (key == "specular_restore" || key == "safety_first") {
+                auto& toggle = key == "safety_first" ? patch.safety_first : patch.specular_restore;
+                if (token == "true" || token == "\"on\"") toggle = true;
+                else if (token == "false" || token == "\"off\"") toggle = false;
                 else invalid();
             } else if (key == "optics_enabled") {
                 if (token != "true" && token != "false") invalid();
@@ -424,7 +425,7 @@ HttpConfigPatch http_config_patch(std::string_view json) {
     if (!json.empty()) invalid();
     runtime += '}';
     patch.runtime = parse_runtime_config_json(runtime);
-    if (!patch.specular_restore && !patch.optics_enabled && !patch.optics_strength && !patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 &&
+    if (!patch.safety_first && !patch.specular_restore && !patch.optics_enabled && !patch.optics_strength && !patch.runtime.mask && !patch.enhancement && !patch.detect_interval && patch.privacy < 0 &&
         patch.hud < 0 && patch.trail < 0 && patch.radar < 0)
         invalid();
     return patch;
@@ -942,7 +943,7 @@ struct EmbeddedWsServer::Impl {
                                         config.ort_spin, config.fused_frontend, config.privacy_mode, config.hud_style,
                                         config.hud_trail, config.hud_radar))))), state, {}, 0,
                                      {0.5f, 0.5f, 0, 0, config.optics_enabled, config.optics_strength},
-                                     {}, {}, {}, {}, config.specular_restore);
+                                     {}, {}, {}, {}, config.specular_restore, {}, {}, 0, {config.safety_first}, config.safety_first);
         }
         json.insert(1, engine ? "\"available\":true,\"native\":true," : "\"available\":false,\"native\":false,");
         return json;
@@ -1044,6 +1045,10 @@ struct EmbeddedWsServer::Impl {
                             config.optics_enabled = enabled;
                             config.optics_strength = strength;
                         }
+                    }
+                    if (code >= 0 && patch.safety_first) {
+                        code = rt_engine_configure_safety_first(engine, *patch.safety_first);
+                        if (code >= 0) config.safety_first = *patch.safety_first;
                     }
                     if (code >= 0 && patch.specular_restore) {
                         code = rt_engine_configure_specular_restore(engine, *patch.specular_restore);
@@ -1286,6 +1291,7 @@ struct EmbeddedWsServer::Impl {
             rt_engine_configure_gpu_preprocess(engine, config.gpu_preprocess.c_str()) < 0 ||
             rt_engine_configure_p20(engine, config.case_store.c_str(), config.gpu_async) < 0 ||
             rt_engine_set_detect_interval(engine, config.detect_interval) < 0 ||
+            rt_engine_configure_safety_first(engine, config.safety_first) < 0 ||
             rt_engine_configure_specular_restore(engine, config.specular_restore) < 0 ||
             rt_engine_set_vascular_enhancement(engine, config.enhance_vascular.c_str()) < 0 ||
             rt_engine_configure_media(engine, config.demuxer.c_str(), config.record_mp4_path.c_str()) < 0 ||
@@ -1306,10 +1312,10 @@ struct EmbeddedWsServer::Impl {
             return false;
         }
         if (config.igtl_port) {
-            RtTelemetryP40 status;  // The poll writes all fields before use.
+            RtTelemetryP41 status;  // The poll writes all fields before use.
             RtFrameView view{};
-            if (rt_engine_poll_latest_view_p40(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
-                std::cout << "igtl_port=" << status.p39.p38.p37.p36.p35.p34.p33.igtl_port << std::endl;
+            if (rt_engine_poll_latest_view_p41(engine, &status, nullptr, 0, nullptr, nullptr, 0, nullptr, &view) == RT_RC_OK)
+                std::cout << "igtl_port=" << status.p40.p39.p38.p37.p36.p35.p34.p33.igtl_port << std::endl;
         }
         if (rt_engine_resume(engine) < 0) {
             error = rt_engine_last_error(engine);

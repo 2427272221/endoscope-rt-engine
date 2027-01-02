@@ -767,6 +767,19 @@ class RtTelemetryP40(RtTelemetryP39):
 
 AV33_IDLE = dict(odom_lcc_gain=1., odom_radial_offset_mm=0., odom_damped_steps=0, clinical_bundle_exports=0)
 AV33_FIELDS = tuple(AV33_IDLE)
+
+
+class RtTelemetryP41(RtTelemetryP40):
+    _fields_ = [("safety_first_active", c_int32), ("active_lesion_count", c_int32),
+                ("small_lesion_rescued_count", c_uint32), ("tracker_reserved", c_uint32)]
+
+    def av34_dict(self):
+        return dict(safety_first_active=bool(self.safety_first_active), active_lesion_count=self.active_lesion_count,
+                    small_lesion_rescued_count=self.small_lesion_rescued_count)
+
+
+AV34_IDLE = dict(safety_first_active=True, active_lesion_count=0, small_lesion_rescued_count=0)
+AV34_FIELDS = tuple(AV34_IDLE)
 AV32_IDLE = dict(boundary_uncertainty_score=-1., contour_uncertainty_mm=-1., size_risk_tier=0)
 AV32_FIELDS = tuple(AV32_IDLE)
 AV31_FIELDS = tuple(key for key, _ in RtTelemetryP38._fields_)
@@ -796,7 +809,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p40", RtTelemetryP40), ("_p39", RtTelemetryP39), ("_p38", RtTelemetryP38), ("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p41", RtTelemetryP41), ("_p40", RtTelemetryP40), ("_p39", RtTelemetryP39), ("_p38", RtTelemetryP38), ("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1136,6 +1149,7 @@ class _CoreLibrary:
             ]
             lib.rt_engine_poll_latest_view_p17.restype = c_int32
         for name, arguments in (
+                ("rt_engine_configure_safety_first", [c_void_p, c_int32]),
                 ("rt_engine_configure_odom_damping", [c_void_p, c_int32]),
                 ("rt_engine_configure_boundary_adaptation", [c_void_p, c_int32]),
                 ("rt_engine_configure_specular_restore", [c_void_p, c_int32]),
@@ -1430,6 +1444,7 @@ class CppCoreEngine:
         optics_enabled=False,
         optics_strength=0.7,
         specular_restore=True,
+        safety_first=True,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1441,6 +1456,7 @@ class CppCoreEngine:
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
         _validate_igtl_port(igtl_port)
         _validate_optics(optics_enabled, optics_strength)
+        self._safety_first = _normalize_hud_toggle("safety_first", safety_first)
         specular_restore = _normalize_hud_toggle("specular_restore", specular_restore)
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
@@ -1528,6 +1544,8 @@ class CppCoreEngine:
                 self.configure_av8(rtsp_auth, clip_dir)
             elif rtsp_auth or clip_dir:
                 raise CppCoreUnsupportedError("AV8 configuration requires the P15 DLL")
+            if self.supports_safety_first or not self._safety_first:
+                self.configure_safety_first(self._safety_first)
             if self.supports_specular_restore or not specular_restore:
                 self.configure_specular_restore(specular_restore)
             if optics_enabled or optics_strength != 0.7:
@@ -1652,6 +1670,7 @@ class CppCoreEngine:
         optics_enabled=False,
         optics_strength=0.7,
         specular_restore=True,
+        safety_first=True,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1662,7 +1681,7 @@ class CppCoreEngine:
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
                    privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics, igtl_port,
-                   optics_enabled, optics_strength, specular_restore)
+                   optics_enabled, optics_strength, specular_restore, safety_first)
 
     def _reset_sweep(self):
         # The borrowed view persists across starts, before the next frame is polled.
@@ -1720,6 +1739,30 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP40):
             for key, value in AV33_IDLE.items():
                 setattr(self._telemetry, key, value)
+
+        if isinstance(self._telemetry, RtTelemetryP41):
+            self._telemetry.safety_first_active = self._safety_first
+            self._telemetry.active_lesion_count = self._telemetry.small_lesion_rescued_count = 0
+            self._telemetry.tracker_reserved = 0
+
+    @property
+    def supports_safety_first(self):
+        return hasattr(self._lib, "rt_engine_configure_safety_first")
+
+    def configure_safety_first(self, enabled):
+        enabled = _normalize_hud_toggle("safety_first", enabled)
+        with self._lock:
+            if not self.supports_safety_first:
+                raise CppCoreUnsupportedError("Safety-First requires the P41 DLL")
+            self._check(self._lib.rt_engine_configure_safety_first(self._require_handle(), enabled),
+                        "rt_engine_configure_safety_first")
+            self._safety_first = enabled
+
+    def av34_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP41):
+                raise CppCoreUnsupportedError("Multi-lesion tracking requires the P41 DLL")
+            return self._telemetry.av34_dict()
 
     def av33_telemetry(self):
         with self._lock:

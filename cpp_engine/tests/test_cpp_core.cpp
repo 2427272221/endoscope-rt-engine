@@ -1886,6 +1886,10 @@ void test_av32_tiers();
 void test_av32_freeze();
 void test_av33_photometry();
 void test_av33_drift();
+void test_av34_sequence();
+void test_av34_thresholds();
+void test_av34_capacity();
+void test_av34_competition();
 void test_av29_highlight();
 void test_av29_freeze_phase();
 void test_av29_distance();
@@ -1990,6 +1994,10 @@ int main(int argc, char** argv) {
         {"av32_freeze", test_av32_freeze},
         {"av33_photometry", test_av33_photometry},
         {"av33_drift", test_av33_drift},
+        {"av34_sequence", test_av34_sequence},
+        {"av34_thresholds", test_av34_thresholds},
+        {"av34_capacity", test_av34_capacity},
+        {"av34_competition", test_av34_competition},
         {"av29_highlight", test_av29_highlight},
         {"av29_freeze_phase", test_av29_freeze_phase},
         {"av29_distance", test_av29_distance},

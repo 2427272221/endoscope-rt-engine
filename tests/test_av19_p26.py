@@ -79,7 +79,7 @@ class P26BridgeTests(unittest.TestCase):
             gateway = CompareEngine()
             gateway._ctx.native_engine = core
             health = gateway.health()
-            for key in bridge.AV20_FIELDS:
+            for key in bridge.AV20_FIELDS + bridge.AV34_FIELDS:
                 self.assertIsNone(health[key], key)
 
     def test_strict_validation_before_session_check_and_null_idle_health(self):
@@ -90,7 +90,7 @@ class P26BridgeTests(unittest.TestCase):
             for key in FIELDS + bridge.AV20_FIELDS:
                 self.assertIsNone(health[key])
                 self.assertEqual(client.post("/api/config", json={key: True}).status_code, 422)
-            for key in ("hud_trail", "hud_radar"):
+            for key in ("hud_trail", "hud_radar", "safety_first"):
                 for valid in (True, False, "on", "off"):
                     self.assertEqual(client.post("/api/config", json={key: valid}).status_code, 409)
                 for value in (None, 0, 1, -1, 1.0, "1", "true", "OFF", " on", "off\0", "", [], {}):
@@ -126,7 +126,7 @@ class P26BridgeTests(unittest.TestCase):
         fixture.lib.rt_engine_poll_latest_view_p25 = poll25
         fixture.lib.rt_engine_configure_p25 = configure25
         fixture.bound._bind()
-        for options in ({"hud_trail": "off"}, {"hud_radar": False}):
+        for options in ({"hud_trail": "off"}, {"hud_radar": False}, {"safety_first": False}):
             with self.assertRaises(bridge.CppCoreUnsupportedError):
                 fixture.create(**options)
         with fixture.create(hud_style="classic") as core, TestClient(create_app()) as client:
@@ -142,7 +142,7 @@ class P26BridgeTests(unittest.TestCase):
             gateway._ctx.active_engine, gateway._ctx.state = "cpp", "running"
             client.app.state.active_engine = gateway
             before = dict(fixture.runtime)
-            for key in ("hud_trail", "hud_radar"):
+            for key in ("hud_trail", "hud_radar", "safety_first"):
                 patch = {key: "on", "privacy_mode": "off", "conf_threshold": 0.75}
                 self.assertEqual(client.post("/api/config", json=patch).status_code, 501)
                 self.assertEqual(fixture.runtime, before)
@@ -161,23 +161,23 @@ class P26NativeTests(unittest.TestCase):
         directory = Path(temp.name)
         self.model, self.store = directory / "detector.onnx", directory / "cases.jsonl"
         fixture_detector(self.model)
-        self.video = video_fixture(directory, 33)
+        self.video = video_fixture(directory, 34)
 
     def engine(self, **options):
         return bridge.CppCoreEngine.create(self.model, 160, 120, ep="cpu", threads=1, gpu_preprocess="cpu",
             render_annotations=False, async_media=False, audio_source="off", stream_codec="mjpeg",
             phi_mask="off", case_store=self.store, **options)
 
-    def test_p8_through_p40_poll_sentinels_and_prestart_overrides(self):
+    def test_p8_through_p41_poll_sentinels_and_prestart_overrides(self):
         with self.engine(privacy_mode="solid", hud_style="classic", hud_trail="off", hud_radar=True) as core:
             core.start(self.video)
-            for version in range(8, 41):
+            for version in range(8, 42):
                 with self.subTest(version=version):
                     self.assertEqual(core.step(), bridge.RT_RC_OK)
                     view_type = getattr(bridge, f"RtTelemetryP{version}")
                     poll = getattr(core._lib, f"rt_engine_poll_latest_view_p{version}")
                     # Guard even the largest view against a write past its tail.
-                    raw = bytearray(b"\xa5" * (ctypes.sizeof(bridge.RtTelemetryP40) + 32))
+                    raw = bytearray(b"\xa5" * (ctypes.sizeof(bridge.RtTelemetryP41) + 32))
                     view, frame = view_type.from_buffer(raw), bridge.RtFrameView()
                     result = poll(core._handle, ctypes.byref(view), None, 0, None, None, 0, None, ctypes.byref(frame))
                     self.assertEqual(result, bridge.RT_RC_NEW_FRAME)

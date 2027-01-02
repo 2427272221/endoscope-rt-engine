@@ -32,7 +32,7 @@ class P30Tests(unittest.TestCase):
     def test_idle_has_no_export(self):
         with TestClient(create_app()) as client:
             health = client.get("/api/health").json()
-            self.assertEqual(health["schema_version"], 40)
+            self.assertEqual(health["schema_version"], 41)
             self.assertEqual({k: health[k] for k in bridge.AV23_FIELDS}, bridge.RtTelemetryP30().av23_dict())
             for path in ("export/dicom-sr-dcm", "export/fhir", "audit/verify"):
                 r = client.get("/api/" + path)
@@ -110,7 +110,7 @@ class ClinicalExports(unittest.TestCase):
             self.assertIn(".dcm", sr.headers["content-disposition"])
             self.assertIn(".json", fhir.headers["content-disposition"])
             for source in (packet, health):
-                self.assertEqual(source["schema_version"], 40)
+                self.assertEqual(source["schema_version"], 41)
                 for key, value in telemetry.items():
                     if isinstance(value, list):
                         self.assertEqual(source[key], value)
@@ -133,18 +133,24 @@ class ClinicalExports(unittest.TestCase):
         for measured, (_, sr, *_) in self.samples.items():
             raw = sr.content
             item = raw.index(b"\xfe\xff\x00\xe0")
+            # 随机 UID 也可能含有 1500。精确定位模板标识符 (0040,DB00) 的 CS 值。
+            tid = struct.pack("<HH2sH", 0x0040, 0xdb00, b"CS", 4)
+            self.assertEqual(raw.count(tid + b"1500"), 1)
             corrupt = [raw[:-1], raw + b"\0\0", raw[:140] + bytes(4) + raw[144:],
                        raw[:item+4] + struct.pack("<I", 0xfffffffe) + raw[item+8:],
-                       raw.replace(b"1500", b"1509", 1), raw.replace(b"DICM", b"DCIM", 1)]
+                       raw.replace(tid + b"1500", tid + b"1509", 1), raw.replace(b"DICM", b"DCIM", 1),
+                       raw.replace(b"LESION-COUNT", b"LESION-ERROR", 1),
+                       raw.replace(b"LESION-RESCUE", b"LESION-FAILED", 1)]
             if measured:
                 corrupt.extend([raw.replace(b"UCUM", b"FAKE", 1), raw.replace(b"mm2 ", b"cm2 ", 1),
                                 raw.replace(b"\x40\0\x0a\xa3DS", b"\x40\0\x0a\xa3LO", 1)])
             else:
                 corrupt.append(raw.replace(b"No quantitative", b"XX quantitative", 1))
-            for sample in corrupt:
-                self.assertNotEqual(sample, raw)
-                with self.assertRaises(ValueError):
-                    validate_sr(sample)
+            for index, sample in enumerate(corrupt):
+                with self.subTest(measured=measured, corruption=index):
+                    self.assertNotEqual(sample, raw)
+                    with self.assertRaises(ValueError):
+                        validate_sr(sample)
 
     def test_r4_rejects_dangling_or_mixed_values(self):
         for _, _, fhir, *_ in self.samples.values():

@@ -31,7 +31,7 @@ def replay(directory, video, count, enabled):
         for i in range(count):
             require(core.step() == RT_RC_OK and core.poll_latest_view().frame_index == i, "frame gap")
             t, h = core.telemetry(), core.health()
-            require(h["schema_version"] == 40 and h["lumen_mt_enabled"] is enabled, "wrong engine or Mt")
+            require(h["schema_version"] == 41 and h["lumen_mt_enabled"] is enabled, "wrong engine or Mt")
             require(not (t.bypass_active or t.frame_infer_skipped or t.governor_level), "degraded replay")
             a = core.av30_telemetry()
             require(math.isclose(a["lumen_coverage_pct"], h["lumen_coverage_pct"], abs_tol=.00001), "coverage")

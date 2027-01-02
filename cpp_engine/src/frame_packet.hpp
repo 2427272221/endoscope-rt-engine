@@ -18,6 +18,20 @@
 
 namespace rt {
 
+inline MultiLesionStats associate_lesions(SafetyFirstMultiTracker& tracker,
+        std::span<const Detection> boxes, const TrackerFrame& frame, bool enabled, bool blurred) {
+    const auto& fov = frame.fov_rect;
+    Detection primary{};
+    for (const auto& t : frame.tracks) {
+        if (t.id == frame.primary_track_id) {
+            primary = {t.box.x1, t.box.y1, t.box.x2, t.box.y2};
+            break;
+        }
+    }
+    return tracker.update(boxes, {fov.x, fov.y, fov.x + fov.width, fov.y + fov.height},
+                          frame.frame_index, enabled, blurred, primary);
+}
+
 inline std::vector<RtTrackInfo> snapshot_tracks(const TrackerFrame& frame) {
     std::vector<RtTrackInfo> result;
     const auto count = std::min<std::size_t>(frame.tracks.size(), RT_MAX_TRACKS);
@@ -293,7 +307,7 @@ struct FramePacket {
                 append_p21_json(out, *acceleration);
                 append_p22_json(out, acceleration->scheduling);
                 append_p23_json(out, acceleration->robustness);
-                std::format_to(out, R"(,"schema_version":40,"clip_triggered":{})", acceleration->clip_triggered);
+                std::format_to(out, R"(,"schema_version":41,"clip_triggered":{})", acceleration->clip_triggered);
                 append_p24_json(out, acceleration->frontend);
                 append_p25_json(out, acceleration->visuals);
                 append_p26_json(out, acceleration->visuals);
@@ -311,6 +325,7 @@ struct FramePacket {
                 append_p38_json(out, acceleration->clinical.specular);
                 append_p39_json(out, acceleration->clinical.boundary);
                 append_p40_json(out, acceleration->clinical.odometry, acceleration->clinical.clinical_bundle_exports);
+                append_p41_json(out, acceleration->clinical.multi);
             }
             data.push_back(',');
         }

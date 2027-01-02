@@ -422,6 +422,17 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
     auto note = content({"121106", "DCM", "Comment"}, "TEXT");
     text(note, 0x0040, 0xa160, "UT", conclusion(report));
     std::vector<Bytes> notes{item(note)};
+    if (report.multi) {
+        const auto& s = *report.multi;
+        auto metadata = [&](Concept name, std::string_view value) {
+            auto entry = content(name, "TEXT");
+            text(entry, 0x0040, 0xa160, "UT", value);
+            notes.push_back(item(entry));
+        };
+        metadata({"SAFE-FIRST", "99RT", "Safety-first association"}, s.safety_first_active ? "on" : "off");
+        metadata({"LESION-COUNT", "99RT", "Active lesion count"}, std::to_string(s.active_lesion_count));
+        metadata({"LESION-RESCUE", "99RT", "Cumulative rescued target-frames"}, std::to_string(s.small_lesion_rescued_count));
+    }
     for (const auto& t : report.timeline) {
         auto phase = content({"PHASE-START", "99RT", "Workflow phase start (source time)"}, "TEXT");
         const std::string value = std::string(phase_name(t.phase)) + " frame=" + std::to_string(t.frame_index)
@@ -472,6 +483,14 @@ std::string encode_fhir_bundle(const ClinicalReport& report) {
     result += report.clinical_interlock_active ? "true" : "false";
     result += R"(},{"url":"urn:rt:audit-chain-length","valueUnsignedInt":)" + std::to_string(report.audit_chain_length);
     result += R"(},{"url":"urn:rt:frame-index","valueInteger":)" + std::to_string(report.frame_index) + "}";
+    if (report.multi) {
+        const auto& s = *report.multi;
+        result += R"(,{"url":"urn:rt:safety-first-active","valueBoolean":)";
+        result += s.safety_first_active ? "true}" : "false}";
+        result += R"(,{"url":"urn:rt:active-lesion-count","valueUnsignedInt":)" + std::to_string(s.active_lesion_count) + "}";
+        result += R"(,{"url":"urn:rt:small-lesion-rescued-count","valueDecimal":)" +
+                  std::to_string(s.small_lesion_rescued_count) + "}";
+    }
     for (const auto& t : report.timeline) {
         result += R"(,{"url":"urn:rt:workflow-phase-start","extension":[{"url":"phase","valueCode":")";
         result += phase_name(t.phase);

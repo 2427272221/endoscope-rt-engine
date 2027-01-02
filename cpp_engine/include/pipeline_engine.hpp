@@ -31,6 +31,7 @@ struct PipelineConfig {
     std::string stream_codec = "h264";
     std::string enhance_vascular = "auto";
     bool specular_restore = true;
+    bool safety_first = true;
     std::string gpu_preprocess = "auto";
     std::string audio_source = "auto";
     bool audio_mute = false;
@@ -193,7 +194,7 @@ struct PipelineSummary {
     std::string av23_json;
     std::string av24_json;
     std::string av25_json;
-    std::string av26_json, av27_json, av28_json, av29_json, av30_json, av31_json, av32_json, av33_json;
+    std::string av26_json, av27_json, av28_json, av29_json, av30_json, av31_json, av32_json, av33_json, av34_json;
 };
 
 PipelineSummary run_pipeline(const PipelineConfig& config);

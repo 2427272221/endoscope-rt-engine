@@ -933,6 +933,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p40(
     void* engine, RtTelemetryP40* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P41, 4192 bytes. Counts are observed targets and cumulative rescued target-frames. */
+typedef struct RtTelemetryP41 {
+    RtTelemetryP40 p40;
+    int32_t safety_first_active;
+    int32_t active_lesion_count;
+    uint32_t small_lesion_rescued_count;
+    uint32_t tracker_reserved;
+} RtTelemetryP41;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p41(
+    void* engine, RtTelemetryP41* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_safety_first(void* engine, int32_t enabled);
+
 /* Paired control, configure before start. Both arms use photometric calibration. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_odom_damping(void* engine, int32_t enabled);
 /* Owned by calling thread until its next bundle request. */

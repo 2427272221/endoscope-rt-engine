@@ -223,7 +223,7 @@ def _check_timeline(starts, values, target):
         target.extend(starts)
 
 
-def validate_sr(raw, timeline=None):
+def validate_sr(raw, timeline=None, multi=None):
     require(raw[:132] == bytes(128) + b"DICM" and len(raw) >= 144, "Part 10 preamble")
     fields = _dataset(raw, 132, len(raw))
     meta_end = 144 + _get(fields, 0x00020000, "UL")
@@ -252,6 +252,19 @@ def validate_sr(raw, timeline=None):
     _content(evaluation, ("C0034375", "UMLS"), "CONTAINER")
     note, *events = _get(evaluation, 0x0040a730, "SQ")
     starts = []
+    if events and _code(events[0]) == ("SAFE-FIRST", "99RT"):
+        require(len(events) >= 3, "multi-lesion metadata")
+        fields_text = []
+        for entry, code in zip(events[:3], ("SAFE-FIRST", "LESION-COUNT", "LESION-RESCUE"), strict=True):
+            _content(entry, (code, "99RT"), "TEXT")
+            fields_text.append(_get(entry, 0x0040a160, "UT"))
+        mode, active, rescued = fields_text
+        require(mode in ("on", "off") and re.fullmatch("[0-8]", active) and
+                re.fullmatch("[0-9]{1,10}", rescued) and int(rescued) < 2**32, "multi-lesion values")
+        if multi is not None:
+            multi.update(safety_first_active=mode == "on", active_lesion_count=int(active),
+                         small_lesion_rescued_count=int(rescued))
+        events = events[3:]
     for event in events:
         _content(event, ("PHASE-START", "99RT"), "TEXT")
         match = re.fullmatch(r"([A-Z_]+) frame=(\d+) pts_us=(-?\d+)", _get(event, 0x0040a160, "UT"))
@@ -301,7 +314,7 @@ def validate_sr(raw, timeline=None):
     return values
 
 
-def validate_fhir(bundle, timeline=None):
+def validate_fhir(bundle, timeline=None, multi=None):
     require((bundle["resourceType"], bundle["type"]) == ("Bundle", "collection"), "R4 collection")
     resources = {entry["fullUrl"]: entry["resource"] for entry in bundle["entry"]}
     require(len(resources) == len(bundle["entry"]) == 2 + len(EXPORT_METRICS) and
@@ -314,6 +327,14 @@ def validate_fhir(bundle, timeline=None):
     require(len(set(refs)) == len(refs) == len(EXPORT_METRICS) and set(refs) ==
             {u for u, r in resources.items() if r["resourceType"] == "Observation"}, "result references")
     exts = {e["url"]: e for e in report["extension"]}
+    if "urn:rt:safety-first-active" in exts:
+        mode = exts["urn:rt:safety-first-active"]["valueBoolean"]
+        active = exts["urn:rt:active-lesion-count"]["valueUnsignedInt"]
+        rescued = exts["urn:rt:small-lesion-rescued-count"]["valueDecimal"]
+        require(type(mode) is bool and type(active) is int and 0 <= active <= 8 and
+                type(rescued) is int and 0 <= rescued < 2**32, "multi-lesion values")
+        if multi is not None:
+            multi.update(safety_first_active=mode, active_lesion_count=active, small_lesion_rescued_count=rescued)
     frame = exts["urn:rt:frame-index"]["valueInteger"]
     require(type(frame) is int and frame >= 0 and f"Frame {frame}." in report["conclusion"] and
             type(exts["urn:rt:clinical-interlock-active"]["valueBoolean"]) is bool and
@@ -352,8 +373,12 @@ def validate_fhir(bundle, timeline=None):
 
 def compare_exports(sr, bundle, telemetry):
     sr_starts, fhir_starts = [], []
-    values = validate_sr(sr, sr_starts)
-    fhir = validate_fhir(bundle, fhir_starts)
+    sr_multi, fhir_multi = {}, {}
+    values = validate_sr(sr, sr_starts, sr_multi)
+    fhir = validate_fhir(bundle, fhir_starts, fhir_multi)
+    require(sr_multi == fhir_multi, "multi-lesion export mismatch")
+    if "safety_first_active" in telemetry:
+        require(sr_multi and all(telemetry[k] == v for k, v in sr_multi.items()), "multi-lesion telemetry")
     require(sr_starts == fhir_starts, "phase timeline mismatch")
     # Legacy callers request only their original projection. The async count can change between reads.
     if "workflow_phase" not in telemetry:

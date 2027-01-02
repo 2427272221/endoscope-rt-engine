@@ -47,7 +47,7 @@ def replay(video, count):
         for i in range(count):
             require(core.step() == RT_RC_OK and core.poll_latest_view().frame_index == i, "missing frame")
             t, h = core.telemetry(), core.health()
-            require(h["schema_version"] == 40 and h["workflow_phase"] == t.workflow_phase and
+            require(h["schema_version"] == 41 and h["workflow_phase"] == t.workflow_phase and
                     h["effective_withdrawal_sec"] == t.effective_withdrawal_sec, "P35 mismatch")
             require(not (t.bypass_active or t.frame_infer_skipped or t.governor_level), "degraded inference")
             require(t.pts_us == i * 40000, "unexpected source clock")

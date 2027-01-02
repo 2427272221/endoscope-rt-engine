@@ -654,15 +654,31 @@ inline void append_p40_json(Output out, const OdometryStats& o, std::uint32_t ex
                    o.x_mm, o.y_mm, o.odom_compute_ns);
 }
 
+template<class Output>
+inline void append_p41_json(Output out, const MultiLesionStats& s) {
+    std::format_to(out, R"(,"safety_first_active":{},"active_lesion_count":{},"small_lesion_rescued_count":{},)"
+                   R"("multi_tracker_mean_iou":{},"multi_tracker_matches":{},"multi_tracker_ns":{},"active_lesions":[)",
+                   s.safety_first_active, s.active_lesion_count, s.small_lesion_rescued_count,
+                   s.mean_iou, s.matches, s.compute_ns);
+    for (int i = 0; i < s.active_lesion_count; ++i) {
+        const auto& t = s.lesions[i];
+        const auto& b = t.box;
+        std::format_to(out, R"({}{{"id":{},"box":[{},{},{},{}],"conf":{},"primary":{},"rescued":{}}})",
+                       i ? "," : "", t.id, b.x1, b.y1, b.x2, b.y2, b.score, t.primary, t.rescued);
+    }
+    *out++ = ']';
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
                                      const LumenOptics& optics = {}, const WorkflowStats& workflow = {},
                                      const InstrumentStats& instrument = {}, const LumenStats& lumen = {},
                                      const SpecularStats& specular = {}, bool specular_enabled = true,
                                      const BoundaryStats& boundary = {}, const OdometryStats& odometry = {},
-                                     std::uint32_t exports = 0) {
+                                     std::uint32_t exports = 0, const MultiLesionStats& multi = {},
+                                     bool safety_first = true) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":40");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":41");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
@@ -672,6 +688,8 @@ inline std::string navigation_health(const RtTelemetryP32& p, std::string_view s
     append_p38_json(std::back_inserter(json), specular);
     append_p39_json(std::back_inserter(json), boundary);
     append_p40_json(std::back_inserter(json), odometry, exports);
+    append_p41_json(std::back_inserter(json), multi);
+    std::format_to(std::back_inserter(json), R"(,"safety_first":{})", safety_first);
     std::format_to(std::back_inserter(json), R"(,"specular_restore":{})", specular_enabled);
     json += '}';
     return json;
