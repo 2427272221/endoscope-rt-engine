@@ -217,6 +217,10 @@ static_assert(sizeof(RtTelemetryP37) == 4128 && offsetof(RtTelemetryP37, p36) ==
               offsetof(RtTelemetryP37, lumen_keyframes_count) == 4116 &&
               offsetof(RtTelemetryP37, paris_class_code) == 4120 &&
               offsetof(RtTelemetryP37, nice_class_code) == 4124);
+static_assert(sizeof(RtTelemetryP38) == 4144 && offsetof(RtTelemetryP38, p37) == 0 &&
+              offsetof(RtTelemetryP38, specular_restore_active) == sizeof(RtTelemetryP37) &&
+              offsetof(RtTelemetryP38, specular_restored_pixels) == 4132 &&
+              offsetof(RtTelemetryP38, specular_restore_ms) == 4136);
 static_assert(sizeof(RtGhostAnchor) == 56 && sizeof(RtLesionMemory) == 1416);
 static_assert(sizeof(RtTelemetryP32) == 4032 && offsetof(RtTelemetryP32, p31) == 0 &&
               offsetof(RtTelemetryP32, unique_lesion_count) == sizeof(RtTelemetryP31) &&
@@ -1114,6 +1118,17 @@ public:
         return idle;
     }
 
+    RtTelemetryP38 p38_snapshot(const RtTelemetryP13& p13) const {
+        const auto& stats = acceleration_.clinical.specular;
+        return {p37_snapshot(p13), stats.active ? 1 : 0, stats.pixels, stats.ms};
+    }
+
+    int32_t configure_specular_restore(int enabled) {
+        if (enabled != 0 && enabled != 1) return RT_RC_ERR_ARGUMENT;
+        specular_enabled_.store(enabled != 0);
+        return RT_RC_OK;
+    }
+
     RtTelemetryP37 p37_snapshot(const RtTelemetryP13& p13) const {
         const auto s = lumen_snapshot();
         return {p36_snapshot(p13), s.lumen_coverage_pct, s.lumen_keyframes_count,
@@ -1175,6 +1190,7 @@ public:
         report.workflow = workflow_snapshot();
         if (instrument_enabled_ && !acceleration_.safety.bypass_active) report.instrument = instrument_snapshot();
         report.lumen = lumen_snapshot();
+        report.specular = acceleration_.clinical.specular;
         report.timeline = timeline_;
         report.clinical_interlock_active = acceleration_.clinical.clinical_interlock_active;
         report.audit_chain_length = audit_.size();
@@ -1350,7 +1366,8 @@ public:
         const auto requested = optics_config_.load();
         optics.enabled = requested.enabled;
         optics.strength = requested.strength;
-        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics, workflow_snapshot(), instrument_snapshot(), lumen_snapshot());
+        result = rt::navigation_health(p32_snapshot(p13, true), state, igtl_.stats(), publish_version_, optics, workflow_snapshot(), instrument_snapshot(), lumen_snapshot(),
+                                       acceleration_.clinical.specular, specular_enabled_.load());
         return result.c_str();
     }
 
@@ -1721,7 +1738,8 @@ public:
                         RtTelemetryP30* p30 = nullptr, RtTelemetryP31* p31 = nullptr,
                         RtTelemetryP32* p32 = nullptr, RtTelemetryP33* p33 = nullptr,
                         RtTelemetryP34* p34 = nullptr, RtTelemetryP35* p35 = nullptr,
-                        RtTelemetryP36* p36 = nullptr, RtTelemetryP37* p37 = nullptr) {
+                        RtTelemetryP36* p36 = nullptr, RtTelemetryP37* p37 = nullptr,
+                        RtTelemetryP38* p38 = nullptr) {
         if (telemetry == nullptr) {
             return fail(RT_RC_ERR_ARGUMENT, "telemetry pointer is null");
         }
@@ -1735,7 +1753,8 @@ public:
         std::lock_guard<std::mutex> control_lock(control_mutex_);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (publish_version_ == last_poll_version_) {
-            if (p37) *p37 = p37_snapshot(latest_p13_);
+            if (p38) *p38 = p38_snapshot(latest_p13_);
+            else if (p37) *p37 = p37_snapshot(latest_p13_);
             else if (p36) *p36 = p36_snapshot(latest_p13_);
             else if (p35) *p35 = p35_snapshot(latest_p13_);
             else if (p34) *p34 = p34_snapshot(latest_p13_);
@@ -1766,7 +1785,7 @@ public:
             else if ((ended_ || errored_) && p9) *p9 = latest_p9_;
             else if ((ended_ || errored_) && p8) *p8 = latest_telemetry_;
             if (p8 || p9 || p10 || p11 || p12 || p13 || p14 || p15 || p16 || p17 || p18 ||
-                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34 || p35 || p36 || p37)
+                p19 || p20 || p21 || p22 || p23 || p24 || p25 || p26 || p27 || p28 || p29 || p30 || p31 || p32 || p33 || p34 || p35 || p36 || p37 || p38)
                 return errored_ ? RT_RC_ERR_RUNTIME : (ended_ ? RT_RC_ENDED : RT_RC_OK);
             return RT_RC_OK;
         }
@@ -1777,7 +1796,8 @@ public:
                         "bgr frame buffer is smaller than frame size");
         }
         const auto& p5 = latest_telemetry_.p7.p6.p5;
-        if (p37) *p37 = p37_snapshot(latest_p13_);
+        if (p38) *p38 = p38_snapshot(latest_p13_);
+        else if (p37) *p37 = p37_snapshot(latest_p13_);
         else if (p36) *p36 = p36_snapshot(latest_p13_);
         else if (p35) *p35 = p35_snapshot(latest_p13_);
         else if (p34) *p34 = p34_snapshot(latest_p13_);
@@ -2507,6 +2527,7 @@ private:
     ProcessResult process_one() {
         rt::VisualStats visuals;
         const auto frame_config = runtime_snapshot(&visuals);
+        const bool restore = specular_enabled_.load();
         const auto enhance_mode = static_cast<rt::VascularEnhancementMode>(
             vascular_mode_.load(std::memory_order_acquire));
         active_conf_threshold_.store(frame_config.conf_threshold);
@@ -2655,6 +2676,7 @@ private:
         const auto quality = gray_half ? rt::FrameFrontEndFuser::analyze(frame, gray_.data(), *gray_half)
                                        : rt::ArtifactDetector::analyze(frame, gray_.data());
         const auto quality_done_ns = steady_now_ns();
+        restorer_.apply(frame, specular_, restore && !bypass, simd_enabled_, gray_.data(), gray_half);
         const cv::Mat gray_view(height_, width_, CV_8UC1, gray_.data());
         const int interval = detect_interval_.load();
         tracker_->set_flow_limit(governor_.flow_limit(RT_MAX_FLOW_VECTORS));
@@ -2730,12 +2752,13 @@ private:
         postprocess_trace.end();
 
         const std::uint64_t tracker_start_ns = steady_now_ns();
+        const auto& diffuse = bypass ? frame : specular_.view(frame);
         rt::TrackerFrame tracked;
         if (bypass) tracked.frame_index = static_cast<int>(frame_index_);
         else tracked = tracker_->update(
             track_detections, static_cast<int>(frame_index_), gray_view,
             quality.sharpness_score, quality.glare_ratio,
-            static_cast<double>(frame_index_) / fps_, {}, frame, skipped, gray_half);
+            static_cast<double>(frame_index_) / fps_, {}, diffuse, skipped, gray_half);
         const std::uint64_t tracker_done_ns = steady_now_ns();
         if (!bypass) blackbox_.record(frame_index_, rt::Stage::Track, tracker_start_ns, tracker_done_ns);
 
@@ -2753,7 +2776,7 @@ private:
         auto morphology = bypass ? rt::PhysicalMorphology{} : rt::quantify_morphology(
             physical, refinement, width_, height_, camera_intrinsics_);
         auto vessels = bypass || tool.tool_interaction_active ? rt::VesselnessStats{} :
-            vesselness_.analyze(frame, refinement, simd_enabled_);
+            vesselness_.analyze(diffuse, refinement, simd_enabled_);
         if (instrument_enabled_)
             instrument_.apply(tool, tracked, refinement, frame.size(), camera_intrinsics_, morphology, vessels);
         injected_span_px_ = 0;
@@ -2771,7 +2794,7 @@ private:
         // the source. Annotation is confined to a separate output image below.
         const cv::Mat clean_frame = frame;
         const bool enhanced = !bypass && rt::vascular_enhancement_active(enhance_mode, optical_modality);
-        const cv::Mat display_frame = bypass ? clean_frame : mucosal_enhancer_.apply(clean_frame, optical_modality, enhance_mode);
+        const cv::Mat display_frame = bypass ? clean_frame : mucosal_enhancer_.apply(diffuse, optical_modality, enhance_mode);
         const std::uint64_t render_done_ns = steady_now_ns();
 
         audio_.process(tracked, media.pts_us);
@@ -2989,7 +3012,8 @@ private:
             auto& p9 = p10.p9;
             latest_p13_ = p13;
             latest_quality_ = quality_score;
-            acceleration_.clinical = {interlock, audit_.size(), morphology, vessels, events, tool, lumen};
+            acceleration_.clinical = {interlock, audit_.size(), morphology, vessels, events, tool, lumen,
+                                      bypass ? rt::SpecularStats{} : specular_.stats};
             acceleration_.memory = polyp_memory_.memory();
             acceleration_.igtl = igtl_.stats();
             acceleration_.optics = optics;
@@ -3101,6 +3125,9 @@ private:
     rt::CameraIntrinsics camera_intrinsics_;
     rt::ClinicalInterlock interlock_;
     rt::VesselnessAnalyzer vesselness_;
+    rt::SpecularRestorer restorer_;
+    rt::SpecularFrame specular_;
+    std::atomic<bool> specular_enabled_{true};
     std::atomic<double> completed_latency_ms_{0};
     rt::ClinicalStats export_clinical_{};
     bool export_nominal_ = false;
@@ -3771,7 +3798,8 @@ RT_CORE_API const char* RT_CORE_CALL rt_engine_get_health_json(void* engine) {
             rt::with_safety(rt::idle_p28(store->active_id(), store->count()))))), "idle");
         return json.c_str();
     } catch (...) {
-        return R"({"schema_version":37,"lumen_coverage_pct":0,"lumen_keyframes_count":0,"paris_class_code":null,)"
+        return R"({"schema_version":38,"specular_restore":true,"specular_restore_active":false,)"
+               R"("specular_restored_pixels":0,"specular_restore_ms":0,"lumen_coverage_pct":0,"lumen_keyframes_count":0,"paris_class_code":null,)"
                R"("nice_class_code":null,"lumen_grid":null,"lumen_mt_enabled":null,"lumen_mosaic_ns":0,"tool_present":0,"tool_interaction_active":0,"tool_tip_x":null,"tool_tip_y":null,)"
                R"("tool_lesion_distance_mm":null,"tool_boundary_x":null,"tool_boundary_y":null,"instrument_guard_ns":0,"workflow_phase":0,"effective_withdrawal_sec":0,"autodoc_captured_count":0,"workflow_phase_ns":0,"lumen_center_x":0.5,"lumen_center_y":0.5,"lumen_confidence":0,)"
                R"("optics_comp_ms":0,"optics_enabled":false,"optics_strength":0.7,"igtl_connected_clients":0,"igtl_port":0,"igtl_packets_sent":0,"igtl_bytes_sent":0,"igtl_frames_serialized":0,"igtl_serialization_ns":0,"state":"error","healthy":false,"sweep_depth_mm":0,"sweep_arc_length_px":0,)"
@@ -4222,6 +4250,27 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p37(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
     } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p38(
+    void* engine, RtTelemetryP38* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view) {
+    if (!engine || !telemetry || !view) return RT_RC_ERR_ARGUMENT;
+    try {
+        return static_cast<Engine*>(engine)->poll_latest(
+            &telemetry->p37.p36.p35.p34.p33.p32.p31.p30.p29.p28.p27.p26.p25.p24.p23.p22.p21.p20.p19.p18.p17.p16.p15.p14.p13.p12.p11.p10.p9.p8.p7.p6.p5.p4.p2.qc.base,
+            tracks, track_capacity, track_count, flow_vectors, flow_capacity, flow_count,
+            nullptr, 0, view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, telemetry);
+    } catch (...) { return RT_RC_ERR_RUNTIME; }
+}
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_specular_restore(void* engine, int32_t enabled) {
+    if (!engine) return RT_RC_ERR_ARGUMENT;
+    return static_cast<Engine*>(engine)->configure_specular_restore(enabled);
 }
 
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_lumen_mt(void* engine, int32_t enabled) {

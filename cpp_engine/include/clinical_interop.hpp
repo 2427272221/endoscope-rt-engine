@@ -5,6 +5,7 @@
 #include "workflow_phase.hpp"
 #include "audit_ledger.hpp"
 #include "lumen_mosaic.hpp"
+#include "specular_restorer.hpp"
 #include "polyp_memory_tracker.hpp"
 #include <optional>
 
@@ -22,6 +23,7 @@ struct ClinicalStats {
     EventMetrics events{};
     InstrumentStats instrument{};
     LumenStats lumen{};
+    SpecularStats specular{};
 };
 
 class ClinicalInterlock {
@@ -48,6 +50,7 @@ struct ClinicalReport {
     WorkflowStats workflow{};
     std::optional<InstrumentStats> instrument;
     std::optional<LumenStats> lumen;
+    std::optional<SpecularStats> specular;
     std::vector<PhaseStart> timeline;
     bool clinical_interlock_active = false;
     std::uint64_t audit_chain_length = 0;

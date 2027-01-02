@@ -166,13 +166,14 @@ struct Measurement {
     bool qualify_absence = false;
 };
 
-std::array<Measurement, 23> measurements(const ClinicalReport& report) {
+std::array<Measurement, 26> measurements(const ClinicalReport& report) {
     const auto& m = report.morphology;
     const auto events = report.events.value_or(EventMetrics{});
     const auto& optics = report.optics;
     const auto tool = report.instrument.value_or(InstrumentStats{});
     const auto lumen = report.lumen.value_or(LumenStats{});
     const auto& p = lumen.phenotype;
+    const auto specular = report.specular.value_or(SpecularStats{});
     const bool workflow = !report.timeline.empty();
     const double bbps = events.cleanliness.bbps_score;
     return {{
@@ -217,7 +218,13 @@ std::array<Measurement, 23> measurements(const ClinicalReport& report) {
         {{"PARIS-CLASS", "99RT", "Paris research proxy (1 Ip/Is, 2 IIa)"}, "paris-class-code",
          "1", "index", static_cast<double>(p.paris_class_code), p.paris_class_code != 0, report.lumen.has_value()},
         {{"NICE-CLASS", "99RT", "NICE research proxy (1/2/3)"}, "nice-class-code",
-         "1", "index", static_cast<double>(p.nice_class_code), p.nice_class_code != 0, report.lumen.has_value()}
+         "1", "index", static_cast<double>(p.nice_class_code), p.nice_class_code != 0, report.lumen.has_value()},
+        {{"SPEC-ACTIVE", "99RT", "Specular restoration active"}, "specular-restore-active",
+         "1", "flag", static_cast<double>(specular.active), report.specular.has_value()},
+        {{"SPEC-PIXELS", "99RT", "Interpolated highlight pixel count"}, "specular-restored-pixels",
+         "1", "count", static_cast<double>(specular.pixels), report.specular.has_value()},
+        {{"SPEC-MS", "99RT", "Specular restoration time"}, "specular-restore-ms",
+         "ms", "millisecond", specular.ms, report.specular.has_value()}
     }};
 }
 
@@ -255,6 +262,7 @@ std::string conclusion(const ClinicalReport& report) {
         message += "2D mosaic proxy. ";
         message += report.lumen->phenotype.paris_class_code ? "Research phenotype. " : "Phenotype unavailable. ";
     }
+    if (report.specular) message += "Specular interpolation metrics. ";
     if (!report.vessels.valid()) message += "VDI unavailable. ";
     if (!report.morphology.calibrated) {
         return message + (report.vessels.valid() ? "Physical scale unavailable." : "No quantitative lesion measurement available.");
@@ -383,7 +391,7 @@ std::vector<std::uint8_t> encode_dicom_sr(const ClinicalReport& report) {
         context({"121012", "DCM", "Device Observer UID"}, kImplementationUid, true),
         coded_context({"121058", "DCM", "Procedure reported"},
                       {"ENDOSCOPY", "99RT", "Research endoscopy"}, "HAS CONCEPT MOD")};
-    if (report.lumen || report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
+    if (report.specular || report.lumen || report.instrument || !report.timeline.empty() || report.optics.enabled || report.events || report.morphology.calibrated || report.vessels.valid()) {
         auto imaging = content({"126010", "DCM", "Imaging Measurements"}, "CONTAINER");
         auto group = content({"125007", "DCM", "Measurement Group"}, "CONTAINER");
         append(group, template_id("1501"));

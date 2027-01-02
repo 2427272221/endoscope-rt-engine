@@ -354,7 +354,7 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
               "unique_lesion_id,unique_lesion_count,reid_recall_count,bbps_score,low_cleanliness,mucosa_visible_ratio,obscured_ratio,"
               "workflow_phase,effective_withdrawal_sec,autodoc_captured_count,workflow_phase_ns,"
               "tool_present,tool_interaction_active,tool_tip_x,tool_tip_y,tool_lesion_distance_mm,instrument_guard_ns,"
-              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns\n";
+              "lumen_coverage_pct,lumen_keyframes_count,paris_class_code,nice_class_code,lumen_mosaic_ns,specular_restore_active,specular_restored_pixels,specular_restore_ms\n";
     for (const FrameRow& row : rows) {
         output << summary.active_ep << ',' << summary.model_variant << ','
                << summary.io_binding_enabled << ','
@@ -477,7 +477,9 @@ void write_metrics(const std::string& path, const std::deque<FrameRow>& rows,
         if (lumen.phenotype.paris_class_code) output << lumen.phenotype.paris_class_code;
         output << ',';
         if (lumen.phenotype.nice_class_code) output << lumen.phenotype.nice_class_code;
-        output << ',' << lumen.lumen_mosaic_ns << '\n';
+        const auto& specular = row.clinical.specular;
+        output << ',' << lumen.lumen_mosaic_ns << ',' << specular.active << ','
+               << specular.pixels << ',' << specular.ms << '\n';
     }
     if (!output) {
         throw std::runtime_error("Unable to write metrics output: " + path);
@@ -968,6 +970,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     };
     std::array<Transfer, kDefaultArenaSlots> transfers{};
     std::array<cv::Mat, kDefaultArenaSlots> half_planes;
+    SpecularRestorer restorer;
+    std::array<SpecularFrame, kDefaultArenaSlots> specular_frames;
+    const auto restored_for = [&](const FrameSlot* slot) -> SpecularFrame& {
+        return specular_frames[static_cast<std::size_t>(slot->id)];
+    };
     const auto transfer_for = [&](const FrameSlot* slot) -> Transfer& {
         return transfers[static_cast<std::size_t>(slot->id)];
     };
@@ -1407,7 +1414,11 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
 
                 slot = incoming;
                 auto& input = transfer_for(slot);
-                if (!watchdog.begin(slot->frame_index, slot->capture_ns)) {
+                const bool available = watchdog.begin(slot->frame_index, slot->capture_ns);
+                const cv::Mat source(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr);
+                restorer.apply(source, restored_for(slot), available && config.specular_restore,
+                               true, slot->gray, half_for(slot));
+                if (!available) {
                     input.skipped = true;
                     if (input.submitted) {
                         std::lock_guard lock(gpu_mutex);
@@ -1552,6 +1563,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         track_detections.push_back(converted);
                     }
                     const cv::Mat bgr(kFrameHeight, kFrameWidth, CV_8UC3, slot->bgr);
+                    const auto& specular = restored_for(slot);
+                    const auto& diffuse = bypass ? bgr : specular.view(bgr);
                     const std::uint64_t tracker_start_ns = steady_now_ns();
                     TrackerFrame tracked;
                     if (bypass) tracked.frame_index = static_cast<int>(slot->frame_index);
@@ -1565,7 +1578,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         [&](const char* name, std::uint64_t start_ns,
                             std::uint64_t end_ns) {
                             trace.record(name, 2, start_ns, end_ns);
-                        }, bgr, skipped, half_for(slot));
+                        }, diffuse, skipped, half_for(slot));
                     const std::uint64_t tracker_done_ns = steady_now_ns();
                     if (!bypass) blackbox.record(slot->frame_index, Stage::Track, tracker_start_ns, tracker_done_ns);
                     if (scheduled) flow_budget.push(config.governor ? governor.flow_limit(tracker_options.max_flow_points)
@@ -1651,7 +1664,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         mask.pixels, ref == references.end() ? 0 : ref->second);
                     auto morphology = quantify_morphology(row.physical, mask, bgr.cols, bgr.rows, camera);
                     auto vessels = bypass || tool.tool_interaction_active ? VesselnessStats{} :
-                        vesselness.analyze(bgr, mask);
+                        vesselness.analyze(diffuse, mask);
                     instrument.apply(tool, tracked, mask, bgr.size(), camera, morphology, vessels);
                     auto events = polyp_memory.update(tracked, bgr, slot->source_pts_us,
                         morphology.lesion_diameter_mm, vessels.vascular_density_index);
@@ -1671,7 +1684,8 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                     const bool limited = interlock.observe(bypass,
                         std::max(row.e2e_result_ms, completed_latency_ms.load()), config.latency_target_ms,
                         artifact.confidence_scale, audit);
-                    acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool, lumen};
+                    acceleration.clinical = {limited, audit.size(), morphology, vessels, events, tool, lumen,
+                                             bypass ? SpecularStats{} : specular.stats};
                     row.clinical = acceleration.clinical;
                     governor.observe(row.e2e_result_ms, previous ? tracked.frame_gap - 1 : tracked.frame_index);
                     row.window_ms = governor.mean_ms();
@@ -1849,7 +1863,7 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
                         compositor.set_aux_frame(aux_frame);
                         // Keep the arena image unchanged for diagnostics, mining
                         // and inference. Disabled/WLI-auto aliases it without a copy.
-                        const cv::Mat display = bypass ? bgr : mucosal_enhancer.apply(bgr, optical_modality, enhance_mode);
+                        const cv::Mat display = bypass ? bgr : mucosal_enhancer.apply(diffuse, optical_modality, enhance_mode);
                         cv::Mat rendered;
                         if (!bypass && (config.burn_osd || pip_enabled || !aux_frame.empty() || config.privacy_mode != RT_PRIVACY_OFF)) {
                             osd_arena.reset();
@@ -2218,6 +2232,9 @@ PipelineSummary run_pipeline(const PipelineConfig& config) {
     summary.av30_json = R"({"schema_version":37)";
     append_p37_json(std::back_inserter(summary.av30_json), acceleration.clinical.lumen);
     summary.av30_json += '}';
+    summary.av31_json = R"({"schema_version":38)";
+    append_p38_json(std::back_inserter(summary.av31_json), acceleration.clinical.specular);
+    summary.av31_json += '}';
     summary.av29_json = R"({"schema_version":36)";
     append_p36_json(std::back_inserter(summary.av29_json), acceleration.clinical.instrument);
     summary.av29_json += '}';

@@ -362,7 +362,7 @@
             </div>
             <p class="research-note">阶段由运动与光学特征估算。仅供研究，未验证解剖位置。重置留图保留阶段计时。</p>
           </section>
-          <section class="safety-strip clinical-panel" aria-label="P37 research measurements">
+          <section class="safety-strip clinical-panel" aria-label="P38 research measurements">
             <div class="safety-line"><span>IEC 62304 安全联锁</span><strong id="interlockState" role="status">等待遥测</strong></div>
             <div class="qc-readout stream-readout resource-readout mono">
               <div>等效直径 <strong id="lesionDiameter">--</strong></div>
@@ -397,6 +397,17 @@
               </label>
               <div class="safety-line"><span>管腔中心 · 2D</span><strong id="lumenPosition" class="mono">--</strong></div>
               <div id="lumenConfidence" class="mono">等待遥测</div>
+              <div class="specular-control">
+                <label class="check-control" title="Specular Restore">
+                  <input type="checkbox" id="specularRestoreToggle" aria-describedby="specularHint" checked disabled>
+                  <span><b>镜面高光漫反射修复<small lang="en">Specular Restore</small></b></span>
+                </label>
+                <div class="safety-line specular-metrics">
+                  <span>修复像素 <strong id="specularRestoredPixels" class="mono">--</strong></span>
+                  <span>耗时 <strong id="specularRestoreMs" class="mono">-- ms</strong></span>
+                </div>
+                <p id="specularHint" class="research-note">等待遥测。邻域插值仅供研究。</p>
+              </div>
             </div>
             <div class="igtl-readout">
               <div class="safety-line"><span>OpenIGTLink v3</span><strong id="igtlState" role="status">等待遥测</strong></div>

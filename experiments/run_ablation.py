@@ -2373,6 +2373,98 @@ def refresh_av20(archive_path):
     print(f'Published AV20 from {source}; {count} rows')
 
 
+def refresh_av31(archive_path):
+    """仅从已核验的逐帧记录生成表格，保留历史行、扩展列和后续章节。"""
+    from experiments.benchmark_av31 import validate
+
+    path = Path(archive_path).resolve()
+    source = path.relative_to(PROJECT_ROOT).as_posix()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate(data)
+    limit = "镜面高光漫反射修复是基于有效邻域插值的实时几何代理，无法还原大面积饱和截断下的真实黏膜细节。"
+    rows = [dict(r, experiment="av31", phase="P38", schema_version=38, source=source,
+                 active_ep="cpu", limitations=limit) for r in data["results"]]
+    off, on = rows[:2]
+    before, after = rows[-2:]
+    injected = markdown_table(
+        ["修复", "帧", "注入区 PSNR (dB)", "整帧 PSNR (dB)", "新增 Frangi 强响应像素",
+         "LK 离群 / 参考", "均耗 / P95 (ms)"],
+        [[label, str(r["frames_captured"]), f'{r["highlight_psnr_db"]:.3f}', f'{r["frame_psnr_db"]:.3f}',
+          str(r["frangi_false_pixels"]), f'{r["lk_outliers"]} / {r["lk_valid"]}',
+          f'{r["specular_restore_ms"]:.3f} / {r["specular_restore_p95_ms"]:.3f}']
+         for label, r in zip(("关", "开"), rows[:2])])
+    natural = markdown_table(
+        ["原片", "帧", "累计修复像素", "像素/帧", "视野 VDI 均值（关 / 开）",
+         "相邻帧平均绝对差（关 / 开）", "均耗 / P95 (ms)"],
+        [["四段" if b["scope"] == "aggregate" else b["video"], str(b["frames_captured"]),
+          str(b["specular_restored_pixels"]), f'{b["restored_px_per_frame"]:.2f}',
+          f'{a["vdi_fov_mean"]:.6f} / {b["vdi_fov_mean"]:.6f}',
+          f'{a["vdi_fov_abs_delta"]:.7f} / {b["vdi_fov_abs_delta"]:.7f}',
+          f'{b["specular_restore_ms"]:.3f} / {b["specular_restore_p95_ms"]:.3f}']
+         for a, b in zip(rows[2::2], rows[3::2], strict=True)])
+    gain = on["highlight_psnr_db"] - off["highlight_psnr_db"]
+    full_gain = on["frame_psnr_db"] - off["frame_psnr_db"]
+
+    def change(a, b, key):
+        return f'{100 * (b[key] / a[key] - 1):+.2f}%' if a[key] else "无可用基线"
+
+    docs = []
+    for target, heading, marker in (
+            (REPORT_PATH, "## 43. AV-31 / P38 镜面高光漫反射修复", "## Engineering Limits"),
+            (PROJECT_ROOT / "README.md", "### 2.36 AV-31 / P38 镜面高光漫反射修复", "## 3. 消融实验与传输实测")):
+        text = target.read_text(encoding="utf-8")
+        start, end = _av_section(text, 31, marker)
+        link = path.name if target == REPORT_PATH else source
+        section = f"""{heading}
+
+[逐帧实测与误差统计]({link})。{limit}仅用于算法演示，不能据此判断病理性质或真实血管密度。
+
+**合成高光对照**
+
+{injected}
+
+在 102.mp4 全部 {on['frames_captured']} 帧上注入三处移动椭圆白斑与两层晕圈，保留注入前图像作配对参考，不再编码。按所有通道的总平方误差计算 PSNR。注入区（含晕圈）变化 {gain:+.2f} dB，整帧变化 {full_gain:+.2f} dB。原帧仍可能有天然反光，整帧误差也计入注入区以外的修复。
+
+在注入区向外扩展 6 px 的范围内，参考 Frangi 响应低于 0.20、处理后达到 0.20 的像素计为新增强响应，数量变化 {change(off, on, 'frangi_false_pixels')}。在前一原帧的相同范围内取最多 100 个角点，按相邻原帧 LK 成功跟踪的点配对，跟踪失败或与参考终点相差超过 3 px 计为离群，数量变化 {change(off, on, 'lk_outliers')}。两项均为注入扰动对照，参考光流也有估计误差。
+
+**天然反光与视野 VDI**
+
+{natural}
+
+LDPolypVideo 四段共 {after['frames_captured']} 帧，560×480，25 FPS。开关两支使用相同的解码帧，调用原生 `VesselnessAnalyzer`，在固定内接圆内计算 Frangi 强响应面积占比，避免轮廓切换影响配对。此处的视野 VDI 与驾驶舱的病灶轮廓内 VDI 取样范围不同。按每段内部的 {after['vdi_adjacent_pairs']} 对相邻帧合并计算，平均绝对差相对变化 {change(before, after, 'vdi_fov_abs_delta')}。各段变化方向不同，不能据此认定天然视频的 VDI 稳定性普遍改善。原片无高光像素真值，计数只表示实际改写量。
+
+时间取 CPU AVX2 单线程原生修复器的墙钟时间，含掩码、插值、输出及光流灰度修补，排除解码、Frangi、LK 和传输。P95 取全组帧耗时的最近秩。关闭时绕过算子，计 0。逐帧统计不跨视频拼接光流。
+
+**实现与接口**
+
+- 根据 Endoscopic-Artifact-Inpainting 和 UnReflectAnything 的高光分离与修复思路独立实现。未使用预训练修复网络。内接圆内 BGR 最大值至少 236 且极差不超过 32 视为核心。仅向相邻高亮低色差像素羽化 2 px。沿八个方向各搜索最多 32 步，亮度按距离倒数、色差按距离平方倒数加权。有效方向少于三个时保留原值，核心超过全幅三分之一时保留整帧。
+- `--specular-restore on|off` 默认开启。原图供检测、曝光质量、器械识别及拼图筛选使用。修复图进入光流、Frangi 和显示链。未注释的原始 BGR 借用视图仍保留原图。发生旁路时显示原图，修复读数归零。
+- `RtTelemetryP38` 为 4144 B，保留 P37 的 4128 B 前缀。`rt_engine_poll_latest_view_p38`、Schema 38 健康接口及帧包发布 `specular_restore_active`、`specular_restored_pixels`、`specular_restore_ms`。向 `POST /api/config` 发送 `{{"specular_restore":false}}` 或 `{{"specular_restore":true}}` 可在下一帧切换。健康字段 `specular_restore` 表示请求状态，暂停时已发布帧的读数保持不变。
+- 光学区的 Specular Restore 开关可用于对比。Export Summary HTML 保存当前帧状态、像素数与耗时。DICOM TID 1500 SR 与 FHIR R4 按 99RT 本地研究编码 SPEC-ACTIVE、SPEC-PIXELS、SPEC-MS 导出，已做项目内读回核验，未做完整标准符合性认证。
+
+```powershell
+.venv/Scripts/python.exe experiments/benchmark_av31.py
+.venv/Scripts/python.exe experiments/run_ablation.py --av31-archive {source}
+node tests/av29_playwright.cjs
+```
+
+"""
+        docs.append((target, text[:start] + section + text[end:]))
+    prior = read_csv_rows(SUMMARY_PATH)
+    count = _append_measurements(rows, archive=True)
+    saved = read_csv_rows(SUMMARY_PATH)
+    if len(saved) != count or count < len(prior) or any(
+            new.get(k) != v for old, new in zip(prior, saved) for k, v in old.items()):
+        raise ValueError("历史记录发生变化")
+    published = [r for r in saved if r["experiment"] == "av31" and r["source"] == source]
+    if len(published) != len(rows) or any(
+            record[k] != str(v) for row, record in zip(rows, published) for k, v in row.items()):
+        raise ValueError("AV-31 归档与 CSV 不一致")
+    for target, text in docs:
+        target.write_text(text, encoding="utf-8")
+    print(f"AV-31 归档完成，共 {count} 条记录")
+
+
 def refresh_av30(archive_path):
     """根据逐帧网格复算，再按来源追加。"""
     from experiments.benchmark_av30 import validate
@@ -3456,6 +3548,10 @@ def main():
         else:
             raise ValueError(f"Unknown worker mode: {mode}")
         print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--av31-archive":
+        refresh_av31(Path(sys.argv[2]))
         return
 
     if len(sys.argv) == 3 and sys.argv[1] == "--av30-archive":

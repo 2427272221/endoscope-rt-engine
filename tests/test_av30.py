@@ -34,7 +34,7 @@ class LumenTests(unittest.TestCase):
                          [4112, 4116, 4120, 4124])
         with TestClient(create_app()) as client:
             h = client.get("/api/health").json()
-            self.assertEqual(h["schema_version"], 37)
+            self.assertEqual(h["schema_version"], 38)
             self.assertEqual(h["lumen_grid"], [0] * 24)
             self.assertEqual({k: h[k] for k in bridge.AV30_FIELDS}, bridge.AV30_IDLE)
 
@@ -64,8 +64,8 @@ class LumenTests(unittest.TestCase):
                     obs = core.av30_telemetry()
                     h = client.get("/api/health").json()
                     packet = unpack_packet(gateway.get_snapshot()["packet"])[0]
-                    self.assertEqual(h["schema_version"], 37)
-                    self.assertEqual(packet["schema_version"], 37)
+                    self.assertEqual(h["schema_version"], 38)
+                    self.assertEqual(packet["schema_version"], 38)
                     self.assertEqual(h["lumen_grid"], packet["lumen_grid"])
                     self.assertEqual(h["lumen_mosaic_ns"], packet["lumen_mosaic_ns"])
                     self.assertTrue(h["lumen_mt_enabled"])
@@ -151,6 +151,11 @@ class LumenTests(unittest.TestCase):
             with (base / "frames.csv").open(encoding="utf-8") as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual((len(rows), final["schema_version"], len(final["lumen_grid"])), (59, 37, 24))
+            p38 = json.loads(next(line[5:] for line in result.stdout.splitlines() if line.startswith(b"AV31 ")))
+            self.assertEqual(p38["schema_version"], 38)
+            self.assertTrue(p38["specular_restore_active"])
+            self.assertEqual(int(rows[-1]["specular_restored_pixels"]), p38["specular_restored_pixels"])
+            self.assertTrue(all(float(r["specular_restore_ms"]) > 0 for r in rows))
             self.assertEqual(int(rows[-1]["lumen_keyframes_count"]), final["lumen_keyframes_count"])
             self.assertGreater(final["lumen_keyframes_count"], 0)
             pct = [float(r["lumen_coverage_pct"]) for r in rows]

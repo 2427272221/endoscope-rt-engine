@@ -739,6 +739,18 @@ class RtTelemetryP37(RtTelemetryP36):
                     paris_class_code=self.paris_class_code or None, nice_class_code=self.nice_class_code or None)
 
 
+class RtTelemetryP38(RtTelemetryP37):
+    _fields_ = [("specular_restore_active", c_int32), ("specular_restored_pixels", c_uint32),
+                ("specular_restore_ms", c_double)]
+
+    def av31_dict(self):
+        return dict(specular_restore_active=bool(self.specular_restore_active),
+                    specular_restored_pixels=self.specular_restored_pixels,
+                    specular_restore_ms=self.specular_restore_ms)
+
+
+AV31_FIELDS = tuple(key for key, _ in RtTelemetryP38._fields_)
+AV31_IDLE = RtTelemetryP38().av31_dict()
 AV30_FIELDS = tuple(key for key, _ in RtTelemetryP37._fields_)
 AV30_IDLE = RtTelemetryP37().av30_dict()
 AV29_FIELDS = tuple(key for key, _ in RtTelemetryP36._fields_)
@@ -764,7 +776,7 @@ def _validate_igtl_port(port):
 
 AV26_FIELDS = tuple(key for key, _ in RtTelemetryP33._fields_)
 AV25_FIELDS = tuple(RtTelemetryP32().av25_dict())
-_EXTENDED_POLLS = (("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
+_EXTENDED_POLLS = (("_p38", RtTelemetryP38), ("_p37", RtTelemetryP37), ("_p36", RtTelemetryP36), ("_p35", RtTelemetryP35), ("_p34", RtTelemetryP34), ("_p33", RtTelemetryP33), ("_p32", RtTelemetryP32), ("_p31", RtTelemetryP31), ("_p30", RtTelemetryP30), ("_p29", RtTelemetryP29), ("_p28", RtTelemetryP28), ("_p27", RtTelemetryP27),
                    ("_p26", RtTelemetryP26), ("_p25", RtTelemetryP25))
 PRIVACY_MODES = ("vignette", "frosted", "solid", "off")
 HUD_STYLES = ("precision", "classic")
@@ -1104,6 +1116,7 @@ class _CoreLibrary:
             ]
             lib.rt_engine_poll_latest_view_p17.restype = c_int32
         for name, arguments in (
+                ("rt_engine_configure_specular_restore", [c_void_p, c_int32]),
                 ("rt_engine_set_vascular_enhancement", [c_void_p, c_char_p]),
                 ("rt_engine_get_hls_resource", [c_void_p, c_char_p, POINTER(RtPacketView)])):
             function = getattr(lib, name, None)
@@ -1393,6 +1406,7 @@ class CppCoreEngine:
         igtl_port=0,
         optics_enabled=False,
         optics_strength=0.7,
+        specular_restore=True,
     ):
         self._core = _get_library(dll_path)
         self._lib = self._core.lib
@@ -1404,6 +1418,7 @@ class CppCoreEngine:
         _validate_av7_config(rtsp_port, yuv_simd, aux_video, log_file)
         _validate_igtl_port(igtl_port)
         _validate_optics(optics_enabled, optics_strength)
+        specular_restore = _normalize_hud_toggle("specular_restore", specular_restore)
         _validate_av8_config(rtsp_auth, clip_dir)
         _validate_av9_config(rtsp_timeout_sec, shm_sink)
         _validate_enhance_vascular(enhance_vascular)
@@ -1490,6 +1505,8 @@ class CppCoreEngine:
                 self.configure_av8(rtsp_auth, clip_dir)
             elif rtsp_auth or clip_dir:
                 raise CppCoreUnsupportedError("AV8 configuration requires the P15 DLL")
+            if self.supports_specular_restore or not specular_restore:
+                self.configure_specular_restore(specular_restore)
             if optics_enabled or optics_strength != 0.7:
                 self.configure_optics(optics_enabled, optics_strength)
             if igtl_port:
@@ -1611,6 +1628,7 @@ class CppCoreEngine:
         igtl_port=0,
         optics_enabled=False,
         optics_strength=0.7,
+        specular_restore=True,
     ):
         return cls(model_path, width, height, capacity, render_annotations, dll_path,
                    jpeg_quality, seg_model, latency_target_ms, forceps_span_mm,
@@ -1621,7 +1639,7 @@ class CppCoreEngine:
                    rtsp_auth, clip_dir, rtsp_timeout_sec, shm_sink, enhance_vascular, srtp_key,
                    gpu_preprocess, case_store, gpu_async, detect_interval, kalman_track, fec_group, fused_frontend,
                    privacy_mode, hud_style, hud_trail, hud_radar, camera_intrinsics, igtl_port,
-                   optics_enabled, optics_strength)
+                   optics_enabled, optics_strength, specular_restore)
 
     def _reset_sweep(self):
         # The borrowed view persists across starts, before the next frame is polled.
@@ -1666,6 +1684,28 @@ class CppCoreEngine:
         if isinstance(self._telemetry, RtTelemetryP37):
             for key in AV30_FIELDS:
                 setattr(self._telemetry, key, 0)
+
+        if isinstance(self._telemetry, RtTelemetryP38):
+            for key in AV31_FIELDS:
+                setattr(self._telemetry, key, 0)
+
+    def av31_telemetry(self):
+        with self._lock:
+            if not isinstance(self._telemetry, RtTelemetryP38):
+                raise CppCoreUnsupportedError("Specular restoration requires the P38 DLL")
+            return self._telemetry.av31_dict()
+
+    @property
+    def supports_specular_restore(self):
+        return hasattr(self._lib, "rt_engine_configure_specular_restore")
+
+    def configure_specular_restore(self, enabled):
+        enabled = _normalize_hud_toggle("specular_restore", enabled)
+        with self._lock:
+            if not self.supports_specular_restore:
+                raise CppCoreUnsupportedError("Specular restoration requires the P38 DLL")
+            self._check(self._lib.rt_engine_configure_specular_restore(self._require_handle(), enabled),
+                        "rt_engine_configure_specular_restore")
 
     def av30_telemetry(self):
         with self._lock:

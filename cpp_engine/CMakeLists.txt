@@ -97,7 +97,7 @@ foreach(dll IN LISTS RUNTIME_DLLS)
     endif()
 endforeach()
 
-add_library(rt_media STATIC src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
+add_library(rt_media STATIC src/specular_restorer.cpp src/specular_avx2.cpp src/lumen_mosaic.cpp src/instrument_guard.cpp src/workflow_phase.cpp src/lumen_optics.cpp src/vesselness_analyzer.cpp src/vesselness_avx2.cpp src/frame_arena.cpp src/clinical_watchdog.cpp src/flight_blackbox.cpp
     src/ffmpeg_media_io.cpp src/h264_sei_codec.cpp src/rtp_h264_packetizer.cpp
     src/av_sync_controller.cpp src/audio_engine.cpp src/osd_compositor.cpp src/spatial_hud.cpp src/dicom_writer.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
@@ -135,6 +135,9 @@ target_link_libraries(av12_probe PRIVATE rt_media)
 
 add_executable(av16_probe src/av16_probe.cpp)
 target_link_libraries(av16_probe PRIVATE rt_media)
+
+add_executable(av31_probe src/av31_probe.cpp)
+target_link_libraries(av31_probe PRIVATE rt_media)
 
 add_executable(av18_probe src/av18_probe.cpp)
 target_link_libraries(av18_probe PRIVATE rt_media)
@@ -245,6 +248,7 @@ add_executable(test_cpp_core
     tests/test_av28.cpp
     tests/test_av29.cpp
     tests/test_av30.cpp
+    tests/test_av31.cpp
     src/clinical_interop.cpp src/audit_ledger.cpp
     src/detection_decoder.cpp
     src/embedded_ws_server.cpp
@@ -330,9 +334,10 @@ endforeach()
 
 if(MSVC)
     target_compile_options(rt_media PRIVATE /W4 /permissive-)
-    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp src/vesselness_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp src/vesselness_avx2.cpp src/specular_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     target_compile_options(av16_probe PRIVATE /W4 /permissive-)
     target_compile_options(av18_probe PRIVATE /W4 /permissive-)
+    target_compile_options(av31_probe PRIVATE /W4 /permissive-)
     target_compile_options(media_io_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av2_probe PRIVATE /W4 /permissive- /arch:AVX2)
     target_compile_options(av3_probe PRIVATE /W4 /permissive- /arch:AVX2)
@@ -353,10 +358,10 @@ if(MSVC)
 endif()
 
 if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp src/vesselness_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+    set_source_files_properties(src/osd_avx2.cpp src/simd_color_avx2.cpp src/artifact_detector.cpp src/vesselness_avx2.cpp src/specular_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
 endif()
 
-foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe av16_probe av18_probe)
+foreach(target IN ITEMS smoke_infer rt_engine_cli tracker_replay segmentation_replay test_cpp_core rt_core media_io_probe av2_probe av3_probe av5_probe av6_probe av7_probe av9_probe av11_probe av12_probe av13_probe av14_probe av16_probe av18_probe av31_probe)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${RUNTIME_DLLS} "$<TARGET_FILE_DIR:${target}>"
         COMMENT "Copying runtime DLLs next to ${target}"

@@ -885,6 +885,20 @@ body { background: radial-gradient(ellipse at 50% 0%, #10303b55, transparent 60%
 .optics-gain { display: grid; grid-template-columns: auto minmax(0, 1fr) 5ch; gap: 10px; align-items: center; }
 .optics-gain input { width: 100%; min-width: 0; accent-color: #46dccb; }
 .optics-gain output { text-align: right; }
+.specular-control {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #28404b;
+}
+.specular-control .check-control { justify-self: start; white-space: normal; line-height: 1.45; }
+.specular-control .check-control span { white-space: normal; text-align: left; }
+.specular-control small { display: block; color: #9bb3c2; font-size: 11px; letter-spacing: .04em; }
+.specular-metrics > span { white-space: nowrap; }
+.specular-metrics strong { margin-left: 4px; }
+.specular-control .research-note { margin: 0; line-height: 1.55; }
+.specular-control:has(:focus-visible) { outline: 1px solid #79f6e4; outline-offset: 3px; }
 
 .workflow-panel { min-width:0; }
 #workflowPhase { border:1px solid #335060; color:#afbdcc; border-radius:5px; padding:3px 8px; }

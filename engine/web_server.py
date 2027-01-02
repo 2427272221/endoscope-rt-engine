@@ -50,7 +50,8 @@ from engine.cpp_bridge import (
     _validate_av16_config, _validate_fused_frontend, _visual_mode_codes, PRIVACY_MODES, HUD_STYLES, cases_json,
     _normalize_hud_toggle, AV12_FIELDS, AV13_FIELDS, AV14_FIELDS, AV15_FIELDS, AV16_FIELDS, AV17_FIELDS,
     AV18_FIELDS, AV19_FIELDS, AV20_FIELDS, AV21_FIELDS, AV21_IDLE, AV22_FIELDS, AV23_FIELDS, AV24_FIELDS, AV25_FIELDS, AV26_FIELDS, _validate_igtl_port,
-    AV27_FIELDS, AV27_IDLE, AV28_FIELDS, AV28_IDLE, AV29_FIELDS, AV29_IDLE, AV30_FIELDS, AV30_IDLE, _validate_optics,
+    AV27_FIELDS, AV27_IDLE, AV28_FIELDS, AV28_IDLE, AV29_FIELDS, AV29_IDLE, AV30_FIELDS, AV30_IDLE,
+    AV31_FIELDS, AV31_IDLE, _validate_optics,
 )
 from engine.ring_buffer import OverwriteRingBuffer
 from engine.tracker_analyzer import PolypTrackerAnalyzer
@@ -63,10 +64,10 @@ TARGET_FPS = 25.0
 RING_CAPACITY = 4
 JPEG_QUALITY = 72
 JOIN_TIMEOUT_SEC = 8.0
-HEALTH_SCHEMA_VERSION = 37
+HEALTH_SCHEMA_VERSION = 38
 OPTIONAL_TELEMETRY_FIELDS = (AV12_FIELDS + AV13_FIELDS + AV14_FIELDS + AV15_FIELDS + AV16_FIELDS +
                              AV17_FIELDS + AV18_FIELDS + AV19_FIELDS + AV20_FIELDS + AV21_FIELDS + AV22_FIELDS + AV23_FIELDS + AV24_FIELDS + AV25_FIELDS + AV26_FIELDS + AV27_FIELDS + AV28_FIELDS + AV29_FIELDS +
-                             AV30_FIELDS + ("lumen_grid", "lumen_mosaic_ns", "lumen_mt_enabled") +
+                             AV30_FIELDS + AV31_FIELDS + ("specular_restore", "lumen_grid", "lumen_mosaic_ns", "lumen_mt_enabled") +
                              ("workflow_phase_ns", "instrument_guard_ns", "tool_boundary_x", "tool_boundary_y") +
                              ("optics_enabled", "optics_strength") +
                              ("igtl_frames_serialized", "igtl_serialization_ns") +
@@ -81,6 +82,8 @@ def _split_runtime_config(values):
         _validate_enhance_vascular(enhancement)
     interval = _normalize_detect_interval(values["detect_interval"]) if "detect_interval" in values else None
     runtime = {key: value for key, value in values.items() if key not in ("enhance_vascular", "detect_interval")}
+    specular = (_normalize_hud_toggle("specular_restore", runtime.pop("specular_restore"))
+                if "specular_restore" in runtime else None)
     optics = {key: runtime.pop(key) for key in ("optics_enabled", "optics_strength") if key in runtime}
     _validate_optics(**optics)
     visual = {key: runtime.pop(key) for key in ("privacy_mode", "hud_style") if key in runtime}
@@ -90,7 +93,7 @@ def _split_runtime_config(values):
                 for key in ("hud_trail", "hud_radar") if key in runtime}
     if runtime:
         _validate_runtime_config(runtime)
-    return runtime, enhancement, interval, visual, overlays, optics
+    return runtime, enhancement, interval, visual, overlays, optics, specular
 
 
 def _safe_clip_path(directory, filename):
@@ -567,7 +570,7 @@ def _empty_photodoc():
                 mean_quality=0.0, evaluated_frames=0, dropped_frames=0)
 
 
-def _unavailable_health(state="idle", backend=None, reason="No native engine is active"):
+def _unavailable_health(state="idle", backend=None, reason="No native engine is active", specular_restore=True):
     """Unavailable native resources are null, never invented zero measurements."""
     state = {"starting": "idle", "finished": "ended"}.get(state, state)
     return {
@@ -597,7 +600,7 @@ def _unavailable_health(state="idle", backend=None, reason="No native engine is 
                 ghost_anchors=[], lesion_links=[]) if state == "idle" and backend is None else {}),
         **(dict.fromkeys(AV26_FIELDS + ("igtl_frames_serialized", "igtl_serialization_ns"), 0)
            if state == "idle" and backend is None else {}),
-        **(dict(AV29_IDLE, **AV30_IDLE, lumen_grid=[0] * 24, lumen_mosaic_ns=0,
+        **(dict(AV29_IDLE, **AV30_IDLE, **AV31_IDLE, specular_restore=specular_restore, lumen_grid=[0] * 24, lumen_mosaic_ns=0,
                 lumen_mt_enabled=True, instrument_guard_ns=0) if state == "idle" and backend is None else {}),
         **(dict(AV28_IDLE, workflow_phase_ns=0) if state == "idle" and backend is None else {}),
         **(dict(AV27_IDLE, optics_enabled=False, optics_strength=0.7)
@@ -708,12 +711,13 @@ class CompareEngine:
         hud_radar=True,
         camera_intrinsics=None,
         igtl_port=0,
-        optics_enabled=False, optics_strength=0.7,
+        optics_enabled=False, optics_strength=0.7, specular_restore=True,
     ):
         _validate_igtl_port(igtl_port)
         self.igtl_port = igtl_port
         _validate_optics(optics_enabled, optics_strength)
         self.optics_enabled, self.optics_strength = optics_enabled, optics_strength
+        self.specular_restore = _normalize_hud_toggle("specular_restore", specular_restore)
         _validate_av16_config(kalman_track, fec_group)
         _validate_fused_frontend(fused_frontend)
         _visual_mode_codes(privacy_mode, hud_style)
@@ -1170,7 +1174,7 @@ class CompareEngine:
         state = "ended" if ctx.state == "finished" else ctx.state
         return _unavailable_health(state, ctx.active_engine,
             "Python backend does not expose native resource telemetry" if ctx.active_engine == "python"
-            else "No native engine is active")
+            else "No native engine is active", self.specular_restore)
 
     def health(self):
         with self._lock:
@@ -1180,7 +1184,7 @@ class CompareEngine:
 
     def update_runtime_config(self, **values):
         """Serialize the whole update with session transitions and native polling."""
-        runtime_values, enhancement, interval, visual, overlays, optics = _split_runtime_config(values)
+        runtime_values, enhancement, interval, visual, overlays, optics, specular = _split_runtime_config(values)
         with self._lock:
             ctx = self._ctx
             with ctx.condition:
@@ -1196,8 +1200,13 @@ class CompareEngine:
                     raise CppCoreUnsupportedError("HUD trail and radar configuration require the native P26 engine")
                 if optics and not getattr(ctx.native_engine, "supports_optics", False):
                     raise CppCoreUnsupportedError("Optical compensation requires the native P34 engine")
+                if specular is not None and not getattr(ctx.native_engine, "supports_specular_restore", False):
+                    raise CppCoreUnsupportedError("Specular restoration requires the native P38 engine")
                 if runtime_values:
                     ctx.native_engine.update_runtime_config(**runtime_values)
+                if specular is not None:
+                    ctx.native_engine.configure_specular_restore(specular)
+                    self.specular_restore = specular
                 if enhancement is not None:
                     ctx.native_engine.set_vascular_enhancement(enhancement)
                     self.enhance_vascular = enhancement
@@ -1331,6 +1340,7 @@ class CompareEngine:
                         rtsp_timeout_sec=self.rtsp_timeout_sec, shm_sink=self.shm_sink,
                         enhance_vascular=self.enhance_vascular,
                         optics_enabled=self.optics_enabled, optics_strength=self.optics_strength,
+                        specular_restore=self.specular_restore,
                         srtp_key=self.srtp_key,
                         gpu_preprocess=self.gpu_preprocess,
                         case_store=self.case_store, gpu_async=self.gpu_async,
@@ -1879,11 +1889,12 @@ def create_app(
     hud_radar=True,
     camera_intrinsics=None,
     igtl_port=0,
-    optics_enabled=False, optics_strength=0.7,
+    optics_enabled=False, optics_strength=0.7, specular_restore=True,
 ):
     _validate_igtl_port(igtl_port)
     _validate_optics(optics_enabled, optics_strength)
     _validate_av16_config(kalman_track, fec_group)
+    specular_restore = _normalize_hud_toggle("specular_restore", specular_restore)
     _validate_fused_frontend(fused_frontend)
     _visual_mode_codes(privacy_mode, hud_style)
     hud_trail = _normalize_hud_toggle("hud_trail", hud_trail)
@@ -1925,6 +1936,7 @@ def create_app(
                 rtsp_timeout_sec=rtsp_timeout_sec, shm_sink=shm_sink,
                 enhance_vascular=enhance_vascular,
                 optics_enabled=optics_enabled, optics_strength=optics_strength,
+                specular_restore=specular_restore,
                 srtp_key=srtp_key,
                 gpu_preprocess=gpu_preprocess,
                 case_store=case_store, gpu_async=gpu_async,
@@ -1960,7 +1972,7 @@ def create_app(
             snapshot = health() if health is not None else _unavailable_health(
                 reason="Active gateway engine has no native health API")
         else:
-            snapshot = app.state.health_snapshot or _unavailable_health()
+            snapshot = app.state.health_snapshot or _unavailable_health(specular_restore=specular_restore)
         # Case selection is available before opening a socket. Do not substitute
         # a new selection for the owner of a cached, completed examination.
         if snapshot.get("state") == "idle" and not snapshot.get("native"):
@@ -2438,6 +2450,7 @@ if __name__ == "__main__":
     parser.add_argument("--clip-dir", type=Path, help="Local compressed event-clip directory")
     parser.add_argument("--optics", choices=("on", "off"), default="off")
     parser.add_argument("--optics-strength", type=float, default=0.7)
+    parser.add_argument("--specular-restore", choices=("on", "off"), default="on")
     parser.add_argument("--enhance-vascular", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--srtp-key", default="", help="Optional native SRTP key; never logged")
     parser.add_argument("--gpu-preprocess", choices=("auto", "d3d11", "cpu"), default="auto")
@@ -2483,6 +2496,7 @@ if __name__ == "__main__":
                      clip_dir=args.clip_dir or "", rtsp_timeout_sec=args.rtsp_timeout_sec,
                      shm_sink=args.shm_sink, enhance_vascular=args.enhance_vascular,
                      optics_enabled=args.optics == "on", optics_strength=args.optics_strength,
+                     specular_restore=args.specular_restore == "on",
                      srtp_key=args.srtp_key, gpu_preprocess=args.gpu_preprocess,
                      case_store=args.case_store, gpu_async=args.gpu_async == "on",
                      detect_interval=args.detect_interval, kalman_track=args.kalman_track, fec_group=args.fec_group,

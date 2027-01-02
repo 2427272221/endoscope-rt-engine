@@ -634,18 +634,27 @@ inline void append_p37_json(Output out, const LumenStats& s) {
     std::format_to(out, "]");
 }
 
+template<class Output>
+inline void append_p38_json(Output out, const SpecularStats& s) {
+    std::format_to(out, R"(,"specular_restore_active":{},"specular_restored_pixels":{},"specular_restore_ms":{})",
+                   s.active, s.pixels, s.ms);
+}
+
 inline std::string navigation_health(const RtTelemetryP32& p, std::string_view state,
                                      const IgtlStats& stats = {}, std::uint64_t processed = 0,
                                      const LumenOptics& optics = {}, const WorkflowStats& workflow = {},
-                                     const InstrumentStats& instrument = {}, const LumenStats& lumen = {}) {
+                                     const InstrumentStats& instrument = {}, const LumenStats& lumen = {},
+                                     const SpecularStats& specular = {}, bool specular_enabled = true) {
     auto json = health_json(p, state, processed);
-    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":37");
+    json.replace(json.find("\"schema_version\":32"), 19, "\"schema_version\":38");
     json.pop_back();
     append_p33_json(std::back_inserter(json), stats);
     append_p34_json(std::back_inserter(json), optics);
     append_p35_json(std::back_inserter(json), workflow);
     append_p36_json(std::back_inserter(json), instrument);
     append_p37_json(std::back_inserter(json), lumen);
+    append_p38_json(std::back_inserter(json), specular);
+    std::format_to(std::back_inserter(json), R"(,"specular_restore":{})", specular_enabled);
     json += '}';
     return json;
 }

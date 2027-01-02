@@ -894,6 +894,21 @@ RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p37(
     void* engine, RtTelemetryP37* telemetry, RtTrackInfo* tracks,
     int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
     int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* P38, 4144 bytes. Active and duration describe the published frame.
+   A disabled or bypassed frame has zero modified pixels and zero cost. */
+typedef struct RtTelemetryP38 {
+    RtTelemetryP37 p37;
+    int32_t specular_restore_active;
+    uint32_t specular_restored_pixels;
+    double specular_restore_ms;
+} RtTelemetryP38;
+
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_poll_latest_view_p38(
+    void* engine, RtTelemetryP38* telemetry, RtTrackInfo* tracks,
+    int32_t track_capacity, int32_t* track_count, RtFlowVec* flow_vectors,
+    int32_t flow_capacity, int32_t* flow_count, RtFrameView* view);
+/* Default on. Frame-boundary update, accepts 0 or 1. */
+RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_specular_restore(void* engine, int32_t enabled);
 /* Mt defaults on. Disable before start for a paired mosaic control. */
 RT_CORE_API int32_t RT_CORE_CALL rt_engine_configure_lumen_mt(void* engine, int32_t enabled);
 /* Enabled by default. Stopped engines only, for paired replay. */

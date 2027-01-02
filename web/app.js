@@ -744,6 +744,10 @@
     lesionArea: document.getElementById("lesionArea"),
     lesionIrregularity: document.getElementById("lesionIrregularity"),
     opticsToggle: document.getElementById("opticsToggle"),
+    specularRestoreToggle: document.getElementById("specularRestoreToggle"),
+    specularRestoredPixels: document.getElementById("specularRestoredPixels"),
+    specularRestoreMs: document.getElementById("specularRestoreMs"),
+    specularHint: document.getElementById("specularHint"),
     opticsCost: document.getElementById("opticsCost"),
     opticsStrength: document.getElementById("opticsStrength"),
     opticsValue: document.getElementById("opticsValue"),
@@ -1225,6 +1229,37 @@
     dom.opticsValue.textContent = Math.round((s?.strength ?? .7) * 100) + "%";
   }
 
+  function specularSnapshot(frame) {
+    const active = frame?.specular_restore_active;
+    const pixels = frame?.specular_restored_pixels, ms = frame?.specular_restore_ms;
+    if (typeof active !== "boolean" || !Number.isSafeInteger(pixels) || pixels < 0 ||
+        !isFiniteNumber(ms) || ms < 0 || (!active && (pixels || ms))) return null;
+    return { active, pixels, cost: ms.toFixed(3) + " ms" };
+  }
+
+  function showSpecular(frame) {
+    const s = specularSnapshot(frame);
+    dom.specularRestoredPixels.textContent = s ? String(s.pixels) : "--";
+    dom.specularRestoreMs.textContent = s?.cost ?? "-- ms";
+    const bypass = Boolean(frame?.bypass_active);
+    if (s && !bypass && !specularPending && specularRequested === s.active) specularRequested = null;
+    if (!specularPending && !bypass) dom.specularRestoreToggle.checked = specularRequested ?? s?.active ?? true;
+    dom.specularHint.textContent = !s ? "等待遥测。邻域插值仅供研究。" :
+      bypass ? "本帧处于旁路，未执行插值。" :
+      specularRequested !== null && specularRequested !== s.active ? "等待下一帧，读数仍对应当前画面。" :
+      s.active ? "已开启。关闭可对比原图，高光下的真实纹理无法还原。" :
+        "已关闭。当前显示未修复画面。";
+  }
+
+  function specularReport(frame) {
+    const s = specularSnapshot(frame);
+    if (!s) return "";
+    const state = frame.bypass_active ? "BYPASS" : s.active ? "ON" : "OFF";
+    return '<section class="report-card" id="specularReport"><h2>镜面高光漫反射修复 · Specular Restore</h2>' +
+      '<p>当前帧 ' + state + ' · 修复像素 ' + s.pixels + ' · 耗时 ' + s.cost + '</p>' +
+      '<p>邻域插值仅供研究，无法还原饱和区域下的真实纹理。</p></section>';
+  }
+
   function updateLumen(frame) {
     const s = lumenSnapshot(frame);
     dom.opticsCost.textContent = s ? s.ms.toFixed(3) + " ms" : "-- ms";
@@ -1481,6 +1516,7 @@
     dom.parisClassCode.dataset.frozen = dom.niceClassCode.dataset.frozen = String(tool.frozen);
     updateNavigation(frame);
     updateLumen(frame);
+    showSpecular(frame);
     const events = eventReadout(frame);
     dom.uniqueLesionCount.textContent = String(events.unique);
     dom.reidRecallCount.textContent = String(events.recalls);
@@ -2626,6 +2662,7 @@
     dom.confidenceRange.disabled = !liveNative;
     dom.confidenceInput.disabled = !liveNative;
     dom.saveClipBtn.disabled = !liveNative || clipTriggerPending;
+    dom.specularRestoreToggle.disabled = !liveNative || specularPending || !specularSnapshot(latest.right);
     dom.opticsToggle.disabled = dom.opticsStrength.disabled =
       !liveNative || opticsPending || !lumenSnapshot(latest.right);
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending ||
@@ -2943,6 +2980,7 @@
   let vascularMode = "auto";
   let vascularPending = false;
   let opticsPending = false;
+  let specularPending = false, specularRequested = null;
 
   function nativeCount(value) {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -3382,6 +3420,28 @@
     dom.clipReviewVideo.removeAttribute("src");
     dom.clipReviewVideo.load();
     dom.clipReviewMetadata.textContent = "Select a clip to view its saved SEI lesion metadata.";
+  }
+
+  async function updateSpecular() {
+    if (specularPending) return;
+    const revision = av8HealthRevision;
+    const enabled = dom.specularRestoreToggle.checked;
+    specularPending = true;
+    updateButtons();
+    try {
+      const result = await postNativeControl("/api/config", { specular_restore: enabled });
+      if (revision !== av8HealthRevision) return;
+      if (result.status !== "applied") throw new Error("Native update was not applied");
+      specularRequested = enabled;
+    } catch (error) {
+      if (revision === av8HealthRevision) runtimeNotice("高光修复切换失败 " + error.message, "error");
+    } finally {
+      if (revision === av8HealthRevision) {
+        specularPending = false;
+        showSpecular(latest.right);
+        updateButtons();
+      }
+    }
   }
 
   async function updateOptics() {
@@ -3868,6 +3928,7 @@
     dom.qualityHealthBadge.textContent = `EQI ${health.eqiScore} | ${health.gpuPreprocess === "D3D11" ? "D3D11 Compute" : `Prep ${health.gpuPreprocess}`} | SRTCP ${health.srtcpStatus}`;
     const confidence = av8Snapshot(right).active_conf_threshold;
     const liveNative = socketConnected && ["running", "paused"].includes(appState) && !rightDone && confidence !== null;
+    dom.specularRestoreToggle.disabled = !liveNative || specularPending || !specularSnapshot(latest.right);
     dom.opticsToggle.disabled = dom.opticsStrength.disabled =
       !liveNative || opticsPending || !lumenSnapshot(latest.right);
     dom.vascularEnhanceSelect.disabled = !liveNative || vascularPending || av10Snapshot(right).vascular_enhance_active === null;
@@ -4045,6 +4106,8 @@
     cancelIntervalUpdate();
     cancelVisualUpdates();
     av8HealthRevision += 1;
+    specularPending = false;
+    specularRequested = null;
     av8HealthRequest = null;
     clipTriggerPending = false;
     confidenceRevision += 1;
@@ -5911,6 +5974,7 @@
       ${safetyReport(qc)}
       ${navigationReport(qc)}
       ${lumenReport(qc)}
+      ${specularReport(qc)}
       ${mosaicReport(qc)}
       ${workflowReport(qc)}
       ${eventReport(qc)}
@@ -6007,6 +6071,8 @@
       cancelIntervalUpdate();
       cancelVisualUpdates();
       av8HealthRevision += 1;
+      specularPending = false;
+      specularRequested = null;
       av8HealthRequest = null;
       clipTriggerPending = false;
       confidenceRevision += 1;
@@ -6118,6 +6184,7 @@
       dom.clipReviewVideo.addEventListener(event, () => { stopReviewAnimation(); drawReviewOverlay(); });
     }
     window.addEventListener("resize", drawReviewOverlay);
+    dom.specularRestoreToggle.addEventListener("change", updateSpecular);
     dom.opticsToggle.addEventListener("change", updateOptics);
     dom.opticsStrength.addEventListener("input", () => {
       dom.opticsValue.textContent = Math.round(Number(dom.opticsStrength.value) * 100) + "%";

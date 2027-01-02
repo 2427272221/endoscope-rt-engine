@@ -45,7 +45,12 @@ MOSAIC_METRICS = {
     "paris-class-code": ("PARIS-CLASS", "99RT", "1", "paris_class_code"),
     "nice-class-code": ("NICE-CLASS", "99RT", "1", "nice_class_code"),
 }
-EXPORT_METRICS = {**MOSAIC_METRICS, **TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
+SPECULAR_METRICS = {
+    "specular-restore-active": ("SPEC-ACTIVE", "99RT", "1", "specular_restore_active"),
+    "specular-restored-pixels": ("SPEC-PIXELS", "99RT", "1", "specular_restored_pixels"),
+    "specular-restore-ms": ("SPEC-MS", "99RT", "ms", "specular_restore_ms"),
+}
+EXPORT_METRICS = {**SPECULAR_METRICS, **MOSAIC_METRICS, **TOOL_METRICS, **WORKFLOW_METRICS, **OPTICS_METRICS, **METRICS, VDI: ("VDI", "99RT", "1", "vascular_density_index"), **EVENT_METRICS}
 UID = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+")
 DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 SHORT = {"CS", "DA", "DS", "IS", "LO", "PN", "SH", "TM", "UI", "UL"}
@@ -155,7 +160,8 @@ def _expected(conclusion):
             *(["tool-tip-x", "tool-tip-y"] if tool else []),
             *(["tool-lesion-distance-mm"] if tool and "Nominal tip distance." in conclusion else []),
             "lumen-coverage-pct", "lumen-keyframes-count",
-            *(["paris-class-code", "nice-class-code"] if "Research phenotype." in conclusion else [])]
+            *(["paris-class-code", "nice-class-code"] if "Research phenotype." in conclusion else []),
+            *(SPECULAR_METRICS if "Specular interpolation metrics." in conclusion else ())]
 
 
 def _values(values):
@@ -166,6 +172,12 @@ def _values(values):
             continue
         if key == "tool-lesion-distance-mm":
             require(value >= 0 and values["tool-present"], "tip distance")
+            continue
+        if key in SPECULAR_METRICS:
+            require(value >= 0 and (key == "specular-restore-ms" or int(value) == value < 2**32),
+                    "specular measurement")
+            require(values["specular-restore-active"] in (0, 1) and
+                    (values["specular-restore-active"] or value == 0), "specular state")
             continue
         if key in MOSAIC_METRICS:
             if key == "lumen-coverage-pct":
@@ -257,7 +269,9 @@ def validate_sr(raw, timeline=None):
         _content(uid, ("112040", "DCM"), "UIDREF", "HAS OBS CONTEXT")
         require(_get(identifier, 0x0040a160, "UT") + "." in conclusion and _get(uid, 0x0040a124, "UI"),
                 "tracking reference")
-        for item, key in zip(numbers, expected + absent, strict=True):
+        order = [key for key in expected if key not in SPECULAR_METRICS] + absent
+        order.extend(key for key in expected if key in SPECULAR_METRICS)
+        for item, key in zip(numbers, order, strict=True):
             code, scheme, unit, _ = EXPORT_METRICS[key]
             _content(item, (code, scheme), "NUM")
             if key in absent:
@@ -331,6 +345,9 @@ def compare_exports(sr, bundle, telemetry):
             values.pop(key, None)
             fhir.pop(key, None)
     require(values == fhir, "SR and FHIR disagree")
+    if "specular_restore_active" not in telemetry:
+        for key in SPECULAR_METRICS:
+            values.pop(key, None)
     if "lumen_coverage_pct" not in telemetry:
         for key in MOSAIC_METRICS:
             values.pop(key, None)
@@ -350,6 +367,8 @@ def compare_exports(sr, bundle, telemetry):
     if "lumen_coverage_pct" in telemetry:
         expected.update({key: telemetry[field] for key, (*_, field) in MOSAIC_METRICS.items()
                          if telemetry[field] is not None})
+    if "specular_restore_active" in telemetry:
+        expected.update({key: telemetry[field] for key, (*_, field) in SPECULAR_METRICS.items()})
     if telemetry.get("optics_comp_ms", 0) > 0:
         expected.update({key: telemetry[field] for key, (*_, field) in OPTICS_METRICS.items()})
     require(values.keys() == expected.keys() and all(math.isclose(v, expected[k], rel_tol=1e-7)

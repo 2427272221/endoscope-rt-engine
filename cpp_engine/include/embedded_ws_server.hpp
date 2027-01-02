@@ -56,6 +56,7 @@ struct EmbeddedWsServerConfig {
     std::string srtp_key;
     std::string clip_dir;
     std::string enhance_vascular = "auto";
+    bool specular_restore = true;
     std::string gpu_preprocess = "auto";
     bool yuv_simd = true;
     std::string aux_video;

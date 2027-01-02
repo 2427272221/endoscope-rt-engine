@@ -281,7 +281,7 @@ PhotoSnapshot AutoPhotoDocManager::snapshot() const {
 
 std::string PhotoSnapshot::json(const WorkflowStats& stats, const std::vector<PhaseStart>& timeline) const {
     std::string out = std::format(
-        R"({{"schema_version":37,"workflow_phase":{},"effective_withdrawal_sec":{},"autodoc_captured_count":{},)"
+        R"({{"schema_version":38,"workflow_phase":{},"effective_withdrawal_sec":{},"autodoc_captured_count":{},)"
         R"("evaluated_frames":{},"dropped_frames":{},"mean_quality":{},"timeline":[)",
         static_cast<int>(stats.phase), stats.effective_withdrawal_sec, photos.size(), evaluated, dropped,
         evaluated ? quality_sum / static_cast<double>(evaluated) : 0);

@@ -1,4 +1,4 @@
-// AV-29/30 integration. Run with Node, Playwright and a local Chromium installation.
+// AV-29/30/31 integration. Run with Node, Playwright and a local Chromium installation.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { spawn, execFileSync } = require("node:child_process");
@@ -24,6 +24,7 @@ try:
     for _ in range(50):
         ok, frame = cap.read()
         require(ok, "source video")
+        cv2.ellipse(frame, (180, 150), (8, 5), 20, 0, 360, (252, 254, 255), -1)
         out.write(frame)
 finally:
     cap.release()
@@ -64,11 +65,39 @@ async function check(browser, origin, folder, mode) {
       field.value = "0.15";
       field.dispatchEvent(new Event("input", {bubbles: true}));
     });
-    await page.waitForFunction(() => document.getElementById("statePill").textContent.includes("FINISHED"));
+    await page.waitForFunction(() => !document.querySelector("#specularRestoreToggle").disabled);
+    await page.locator("#pauseBtn").click();
+    await page.waitForFunction(() => !document.querySelector("#stepBtn").disabled);
+    const toggle = page.locator("#specularRestoreToggle");
+    assert.ok(await toggle.isChecked());
+    const change = async enabled => {
+      const response = page.waitForResponse(r => r.url().endsWith("/api/config") &&
+        r.request().postDataJSON()?.specular_restore === enabled);
+      await toggle.setChecked(enabled);
+      const ack = await (await response).json();
+      assert.equal(ack.status, "applied");
+      assert.equal(ack.health.specular_restore, enabled);
+      await page.waitForFunction(() => !document.querySelector("#specularRestoreToggle").disabled);
+    };
+    await change(false);
+    await page.locator("#stepBtn").click();
+    await page.waitForFunction(() => document.querySelector("#specularHint").textContent.includes("已关闭"));
+    assert.equal(await page.locator("#specularRestoredPixels").textContent(), "0");
+    assert.equal(await page.locator("#specularRestoreMs").textContent(), "0.000 ms");
+    await change(true);
+    await page.locator("#pauseBtn").click();
+    await page.waitForFunction(() => document.getElementById("statePill").textContent.includes("FINISHED"),
+      undefined, { timeout: 120000 });
     await page.locator("#lumenCanvas").scrollIntoViewIfNeeded();
     await page.waitForFunction(m => window.av1Performance().lumenBackend === m, mode);
     const health = await (await page.request.get(origin + "/api/health")).json();
-    assert.equal(health.schema_version, 37);
+    assert.equal(health.schema_version, 38);
+    assert.equal(health.specular_restore_active, true);
+    assert.ok(health.specular_restored_pixels > 0 && health.specular_restore_ms > 0);
+    const restored = String(health.specular_restored_pixels);
+    const time = health.specular_restore_ms.toFixed(3) + " ms";
+    assert.equal(await page.locator("#specularRestoredPixels").textContent(), restored);
+    assert.equal(await page.locator("#specularRestoreMs").textContent(), time);
     assert.equal(health.bypass_active, false);
     assert.equal(health.tool_present, 1);
     assert.equal(health.tool_interaction_active, 1);
@@ -107,7 +136,7 @@ async function check(browser, origin, folder, mode) {
         }
         return teal > 100 && amber > 200;
       });
-      const overflow = await page.locator(".phenotype-codes, .mosaic-readout, #lumenPanel")
+      const overflow = await page.locator(".phenotype-codes, .mosaic-readout, #lumenPanel, .specular-control, .specular-metrics")
         .evaluateAll(elements => elements.some(e => e.scrollWidth > e.clientWidth + 1));
       assert.equal(overflow, false);
       await page.locator("#opticalOverlayCanvas").scrollIntoViewIfNeeded();
@@ -134,6 +163,9 @@ async function check(browser, origin, folder, mode) {
     await page.goto(pathToFileURL(file).href);
     const text = await page.locator("#instrumentReport").textContent();
     assert.ok(text.includes(distance) && text.includes("器械遮挡保护：形态学读数已冻结"));
+    const specular = await page.locator("#specularReport").textContent();
+    for (const label of ["Specular Restore", "ON", "修复像素 " + restored, time])
+      assert.ok(specular.includes(label), label);
     const report = await page.locator("#mosaicReport").textContent();
     for (const label of [paris, nice, pct, "空间关键帧 " + health.lumen_keyframes_count, "器械交互冻结"])
       assert.ok(report.includes(label), label);
@@ -142,7 +174,7 @@ async function check(browser, origin, folder, mode) {
     assert.deepEqual(heat, [864 - covered, covered]);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
-    console.log(mode, "390/1280 px, reticle, mm, frozen Paris/NICE, mosaic pixels, offline HTML, 0 errors, 0 external requests");
+    console.log(mode, "390/1280 px, reticle, mm, frozen Paris/NICE, mosaic pixels, specular OFF/ON and readout, offline HTML, 0 errors, 0 external requests");
   } catch (error) {
     console.error(mode, errors, external, await page.evaluate(() => ["notice", "statePill", "lumenBackend",
       "toolState", "toolDistance", "workflowPhase"].map(id => document.getElementById(id)?.textContent)));
@@ -171,7 +203,7 @@ async function main() {
     while (true) {
       if (server.exitCode !== null || Date.now() >= deadline) throw Error("CLI startup");
       const health = await fetch(origin + "/api/health", {signal: AbortSignal.timeout(1200)}).catch(() => null);
-      if (health?.ok && (await health.json()).schema_version === 37) break;
+      if (health?.ok && (await health.json()).schema_version === 38) break;
       await new Promise(resolve => setTimeout(resolve, 150));
     }
     browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || exe, headless: true,
